@@ -9,9 +9,8 @@ boots on the phone with a shell over serial and over USB networking.
 See [docs/PLAN.md](docs/PLAN.md) for the phases and [docs/FIRST-BOOT.md](docs/FIRST-BOOT.md)
 for the first test on the phone.
 
-Phase 2 (Android) is prepared: the LineageOS build is scripted and its
-patches and kernel configuration are checked, but the full build has not run
-yet. See
+Phase 2 (Android) is prepared: the LineageOS build is scripted and its kernel
+part is verified, but the full build has not run yet. See
 [docs/ANDROID-BUILD.md](docs/ANDROID-BUILD.md).
 
 ## How the boot works

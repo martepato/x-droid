@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: martepato <1168358+martepato@users.noreply.github.com>
+From: x-droid <noreply@anthropic.com>
 Date: Sat, 14 Nov 2026 20:48:44 +0000
 Subject: [PATCH] snowcastle: Add iPhone X (D22/D221) and fix up for
  HoolockLinux 7.2
@@ -12,12 +12,12 @@ Subject: [PATCH] snowcastle: Add iPhone X (D22/D221) and fix up for
 * kernel: HoolockLinux 7.2 renamed the DA2XXX RTC/backlight drivers to
   APPLE_PMIC. Without RTC_DRV_APPLE_PMIC nothing selects
   MFD_SIMPLE_MFD_SPMI either, so the SPMI PMIC of A11 devices never
-  probes its RTC and nvmem children.
+  probes its RTC and nvmem children, and NVMEM_SIMPLE_MFD is dropped.
 ---
  BoardConfig.mk                    |  1 +
- configs/kernel/hoolock-7.2.config |  7 +++++++
+ configs/kernel/hoolock-7.2.config | 11 +++++++++++
  configs/scripts/generate_firmware | 11 ++++++++++-
- 3 files changed, 18 insertions(+), 1 deletion(-)
+ 3 files changed, 22 insertions(+), 1 deletion(-)
  create mode 100644 configs/kernel/hoolock-7.2.config
 
 diff --git a/BoardConfig.mk b/BoardConfig.mk
@@ -34,10 +34,10 @@ index d1c2d1f..fa4ef38 100644
      kernel/configs/b/android-6.12/android-base.config \
 diff --git a/configs/kernel/hoolock-7.2.config b/configs/kernel/hoolock-7.2.config
 new file mode 100644
-index 0000000..3d7b97c
+index 0000000..5b06c1e
 --- /dev/null
 +++ b/configs/kernel/hoolock-7.2.config
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,11 @@
 +# Symbols that were renamed in HoolockLinux 7.2 (the DA2XXX names in
 +# apple.config no longer exist there).
 +
@@ -45,6 +45,10 @@ index 0000000..3d7b97c
 +# A11 devices needs to probe its children (RTC, nvmem).
 +CONFIG_RTC_DRV_APPLE_PMIC=y
 +CONFIG_BACKLIGHT_APPLE_PMIC=y
++
++# apple.config asks for this already, but it depends on the simple MFD
++# drivers that only the line above pulls in, so it was silently dropped.
++CONFIG_NVMEM_SIMPLE_MFD=y
 diff --git a/configs/scripts/generate_firmware b/configs/scripts/generate_firmware
 index c09afc9..458d287 100644
 --- a/configs/scripts/generate_firmware

@@ -5,7 +5,7 @@ LineageOS [snowcastle](https://github.com/LineageOS/android_device_apple_snowcas
 device tree, our kernel pin and the patches in this repo, and turns the result
 into a payload that `scripts/host/boot.sh` can send to the phone.
 
-**Status (2026-11-14): prepared and partly verified, not yet built end to
+**Status (2026-11-14): prepared, kernel side verified, not yet built end to
 end.** The full Android build needs a machine this work was not done on; see
 [What is verified](#what-is-verified).
 
@@ -22,7 +22,7 @@ kernel version:
 | --- | --- | --- |
 | Handle `D22`/`D221` in `generate_firmware` | `android/patches/device/apple/snowcastle` | The boot-time firmware script exits with "not supported" for any board it does not list. With the entry, it extracts the PMP firmware (`apple/pmp-t8015.bin`, the file missing in phase 1) from the phone's own kernelcache. |
 | Fix the `hKernelFWExtractor` argument order | same patch | The tool takes the output directory first since May 2026; snowcastle still passes it last, which extracts nothing. Affects every device, worth reporting upstream. |
-| `RTC_DRV_APPLE_PMIC`, `BACKLIGHT_APPLE_PMIC` | same patch (`configs/kernel/hoolock-7.2.config`) | Hoolock 7.2 renamed these drivers; snowcastle's config still uses the old names, so the PMIC RTC silently drops out. On A11 that also loses the SPMI PMIC glue driver. |
+| `RTC_DRV_APPLE_PMIC`, `BACKLIGHT_APPLE_PMIC`, `NVMEM_SIMPLE_MFD` | same patch (`configs/kernel/hoolock-7.2.config`) | Hoolock 7.2 renamed these drivers; snowcastle's config still uses the old names, so the PMIC RTC silently drops out. On A11 that also loses the SPMI PMIC glue driver and the PMIC nvmem driver. |
 | Four Android kernel patches | `kernel/android-patches` | Required by snowcastle. The upstream copy of one no longer applies to 7.2; ours is rebased. See the README there. |
 | Connectivity: log instead of abort | `android/patches/packages/modules/Connectivity` | snowcastle asks for LineageOS change 494663 on kernels 7.2 and later. That change was abandoned on Gerrit, so it is kept here. |
 | Serial console arguments | `EXTRA_BOOTARGS` in the build script | Puts kernel log and Android's root console on the DCSD cable, as in phase 1. |
@@ -97,8 +97,13 @@ Checked on 2026-11-14 against the commits in `pins.env`:
   (snowcastle's fragment list including the 16K page fragment) was reproduced
   by hand and resolves cleanly on the patched kernel. The D221 device tree
   built from it is bit-identical to the phase 1 one that booted.
-- Compiling that kernel, its modules and the APFS module with LLVM 18: in
-  progress at the time of this commit, result not yet known.
+- The patched kernel, all device trees and the modules compile with that
+  configuration using LLVM 18 (Ubuntu 24.04), without errors. Debug info was
+  switched off for the test compile to save time; nothing else differed.
+- Every driver the D221 device tree refers to is in that build, including
+  the PMIC RTC and nvmem drivers restored by our config fragment.
+- The APFS module compiles against that kernel, called the way the LineageOS
+  build calls it.
 - The `KERNEL`, `TOOLS`, `PATCH` and `COLLECT` steps of the script were run
   against stand-in directories, twice, to check they work and are repeatable.
 
