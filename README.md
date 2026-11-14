@@ -1,0 +1,55 @@
+# iphone-droid
+
+Native, current Android on an end-of-life iPhone X (A1901 / D221AP / iPhone10,6,
+Apple A11), booted through the checkm8 bootrom exploit. No Linux-distro layer
+in between: the target is AOSP/LineageOS on a mainline-based kernel.
+
+**Status: phase 1 (boot chain) reached its exit criteria on 2026-11-14.** Linux
+boots on the phone with a shell over serial and over USB networking.
+See [docs/PLAN.md](docs/PLAN.md) for the phases and [docs/FIRST-BOOT.md](docs/FIRST-BOOT.md)
+for the first test on the phone.
+
+## How the boot works
+
+```
+checkm8 (bootrom exploit, run by palera1n over USB, phone in DFU)
+  -> pongoOS      small pre-boot environment from the checkra1n team
+  -> m1n1         reads Apple's device tree, patches ours, starts the kernel
+  -> Linux        Hoolock kernel (mainline + A7-A11 patches), 16K pages
+  -> userspace    phase 1: test ramdisk; phase 2: Android
+```
+
+Everything is loaded into RAM over USB. checkm8 is tethered: every boot needs
+a computer and the DFU button sequence. A reboot returns the phone to iOS.
+
+## Layout
+
+| Path | Purpose |
+| --- | --- |
+| `pins.env` | Pinned upstream repos, commits and hashes |
+| `kernel/d221.config` | Our kernel config fragment on top of Hoolock's `config_16k` |
+| `scripts/build/build-bootchain.sh` | Linux: builds m1n1, kernel, device trees, payload |
+| `scripts/host/boot.sh` | macOS: checkm8, pongoOS, payload, DCSD serial capture |
+| `out/` | Build artifacts (not in git; `out/SHA256SUMS` lists them) |
+| `logs/` | Serial logs from boot attempts (not in git, they contain device identifiers) |
+| `docs/` | Plan, first-boot guide, findings |
+
+## Building
+
+On a Linux machine (not inside a macOS folder, the kernel needs a
+case-sensitive filesystem):
+
+```
+scripts/build/build-bootchain.sh
+```
+
+Set `STEP_DEPS=1` at the top of the script for the first run as root on
+Debian/Ubuntu. Sources and build trees go to `~/iphone-droid-work`, results
+to `out/`.
+
+## Credits
+
+This builds directly on [Hoolock Linux](https://github.com/HoolockLinux),
+[Asahi Linux](https://asahilinux.org/) (m1n1), [checkra1n](https://checkra.in)
+(pongoOS, checkm8), [palera1n](https://palera.in), Konrad Dybcio's linux-apple
+work and Corellium's Project Sandcastle.

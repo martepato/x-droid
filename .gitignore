@@ -1,0 +1,21 @@
+# Build artifacts: reproducible from pins.env, listed in out/SHA256SUMS
+out/*
+!out/SHA256SUMS
+!out/bootargs.txt
+
+# Boot logs contain serial numbers and other device identifiers
+logs/*
+!logs/.gitkeep
+
+# Host-side caches (pongoOS checkout, compiled pongoterm)
+.cache/
+
+# Never commit anything of Apple's
+*.ipsw
+*.im4p
+*.img4
+kernelcache*
+*.adt
+syscfg*
+
+.DS_Store

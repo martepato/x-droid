@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Builds the phase 1 boot chain for the iPhone X (A1901 / D221AP):
+#   m1n1 (Hoolock iDevice fork) + Hoolock kernel + t8015 device trees
+#   + test ramdisk, concatenated into one payload that pongoOS can boot.
+#
+# Runs on Linux only (Debian/Ubuntu, x86_64 or arm64). The work directory must
+# be on a case-sensitive filesystem, so it must NOT live inside a macOS folder.
+# Run as root once with STEP_DEPS=1 to install packages, or install them yourself.
+
+set -euo pipefail
+
+# ----------------------------------------------------------------------------
+# Settings
+# ----------------------------------------------------------------------------
+WORK_DIR="${WORK_DIR:-$HOME/iphone-droid-work}"   # sources and build trees
+JOBS="$(nproc)"
+
+STEP_DEPS=0        # 1 = apt-get install build dependencies (needs root)
+STEP_FETCH=1       # clone/update sources at the pinned commits
+STEP_M1N1=1
+STEP_KERNEL=1
+STEP_INITRAMFS=1
+STEP_PAYLOAD=1
+
+BOARD="d221"                                   # apple,d221 = iPhone X (GSM)
+DTB_GLOB="t8015-*.dtb"                         # m1n1 picks the matching one
+# Kernel command line. The last console= becomes /dev/console, so userspace
+# output lands on the serial line (DCSD cable); kernel messages go to both.
+BOOTARGS="earlycon console=tty0 console=ttySAC0,115200 loglevel=7"
+# ----------------------------------------------------------------------------
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+OUT_DIR="$REPO_DIR/out"
+SRC_DIR="$WORK_DIR/src"
+KBUILD_DIR="$WORK_DIR/build/linux"
+# shellcheck source=../../pins.env
+. "$REPO_DIR/pins.env"
+
+log() { printf '\n==> %s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+[ "$(uname -s)" = "Linux" ] || die "this script builds on Linux only"
+mkdir -p "$WORK_DIR" "$SRC_DIR" "$OUT_DIR"
+
+# Refuse a case-insensitive work dir: the kernel tree has names differing by case.
+touch "$WORK_DIR/.CaseTest" && [ ! -e "$WORK_DIR/.casetest" ] \
+  || die "$WORK_DIR is case-insensitive; pick a native Linux path"
+rm -f "$WORK_DIR/.CaseTest"
+
+# Check out exactly one commit of a repo, shallow.
+fetch_at() { # <name> <repo> <commit> [recursive]
+  local dir="$SRC_DIR/$1" repo="$2" commit="$3" recursive="${4:-}"
+  if [ "$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)" = "$commit" ]; then
+    echo "$1 already at $commit"
+    return
+  fi
+  mkdir -p "$dir"
+  git -C "$dir" init -q
+  git -C "$dir" remote remove origin 2>/dev/null || true
+  git -C "$dir" remote add origin "$repo"
+  git -C "$dir" fetch -q --depth 1 origin "$commit"
+  git -C "$dir" checkout -q --detach FETCH_HEAD
+  if [ -n "$recursive" ]; then
+    git -C "$dir" submodule update -q --init --recursive --depth 1
+  fi
+  echo "$1 checked out at $commit"
+}
+
+if [ "$STEP_DEPS" = 1 ]; then
+  log "Installing build dependencies"
+  apt-get update
+  apt-get install -y --no-install-recommends \
+    build-essential git curl ca-certificates unzip bc bison flex cpio lz4 \
+    clang lld llvm libssl-dev libelf-dev libncurses-dev device-tree-compiler \
+    gcc-aarch64-linux-gnu
+  echo "Rust is also required for m1n1: install rustup, then run"
+  echo "  rustup target add aarch64-unknown-none-softfloat"
+fi
+
+if [ "$STEP_FETCH" = 1 ]; then
+  log "Fetching sources at pinned commits"
+  fetch_at docs  "$DOCS_REPO"  "$DOCS_COMMIT"
+  fetch_at m1n1  "$M1N1_REPO"  "$M1N1_COMMIT" recursive
+  fetch_at linux "$LINUX_REPO" "$LINUX_COMMIT"
+fi
+
+if [ "$STEP_M1N1" = 1 ]; then
+  log "Building m1n1"
+  # CHAINLOADING=1 is what the Hoolock pongoOS guide asks for.
+  make -C "$SRC_DIR/m1n1" -j"$JOBS" CHAINLOADING=1
+  cp "$SRC_DIR/m1n1/build/m1n1.bin" "$OUT_DIR/m1n1.bin"
+fi
+
+if [ "$STEP_KERNEL" = 1 ]; then
+  log "Configuring kernel"
+  mkdir -p "$KBUILD_DIR"
+  kmake() { make -C "$SRC_DIR/linux" O="$KBUILD_DIR" LLVM=1 ARCH=arm64 "$@"; }
+  # Upstream example config + our fragment. Written to a temp file first and
+  # only swapped in when it differs, so an unchanged config does not trigger a
+  # full rebuild.
+  ( cd "$SRC_DIR/linux" && KCONFIG_CONFIG="$KBUILD_DIR/.config.new" \
+      ARCH=arm64 LLVM=1 scripts/kconfig/merge_config.sh -m -O "$KBUILD_DIR" \
+      "$SRC_DIR/docs/config_16k" "$REPO_DIR/kernel/$BOARD.config" >/dev/null )
+  kmake -s KCONFIG_CONFIG="$KBUILD_DIR/.config.new" olddefconfig
+  if cmp -s "$KBUILD_DIR/.config.new" "$KBUILD_DIR/.config"; then
+    rm -f "$KBUILD_DIR/.config.new" "$KBUILD_DIR/.config.new.old"
+    echo "kernel config unchanged"
+  else
+    mv "$KBUILD_DIR/.config.new" "$KBUILD_DIR/.config"
+    rm -f "$KBUILD_DIR/.config.new.old"
+  fi
+  grep -q '^CONFIG_ARM64_16K_PAGES=y' "$KBUILD_DIR/.config" \
+    || die "kernel config is not 16K pages; A11 needs 16K"
+
+  log "Building kernel (Image.gz + dtbs)"
+  kmake -j"$JOBS" Image.gz dtbs
+  cp "$KBUILD_DIR/arch/arm64/boot/Image.gz" "$OUT_DIR/Image.gz"
+  mkdir -p "$OUT_DIR/dtbs"
+  # shellcheck disable=SC2086
+  cp "$KBUILD_DIR"/arch/arm64/boot/dts/apple/$DTB_GLOB "$OUT_DIR/dtbs/"
+  cp "$KBUILD_DIR/.config" "$OUT_DIR/kernel.config"
+  [ -f "$OUT_DIR/dtbs/t8015-$BOARD.dtb" ] || die "no device tree for $BOARD"
+fi
+
+if [ "$STEP_INITRAMFS" = 1 ]; then
+  log "Fetching test ramdisk and pongoOS binary"
+  if [ ! -f "$OUT_DIR/initramfs.gz" ]; then
+    curl -fsSL -o "$WORK_DIR/initramfs.gz.zip" "$INITRAMFS_URL"
+    unzip -o -q "$WORK_DIR/initramfs.gz.zip" initramfs.gz -d "$OUT_DIR"
+  fi
+  got="$(sha256sum "$OUT_DIR/initramfs.gz" | cut -d' ' -f1)"
+  [ "$got" = "$INITRAMFS_SHA256" ] \
+    || echo "WARNING: initramfs.gz hash $got differs from pin (nightly artifact moved)"
+  cp "$SRC_DIR/docs/binaries/Pongo.bin" "$OUT_DIR/Pongo.bin"
+  got="$(sha256sum "$OUT_DIR/Pongo.bin" | cut -d' ' -f1)"
+  [ "$got" = "$PONGO_SHA256" ] || die "Pongo.bin hash $got does not match pin"
+fi
+
+if [ "$STEP_PAYLOAD" = 1 ]; then
+  log "Assembling payload"
+  # m1n1 scans what follows its own image: "name=value\n" variables, device
+  # trees (FDT magic), a gzip'd kernel, then a gzip'd initramfs. It reads the
+  # board name from Apple's device tree and uses the FDT whose root compatible
+  # is "apple,<board>".
+  payload="$OUT_DIR/m1n1-linux-$BOARD.bin"
+  {
+    cat "$OUT_DIR/m1n1.bin"
+    printf 'chosen.bootargs=%s\n' "$BOOTARGS"
+    cat "$OUT_DIR"/dtbs/*.dtb
+    cat "$OUT_DIR/Image.gz"
+    cat "$OUT_DIR/initramfs.gz"
+  } > "$payload"
+  printf '%s\n' "$BOOTARGS" > "$OUT_DIR/bootargs.txt"
+
+  ( cd "$OUT_DIR" && sha256sum Pongo.bin m1n1.bin Image.gz initramfs.gz \
+      dtbs/*.dtb "m1n1-linux-$BOARD.bin" > SHA256SUMS )
+  log "Done"
+  ls -l "$OUT_DIR"
+fi
