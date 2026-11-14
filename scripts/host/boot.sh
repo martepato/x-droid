@@ -14,6 +14,7 @@ set -u
 # ----------------------------------------------------------------------------
 MODE="linux"           # "m1n1"  = boot m1n1 only (first smoke test)
                        # "linux" = boot m1n1 + kernel + ramdisk
+                       # "linux-nofw" = same, without files from firmware/
 BOARD="d221"
 SERIAL_DEV=""          # empty = first /dev/cu.usbserial-* found
 SERIAL_BAUD=115200
@@ -41,7 +42,8 @@ step() { printf '\n==> %s\n' "$*"; }
 case "$MODE" in
   m1n1)  PAYLOAD="$OUT_DIR/m1n1.bin" ;;
   linux) PAYLOAD="$OUT_DIR/m1n1-linux-$BOARD.bin" ;;
-  *)     die "MODE must be m1n1 or linux" ;;
+  linux-nofw) PAYLOAD="$OUT_DIR/m1n1-linux-$BOARD-nofw.bin" ;;
+  *)     die "MODE must be m1n1, linux or linux-nofw" ;;
 esac
 PONGO="$OUT_DIR/Pongo.bin"
 
@@ -136,7 +138,7 @@ echo "pongoterm exited with status ${PIPESTATUS[1]}" | tee -a "$HOST_LOG"
 trap - INT
 
 # --- 6. serial: interactive shell (linux) or just follow the log (m1n1) -------
-if [ "$MODE" = "linux" ] && [ -n "$CAT_PID" ]; then
+if [ "$MODE" != "m1n1" ] && [ -n "$CAT_PID" ]; then
   step "Opening the serial shell. Press Enter for a prompt; leave with Ctrl-A, K, Y."
   # Only one program can read the port, so the background capture stops here
   # and screen takes over. screen -L logs into the current directory.

@@ -10,6 +10,11 @@ logs/*
 # Host-side caches (pongoOS checkout, compiled pongoterm)
 .cache/
 
+# Local firmware extracted from our own device's iOS: never committed
+firmware/*
+!firmware/README.md
+out/initramfs-fw.gz
+
 # Never commit anything of Apple's
 *.ipsw
 *.im4p

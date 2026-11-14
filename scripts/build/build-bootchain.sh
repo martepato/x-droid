@@ -15,12 +15,15 @@ set -euo pipefail
 WORK_DIR="${WORK_DIR:-$HOME/iphone-droid-work}"   # sources and build trees
 JOBS="$(nproc)"
 
-STEP_DEPS=0        # 1 = apt-get install build dependencies (needs root)
-STEP_FETCH=1       # clone/update sources at the pinned commits
-STEP_M1N1=1
-STEP_KERNEL=1
-STEP_INITRAMFS=1
-STEP_PAYLOAD=1
+STEP_DEPS="${STEP_DEPS:-0}"   # 1 = apt-get install build dependencies (needs root)
+# Each step can also be switched from the environment, e.g.
+#   STEP_FETCH=0 STEP_M1N1=0 STEP_KERNEL=0 STEP_INITRAMFS=0 scripts/build/build-bootchain.sh
+# re-runs only the payload step from what is already in out/.
+STEP_FETCH="${STEP_FETCH:-1}"   # clone/update sources at the pinned commits
+STEP_M1N1="${STEP_M1N1:-1}"
+STEP_KERNEL="${STEP_KERNEL:-1}"
+STEP_INITRAMFS="${STEP_INITRAMFS:-1}"
+STEP_PAYLOAD="${STEP_PAYLOAD:-1}"
 
 BOARD="d221"                                   # apple,d221 = iPhone X (GSM)
 DTB_GLOB="t8015-*.dtb"                         # m1n1 picks the matching one
@@ -143,17 +146,46 @@ if [ "$STEP_PAYLOAD" = 1 ]; then
   # board name from Apple's device tree and uses the FDT whose root compatible
   # is "apple,<board>".
   payload="$OUT_DIR/m1n1-linux-$BOARD.bin"
-  {
-    cat "$OUT_DIR/m1n1.bin"
-    printf 'chosen.bootargs=%s\n' "$BOOTARGS"
-    cat "$OUT_DIR"/dtbs/*.dtb
-    cat "$OUT_DIR/Image.gz"
-    cat "$OUT_DIR/initramfs.gz"
-  } > "$payload"
+
+  # Optional local firmware: anything under firmware/ (except its README) is
+  # appended to the ramdisk as a second cpio archive rooted at /lib/firmware.
+  # The kernel unpacks concatenated archives in order, so upstream's ramdisk
+  # stays untouched and ours only adds files.
+  initramfs="$OUT_DIR/initramfs.gz"
+  rm -f "$OUT_DIR/initramfs-fw.gz"
+  fw_files="$(cd "$REPO_DIR/firmware" 2>/dev/null && find . -type f ! -name README.md | sort)"
+  if [ -n "$fw_files" ]; then
+    stage="$(mktemp -d)"
+    mkdir -p "$stage/lib/firmware"
+    ( cd "$REPO_DIR/firmware" && printf '%s\n' "$fw_files" | cpio -pdm --quiet "$stage/lib/firmware" )
+    find "$stage" -type d -exec chmod 755 {} +
+    find "$stage" -type f -exec chmod 644 {} +
+    ( cd "$stage" && find . -mindepth 1 | sort | cpio -o -H newc -R 0:0 --quiet ) > "$stage.cpio"
+    { gzip -dc "$OUT_DIR/initramfs.gz"; cat "$stage.cpio"; } | gzip -9 > "$OUT_DIR/initramfs-fw.gz"
+    rm -rf "$stage" "$stage.cpio"
+    initramfs="$OUT_DIR/initramfs-fw.gz"
+    echo "ramdisk includes local firmware:"; printf '  %s\n' $fw_files
+  fi
+
+  assemble() { # <initramfs> <output>
+    {
+      cat "$OUT_DIR/m1n1.bin"
+      printf 'chosen.bootargs=%s\n' "$BOOTARGS"
+      cat "$OUT_DIR"/dtbs/*.dtb
+      cat "$OUT_DIR/Image.gz"
+      cat "$1"
+    } > "$2"
+  }
+  assemble "$initramfs" "$payload"
+  # With local firmware present, also keep a payload without it as a fallback
+  # (boot.sh MODE="linux-nofw").
+  nofw="$OUT_DIR/m1n1-linux-$BOARD-nofw.bin"
+  rm -f "$nofw"
+  [ -n "$fw_files" ] && assemble "$OUT_DIR/initramfs.gz" "$nofw"
   printf '%s\n' "$BOOTARGS" > "$OUT_DIR/bootargs.txt"
 
   ( cd "$OUT_DIR" && sha256sum Pongo.bin m1n1.bin Image.gz initramfs.gz \
-      dtbs/*.dtb "m1n1-linux-$BOARD.bin" > SHA256SUMS )
+      dtbs/*.dtb m1n1-linux-"$BOARD"*.bin > SHA256SUMS )
   log "Done"
   ls -l "$OUT_DIR"
 fi
