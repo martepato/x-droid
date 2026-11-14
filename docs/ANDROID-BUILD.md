@@ -1,0 +1,121 @@
+# Building LineageOS for the iPhone X (phase 2)
+
+`scripts/build/build-lineage.sh` builds LineageOS 23.2 (Android 16) from the
+LineageOS [snowcastle](https://github.com/LineageOS/android_device_apple_snowcastle)
+device tree, our kernel pin and the patches in this repo, and turns the result
+into a payload that `scripts/host/boot.sh` can send to the phone.
+
+**Status (2026-11-14): prepared and partly verified, not yet built end to
+end.** The full Android build needs a machine this work was not done on; see
+[What is verified](#what-is-verified).
+
+## How D221 fits into snowcastle
+
+snowcastle is one generic build target for every Apple device the Hoolock
+kernel supports, not one target per phone. The build contains all Apple device
+trees; at boot m1n1 reads the board name from Apple's device tree and picks
+`apple,d221`. So "adding D221" does not mean a new lunch target. It means
+fixing the places where the generic target does not cover this phone or this
+kernel version:
+
+| Change | Where | Why |
+| --- | --- | --- |
+| Handle `D22`/`D221` in `generate_firmware` | `android/patches/device/apple/snowcastle` | The boot-time firmware script exits with "not supported" for any board it does not list. With the entry, it extracts the PMP firmware (`apple/pmp-t8015.bin`, the file missing in phase 1) from the phone's own kernelcache. |
+| Fix the `hKernelFWExtractor` argument order | same patch | The tool takes the output directory first since May 2026; snowcastle still passes it last, which extracts nothing. Affects every device, worth reporting upstream. |
+| `RTC_DRV_APPLE_PMIC`, `BACKLIGHT_APPLE_PMIC` | same patch (`configs/kernel/hoolock-7.2.config`) | Hoolock 7.2 renamed these drivers; snowcastle's config still uses the old names, so the PMIC RTC silently drops out. On A11 that also loses the SPMI PMIC glue driver. |
+| Four Android kernel patches | `kernel/android-patches` | Required by snowcastle. The upstream copy of one no longer applies to 7.2; ours is rebased. See the README there. |
+| Connectivity: log instead of abort | `android/patches/packages/modules/Connectivity` | snowcastle asks for LineageOS change 494663 on kernels 7.2 and later. That change was abandoned on Gerrit, so it is kept here. |
+| Serial console arguments | `EXTRA_BOOTARGS` in the build script | Puts kernel log and Android's root console on the DCSD cable, as in phase 1. |
+
+The kernel is the same commit as phase 1 (`LINUX_COMMIT` in `pins.env`), but
+with snowcastle's configuration instead of `kernel/d221.config`.
+
+## Requirements
+
+- Linux x86_64, Ubuntu 22.04 or 24.04. Not macOS, not arm64.
+- About 300 GB of free disk and 32 GB of RAM. The script checks both and
+  stops; `FORCE=1` overrides.
+- Several hours for the first run (download ~100 GB, then compile).
+- `out/m1n1.bin` from `scripts/build/build-bootchain.sh`, run on the same
+  machine first.
+
+## Running it
+
+```
+STEP_DEPS=1 scripts/build/build-lineage.sh    # first run, as root, installs packages
+scripts/build/build-lineage.sh                # later runs
+```
+
+Settings are at the top of the script and can be set from the environment.
+The steps, each switchable with `STEP_<NAME>=0`:
+
+| Step | What it does |
+| --- | --- |
+| `SYNC` | `repo init` + `repo sync` of LineageOS into `~/android/lineage`, with the device tree pinned through a local manifest |
+| `PATCH` | Applies `android/patches/<project path>/*.patch` on top of each project's manifest revision |
+| `KERNEL` | Kernel at `LINUX_COMMIT` + `kernel/android-patches`, and the out-of-tree APFS module |
+| `TOOLS` | Firmware tools (`ipsw`, `hKernelFWExtractor`, `makez2fw`, `hcdpack`) and `m1n1.bin` into the device tree |
+| `BUILD` | `breakfast snowcastle`, then `m snow` |
+| `COLLECT` | Copies the results to `out/android/` and assembles the D221 payloads |
+
+Re-running is safe: patches are only re-applied when they or their base
+changed, so an unchanged tree is not rebuilt.
+
+## Results
+
+In `out/android/` (not in git):
+
+| File | Purpose |
+| --- | --- |
+| `m1n1-android-d221.bin` | Boot payload: m1n1 + arguments + device trees + kernel + ramdisk. `boot.sh` with `MODE="android"` |
+| `m1n1-android-recovery-d221.bin` | Same with the recovery ramdisk. `MODE="android-recovery"` |
+| `system.img`, `vendor.img`, `vendor_dlkm.img` | Android itself. These live on the phone, not in the payload |
+| `SHA256SUMS` | Checked by `boot.sh`; copy it to the Mac together with the payloads |
+
+## Getting Android onto the phone
+
+Only the kernel and ramdisk travel over USB at each boot. The three images are
+far too large for that (the phone has ~2.8 GB of RAM), so with the `apfs`
+scheme they are stored once as plain files inside iOS's preboot volume, in
+`/private/preboot/android/`. Android's init finds that directory by scanning
+the APFS volumes, mounts the images read-only and keeps user data in RAM. iOS
+is not modified beyond those added files.
+
+Copying them needs a shell on iOS, that is a palera1n jailbreak with OpenSSH.
+On A11 with iOS 16 that requires a phone that was erased and has never had a
+passcode set since. The steps are in the
+[snowcastle README](https://github.com/LineageOS/android_device_apple_snowcastle#jailbreak-and-enter-device-shell)
+("Jailbreak and enter device shell", then "Preparation and Flashing for APFS
+partition scheme").
+
+## What is verified
+
+Checked on 2026-11-14 against the commits in `pins.env`:
+
+- All patches apply cleanly to their pinned bases with `git am`.
+- The kernel configuration that the LineageOS build would generate
+  (snowcastle's fragment list including the 16K page fragment) was reproduced
+  by hand and resolves cleanly on the patched kernel. The D221 device tree
+  built from it is bit-identical to the phase 1 one that booted.
+- Compiling that kernel, its modules and the APFS module with LLVM 18: in
+  progress at the time of this commit, result not yet known.
+- The `KERNEL`, `TOOLS`, `PATCH` and `COLLECT` steps of the script were run
+  against stand-in directories, twice, to check they work and are repeatable.
+
+Not verified, because it needs the build machine or the phone:
+
+- `repo sync`, `breakfast` and `m snow` themselves. Nothing of the Android
+  platform has been compiled yet.
+- That the firmware tools build inside the Android tree.
+- Anything on the device: that the payload boots, that `generate_firmware`
+  finds the kernelcache on iOS 16.1.1, and that `hKernelFWExtractor` locates
+  the PMP firmware in that kernelcache.
+
+## Known gaps for D221 once it boots
+
+- Screen density is the generic 400 dpi; the panel is 458 ppi. If the UI
+  scale is off, `adb shell wm density <n>` changes it at runtime.
+- No display cutout or rounded-corner overlay, so the status bar runs under
+  the notch.
+- Touch, Wi-Fi, Bluetooth, brightness: phase 3. Until then input is `adb` and
+  the serial console only.

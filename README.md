@@ -9,6 +9,11 @@ boots on the phone with a shell over serial and over USB networking.
 See [docs/PLAN.md](docs/PLAN.md) for the phases and [docs/FIRST-BOOT.md](docs/FIRST-BOOT.md)
 for the first test on the phone.
 
+Phase 2 (Android) is prepared: the LineageOS build is scripted and its
+patches and kernel configuration are checked, but the full build has not run
+yet. See
+[docs/ANDROID-BUILD.md](docs/ANDROID-BUILD.md).
+
 ## How the boot works
 
 ```
@@ -29,6 +34,9 @@ a computer and the DFU button sequence. A reboot returns the phone to iOS.
 | `pins.env` | Pinned upstream repos, commits and hashes |
 | `kernel/d221.config` | Our kernel config fragment on top of Hoolock's `config_16k` |
 | `scripts/build/build-bootchain.sh` | Linux: builds m1n1, kernel, device trees, payload |
+| `scripts/build/build-lineage.sh` | Linux: syncs and builds LineageOS, assembles the Android payload |
+| `kernel/android-patches/` | Kernel patches Android needs, on top of the Hoolock pin |
+| `android/patches/` | Patches to LineageOS projects, one folder per project path |
 | `scripts/host/boot.sh` | macOS: checkm8, pongoOS, payload, DCSD serial capture |
 | `out/` | Build artifacts (not in git; `out/SHA256SUMS` lists them) |
 | `logs/` | Serial logs from boot attempts (not in git, they contain device identifiers) |
@@ -46,6 +54,12 @@ scripts/build/build-bootchain.sh
 Set `STEP_DEPS=1` at the top of the script for the first run as root on
 Debian/Ubuntu. Sources and build trees go to `~/iphone-droid-work`, results
 to `out/`.
+
+Android, afterwards on the same machine (x86_64, ~300 GB disk, 32 GB RAM):
+
+```
+scripts/build/build-lineage.sh
+```
 
 ## Credits
 

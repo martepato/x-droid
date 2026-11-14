@@ -1,8 +1,8 @@
 #!/bin/bash
-# Boots the phase 1 payload on the iPhone X from macOS and records the DCSD
-# serial output into logs/.
+# Boots a payload on the iPhone X from macOS and records the DCSD serial
+# output into logs/.
 #
-#   checkm8 (palera1n) -> pongoOS -> m1n1 -> Linux + test ramdisk
+#   checkm8 (palera1n) -> pongoOS -> m1n1 -> Linux + test ramdisk, or Android
 #
 # Nothing is written to the phone: everything is loaded into RAM over USB and
 # a reboot returns to iOS. Written for the stock macOS bash 3.2.
@@ -15,6 +15,9 @@ set -u
 MODE="linux"           # "m1n1"  = boot m1n1 only (first smoke test)
                        # "linux" = boot m1n1 + kernel + ramdisk
                        # "linux-nofw" = same, without files from firmware/
+                       # "android" = Android from out/android/ (needs the
+                       #   system images on the phone, docs/ANDROID-BUILD.md)
+                       # "android-recovery" = Android recovery
 BOARD="d221"
 SERIAL_DEV=""          # empty = first /dev/cu.usbserial-* found
 SERIAL_BAUD=115200
@@ -43,7 +46,9 @@ case "$MODE" in
   m1n1)  PAYLOAD="$OUT_DIR/m1n1.bin" ;;
   linux) PAYLOAD="$OUT_DIR/m1n1-linux-$BOARD.bin" ;;
   linux-nofw) PAYLOAD="$OUT_DIR/m1n1-linux-$BOARD-nofw.bin" ;;
-  *)     die "MODE must be m1n1, linux or linux-nofw" ;;
+  android) PAYLOAD="$OUT_DIR/android/m1n1-android-$BOARD.bin" ;;
+  android-recovery) PAYLOAD="$OUT_DIR/android/m1n1-android-recovery-$BOARD.bin" ;;
+  *)     die "MODE must be m1n1, linux, linux-nofw, android or android-recovery" ;;
 esac
 PONGO="$OUT_DIR/Pongo.bin"
 
@@ -54,7 +59,19 @@ SUDO=""
 step "Checking artifacts"
 [ -f "$PAYLOAD" ] || die "missing $PAYLOAD (run the build first)"
 [ -f "$PONGO" ]   || die "missing $PONGO"
-( cd "$OUT_DIR" && shasum -a 256 -c SHA256SUMS ) || die "out/ does not match SHA256SUMS"
+case "$MODE" in
+  android*)
+    # Android builds are not bit-reproducible, so their checksums are not in
+    # git: out/android/SHA256SUMS comes from the build machine with the files.
+    # Only the payload is needed here; the system images go onto the phone.
+    echo "$PONGO_SHA256  $PONGO" | shasum -a 256 -c - || die "Pongo.bin does not match the pin"
+    ( cd "$OUT_DIR/android" && grep " $(basename "$PAYLOAD")\$" SHA256SUMS | shasum -a 256 -c - ) \
+      || die "$(basename "$PAYLOAD") does not match out/android/SHA256SUMS"
+    ;;
+  *)
+    ( cd "$OUT_DIR" && shasum -a 256 -c SHA256SUMS ) || die "out/ does not match SHA256SUMS"
+    ;;
+esac
 
 # --- 2. host tools -----------------------------------------------------------
 step "Checking host tools"

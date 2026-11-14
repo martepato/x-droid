@@ -34,6 +34,10 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
   RAM), which leaves iOS intact. Needs a palera1n jailbreak to copy images
   over SSH, which on A11 + iOS 16 requires an erased phone without passcode.
 - Needs the Linux build machine (LineageOS does not build on macOS).
+- Status 2026-11-14: build scripted in `scripts/build/build-lineage.sh`,
+  patches and kernel config checked, full build still to run. snowcastle turned out to be
+  one generic target, so D221 needs patches rather than a target of its own.
+  Details in [ANDROID-BUILD.md](ANDROID-BUILD.md).
 - **Exit:** Android boot animation and `adb shell`.
 
 ### Phase 3: usable UI

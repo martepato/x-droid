@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# Builds LineageOS for the iPhone X (A1901 / D221AP) from the LineageOS
+# "snowcastle" device tree plus the patches in this repo:
+#
+#   LineageOS platform (repo sync)            -> $ANDROID_DIR
+#   device/apple/snowcastle @ pinned commit   + android/patches/
+#   kernel/apple/HoolockLinux @ LINUX_COMMIT  + kernel/android-patches/
+#   out/m1n1.bin from build-bootchain.sh      -> bootable payloads in out/android/
+#
+# Runs on Linux x86_64 only (Ubuntu 22.04/24.04). Needs about 300 GB of free
+# disk and 32 GB of RAM; the first run takes several hours. Run
+# scripts/build/build-bootchain.sh first: this script reuses its m1n1.bin.
+#
+# See docs/ANDROID-BUILD.md.
+
+set -euo pipefail
+
+# ----------------------------------------------------------------------------
+# Settings
+# ----------------------------------------------------------------------------
+ANDROID_DIR="${ANDROID_DIR:-$HOME/android/lineage}"   # platform source and build output
+CACHE_DIR="${CACHE_DIR:-$HOME/iphone-droid-work/android-cache}"   # tool downloads
+JOBS="${JOBS:-$(nproc)}"
+SYNC_JOBS="${SYNC_JOBS:-8}"
+SYNC_DEPTH="${SYNC_DEPTH:-1}"        # 1 = shallow clones (saves ~100 GB); 0 = full history
+
+VARIANT="${VARIANT:-userdebug}"
+# "apfs": system/vendor images sit as files in an APFS volume, userdata lives
+# in RAM, iOS stays intact. "normal": real partitions (phase 6).
+PARTITION_SCHEME="${PARTITION_SCHEME:-apfs}"
+# Toolchain for the kernel only. /usr/lib/llvm-18 is what this kernel and
+# config were test-compiled with. Empty = the clang that ships with the
+# platform source.
+KERNEL_CLANG_PATH="${KERNEL_CLANG_PATH-/usr/lib/llvm-18}"
+# Appended to the kernel command line of the D221 payloads. The last console=
+# becomes /dev/console, which puts Android's root console on the DCSD cable.
+EXTRA_BOOTARGS="${EXTRA_BOOTARGS-earlycon console=ttySAC0,115200 loglevel=7}"
+
+STEP_DEPS="${STEP_DEPS:-0}"       # 1 = apt-get install build dependencies (needs root)
+# Each step can be switched from the environment, e.g.
+#   STEP_SYNC=0 scripts/build/build-lineage.sh
+# rebuilds without touching the network for the platform source.
+STEP_SYNC="${STEP_SYNC:-1}"       # repo init + repo sync
+STEP_PATCH="${STEP_PATCH:-1}"     # apply android/patches/ to platform projects
+STEP_KERNEL="${STEP_KERNEL:-1}"   # kernel source + Android patches + APFS module
+STEP_TOOLS="${STEP_TOOLS:-1}"     # firmware tools and m1n1 into the device tree
+STEP_BUILD="${STEP_BUILD:-1}"     # breakfast + m snow
+STEP_COLLECT="${STEP_COLLECT:-1}" # copy results to out/android/, assemble payloads
+FORCE="${FORCE:-0}"               # 1 = continue despite too little disk or RAM
+
+BOARD="d221"
+MIN_DISK_GB=300
+MIN_RAM_GB=30
+# ----------------------------------------------------------------------------
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+OUT_DIR="$REPO_DIR/out"
+DEVICE_DIR="$ANDROID_DIR/device/apple/snowcastle"
+KERNEL_DIR="$ANDROID_DIR/kernel/apple/HoolockLinux"
+PRODUCT_OUT="$ANDROID_DIR/out/target/product/snowcastle"
+# shellcheck source=../../pins.env
+. "$REPO_DIR/pins.env"
+
+log()  { printf '\n==> %s\n' "$*"; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+need() { [ "$FORCE" = 1 ] && { echo "WARNING: $* (continuing, FORCE=1)"; return; }; die "$* (FORCE=1 overrides)"; }
+
+[ "$(uname -s)" = "Linux" ] || die "this script builds on Linux only"
+[ "$(uname -m)" = "x86_64" ] || die "the Android build tools only run on x86_64"
+case "$PARTITION_SCHEME" in apfs|normal) ;; *) die "PARTITION_SCHEME must be apfs or normal" ;; esac
+mkdir -p "$ANDROID_DIR" "$CACHE_DIR"
+
+# Check out exactly one commit of a repo, shallow. Leaves a checkout that is
+# already at that commit alone.
+fetch_at() { # <dir> <repo> <commit> [recursive]
+  local dir="$1" repo="$2" commit="$3" recursive="${4:-}"
+  if [ "$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)" = "$commit" ]; then
+    echo "$(basename "$dir") already at $commit"
+    return
+  fi
+  mkdir -p "$dir"
+  git -C "$dir" init -q
+  git -C "$dir" remote remove origin 2>/dev/null || true
+  git -C "$dir" remote add origin "$repo"
+  git -C "$dir" fetch -q --depth 1 origin "$commit"
+  git -C "$dir" checkout -q -f --detach FETCH_HEAD
+  if [ -n "$recursive" ]; then
+    git -C "$dir" submodule update -q --init --recursive --depth 1
+  fi
+  echo "$(basename "$dir") checked out at $commit"
+}
+
+# Put a git checkout at <base> plus the patches in <patch dir>. A stamp in
+# .git records what was applied, so an unchanged series is left alone (no
+# touched files, no needless rebuild) and a changed one is re-applied from
+# <base>. Commits made by hand on top are dropped when that happens.
+apply_series() { # <git dir> <base commit> <patch dir>
+  local dir="$1" base="$2" pdir="$3" want have
+  local stamp
+  stamp="$(git -C "$dir" rev-parse --absolute-git-dir)/x-droid-series"
+  want="$base $(cat "$pdir"/*.patch | sha256sum | cut -d' ' -f1)"
+  have="$(cat "$stamp" 2>/dev/null || true)"
+  if [ "$have" = "$want $(git -C "$dir" rev-parse HEAD)" ]; then
+    echo "${dir#"$ANDROID_DIR"/}: patches already applied"
+    return
+  fi
+  [ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ] \
+    || die "$dir has uncommitted changes; commit or discard them first"
+  git -C "$dir" checkout -q --detach "$base"
+  git -C "$dir" -c user.name="x-droid build" -c user.email="x-droid@localhost" \
+    am -q "$pdir"/*.patch \
+    || { git -C "$dir" am --abort; die "patches in $pdir do not apply to $dir at $base"; }
+  echo "$want $(git -C "$dir" rev-parse HEAD)" > "$stamp"
+  echo "${dir#"$ANDROID_DIR"/}: applied $(ls "$pdir"/*.patch | wc -l) patch(es) on ${base:0:12}"
+}
+
+# --- 0. dependencies and machine check ----------------------------------------
+if [ "$STEP_DEPS" = 1 ]; then
+  log "Installing build dependencies"
+  apt-get update
+  # LineageOS build requirements plus LLVM 18 for the kernel.
+  apt-get install -y --no-install-recommends \
+    bc bison build-essential ca-certificates ccache cpio curl flex g++-multilib \
+    gcc-multilib git git-lfs gnupg gperf imagemagick kmod libdw-dev libelf-dev \
+    libssl-dev libxml2 libxml2-utils lz4 lzop pngcrush protobuf-compiler \
+    python3 python3-protobuf python-is-python3 rsync schedtool squashfs-tools \
+    unzip xsltproc zip zlib1g-dev \
+    clang-18 lld-18 llvm-18
+fi
+
+if [ "$STEP_SYNC" = 1 ] || [ "$STEP_BUILD" = 1 ]; then
+  ram_gb=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1024 / 1024 ))
+  [ "$ram_gb" -ge "$MIN_RAM_GB" ] \
+    || need "this machine has ${ram_gb} GB of RAM; the Android build needs about 32 GB"
+  # Count what an existing checkout already occupies as available.
+  free_gb=$(( $(df -Pk "$ANDROID_DIR" | awk 'NR==2 {print $4}') / 1024 / 1024 ))
+  used_gb=$(( $(du -sk "$ANDROID_DIR" 2>/dev/null | cut -f1) / 1024 / 1024 ))
+  [ $(( free_gb + used_gb )) -ge "$MIN_DISK_GB" ] \
+    || need "$ANDROID_DIR has ${free_gb} GB free (+${used_gb} GB used); source and build output need about ${MIN_DISK_GB} GB"
+fi
+
+# --- 1. platform source ---------------------------------------------------------
+if [ "$STEP_SYNC" = 1 ]; then
+  log "Syncing LineageOS $LINEAGE_BRANCH into $ANDROID_DIR"
+  if ! command -v repo >/dev/null 2>&1; then
+    mkdir -p "$HOME/bin"
+    curl -fsSL -o "$HOME/bin/repo" https://storage.googleapis.com/git-repo-downloads/repo
+    chmod +x "$HOME/bin/repo"
+    export PATH="$HOME/bin:$PATH"
+  fi
+  cd "$ANDROID_DIR"
+  depth=()
+  [ "$SYNC_DEPTH" != 0 ] && depth=(--depth="$SYNC_DEPTH")
+  repo init -u "$LINEAGE_MANIFEST" -b "$LINEAGE_BRANCH" --git-lfs --no-clone-bundle "${depth[@]}"
+
+  # The device tree is not part of the default manifest. Pinning it here keeps
+  # android/patches/ applicable; `breakfast` later adds the trees it depends
+  # on (device/mainline/*, kernel/mainline/configs, ...) at their branch heads.
+  mkdir -p .repo/local_manifests
+  cat > .repo/local_manifests/x-droid.xml <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <project path="device/apple/snowcastle" name="$SNOWCASTLE_NAME" remote="github" revision="$SNOWCASTLE_COMMIT" />
+</manifest>
+EOF
+  # Projects carrying our patches sit on a detached HEAD; repo moves those to
+  # the manifest revision on sync and the patch step re-applies afterwards.
+  repo sync -c -j"$SYNC_JOBS" --no-tags --no-clone-bundle --force-sync
+fi
+command -v repo >/dev/null 2>&1 || export PATH="$HOME/bin:$PATH"
+
+# --- 2. patches to platform projects ------------------------------------------
+if [ "$STEP_PATCH" = 1 ]; then
+  log "Applying android/patches"
+  [ -d "$DEVICE_DIR" ] || die "$DEVICE_DIR is missing; run with STEP_SYNC=1 first"
+  # android/patches/<project path>/NNNN-*.patch, any depth
+  while IFS= read -r pdir; do
+    path="${pdir#"$REPO_DIR"/android/patches/}"
+    [ -d "$ANDROID_DIR/$path" ] || die "android/patches/$path has no project at $ANDROID_DIR/$path"
+    # The commit the manifest asks for, so patches never stack on old ones.
+    base="$(cd "$ANDROID_DIR" && repo forall "$path" -c 'git rev-parse "$REPO_LREV"')"
+    [ -n "$base" ] || die "cannot resolve the manifest revision of $path"
+    apply_series "$ANDROID_DIR/$path" "$base" "$pdir"
+  done < <(find "$REPO_DIR/android/patches" -name '*.patch' -exec dirname {} \; | sort -u)
+fi
+
+# --- 3. kernel ------------------------------------------------------------------
+if [ "$STEP_KERNEL" = 1 ]; then
+  log "Preparing kernel source"
+  # Same commit as the phase 1 kernel, plus the patches Android needs.
+  # Skip the fetch when the checkout is already this commit plus our patches.
+  if [ "$(cut -d' ' -f1 "$KERNEL_DIR/.git/x-droid-series" 2>/dev/null || true)" != "$LINUX_COMMIT" ]; then
+    rm -f "$KERNEL_DIR/.git/x-droid-series"
+    fetch_at "$KERNEL_DIR" "$LINUX_REPO" "$LINUX_COMMIT"
+  fi
+  apply_series "$KERNEL_DIR" "$LINUX_COMMIT" "$REPO_DIR/kernel/android-patches"
+
+  # Out-of-tree APFS module. The three substitutions are the ones the
+  # snowcastle README asks for; they make its Makefile fit the way the
+  # LineageOS kernel build calls external modules.
+  apfs="$KERNEL_DIR-modules/linux-apfs-rw"
+  fetch_at "$apfs" "$APFS_REPO" "$APFS_COMMIT"
+  grep -q 'modules_install:' "$apfs/Makefile" \
+    || sed -i 's|KERNEL_DIR|KERNEL_SRC|g;s|make |$(MAKE) |g;s|install:|modules_install:|g' "$apfs/Makefile"
+fi
+
+# --- 4. firmware tools and m1n1 -------------------------------------------------
+if [ "$STEP_TOOLS" = 1 ]; then
+  log "Placing firmware tools and m1n1 into the device tree"
+  [ -d "$DEVICE_DIR" ] || die "$DEVICE_DIR is missing; run with STEP_SYNC=1 first"
+  # All of these paths are git-ignored by the device tree. The tools are
+  # compiled into the Android images and run on the phone at boot, where they
+  # extract firmware from the phone's own iOS install. Nothing of Apple's is
+  # downloaded or packed here.
+
+  fetch_at "$DEVICE_DIR/utilities/hKernelFWExtractor/hKernelFWExtractor" \
+    "$HKFWEXTRACTOR_REPO" "$HKFWEXTRACTOR_COMMIT" recursive
+
+  fetch_at "$CACHE_DIR/HoolockLinux-linux-firmware" "$MAKEZ2FW_REPO" "$MAKEZ2FW_COMMIT"
+  rm -rf "$DEVICE_DIR/utilities/makez2fw/makez2fw"
+  cp -r "$CACHE_DIR/HoolockLinux-linux-firmware/makez2fw" "$DEVICE_DIR/utilities/makez2fw/makez2fw"
+
+  fetch_at "$CACHE_DIR/projectsandcastle" "$HCDPACK_REPO" "$HCDPACK_COMMIT"
+  got="$(sha256sum "$CACHE_DIR/projectsandcastle/hcdpack/hcdpack.c" | cut -d' ' -f1)"
+  [ "$got" = "$HCDPACK_SHA256" ] || die "hcdpack.c hash $got does not match pin"
+  cp "$CACHE_DIR/projectsandcastle/hcdpack/hcdpack.c" "$DEVICE_DIR/utilities/hcdpack/hcdpack.c"
+
+  ipsw_tgz="$CACHE_DIR/$(basename "$IPSW_URL")"
+  [ -f "$ipsw_tgz" ] || curl -fsSL -o "$ipsw_tgz" "$IPSW_URL"
+  got="$(sha256sum "$ipsw_tgz" | cut -d' ' -f1)"
+  [ "$got" = "$IPSW_SHA256" ] || die "$(basename "$ipsw_tgz") hash $got does not match pin"
+  tar -xzf "$ipsw_tgz" -C "$DEVICE_DIR/prebuilts/ipsw" ipsw
+  chmod 755 "$DEVICE_DIR/prebuilts/ipsw/ipsw"
+
+  [ -f "$OUT_DIR/m1n1.bin" ] \
+    || die "out/m1n1.bin is missing; run scripts/build/build-bootchain.sh first"
+  cp "$OUT_DIR/m1n1.bin" "$DEVICE_DIR/prebuilts/m1n1.bin"
+fi
+
+# --- 5. build -------------------------------------------------------------------
+if [ "$STEP_BUILD" = 1 ]; then
+  log "Building LineageOS (snowcastle, $VARIANT, $PARTITION_SCHEME scheme)"
+  [ -f "$ANDROID_DIR/build/envsetup.sh" ] || die "no platform source in $ANDROID_DIR"
+  if [ -n "$KERNEL_CLANG_PATH" ]; then
+    [ -x "$KERNEL_CLANG_PATH/bin/clang" ] && [ -x "$KERNEL_CLANG_PATH/bin/ld.lld" ] \
+      || die "no clang and ld.lld under $KERNEL_CLANG_PATH/bin (STEP_DEPS=1 installs LLVM 18)"
+    export TARGET_KERNEL_CLANG_PATH="$KERNEL_CLANG_PATH"
+  fi
+  export SNOWCASTLE_PARTITION_SCHEME="$PARTITION_SCHEME"
+  (
+    cd "$ANDROID_DIR"
+    # envsetup.sh and the functions it defines are not written for -e/-u.
+    set +eu
+    # shellcheck disable=SC1091
+    source build/envsetup.sh
+    # breakfast also fetches the trees listed in lineage.dependencies.
+    breakfast snowcastle "$VARIANT" || exit 1
+    m -j"$JOBS" snow || exit 1
+  ) || die "the Android build failed"
+fi
+
+# --- 6. results -----------------------------------------------------------------
+if [ "$STEP_COLLECT" = 1 ]; then
+  log "Collecting results into out/android"
+  dst="$OUT_DIR/android"
+  mkdir -p "$dst"
+  images="system.img vendor.img"
+  [ "$PARTITION_SCHEME" = apfs ] && images="$images vendor_dlkm.img"
+  for f in $images dtb.img kernel ramdisk.img ramdisk-recovery.img \
+           m1n1.bin m1n1-vars-boot.txt m1n1-vars-recovery.txt; do
+    [ -f "$PRODUCT_OUT/$f" ] || die "$PRODUCT_OUT/$f is missing; did the build finish?"
+    cp "$PRODUCT_OUT/$f" "$dst/$f"
+  done
+
+  # Same layout as the device tree's make-m1n1-blobs.sh (m1n1, variables,
+  # device trees, kernel, ramdisk), with our extra kernel arguments added.
+  # m1n1 picks the device tree whose compatible is "apple,$BOARD".
+  assemble() { # <vars file> <ramdisk> <output>
+    {
+      cat "$dst/m1n1.bin"
+      printf '%s %s\n' "$(tr -d '\n' < "$dst/$1")" "$EXTRA_BOOTARGS" | sed 's/ *$//'
+      cat "$dst/dtb.img" "$dst/kernel" "$dst/$2"
+    } > "$dst/$3"
+  }
+  assemble m1n1-vars-boot.txt     ramdisk.img          "m1n1-android-$BOARD.bin"
+  assemble m1n1-vars-recovery.txt ramdisk-recovery.img "m1n1-android-recovery-$BOARD.bin"
+
+  ( cd "$dst" && sha256sum $images "m1n1-android-$BOARD.bin" \
+      "m1n1-android-recovery-$BOARD.bin" > SHA256SUMS )
+  log "Done"
+  ls -l "$dst"
+  echo
+  echo "Boot payload:  out/android/m1n1-android-$BOARD.bin  (scripts/host/boot.sh, MODE=\"android\")"
+  echo "For the phone: $images -> /private/preboot/android/  (docs/ANDROID-BUILD.md)"
+fi
