@@ -157,9 +157,11 @@ Checked on 2026-11-14 against the commits in `pins.env`:
 
 Not verified yet:
 
-- Anything on the device: that the payload boots, that `generate_firmware`
-  finds the kernelcache on iOS 16.1.1, and that `hKernelFWExtractor` locates
-  the PMP firmware in that kernelcache.
+- The display skew fix (`hardware/libhardware` patch) on the device. Its copy
+  logic was only tested off-device with the panel's numbers.
+- That `generate_firmware` finds the kernelcache on iOS 16.1.1 and that
+  `hKernelFWExtractor` gets the PMP firmware out of it (needs the boot log).
+- `adb shell` over USB.
 
 ## Known gaps for D221 once it boots
 
