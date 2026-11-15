@@ -11,6 +11,13 @@
 
 set -euo pipefail
 
+# Checked before anything else so that macOS gets a clear answer.
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "ERROR: this script only runs on the Linux build machine." >&2
+  echo "       On the Mac, copy the out/ folder over from there and use scripts/host/boot.sh." >&2
+  exit 1
+fi
+
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
