@@ -1,0 +1,23 @@
+# Patches to LineageOS projects
+
+`scripts/build/build-lineage.sh` applies `android/patches/<project path>/*.patch`
+on top of each project's manifest revision. All of them are other people's
+unmerged work that the device trees need; only the snowcastle one is ours.
+
+| Project | Patch | Needed for | Source |
+| --- | --- | --- | --- |
+| `device/apple/snowcastle` | D22/D221, extractor arguments, 7.2 config | D221 itself, see `docs/ANDROID-BUILD.md` | ours |
+| `external/boringssl` | `//device` may use `libcrypto_static` | **Build.** Without it Soong stops at `generic_init_first_stage ... not visible to this module` | `device/mainline/generic`, `.patches/external/boringssl` |
+| `system/core` | 0001 zram `max_comp_streams` | Runtime: zram swap fails to set up on kernels 6.15+, where that sysfs file is gone | LineageOS Gerrit 442536 |
+| `system/core` | 0002 console boot mode | Runtime, only with `androidboot.mode=console` | Gerrit 471111 |
+| `system/core` | 0003, 0004 pause on init failure | Runtime: `androidboot.init_fatal_pause=true`, which snowcastle's kernel command line sets, keeps a failed init on screen instead of rebooting | Gerrit 471112, 471113 |
+| `packages/modules/Connectivity` | log instead of abort | Runtime on kernels 7.2+, asked for by the snowcastle README | Gerrit 494663 |
+
+The `system/core` four and the boringssl one are the list in
+`device/mainline/generic/docs/patches.md`. That document tells you to
+`repopick` them, but every one of these Gerrit changes was abandoned in
+August 2026, so they are kept here as files. Its other entries are for
+graphics drivers (Mesa) and a kernel we do not build, and are left out.
+
+When a patch stops applying after a `repo sync`, the build script says which
+project; re-check it against the list above.

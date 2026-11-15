@@ -25,6 +25,7 @@ kernel version:
 | `RTC_DRV_APPLE_PMIC`, `BACKLIGHT_APPLE_PMIC`, `NVMEM_SIMPLE_MFD` | same patch (`configs/kernel/hoolock-7.2.config`) | Hoolock 7.2 renamed these drivers; snowcastle's config still uses the old names, so the PMIC RTC silently drops out. On A11 that also loses the SPMI PMIC glue driver and the PMIC nvmem driver. |
 | Four Android kernel patches | `kernel/android-patches` | Required by snowcastle. The upstream copy of one no longer applies to 7.2; ours is rebased. See the README there. |
 | Connectivity: log instead of abort | `android/patches/packages/modules/Connectivity` | snowcastle asks for LineageOS change 494663 on kernels 7.2 and later. That change was abandoned on Gerrit, so it is kept here. |
+| boringssl visibility, four `system/core` changes | `android/patches/external/boringssl`, `android/patches/system/core` | The patch list of `device/mainline/generic`, which snowcastle builds on. Without the boringssl one the build stops in Soong (`libcrypto_static ... not visible`); the others are runtime fixes, one of them for zram on kernels 6.15+. All abandoned on Gerrit, so kept here. See `android/patches/README.md`. |
 | Serial console arguments | `EXTRA_BOOTARGS` in the build script | Puts kernel log and Android's root console on the DCSD cable, as in phase 1. |
 
 The kernel is the same commit as phase 1 (`LINUX_COMMIT` in `pins.env`), but
@@ -109,10 +110,19 @@ Checked on 2026-11-14 against the commits in `pins.env`:
 - The `KERNEL`, `TOOLS`, `PATCH` and `COLLECT` steps of the script were run
   against stand-in directories, twice, to check they work and are repeatable.
 
+- `repo init`, a sync limited to the patched projects, and the patch step
+  were run for real in a clean Ubuntu 24.04 container: every patch applies to
+  the current `lineage-23.2` sources.
+- `STEP_DEPS=1` of both scripts was run on bare Ubuntu 22.04 and 24.04, and
+  the whole bootchain build on 22.04.
+
 Not verified, because it needs the build machine or the phone:
 
-- `repo sync`, `breakfast` and `m snow` themselves. Nothing of the Android
-  platform has been compiled yet.
+- `m snow` itself. Soong checks the whole tree before compiling anything and
+  cannot be run without the full checkout, so errors of the kind "module X is
+  not visible" or "missing dependency" can only show up on the build machine.
+  The first full build got as far as that check (2026-11-15) and stopped on
+  the missing boringssl patch, which is now included.
 - That the firmware tools build inside the Android tree.
 - Anything on the device: that the payload boots, that `generate_firmware`
   finds the kernelcache on iOS 16.1.1, and that `hKernelFWExtractor` locates
