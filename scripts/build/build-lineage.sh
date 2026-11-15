@@ -152,9 +152,13 @@ fi
 report_missing
 
 if [ "$STEP_SYNC" = 1 ] || [ "$STEP_BUILD" = 1 ]; then
+  # RAM and swap together. The Soong analysis step alone peaks well above
+  # 16 GB; with too little memory the kernel kills it and the build log only
+  # says "Killed". Swap makes it slow instead of impossible.
   ram_gb=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1024 / 1024 ))
-  [ "$ram_gb" -ge "$MIN_RAM_GB" ] \
-    || need "this machine has ${ram_gb} GB of RAM; the Android build needs about 32 GB"
+  swap_gb=$(( $(awk '/^SwapTotal:/ {print $2}' /proc/meminfo) / 1024 / 1024 ))
+  [ $(( ram_gb + swap_gb )) -ge "$MIN_RAM_GB" ] \
+    || need "this machine has ${ram_gb} GB of RAM and ${swap_gb} GB of swap; the Android build needs about 32 GB in total. Add swap, see docs/ANDROID-BUILD.md"
   # Count what an existing checkout already occupies as available.
   free_gb=$(( $(df -Pk "$ANDROID_DIR" | awk 'NR==2 {print $4}') / 1024 / 1024 ))
   used_gb=$(( $(du -sk "$ANDROID_DIR" 2>/dev/null | cut -f1) / 1024 / 1024 ))

@@ -42,6 +42,19 @@ with snowcastle's configuration instead of `kernel/d221.config`.
 - A git identity (`git config --global user.name` / `user.email`); `repo`
   refuses to work without one.
 
+### Not enough RAM
+
+If the build stops with a bare `Killed` (typically at "analyzing Android.bp
+files"), the kernel ran out of memory and killed the build tool. Check with
+`dmesg | grep -i 'out of memory'`. Adding swap fixes it, at the cost of speed:
+
+```
+fallocate -l 32G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+```
+
+The script counts RAM and swap together. To also lower peak use, run with
+fewer parallel jobs, for example `JOBS=4`.
+
 ## Running it
 
 ```
