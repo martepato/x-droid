@@ -97,12 +97,27 @@ scheme they are stored once as plain files inside iOS's preboot volume, in
 the APFS volumes, mounts the images read-only and keeps user data in RAM. iOS
 is not modified beyond those added files.
 
-Copying them needs a shell on iOS, that is a palera1n jailbreak with OpenSSH.
-On A11 with iOS 16 that requires a phone that was erased and has never had a
-passcode set since. The steps are in the
-[snowcastle README](https://github.com/LineageOS/android_device_apple_snowcastle#jailbreak-and-enter-device-shell)
-("Jailbreak and enter device shell", then "Preparation and Flashing for APFS
-partition scheme").
+Copying them needs a root shell on iOS, that is a palera1n jailbreak. On A11
+with iOS 16 that requires a phone that was erased and has never had a passcode
+set since.
+
+What worked on our phone (2026-11-15):
+
+1. Jailbreak into iOS, from the repo folder on the Mac: `.cache/bin/palera1n -l`
+   (no `-p`, which would stop in pongoOS).
+2. Use palera1n's own SSH server on **port 44**, as `root`. Sileo and OpenSSH
+   are not needed; on our phone the Sileo install never asked for a password,
+   so the usual `ssh mobile@...` route rejected every login.
+   `ssh -p 44 root@<phone IP>`, or over USB with `iproxy 4444 44` and
+   `ssh -p 4444 root@localhost`.
+3. On the phone: `mkdir -p /private/preboot/android/firmware`
+4. From the Mac, one image at a time, streamed through that connection:
+   `ssh -p 44 root@<phone IP> 'cat > /private/preboot/android/system.img' < out/android/system.img`
+   and the same for `vendor.img` and `vendor_dlkm.img`.
+5. Compare `ls -l /private/preboot/android/` on the phone with the sizes on
+   the Mac.
+
+The images only need copying again after a new Android build.
 
 ## What is verified
 
