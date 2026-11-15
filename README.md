@@ -50,9 +50,18 @@ case-sensitive filesystem):
 scripts/build/build-bootchain.sh
 ```
 
-Set `STEP_DEPS=1` at the top of the script for the first run as root on
-Debian/Ubuntu. Sources and build trees go to `~/iphone-droid-work`, results
-to `out/`.
+The first run needs the build dependencies, installed by running once as root
+with `STEP_DEPS=1`:
+
+```
+STEP_DEPS=1 scripts/build/build-bootchain.sh
+```
+
+That installs the apt packages, LLVM 18 for the kernel (it refuses clang older
+than 17) and Rust through rustup for m1n1 (apt's cargo is too old for its lock
+file). Without `STEP_DEPS=1` the script checks first and lists what is
+missing. Sources and build trees go to `~/iphone-droid-work`, results to
+`out/`.
 
 Android, afterwards on the same machine (x86_64, ~300 GB disk, 32 GB RAM):
 

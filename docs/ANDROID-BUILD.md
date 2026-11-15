@@ -38,6 +38,8 @@ with snowcastle's configuration instead of `kernel/d221.config`.
 - Several hours for the first run (download ~100 GB, then compile).
 - `out/m1n1.bin` from `scripts/build/build-bootchain.sh`, run on the same
   machine first.
+- A git identity (`git config --global user.name` / `user.email`); `repo`
+  refuses to work without one.
 
 ## Running it
 

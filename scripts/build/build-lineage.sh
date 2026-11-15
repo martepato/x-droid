@@ -28,10 +28,9 @@ VARIANT="${VARIANT:-userdebug}"
 # "apfs": system/vendor images sit as files in an APFS volume, userdata lives
 # in RAM, iOS stays intact. "normal": real partitions (phase 6).
 PARTITION_SCHEME="${PARTITION_SCHEME:-apfs}"
-# Toolchain for the kernel only. /usr/lib/llvm-18 is what this kernel and
-# config were test-compiled with. Empty = the clang that ships with the
-# platform source.
-KERNEL_CLANG_PATH="${KERNEL_CLANG_PATH-/usr/lib/llvm-18}"
+# The kernel is built with LLVM 18 from LLVM_PATH (scripts/build/common.sh),
+# the toolchain this kernel and config were test-compiled with, instead of
+# the clang that ships with the platform source.
 # Appended to the kernel command line of the D221 payloads. The last console=
 # becomes /dev/console, which puts Android's root console on the DCSD cable.
 EXTRA_BOOTARGS="${EXTRA_BOOTARGS-earlycon console=ttySAC0,115200 loglevel=7}"
@@ -60,6 +59,8 @@ KERNEL_DIR="$ANDROID_DIR/kernel/apple/HoolockLinux"
 PRODUCT_OUT="$ANDROID_DIR/out/target/product/snowcastle"
 # shellcheck source=../../pins.env
 . "$REPO_DIR/pins.env"
+# shellcheck source=common.sh
+. "$REPO_DIR/scripts/build/common.sh"
 
 log()  { printf '\n==> %s\n' "$*"; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -117,6 +118,7 @@ apply_series() { # <git dir> <base commit> <patch dir>
 # --- 0. dependencies and machine check ----------------------------------------
 if [ "$STEP_DEPS" = 1 ]; then
   log "Installing build dependencies"
+  export DEBIAN_FRONTEND=noninteractive
   apt-get update
   # LineageOS build requirements plus LLVM 18 for the kernel.
   apt-get install -y --no-install-recommends \
@@ -124,9 +126,30 @@ if [ "$STEP_DEPS" = 1 ]; then
     gcc-multilib git git-lfs gnupg gperf imagemagick kmod libdw-dev libelf-dev \
     libssl-dev libxml2 libxml2-utils lz4 lzop pngcrush protobuf-compiler \
     python3 python3-protobuf python-is-python3 rsync schedtool squashfs-tools \
-    unzip xsltproc zip zlib1g-dev \
-    clang-18 lld-18 llvm-18
+    unzip xsltproc zip zlib1g-dev
+  install_llvm18
 fi
+
+# Fail now with the full list of what is missing, not hours into a build.
+want git "apt: git"
+want curl "apt: curl"
+want python3 "apt: python3"
+if [ "$STEP_SYNC" = 1 ]; then
+  want git-lfs "apt: git-lfs"
+  # repo refuses to initialise without a git identity.
+  [ -n "$(git config user.email 2>/dev/null)" ] && [ -n "$(git config user.name 2>/dev/null)" ] \
+    || missing="$missing\n  git identity  (git config --global user.name ... and user.email ...)"
+fi
+if [ "$STEP_BUILD" = 1 ]; then
+  for t in bc bison flex zip unzip rsync cpio lz4 xsltproc depmod; do
+    want "$t" "apt, see STEP_DEPS"
+  done
+  want_file /usr/include/openssl/ssl.h "openssl headers  (apt: libssl-dev)"
+  want_file /usr/include/libelf.h "libelf headers  (apt: libelf-dev)"
+  want_llvm
+  [ "$STEP_TOOLS" != 1 ] || want_file "$OUT_DIR/m1n1.bin" "out/m1n1.bin  (run scripts/build/build-bootchain.sh first)"
+fi
+report_missing
 
 if [ "$STEP_SYNC" = 1 ] || [ "$STEP_BUILD" = 1 ]; then
   ram_gb=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1024 / 1024 ))
@@ -241,11 +264,7 @@ fi
 if [ "$STEP_BUILD" = 1 ]; then
   log "Building LineageOS (snowcastle, $VARIANT, $PARTITION_SCHEME scheme)"
   [ -f "$ANDROID_DIR/build/envsetup.sh" ] || die "no platform source in $ANDROID_DIR"
-  if [ -n "$KERNEL_CLANG_PATH" ]; then
-    [ -x "$KERNEL_CLANG_PATH/bin/clang" ] && [ -x "$KERNEL_CLANG_PATH/bin/ld.lld" ] \
-      || die "no clang and ld.lld under $KERNEL_CLANG_PATH/bin (STEP_DEPS=1 installs LLVM 18)"
-    export TARGET_KERNEL_CLANG_PATH="$KERNEL_CLANG_PATH"
-  fi
+  export TARGET_KERNEL_CLANG_PATH="$LLVM_PATH"
   export SNOWCASTLE_PARTITION_SCHEME="$PARTITION_SCHEME"
   (
     cd "$ANDROID_DIR"

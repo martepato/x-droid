@@ -5,7 +5,9 @@
 #
 # Runs on Linux only (Debian/Ubuntu, x86_64 or arm64). The work directory must
 # be on a case-sensitive filesystem, so it must NOT live inside a macOS folder.
-# Run as root once with STEP_DEPS=1 to install packages, or install them yourself.
+# Run as root once with STEP_DEPS=1: it installs the apt packages and Rust
+# (through rustup). Without it the script checks for them and lists what is
+# missing.
 
 set -euo pipefail
 
@@ -38,6 +40,8 @@ SRC_DIR="$WORK_DIR/src"
 KBUILD_DIR="$WORK_DIR/build/linux"
 # shellcheck source=../../pins.env
 . "$REPO_DIR/pins.env"
+# shellcheck source=common.sh
+. "$REPO_DIR/scripts/build/common.sh"
 
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -69,16 +73,68 @@ fetch_at() { # <name> <repo> <commit> [recursive]
   echo "$1 checked out at $commit"
 }
 
+# rustup installs into ~/.cargo/bin, which a root or non-login shell often
+# does not have on PATH.
+[ -d "$HOME/.cargo/bin" ] && PATH="$HOME/.cargo/bin:$PATH"
+
+RUST_TARGET="aarch64-unknown-none-softfloat"   # m1n1's Rust part
+CARGO_MIN="1.78"                               # first cargo that reads Cargo.lock v4
+
+# True when cargo is new enough and the bare-metal target is installed.
+rust_ok() {
+  local v
+  v="$(cargo --version 2>/dev/null | awk '{print $2}')" || return 1
+  [ -n "$v" ] || return 1
+  [ "$(printf '%s\n%s\n' "$CARGO_MIN" "$v" | sort -V | head -n1)" = "$CARGO_MIN" ] || return 1
+  [ -d "$(rustc --print sysroot 2>/dev/null)/lib/rustlib/$RUST_TARGET" ]
+}
+
 if [ "$STEP_DEPS" = 1 ]; then
   log "Installing build dependencies"
+  export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends \
     build-essential git curl ca-certificates unzip bc bison flex cpio lz4 \
-    clang lld llvm libssl-dev libelf-dev libncurses-dev device-tree-compiler \
-    gcc-aarch64-linux-gnu
-  echo "Rust is also required for m1n1: install rustup, then run"
-  echo "  rustup target add aarch64-unknown-none-softfloat"
+    libssl-dev libelf-dev libncurses-dev device-tree-compiler \
+    gcc-aarch64-linux-gnu python3 kmod
+  install_llvm18
+  # Rust comes from rustup, not apt: the distribution's cargo is too old for
+  # m1n1's lock file (Ubuntu 22.04 ships 1.75) and has no bare-metal target.
+  if ! rust_ok; then
+    if ! command -v rustup >/dev/null 2>&1; then
+      curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal --default-toolchain stable
+      PATH="$HOME/.cargo/bin:$PATH"
+    fi
+    rustup toolchain install stable --profile minimal
+    rustup default stable
+    rustup target add "$RUST_TARGET"
+  fi
 fi
+
+# Fail now with the full list of what is missing, not halfway into a build.
+want git "apt: git"
+want curl "apt: curl"
+want unzip "apt: unzip"
+want make "apt: build-essential"
+want gcc "apt: build-essential"
+if [ "$STEP_M1N1" = 1 ]; then
+  [ "$(uname -m)" = aarch64 ] || want aarch64-linux-gnu-gcc "apt: gcc-aarch64-linux-gnu"
+  rust_ok || missing="$missing\n  cargo >= $CARGO_MIN with target $RUST_TARGET  (rustup, not apt's cargo)"
+fi
+if [ "$STEP_KERNEL" = 1 ]; then
+  want_llvm
+  want bc "apt: bc"
+  want bison "apt: bison"
+  want flex "apt: flex"
+  want python3 "apt: python3"
+  want_file /usr/include/openssl/ssl.h "openssl headers  (apt: libssl-dev)"
+  want_file /usr/include/libelf.h "libelf headers  (apt: libelf-dev)"
+fi
+if [ "$STEP_PAYLOAD" = 1 ]; then
+  want cpio "apt: cpio"
+fi
+report_missing
 
 if [ "$STEP_FETCH" = 1 ]; then
   log "Fetching sources at pinned commits"
@@ -97,12 +153,14 @@ fi
 if [ "$STEP_KERNEL" = 1 ]; then
   log "Configuring kernel"
   mkdir -p "$KBUILD_DIR"
-  kmake() { make -C "$SRC_DIR/linux" O="$KBUILD_DIR" LLVM=1 ARCH=arm64 "$@"; }
+  # LLVM=<dir>/ makes the kernel use exactly this toolchain, whatever "clang"
+  # on PATH happens to be.
+  kmake() { make -C "$SRC_DIR/linux" O="$KBUILD_DIR" LLVM="$LLVM_PATH/bin/" ARCH=arm64 "$@"; }
   # Upstream example config + our fragment. Written to a temp file first and
   # only swapped in when it differs, so an unchanged config does not trigger a
   # full rebuild.
   ( cd "$SRC_DIR/linux" && KCONFIG_CONFIG="$KBUILD_DIR/.config.new" \
-      ARCH=arm64 LLVM=1 scripts/kconfig/merge_config.sh -m -O "$KBUILD_DIR" \
+      ARCH=arm64 LLVM="$LLVM_PATH/bin/" scripts/kconfig/merge_config.sh -m -O "$KBUILD_DIR" \
       "$SRC_DIR/docs/config_16k" "$REPO_DIR/kernel/$BOARD.config" >/dev/null )
   kmake -s KCONFIG_CONFIG="$KBUILD_DIR/.config.new" olddefconfig
   if cmp -s "$KBUILD_DIR/.config.new" "$KBUILD_DIR/.config"; then
