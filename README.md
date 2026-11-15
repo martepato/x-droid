@@ -37,6 +37,7 @@ a computer and the DFU button sequence. A reboot returns the phone to iOS.
 | `kernel/android-patches/` | Kernel patches Android needs, on top of the Hoolock pin |
 | `android/patches/` | Patches to LineageOS projects, one folder per project path |
 | `scripts/host/boot.sh` | macOS: checkm8, pongoOS, payload, DCSD serial capture |
+| `scripts/host/serial.sh` | macOS: re-opens the serial console to a running phone, with logging |
 | `out/` | Build artifacts (not in git; `out/SHA256SUMS` lists them) |
 | `logs/` | Serial logs from boot attempts (not in git, they contain device identifiers) |
 | `docs/` | Plan, first-boot guide, findings |
