@@ -17,7 +17,9 @@ install_llvm18() {
       > /etc/apt/sources.list.d/llvm-18.list
     apt-get update
   fi
-  apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18
+  # libclang-rt: the LineageOS kernel build links the kernel's host tools with
+  # --rtlib=compiler-rt, which needs LLVM's own runtime library.
+  apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 libclang-rt-18-dev
 }
 
 # Collects missing things in $missing; report_missing prints them all and stops.
@@ -29,6 +31,8 @@ want_llvm() {
   for t in $LLVM_TOOLS; do
     [ -x "$LLVM_PATH/bin/$t" ] || missing="$missing\n  $LLVM_PATH/bin/$t  (apt: clang-18 lld-18 llvm-18)"
   done
+  ls "$LLVM_PATH"/lib/clang/*/lib/linux/libclang_rt.builtins-x86_64.a >/dev/null 2>&1 \
+    || missing="$missing\n  LLVM runtime library libclang_rt.builtins  (apt: libclang-rt-18-dev)"
 }
 report_missing() {
   [ -z "$missing" ] && return 0
