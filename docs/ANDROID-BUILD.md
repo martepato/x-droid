@@ -126,6 +126,11 @@ Checked on 2026-11-14 against the commits in `pins.env`:
 - `repo init`, a sync limited to the patched projects, and the patch step
   were run for real in a clean Ubuntu 24.04 container: every patch applies to
   the current `lineage-23.2` sources.
+- The kernel part of the LineageOS build was replayed in a bare Ubuntu 20.04
+  container with only `STEP_DEPS=1` installed: same make flags as
+  `vendor/lineage` (host tools linked with `--rtlib=compiler-rt`), the same
+  prebuilt `make`, `flex`, `bison` and `pahole`, debug info on. Config,
+  `Image.gz`, device trees, 283 modules and the APFS module all build.
 - `STEP_DEPS=1` of both scripts was run on bare Ubuntu 22.04 and 24.04, and
   the whole bootchain build on 22.04.
 
