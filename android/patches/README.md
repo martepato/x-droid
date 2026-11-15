@@ -2,11 +2,13 @@
 
 `scripts/build/build-lineage.sh` applies `android/patches/<project path>/*.patch`
 on top of each project's manifest revision. All of them are other people's
-unmerged work that the device trees need; only the snowcastle one is ours.
+unmerged work that the device trees need; the snowcastle and libhardware ones
+are ours.
 
 | Project | Patch | Needed for | Source |
 | --- | --- | --- | --- |
 | `device/apple/snowcastle` | D22/D221, extractor arguments, 7.2 config | D221 itself, see `docs/ANDROID-BUILD.md` | ours |
+| `hardware/libhardware` | framebuffer copy, row by row | D221 display: the stock software framebuffer path assumes an even panel width; at 1125 px every row shifts by one pixel and the picture is skewed diagonally | ours |
 | `external/boringssl` | `//device` may use `libcrypto_static` | **Build.** Without it Soong stops at `generic_init_first_stage ... not visible to this module` | `device/mainline/generic`, `.patches/external/boringssl` |
 | `system/core` | 0001 zram `max_comp_streams` | Runtime: zram swap fails to set up on kernels 6.15+, where that sysfs file is gone | LineageOS Gerrit 442536 |
 | `system/core` | 0002 console boot mode | Runtime, only with `androidboot.mode=console` | Gerrit 471111 |

@@ -5,8 +5,9 @@ LineageOS [snowcastle](https://github.com/LineageOS/android_device_apple_snowcas
 device tree, our kernel pin and the patches in this repo, and turns the result
 into a payload that `scripts/host/boot.sh` can send to the phone.
 
-**Status (2026-11-14): prepared, kernel side verified, not yet built end to
-end.** The full Android build needs a machine this work was not done on; see
+**Status (2026-11-15): builds end to end and boots to the lock screen on the
+phone.** First boot showed a diagonally skewed picture; the fix for that is
+in the patch set but not yet confirmed on the device. See
 [What is verified](#what-is-verified).
 
 ## How D221 fits into snowcastle
@@ -26,6 +27,7 @@ kernel version:
 | Four Android kernel patches | `kernel/android-patches` | Required by snowcastle. The upstream copy of one no longer applies to 7.2; ours is rebased. See the README there. |
 | Connectivity: log instead of abort | `android/patches/packages/modules/Connectivity` | snowcastle asks for LineageOS change 494663 on kernels 7.2 and later. That change was abandoned on Gerrit, so it is kept here. |
 | boringssl visibility, four `system/core` changes | `android/patches/external/boringssl`, `android/patches/system/core` | The patch list of `device/mainline/generic`, which snowcastle builds on. Without the boringssl one the build stops in Soong (`libcrypto_static ... not visible`); the others are runtime fixes, one of them for zram on kernels 6.15+. All abandoned on Gerrit, so kept here. See `android/patches/README.md`. |
+| Framebuffer copy, row by row | `android/patches/hardware/libhardware` | The stock gralloc rounds buffer widths up to an even number while its framebuffer code copies as if they matched the panel. The iPhone X is 1125 px wide, so each row landed one pixel further along: a diagonally skewed picture on the first boot. |
 | Serial console arguments | `EXTRA_BOOTARGS` in the build script | Puts kernel log and Android's root console on the DCSD cable, as in phase 1. |
 
 The kernel is the same commit as phase 1 (`LINUX_COMMIT` in `pins.env`), but
@@ -149,14 +151,12 @@ Checked on 2026-11-14 against the commits in `pins.env`:
 - `STEP_DEPS=1` of both scripts was run on bare Ubuntu 22.04 and 24.04, and
   the whole bootchain build on 22.04.
 
-Not verified, because it needs the build machine or the phone:
+- The full build ran on the build machine (Ubuntu 20.04) on 2026-11-15 and
+  the result booted on the phone to the lock screen: kernel, first-stage init
+  finding the images in the APFS volume, and Android itself all work.
 
-- `m snow` itself. Soong checks the whole tree before compiling anything and
-  cannot be run without the full checkout, so errors of the kind "module X is
-  not visible" or "missing dependency" can only show up on the build machine.
-  The first full build got as far as that check (2026-11-15) and stopped on
-  the missing boringssl patch, which is now included.
-- That the firmware tools build inside the Android tree.
+Not verified yet:
+
 - Anything on the device: that the payload boots, that `generate_firmware`
   finds the kernelcache on iOS 16.1.1, and that `hKernelFWExtractor` locates
   the PMP firmware in that kernelcache.
