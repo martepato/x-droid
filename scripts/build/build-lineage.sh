@@ -90,7 +90,14 @@ fetch_at() { # <dir> <repo> <commit> [recursive]
   git -C "$dir" init -q
   git -C "$dir" remote remove origin 2>/dev/null || true
   git -C "$dir" remote add origin "$repo"
-  git -C "$dir" fetch -q --depth 1 origin "$commit"
+  # Retried: a large fetch now and then arrives damaged or is cut off.
+  local try
+  for try in 1 2 3; do
+    git -C "$dir" fetch -q --depth 1 origin "$commit" && break
+    [ "$try" = 3 ] && die "cannot fetch $commit from $repo"
+    echo "fetch failed, retrying ($try/3)"
+    sleep $(( try * 5 ))
+  done
   git -C "$dir" checkout -q -f --detach FETCH_HEAD
   if [ -n "$recursive" ]; then
     git -C "$dir" submodule update -q --init --recursive --depth 1
@@ -225,9 +232,14 @@ if [ "$STEP_KERNEL" = 1 ]; then
   # Android needs.
   # Skip the fetch when the checkout is already this commit plus our patches.
   if [ "$(cut -d' ' -f1 "$KERNEL_DIR/.git/x-droid-series" 2>/dev/null || true)" != "$ANDROID_LINUX_COMMIT" ]; then
-    rm -f "$KERNEL_DIR/.git/x-droid-series"
-    # A different kernel base: objects of the old one must not be reused.
-    rm -rf "$PRODUCT_OUT/obj/KERNEL_OBJ"
+    # A different kernel base (or a first run, or a fetch that failed half
+    # way). Start from an empty directory instead of fetching into the old
+    # repository, and do not reuse objects compiled from the old source.
+    if [ -e "$KERNEL_DIR/.git" ] && [ -f "$KERNEL_DIR/.git/x-droid-series" ]; then
+      [ -z "$(git -C "$KERNEL_DIR" status --porcelain --untracked-files=no 2>/dev/null)" ] \
+        || die "$KERNEL_DIR has uncommitted changes; commit or discard them first"
+    fi
+    rm -rf "$KERNEL_DIR" "$PRODUCT_OUT/obj/KERNEL_OBJ"
     fetch_at "$KERNEL_DIR" "$ANDROID_LINUX_REPO" "$ANDROID_LINUX_COMMIT"
   fi
   apply_series "$KERNEL_DIR" "$ANDROID_LINUX_COMMIT" "$REPO_DIR/kernel/android-patches"

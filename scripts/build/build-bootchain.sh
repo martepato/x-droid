@@ -72,7 +72,14 @@ fetch_at() { # <name> <repo> <commit> [recursive]
   git -C "$dir" init -q
   git -C "$dir" remote remove origin 2>/dev/null || true
   git -C "$dir" remote add origin "$repo"
-  git -C "$dir" fetch -q --depth 1 origin "$commit"
+  # Retried: a large fetch now and then arrives damaged or is cut off.
+  local try
+  for try in 1 2 3; do
+    git -C "$dir" fetch -q --depth 1 origin "$commit" && break
+    [ "$try" = 3 ] && die "cannot fetch $commit from $repo"
+    echo "fetch failed, retrying ($try/3)"
+    sleep $(( try * 5 ))
+  done
   git -C "$dir" checkout -q --detach FETCH_HEAD
   if [ -n "$recursive" ]; then
     git -C "$dir" submodule update -q --init --recursive --depth 1
