@@ -38,7 +38,9 @@ BOARD="d221"                                   # apple,d221 = iPhone X (GSM)
 DTB_GLOB="t8015-*.dtb"                         # m1n1 picks the matching one
 # Kernel command line. The last console= becomes /dev/console, so userspace
 # output lands on the serial line (DCSD cable); kernel messages go to both.
-BOOTARGS="earlycon console=tty0 console=ttySAC0,115200 loglevel=7"
+# Can be set from the environment, e.g. with pd_ignore_unused added for the
+# GPU experiments (docs/GPU.md).
+BOOTARGS="${BOOTARGS-earlycon console=tty0 console=ttySAC0,115200 loglevel=7}"
 # ----------------------------------------------------------------------------
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -219,25 +221,36 @@ if [ "$STEP_PAYLOAD" = 1 ]; then
   # is "apple,<board>".
   payload="$OUT_DIR/m1n1-linux-$BOARD.bin"
 
-  # Optional local firmware: anything under firmware/ (except its README) is
-  # appended to the ramdisk as a second cpio archive rooted at /lib/firmware.
-  # The kernel unpacks concatenated archives in order, so upstream's ramdisk
-  # stays untouched and ours only adds files.
+  # Our additions go into a second cpio archive appended to upstream's
+  # ramdisk; the kernel unpacks concatenated archives in order, so upstream's
+  # stays untouched and ours only adds files:
+  # - the GPU bring-up tools (tools/regread: regread, gpu-probe; docs/GPU.md)
+  #   in /usr/bin, always;
+  # - optional local firmware: anything under firmware/ (except its README)
+  #   in /lib/firmware.
   initramfs="$OUT_DIR/initramfs.gz"
   rm -f "$OUT_DIR/initramfs-fw.gz"
   fw_files="$(cd "$REPO_DIR/firmware" 2>/dev/null && find . -type f ! -name README.md | sort)"
+  stage="$(mktemp -d)"
+  mkdir -p "$stage/usr/bin" "$stage/lib/firmware"
+  # Freestanding static aarch64 binary: no libc, so no sysroot needed.
+  "$LLVM_PATH/bin/clang" --target=aarch64-linux-gnu -ffreestanding -nostdlib -static \
+    -fno-stack-protector -fno-pie -no-pie -O2 -Wall -Werror \
+    --ld-path="$LLVM_PATH/bin/ld.lld" \
+    -o "$stage/usr/bin/regread" "$REPO_DIR/tools/regread/regread.c"
+  cp "$REPO_DIR/tools/regread/gpu-probe" "$stage/usr/bin/gpu-probe"
   if [ -n "$fw_files" ]; then
-    stage="$(mktemp -d)"
-    mkdir -p "$stage/lib/firmware"
     ( cd "$REPO_DIR/firmware" && printf '%s\n' "$fw_files" | cpio -pdm --quiet "$stage/lib/firmware" )
-    find "$stage" -type d -exec chmod 755 {} +
-    find "$stage" -type f -exec chmod 644 {} +
-    ( cd "$stage" && find . -mindepth 1 | sort | cpio -o -H newc -R 0:0 --quiet ) > "$stage.cpio"
-    { gzip -dc "$OUT_DIR/initramfs.gz"; cat "$stage.cpio"; } | gzip -9 > "$OUT_DIR/initramfs-fw.gz"
-    rm -rf "$stage" "$stage.cpio"
-    initramfs="$OUT_DIR/initramfs-fw.gz"
-    echo "ramdisk includes local firmware:"; printf '  %s\n' $fw_files
   fi
+  find "$stage" -type d -exec chmod 755 {} +
+  find "$stage" -type f -exec chmod 644 {} +
+  chmod 755 "$stage/usr/bin/regread" "$stage/usr/bin/gpu-probe"
+  ( cd "$stage" && find . -mindepth 1 | sort | cpio -o -H newc -R 0:0 --quiet ) > "$stage.cpio"
+  { gzip -dc "$OUT_DIR/initramfs.gz"; cat "$stage.cpio"; } | gzip -9 > "$OUT_DIR/initramfs-fw.gz"
+  rm -rf "$stage" "$stage.cpio"
+  initramfs="$OUT_DIR/initramfs-fw.gz"
+  echo "ramdisk includes regread, gpu-probe"
+  [ -n "$fw_files" ] && { echo "ramdisk includes local firmware:"; printf '  %s\n' $fw_files; }
 
   assemble() { # <initramfs> <output>
     {

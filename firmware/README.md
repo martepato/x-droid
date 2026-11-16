@@ -9,3 +9,7 @@ are Apple's and come from our own device's firmware, so they stay local.
 
 To boot without them again, move the files out of this folder and re-run the
 payload step of `scripts/build/build-bootchain.sh`.
+
+`apple/pmp-t8015.bin` may be a patched copy for the GPU experiments:
+`scripts/host/pmp-patch.py --show` says which, `--restore` puts Apple's
+original back (see `docs/GPU.md`).
