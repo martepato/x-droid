@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 18:44:18 +0100
+Subject: [PATCH 6/6] Input: apple_hidspi_ts: Upload the firmware from a work item,
+ not probe
+
+Probe called request_firmware() and uploaded the firmware before
+returning. On Android the module is loaded by first-stage init from its
+uevent loop, and the firmware comes through the sysfs fallback that the
+same loop serves. Module loading waits for probe, so init waited on
+itself: the request timed out after 60 s, probe failed with -110, and
+the queued firmware uevent then found its sysfs node gone:
+
+  apple-hidspi-ts spi0.0: Falling back to sysfs fallback for: apple/d221-touch-C1R1FC0,2.bin
+  apple-hidspi-ts spi0.0: probe with driver apple-hidspi-ts failed with error -110
+  generic_init: couldn't open firmware loading fd for apple/d221-touch-C1R1FC0,2.bin: No such file or directory
+
+Probe now does the setup, requests the IRQ disabled and queues the
+firmware upload, IRQ enable and input registration on system_long_wq.
+A failed upload leaves the controller powered off and the IRQ disabled,
+as a failed probe did. remove() cancels the work before any devm
+resource is released.
+
+PROBE_PREFER_ASYNCHRONOUS alone would not help: module init still waits
+for async probes unless the module is loaded with async_probe.
+---
+ drivers/input/touchscreen/apple_hidspi_ts.c | 66 ++++++++++++++++-----
+ 1 file changed, 52 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/input/touchscreen/apple_hidspi_ts.c b/drivers/input/touchscreen/apple_hidspi_ts.c
+index 64fed86..c0786b6 100644
+--- a/drivers/input/touchscreen/apple_hidspi_ts.c
++++ b/drivers/input/touchscreen/apple_hidspi_ts.c
+@@ -15,6 +15,12 @@
+  * the file is <firmware-name>-<personality>.bin. If it isn't there, the
+  * touchscreen stays off and the log names the variant.
+  *
++ * Probe only sets things up; the firmware upload runs from a work item. The
++ * firmware usually comes through the sysfs fallback, served by the same
++ * userspace process that is loading this module (Android's first-stage init),
++ * so waiting for it inside probe would block that process on itself until
++ * the 60 s fallback timeout.
++ *
+  * Firmware file ("D221OPS2" + ops, little endian):
+  *   'T' u32 len, label       'S' u16 ack (0: none), u32 len, HBPP packet
+  *   'P' u32 addr, mask, value, timeout_ms        'R' u32 addr
+@@ -115,6 +121,7 @@ struct apple_hidspi_ts {
+ 	bool input_ready;
+ 	unsigned int bootloader_seen;
+ 	struct work_struct recover;
++	struct work_struct boot;
+ 	struct completion booted;
+ 	struct completion surface;
+ 	s16 min_x, max_x, min_y, max_y;
+@@ -639,6 +646,32 @@ static void ahts_recover_work(struct work_struct *work)
+ 		dev_warn(&ts->spi->dev, "no boot message after reload\n");
+ }
+ 
++static void ahts_boot_work(struct work_struct *work)
++{
++	struct apple_hidspi_ts *ts = container_of(work, struct apple_hidspi_ts, boot);
++	struct device *dev = &ts->spi->dev;
++	int ret;
++
++	if (ahts_boot(ts)) {
++		ahts_power_off(ts);
++		return;		/* the IRQ stays disabled */
++	}
++	enable_irq(ts->spi->irq);
++	if (!wait_for_completion_timeout(&ts->booted, msecs_to_jiffies(1000)))
++		dev_warn(dev, "no boot message from the firmware\n");
++	if (ahts_request(ts, HIDSPI_DEV_TOUCH, HIDSPI_MSG_GET_REPORT,
++			 SURFACE_REPORT, 0x00, 64) ||
++	    !wait_for_completion_timeout(&ts->surface, msecs_to_jiffies(500)))
++		dev_warn(dev, "no surface descriptor; using defaults\n");
++
++	ret = input_register_device(ts->input);
++	if (ret) {
++		dev_err(dev, "could not register the input device: %d\n", ret);
++		return;
++	}
++	ts->input_ready = true;
++}
++
+ static void ahts_power_off_action(void *data)
+ {
+ 	struct apple_hidspi_ts *ts = data;
+@@ -666,6 +699,8 @@ static int ahts_probe(struct spi_device *spi)
+ 	init_completion(&ts->booted);
+ 	init_completion(&ts->surface);
+ 	INIT_WORK(&ts->recover, ahts_recover_work);
++	INIT_WORK(&ts->boot, ahts_boot_work);
++	spi_set_drvdata(spi, ts);
+ 	mutex_init(&ts->lock);
+ 	ts->tx = devm_kzalloc(dev, HIDSPI_XFER, GFP_KERNEL);
+ 	ts->rx = devm_kzalloc(dev, HIDSPI_XFER + 16, GFP_KERNEL);
+@@ -718,30 +753,32 @@ static int ahts_probe(struct spi_device *spi)
+ 		return ret;
+ 
+ 	ret = devm_add_action_or_reset(dev, ahts_power_off_action, ts);
+-	if (ret)
+-		return ret;
+-	ret = ahts_boot(ts);
+ 	if (ret)
+ 		return ret;
+ 
++	/* Enabled by ahts_boot_work() once the firmware runs. */
+ 	ret = devm_request_threaded_irq(dev, spi->irq, NULL, ahts_irq,
+-					IRQF_ONESHOT, "apple-hidspi-ts", ts);
++					IRQF_ONESHOT | IRQF_NO_AUTOEN,
++					"apple-hidspi-ts", ts);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "no IRQ\n");
+-	if (!wait_for_completion_timeout(&ts->booted, msecs_to_jiffies(1000)))
+-		dev_warn(dev, "no boot message from the firmware\n");
+-	if (ahts_request(ts, HIDSPI_DEV_TOUCH, HIDSPI_MSG_GET_REPORT,
+-			 SURFACE_REPORT, 0x00, 64) ||
+-	    !wait_for_completion_timeout(&ts->surface, msecs_to_jiffies(500)))
+-		dev_warn(dev, "no surface descriptor; using defaults\n");
+ 
+-	ret = input_register_device(input);
+-	if (ret)
+-		return ret;
+-	ts->input_ready = true;
++	/*
++	 * Can wait up to the 60 s firmware fallback timeout, hence the
++	 * long-running queue.
++	 */
++	queue_work(system_long_wq, &ts->boot);
+ 	return 0;
+ }
+ 
++/* Runs before any devm resource is released. */
++static void ahts_remove(struct spi_device *spi)
++{
++	struct apple_hidspi_ts *ts = spi_get_drvdata(spi);
++
++	cancel_work_sync(&ts->boot);
++}
++
+ static const struct of_device_id ahts_of_match[] = {
+ 	{ .compatible = "apple,d221-touchscreen" },
+ 	{ }
+@@ -761,6 +798,7 @@ static struct spi_driver ahts_driver = {
+ 	},
+ 	.id_table = ahts_spi_id,
+ 	.probe = ahts_probe,
++	.remove = ahts_remove,
+ };
+ module_spi_driver(ahts_driver);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

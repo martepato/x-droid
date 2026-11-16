@@ -1,6 +1,8 @@
 # Touchscreen (phase 3)
 
-**Status (2026-11-16): integrated into the build, not yet tried on the phone.**
+**Status (2026-11-16): first boot on the phone found two bugs, both fixed in
+`kernel/android-patches` (0005, 0006); the fixed build has not been booted
+yet.** See [First boot on the phone](#first-boot-on-the-phone-2026-11-16).
 We did not start from zero and did not write a driver: the iPhone X touch
 stack already exists in [OrchardLinux](https://github.com/OrchardLinux/orchard)
 and is reported working there on a D221. This phase switches our Android
@@ -85,10 +87,51 @@ getevent -pl | grep -B2 -A12 'iPhone X Touchscreen'
 - `the bootloader passed no touch firmware variant`: the payload was built
   with the old m1n1.
 
+## First boot on the phone (2026-11-16)
+
+The 18:06 boot ran the new build (kernel `7.3.0-rc1`). The 17:46 boot before
+it still ran the old payload (kernel 7.2.0 from Nov 15), so it had no touch
+driver at all.
+
+What worked:
+
+- m1n1 passed the variant: the driver asked for
+  `apple/d221-touch-C1R1FC0,2.bin`, the one Orchard tested.
+- The firmware files were on the phone in `/mnt/vendor/firmware/apple/`.
+- The module loaded and found the controller on `spi0.0`.
+
+What went wrong:
+
+1. **Touch: probe timed out (-110) after 60 s.** The driver requested its
+   firmware inside probe. First-stage init loads the module from its uevent
+   loop and is also the one that serves the firmware request, so it waited
+   on itself until the fallback timeout. This also delayed the boot by about
+   a minute. Fixed by `0006`: the upload now runs from a work item. The
+   firmware then comes from `generic_init`, which reads
+   `ueventd.snowcastle.rc` (`firmware_directories /mnt/vendor/firmware/ ...`)
+   and has that directory mounted by then.
+2. **Boot hung at `wait_for_coldboot_done`.** Every property set was refused
+   with `SELinux permission check failed`, right after the kernel printed
+   `VFS: Pid 1 stopped sharing filesystem state`. That comes from a 7.3 kernel
+   change that points init's shared filesystem state at an empty nullfs when
+   init unshares it, which Android's init does. Fixed by `0005`; details in
+   `kernel/android-patches/README.md`.
+
+To watch in the next boot log: in the 17:46 boot, second-stage ueventd did
+not find `apple/pmp-t8015.bin` in `/mnt/vendor/firmware/apple/`
+(`firmware: attempted ... open failed`), although the console listed the
+file there later. The touch request should be served earlier by
+`generic_init`, but if it fails the same way, the log says
+`no firmware for this unit's touch variant` straight away instead of after
+60 s.
+
 ## Verified off-device (2026-11-16)
 
-- Our four Android kernel patches apply to Orchard's tree (one needed a small
+- Our Android kernel patches apply to Orchard's tree (one needed a small
   rebase) and the snowcastle patch applies with the new config fragment.
+- 0005 and 0006 apply with `git am` to `fs/fs_struct.c` and
+  `drivers/input/touchscreen/apple_hidspi_ts.c` at `ANDROID_LINUX_COMMIT`.
+  They have not been compiled yet.
 - The kernel compiles with the configuration the LineageOS build generates,
   using LLVM 18: `apple_hidspi_ts.ko` is built, the brightness driver is built
   in, and the D221 device tree contains the touchscreen, PMU and brightness
@@ -100,10 +143,9 @@ getevent -pl | grep -B2 -A12 'iPhone X Touchscreen'
 
 ## Not verified yet
 
-- Anything on our phone. Orchard's result is from one unit of theirs.
-- `scripts/host/touch-firmware.py` has not been run; it could not be run in
-  the environment this was written in.
-- That Android's first-stage init loads the module and hands it the firmware
-  from `/private/preboot/android/firmware`.
+- Touch input on our phone. Orchard's result is from one unit of theirs.
+- That `generic_init` hands the module the firmware from
+  `/private/preboot/android/firmware` once probe no longer blocks it (0006).
+- That boot gets past `wait_for_coldboot_done` with 0005.
 - Brightness control from Android (the kernel driver is enabled; Android has
   no lights service wired to it yet).

@@ -1,10 +1,10 @@
 # Android patches for the kernel
 
 Applied in order by `scripts/build/build-lineage.sh` on top of the kernel
-commit pinned in `pins.env` (`ANDROID_LINUX_COMMIT`, OrchardLinux's tree). These
-are the four patches the snowcastle device tree asks for; they are kept here
-instead of downloaded because the upstream copies track a different mainline
-and do not apply as-is.
+commit pinned in `pins.env` (`ANDROID_LINUX_COMMIT`, OrchardLinux's tree).
+0001-0004 are the patches the snowcastle device tree asks for; they are kept
+here instead of downloaded because the upstream copies track a different
+mainline and do not apply as-is. 0005-0006 are ours, for Orchard's 7.3 tree.
 
 | Patch | Why Android needs it | Source |
 | --- | --- | --- |
@@ -12,5 +12,39 @@ and do not apply as-is.
 | 0002 memfd-ashmem shim | Graphics buffers on the framebuffer path | same source, unchanged |
 | 0003 shmem ioctl handler | same | same source, rebased by us onto 7.2+ (see the note in the patch) |
 | 0004 selinux permissive | `androidboot.selinux=permissive` during bring-up | LineageOS `android_kernel_virt_virtio` `a723c1431987` |
+| 0005 keep PID 1's fs state | Without it boot hangs at `wait_for_coldboot_done`, see below | ours |
+| 0006 touch firmware from a work item | Without it touch fails after a 60 s stall in first-stage init, see below | ours, for Orchard's `apple_hidspi_ts` |
 
-When `ANDROID_LINUX_COMMIT` moves, re-check that all four still apply.
+When `ANDROID_LINUX_COMMIT` moves, re-check that all six still apply.
+
+## 0005: PID 1's filesystem state
+
+7.3 contains Christian Brauner's "fs,kthread: start all kthreads in nullfs"
+series. When PID 1 unshares its `fs_struct`, the kernel prints
+`VFS: Pid 1 stopped sharing filesystem state` and points the shared state
+(`userspace_init_fs`) at an empty nullfs (`validate_fs_switch()` in
+`fs/fs_struct.c`).
+
+Android's init does that unshare in `SetupMountNamespaces()`, after it has
+started its property service thread. That thread shares the same state, so
+it loses its root too. From then on libselinux cannot open
+`/sys/fs/selinux/access`, and every property set is refused with
+`SELinux permission check failed`, including init's own, permissive mode or
+not (libselinux only forgives EINVAL there, this is ENOENT). ueventd's
+`ro.cold_boot_done` is refused as well, so init waits forever at
+`wait_for_coldboot_done`. Seen on the phone on 2026-11-16 (18:06 boot).
+
+The patch keeps the warning and drops the reset, which is the behaviour of
+kernels before the series. That also keeps usermodehelper calls
+(`kernel.modprobe`) and coredump pipes working after init's unshare.
+Upstream discussion: [v3 02/26](https://lkml.iu.edu/hypermail/linux/kernel/2603.1/07937.html),
+[cover letter](https://lkml.iu.edu/2603.1/07931.html).
+
+## 0006: touch firmware
+
+The touch driver used to load its firmware inside probe. On Android the
+module is loaded by first-stage init (`generic_init`) from its uevent loop,
+and the firmware arrives through the sysfs fallback that the same loop
+serves. Module loading waits for probe, so init waited on itself until the
+60 s fallback timeout, and probe failed with -110. The patch moves the upload,
+IRQ enable and input registration to a work item.
