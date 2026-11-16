@@ -224,7 +224,8 @@ if [ "$STEP_PAYLOAD" = 1 ]; then
   # Our additions go into a second cpio archive appended to upstream's
   # ramdisk; the kernel unpacks concatenated archives in order, so upstream's
   # stays untouched and ours only adds files:
-  # - the GPU bring-up tools (tools/regread: regread, gpu-probe; docs/GPU.md)
+  # - the GPU bring-up tools (tools/regread: regread, gfx-power, gpu-probe;
+  #   docs/GPU.md)
   #   in /usr/bin, always;
   # - optional local firmware: anything under firmware/ (except its README)
   #   in /lib/firmware.
@@ -233,25 +234,27 @@ if [ "$STEP_PAYLOAD" = 1 ]; then
   fw_files="$(cd "$REPO_DIR/firmware" 2>/dev/null && find . -type f ! -name README.md | sort)"
   stage="$(mktemp -d)"
   mkdir -p "$stage/usr/bin" "$stage/lib/firmware"
-  # Freestanding static aarch64 binary: no libc, so no sysroot needed.
+  # Freestanding static aarch64 binaries: no libc, so no sysroot needed.
   # -static already links a non-PIE executable; -Werror is for code
   # warnings, not for driver flags clang finds redundant.
-  "$LLVM_PATH/bin/clang" --target=aarch64-linux-gnu -ffreestanding -nostdlib -static \
-    -fno-stack-protector -fno-pie -O2 -Wall -Werror -Wno-unused-command-line-argument \
-    --ld-path="$LLVM_PATH/bin/ld.lld" \
-    -o "$stage/usr/bin/regread" "$REPO_DIR/tools/regread/regread.c"
+  for tool in regread gfx-power; do
+    "$LLVM_PATH/bin/clang" --target=aarch64-linux-gnu -ffreestanding -nostdlib -static \
+      -fno-stack-protector -fno-pie -O2 -Wall -Werror -Wno-unused-command-line-argument \
+      --ld-path="$LLVM_PATH/bin/ld.lld" \
+      -o "$stage/usr/bin/$tool" "$REPO_DIR/tools/regread/$tool.c"
+  done
   cp "$REPO_DIR/tools/regread/gpu-probe" "$stage/usr/bin/gpu-probe"
   if [ -n "$fw_files" ]; then
     ( cd "$REPO_DIR/firmware" && printf '%s\n' "$fw_files" | cpio -pdm --quiet "$stage/lib/firmware" )
   fi
   find "$stage" -type d -exec chmod 755 {} +
   find "$stage" -type f -exec chmod 644 {} +
-  chmod 755 "$stage/usr/bin/regread" "$stage/usr/bin/gpu-probe"
+  chmod 755 "$stage/usr/bin/regread" "$stage/usr/bin/gfx-power" "$stage/usr/bin/gpu-probe"
   ( cd "$stage" && find . -mindepth 1 | sort | cpio -o -H newc -R 0:0 --quiet ) > "$stage.cpio"
   { gzip -dc "$OUT_DIR/initramfs.gz"; cat "$stage.cpio"; } | gzip -9 > "$OUT_DIR/initramfs-fw.gz"
   rm -rf "$stage" "$stage.cpio"
   initramfs="$OUT_DIR/initramfs-fw.gz"
-  echo "ramdisk includes regread, gpu-probe"
+  echo "ramdisk includes regread, gfx-power, gpu-probe"
   [ -n "$fw_files" ] && { echo "ramdisk includes local firmware:"; printf '  %s\n' $fw_files; }
 
   assemble() { # <initramfs> <output>

@@ -21,7 +21,7 @@ Each phase ends with something checkable on the phone.
 
 | Phase | Goal | Done when |
 | --- | --- | --- |
-| 0 | Tooling | `regread`/`gpu-probe` in the phase 1 ramdisk, `pmp-patch.py` (this commit) |
+| 0 | Tooling | `regread`, `gfx-power`, `gpu-probe` in the phase 1 ramdisk; `pmp-patch.py` |
 | 1 | **Power** the GPU's coprocessor (GFX-KF gate) | Fender `+0x1008`/`+0x1020` read non-zero; the coprocessor's mailbox registers answer |
 | 2 | Boot the GPU firmware | RTKit HELLO from the GFX coprocessor (`pvr_apple` with iPhOmarchy's G10P additions; firmware from the phone's kernelcache, `AGXFirmwareKextG10PRTBuddy`) |
 | 3 | Kernel driver | Firmware initialised with the G10P layout; a first job completes (the A10 compute path as template) |
@@ -36,7 +36,8 @@ phone and no jailbreak is needed. The DCSD cable gives the kernel log up to
 the moment of any crash, which iPhOmarchy does not have.
 
 - `scripts/build/build-bootchain.sh` packs `tools/regread` (`regread`,
-  `gpu-probe`) into the ramdisk, plus everything in `firmware/`.
+  `gfx-power`, `gpu-probe`) into the ramdisk, plus everything in
+  `firmware/`.
 - `BOOTARGS` can be set from the environment for an experiment.
 - Boot with `MODE="linux"` in `scripts/host/boot.sh`.
 - The phase 1 kernel is Hoolock 7.2. It has the PMP driver and `/dev/mem`,
@@ -51,11 +52,17 @@ Rules:
   display (iPhOmarchy saw flicker after writing it).
 - `regread` only reads. Reading the coprocessor's registers while it is gated
   can stop the bus and crash the kernel; `gpu-probe` avoids that.
+- The only write tool is `gfx-power`, and it writes one fixed register (the
+  GFX domain's power state), the way the kernel's PMGR driver does. There is
+  no general register write tool.
 
 ## The phase 1 problem
 
-The GPU domain itself (GFX, PMGR `0x232080338`) is on at boot, and the Fender
-answers. The GPU's coprocessor is not: its gates (GFX-SGX 148, GFX-KF 149,
+The GPU domain itself (GFX, PMGR device 124, `0x232080338`) is an ordinary
+domain the main CPU can switch. On iPhOmarchy's phone it is on at boot; on
+ours it is off (see the baseline below), and `gfx-power on` switches it on
+the way the kernel's PMGR driver would. With it on, the Fender answers.
+The GPU's coprocessor is the problem: its gates (GFX-SGX 148, GFX-KF 149,
 GFX-BUSY 123) have no register the main CPU can write. They belong to the
 PMP, Apple's power-management coprocessor, which only moves them for devices
 registered with it. iPhOmarchy decoded the PMP's message protocol, but every
@@ -91,8 +98,17 @@ Do it on the build machine (`firmware/` must be there, it is not in git):
    `pd_ignore_unused` keeps the kernel from switching off the GFX domain,
    which no driver claims.
 3. Copy `out/m1n1-linux-d221.bin` and `out/SHA256SUMS` to the Mac, boot with
-   `MODE="linux"`, and run `gpu-probe` on the console.
+   `MODE="linux"`, and on the console run `gpu-probe`, `gfx-power on`,
+   `gpu-probe`.
 4. Again with `scripts/host/pmp-patch.py --set CLKG=0`.
+
+Baseline so far (2026-11-16, Apple's PMP firmware): the PMP firmware starts
+under Linux (`pmp-t8015-v1 232300000.pmp: RTKit: Initializing (protocol
+version 12)`). GFX reads `0x0f000300`: off, target off, both "was gated"
+flags set. `pd_ignore_unused` was active and genpd registered `gfx` as
+already off, so it was off before Linux; nothing claims it in the phase 1
+kernel. `gfx-power` was written for this; its expected end state is
+`0x1f0000ff`, the value iPhOmarchy reads on their phone.
 
 Reading the result:
 

@@ -23,7 +23,7 @@ case "$gfx" in
 	0x??????f?) ;;
 	*)
 		echo "GFX domain is not on: not reading the Fender."
-		echo "Boot with pd_ignore_unused in the kernel command line and retry."
+		echo "On our phone it is off at boot: run 'gfx-power on', then gpu-probe again."
 		exit 0
 		;;
 esac
