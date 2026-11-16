@@ -234,8 +234,10 @@ if [ "$STEP_PAYLOAD" = 1 ]; then
   stage="$(mktemp -d)"
   mkdir -p "$stage/usr/bin" "$stage/lib/firmware"
   # Freestanding static aarch64 binary: no libc, so no sysroot needed.
+  # -static already links a non-PIE executable; -Werror is for code
+  # warnings, not for driver flags clang finds redundant.
   "$LLVM_PATH/bin/clang" --target=aarch64-linux-gnu -ffreestanding -nostdlib -static \
-    -fno-stack-protector -fno-pie -no-pie -O2 -Wall -Werror \
+    -fno-stack-protector -fno-pie -O2 -Wall -Werror -Wno-unused-command-line-argument \
     --ld-path="$LLVM_PATH/bin/ld.lld" \
     -o "$stage/usr/bin/regread" "$REPO_DIR/tools/regread/regread.c"
   cp "$REPO_DIR/tools/regread/gpu-probe" "$stage/usr/bin/gpu-probe"
