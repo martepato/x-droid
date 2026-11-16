@@ -4,6 +4,8 @@ Date: Wed, 23 Jul 2025 03:32:11 +0800
 Subject: [PATCH] Add console boot mode
 
 Change-Id: Id51f200ca2c5123cf16212c363d770f503744581
+[x-droid: only in console boot mode. Unconditionally, typing `exit` in
+the root console of a running system re-ran late-init and boot.]
 ---
 
 diff --git a/init/init.cpp b/init/init.cpp
@@ -31,7 +33,7 @@ index 92dcdd0..163690f 100644
 +    start console
 +
 +# Start the system when the user type `exit` on console
-+on property:init.svc.console=restarting
++on property:ro.bootmode=console && property:init.svc.console=restarting
 +    trigger late-init
 +
  # Run boringssl self test for each ABI.  Any failures trigger reboot to firmware.

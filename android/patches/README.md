@@ -11,7 +11,7 @@ are ours.
 | `hardware/libhardware` | framebuffer copy, row by row | D221 display: the stock software framebuffer path assumes an even panel width; at 1125 px every row shifts by one pixel and the picture is skewed diagonally | ours |
 | `external/boringssl` | `//device` may use `libcrypto_static` | **Build.** Without it Soong stops at `generic_init_first_stage ... not visible to this module` | `device/mainline/generic`, `.patches/external/boringssl` |
 | `system/core` | 0001 zram `max_comp_streams` | Runtime: zram swap fails to set up on kernels 6.15+, where that sysfs file is gone | LineageOS Gerrit 442536 |
-| `system/core` | 0002 console boot mode | Runtime, only with `androidboot.mode=console` | Gerrit 471111 |
+| `system/core` | 0002 console boot mode | Runtime, only with `androidboot.mode=console` | Gerrit 471111, changed by us so that `exit` in the root console of a normal boot no longer restarts the boot sequence |
 | `system/core` | 0003, 0004 pause on init failure | Runtime: `androidboot.init_fatal_pause=true`, which snowcastle's kernel command line sets, keeps a failed init on screen instead of rebooting | Gerrit 471112, 471113 |
 | `packages/modules/Connectivity` | log instead of abort | Runtime on kernels 7.2+, asked for by the snowcastle README | Gerrit 494663 |
 
