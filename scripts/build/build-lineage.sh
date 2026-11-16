@@ -320,10 +320,14 @@ if [ "$STEP_COLLECT" = 1 ]; then
   # Same layout as the device tree's make-m1n1-blobs.sh (m1n1, variables,
   # device trees, kernel, ramdisk), with our extra kernel arguments added.
   # m1n1 picks the device tree whose compatible is "apple,$BOARD".
+  # androidboot.x_droid_board (ro.boot.x_droid_board) is always added, even
+  # when EXTRA_BOOTARGS is overridden: our snowcastle patches key D221-only
+  # settings on it (the CPU split in init.snowcastle.rc).
   assemble() { # <vars file> <ramdisk> <output>
     {
       cat "$dst/m1n1.bin"
-      printf '%s %s\n' "$(tr -d '\n' < "$dst/$1")" "$EXTRA_BOOTARGS" | sed 's/ *$//'
+      printf '%s androidboot.x_droid_board=%s %s\n' "$(tr -d '\n' < "$dst/$1")" \
+        "$BOARD" "$EXTRA_BOOTARGS" | sed 's/ *$//'
       cat "$dst/dtb.img" "$dst/kernel" "$dst/$2"
     } > "$dst/$3"
   }

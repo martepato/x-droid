@@ -29,6 +29,7 @@ kernel version:
 | boringssl visibility, four `system/core` changes | `android/patches/external/boringssl`, `android/patches/system/core` | The patch list of `device/mainline/generic`, which snowcastle builds on. Without the boringssl one the build stops in Soong (`libcrypto_static ... not visible`); the others are runtime fixes, one of them for zram on kernels 6.15+. All abandoned on Gerrit, so kept here. See `android/patches/README.md`. |
 | Framebuffer copy, row by row | `android/patches/hardware/libhardware` | The stock gralloc rounds buffer widths up to an even number while its framebuffer code copies as if they matched the panel. The iPhone X is 1125 px wide, so each row landed one pixel further along: a diagonally skewed picture on the first boot. |
 | Serial console arguments | `EXTRA_BOOTARGS` in the build script | Puts kernel log and Android's root console on the DCSD cable, as in phase 1. |
+| Foreground on the performance cores | `android/patches/device/apple/snowcastle` (0002), `androidboot.x_droid_board` added by the build script | snowcastle puts every cpuset on CPUs 0-3. On the A11 those are the four efficiency cores, so SurfaceFlinger and the foreground app never used the two fast ones (4-5). Tried by hand on the console on 2026-11-16: much smoother, still not fluid. |
 
 The Android kernel is OrchardLinux's tree (`ANDROID_LINUX_COMMIT` in
 `pins.env`) since 2026-11-16, for its iPhone X touchscreen and brightness
@@ -171,5 +172,10 @@ Not verified yet:
   scale is off, `adb shell wm density <n>` changes it at runtime.
 - No display cutout or rounded-corner overlay, so the status bar runs under
   the notch.
-- Touch, Wi-Fi, Bluetooth, brightness: phase 3. Until then input is `adb` and
-  the serial console only.
+- Touch works (phase 3, `docs/TOUCH.md`). Wi-Fi, Bluetooth, brightness: not
+  yet.
+- No GPU driver: no Linux driver exists for the A11 GPU. SurfaceFlinger
+  composes every frame on the CPU (ANGLE on SwiftShader Vulkan) at the full
+  1125x2436, and keeps a core busy. Rendering at a lower resolution is the
+  next thing to try. Switching RenderEngine to Vulkan directly
+  (`debug.renderengine.backend=skiavkthreaded`) froze the UI.

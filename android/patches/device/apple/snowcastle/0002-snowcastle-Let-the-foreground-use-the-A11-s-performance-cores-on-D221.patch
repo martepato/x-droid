@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 20:18:23 +0100
+Subject: [PATCH] snowcastle: Let the foreground use the A11's performance
+ cores on D221
+
+init.snowcastle.rc limits every cpuset to CPUs 0-3. On the iPhone X
+(A11) those are the four efficiency cores (cpu_capacity 431); CPUs 4-5
+are the performance cores (1024). SurfaceFlinger and the foreground app
+therefore never ran on the fast cores, which idled at 300 MHz while
+SurfaceFlinger kept a slow core at 100%.
+
+Open foreground, foreground_window and top-app to 0-5 on D221 only,
+keyed on ro.boot.x_droid_board, which only the x-droid D221 payload
+sets. Background cpusets stay on the efficiency cores.
+---
+ configs/init/init.snowcastle.rc | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/configs/init/init.snowcastle.rc b/configs/init/init.snowcastle.rc
+index 2b56835..d435117 100644
+--- a/configs/init/init.snowcastle.rc
++++ b/configs/init/init.snowcastle.rc
+@@ -15,6 +15,16 @@ on early-boot
+     write /dev/cpuset/system-background/cpus 0-3
+     write /dev/cpuset/top-app/cpus 0-3
+ 
++# iPhone X (D221, A11): CPUs 0-3 are the efficiency cores, 4-5 the two
++# performance cores. With 0-3 everywhere the foreground app and
++# SurfaceFlinger never run on the fast cores. Background work stays on 0-3.
++# ro.boot.x_droid_board is set by the x-droid boot payload; this action is
++# parsed after the one above, so it runs after it.
++on early-boot && property:ro.boot.x_droid_board=d221
++    write /dev/cpuset/foreground/cpus 0-5
++    write /dev/cpuset/foreground_window/cpus 0-5
++    write /dev/cpuset/top-app/cpus 0-5
++
+ # Display
+ on property:sys.bootstat.first_boot_completed=1
+     write /sys/class/vtconsole/vtcon0/bind 0
+-- 
+2.54.0 (Apple Git-157)
+
