@@ -26,10 +26,10 @@ the snowcastle README asks, since mainline has no ashmem driver]
  2 files changed, 20 insertions(+)
 
 diff --git a/mm/Kconfig b/mm/Kconfig
-index 567a76b0d..7ad6a888a 100644
+index d350e3331..715e17c3d 100644
 --- a/mm/Kconfig
 +++ b/mm/Kconfig
-@@ -1355,6 +1355,7 @@ config MEMFD_CREATE
+@@ -1343,6 +1343,7 @@ config MEMFD_CREATE
  
  config MEMFD_ASHMEM_SHIM
  	bool "Memfd ashmem ioctl compatibility support"
@@ -38,10 +38,10 @@ index 567a76b0d..7ad6a888a 100644
  	help
  	  This provides compatibility support for ashmem ioctl commands against
 diff --git a/mm/shmem.c b/mm/shmem.c
-index 9001aaf3b..76b970eb7 100644
+index 897fa2b61..1926de66f 100644
 --- a/mm/shmem.c
 +++ b/mm/shmem.c
-@@ -86,6 +86,10 @@ static struct vfsmount *shm_mnt __ro_after_init;
+@@ -87,6 +87,10 @@ static struct vfsmount *shm_mnt __ro_after_init;
  
  #include "internal.h"
  
@@ -52,7 +52,7 @@ index 9001aaf3b..76b970eb7 100644
  #define VM_ACCT(size)    (PAGE_ALIGN(size) >> PAGE_SHIFT)
  
  /* Pretend that each entry is of this size in directory's i_size */
-@@ -5145,6 +5149,10 @@ static const struct address_space_operations shmem_aops = {
+@@ -5170,6 +5174,10 @@ static const struct address_space_operations shmem_aops = {
  	.error_remove_folio = shmem_error_remove_folio,
  };
  
@@ -63,7 +63,7 @@ index 9001aaf3b..76b970eb7 100644
  static const struct file_operations shmem_file_operations = {
  	.mmap_prepare	= shmem_mmap_prepare,
  	.open		= shmem_file_open,
-@@ -5159,6 +5167,17 @@ static const struct file_operations shmem_file_operations = {
+@@ -5184,6 +5192,17 @@ static const struct file_operations shmem_file_operations = {
  	.fallocate	= shmem_fallocate,
  	.setlease	= generic_setlease,
  #endif

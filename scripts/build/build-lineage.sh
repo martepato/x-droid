@@ -4,7 +4,7 @@
 #
 #   LineageOS platform (repo sync)            -> $ANDROID_DIR
 #   device/apple/snowcastle @ pinned commit   + android/patches/
-#   kernel/apple/HoolockLinux @ LINUX_COMMIT  + kernel/android-patches/
+#   kernel/apple/HoolockLinux @ ANDROID_LINUX_COMMIT + kernel/android-patches/
 #   out/m1n1.bin from build-bootchain.sh      -> bootable payloads in out/android/
 #
 # Runs on Linux x86_64 only (Ubuntu 22.04/24.04). Needs about 300 GB of free
@@ -221,13 +221,16 @@ fi
 # --- 3. kernel ------------------------------------------------------------------
 if [ "$STEP_KERNEL" = 1 ]; then
   log "Preparing kernel source"
-  # Same commit as the phase 1 kernel, plus the patches Android needs.
+  # OrchardLinux's kernel (ANDROID_LINUX_* in pins.env) plus the patches
+  # Android needs.
   # Skip the fetch when the checkout is already this commit plus our patches.
-  if [ "$(cut -d' ' -f1 "$KERNEL_DIR/.git/x-droid-series" 2>/dev/null || true)" != "$LINUX_COMMIT" ]; then
+  if [ "$(cut -d' ' -f1 "$KERNEL_DIR/.git/x-droid-series" 2>/dev/null || true)" != "$ANDROID_LINUX_COMMIT" ]; then
     rm -f "$KERNEL_DIR/.git/x-droid-series"
-    fetch_at "$KERNEL_DIR" "$LINUX_REPO" "$LINUX_COMMIT"
+    # A different kernel base: objects of the old one must not be reused.
+    rm -rf "$PRODUCT_OUT/obj/KERNEL_OBJ"
+    fetch_at "$KERNEL_DIR" "$ANDROID_LINUX_REPO" "$ANDROID_LINUX_COMMIT"
   fi
-  apply_series "$KERNEL_DIR" "$LINUX_COMMIT" "$REPO_DIR/kernel/android-patches"
+  apply_series "$KERNEL_DIR" "$ANDROID_LINUX_COMMIT" "$REPO_DIR/kernel/android-patches"
 
   # Out-of-tree APFS module. The three substitutions are the ones the
   # snowcastle README asks for; they make its Makefile fit the way the

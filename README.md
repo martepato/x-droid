@@ -13,6 +13,10 @@ Phase 2 (Android): LineageOS 23.2 builds and boots to the lock screen on the
 phone (2026-11-15), rendered in software, no touch yet. See
 [docs/ANDROID-BUILD.md](docs/ANDROID-BUILD.md).
 
+Phase 3 (touch) has started: the touchscreen driver and firmware step from
+OrchardLinux are integrated, not yet tried on the phone. See
+[docs/TOUCH.md](docs/TOUCH.md).
+
 ## How the boot works
 
 ```
@@ -38,6 +42,7 @@ a computer and the DFU button sequence. A reboot returns the phone to iOS.
 | `android/patches/` | Patches to LineageOS projects, one folder per project path |
 | `scripts/host/boot.sh` | macOS: checkm8, pongoOS, payload, DCSD serial capture |
 | `scripts/host/serial.sh` | macOS: re-opens the serial console to a running phone, with logging |
+| `scripts/host/touch-firmware.py` | macOS or Linux: builds the touch firmware files from Apple's IPSW |
 | `out/` | Build artifacts (not in git; `out/SHA256SUMS` lists them) |
 | `logs/` | Serial logs from boot attempts (not in git, they contain device identifiers) |
 | `docs/` | Plan, first-boot guide, findings |
@@ -75,4 +80,6 @@ scripts/build/build-lineage.sh
 This builds directly on [Hoolock Linux](https://github.com/HoolockLinux),
 [Asahi Linux](https://asahilinux.org/) (m1n1), [checkra1n](https://checkra.in)
 (pongoOS, checkm8), [palera1n](https://palera.in), Konrad Dybcio's linux-apple
-work and Corellium's Project Sandcastle.
+work, Corellium's Project Sandcastle, [OrchardLinux](https://github.com/OrchardLinux)
+(iPhone X touchscreen, brightness and PCIe drivers) and the LineageOS snowcastle
+device tree.

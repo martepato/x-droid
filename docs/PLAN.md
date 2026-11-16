@@ -15,6 +15,7 @@ host is an Apple Silicon Mac mini. A Linux build machine for Android comes later
 | [Pauli1Go/HoolockLinux](https://github.com/Pauli1Go/HoolockLinux) | A10: touch (Apple Z2), Wi-Fi, Bluetooth, charging | Has to be ported from T8010 to T8015 |
 | [OrchardLinux/gpu](https://github.com/OrchardLinux/gpu) | A10 GPU: kernel driver + Vulkan (Mesa fork), desktop at 60 fps | A11 not started; A10 -> A11 delta unknown |
 | [iPhOmarchy](https://github.com/ryzensnyper/iPhOmarchy) | A11 (iPhone 8 Plus) hardware map and bring-up notes | Touch, Wi-Fi, Bluetooth, GPU not working there either |
+| [OrchardLinux](https://github.com/OrchardLinux/orchard) | Kernel and m1n1 trees with iPhone X touch, OLED brightness, buttons, battery; firmware recipes | Not Android; found 2026-11-16, now our kernel base for Android |
 | Project Sandcastle | Historic reference (Android 10, kernel 5.4, A10) | Dead since 2020; not a base |
 
 Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
@@ -41,6 +42,10 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
 - **Exit:** Android boot animation and `adb shell`.
 
 ### Phase 3: usable UI
+- Status 2026-11-16: touch integrated from OrchardLinux (their kernel and m1n1
+  trees, their firmware recipe), awaiting the first test on the phone. See
+  [TOUCH.md](TOUCH.md). The plan below predates that find: the iPhone X does
+  not use the Z2 controller, and no port from the A10 work is needed.
 - Touch first (A11 uses the same k1/Z2 family as the A10 port): firmware
   extraction, calibration hand-off through m1n1, SPI and power rails.
 - Wi-Fi (BCM4357 over PCIe, brcmfmac), Bluetooth, battery/charging, OLED

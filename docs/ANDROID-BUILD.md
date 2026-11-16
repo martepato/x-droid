@@ -30,8 +30,10 @@ kernel version:
 | Framebuffer copy, row by row | `android/patches/hardware/libhardware` | The stock gralloc rounds buffer widths up to an even number while its framebuffer code copies as if they matched the panel. The iPhone X is 1125 px wide, so each row landed one pixel further along: a diagonally skewed picture on the first boot. |
 | Serial console arguments | `EXTRA_BOOTARGS` in the build script | Puts kernel log and Android's root console on the DCSD cable, as in phase 1. |
 
-The kernel is the same commit as phase 1 (`LINUX_COMMIT` in `pins.env`), but
-with snowcastle's configuration instead of `kernel/d221.config`.
+The Android kernel is OrchardLinux's tree (`ANDROID_LINUX_COMMIT` in
+`pins.env`) since 2026-11-16, for its iPhone X touchscreen and brightness
+drivers; see [TOUCH.md](TOUCH.md). The phase 1 test payload keeps the Hoolock
+kernel. The first Android boot (2026-11-15) was on the Hoolock kernel.
 
 ## Requirements
 

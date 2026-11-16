@@ -21,6 +21,9 @@ Change-Id: I471772a2514568dd7f2b2a0316a5f018b3b378ed
 Signed-off-by: Neill Kapron <nkapron@google.com>
 Signed-off-by: Elson Roy Serrao <quic_eserrao@quicinc.com>
 Signed-off-by: Lee Jones <joneslee@google.com>
+
+[x-droid: rebased onto OrchardLinux v7.3-rc1 (struct usb_composite_dev
+gained fields next to where android_opts is added)]
 ---
  .../ABI/testing/sysfs-class-android_usb       |  16 +
  drivers/usb/gadget/Kconfig                    |  11 +
@@ -583,7 +586,7 @@ index 000000000..6a56efd74
 +#endif /* CONFIG_ANDROID_USB_CONFIGFS_UEVENT */
 +#endif /* __ANDROID_CONFIGFS_UEVENT_H */
 diff --git a/drivers/usb/gadget/composite.c b/drivers/usb/gadget/composite.c
-index df39e3487..0fbcea72d 100644
+index 1da3effb2..1c0304769 100644
 --- a/drivers/usb/gadget/composite.c
 +++ b/drivers/usb/gadget/composite.c
 @@ -22,6 +22,7 @@
@@ -602,7 +605,7 @@ index df39e3487..0fbcea72d 100644
  	cdev->delayed_status = 0;
  }
  
-@@ -1765,6 +1767,8 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+@@ -1795,6 +1797,8 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
  	struct usb_function		*iter;
  	u8				endp;
  
@@ -611,7 +614,7 @@ index df39e3487..0fbcea72d 100644
  	if (w_length > USB_COMP_EP0_BUFSIZ) {
  		if (ctrl->bRequestType & USB_DIR_IN) {
  			/* Cast away the const, we are going to overwrite on purpose. */
-@@ -1900,6 +1904,7 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+@@ -1930,6 +1934,7 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
  		spin_lock(&cdev->lock);
  		value = set_config(cdev, ctrl, w_value);
  		spin_unlock(&cdev->lock);
@@ -619,7 +622,7 @@ index df39e3487..0fbcea72d 100644
  		break;
  	case USB_REQ_GET_CONFIGURATION:
  		if (ctrl->bRequestType != USB_DIR_IN)
-@@ -2290,6 +2295,8 @@ static void __composite_disconnect(struct usb_gadget *gadget)
+@@ -2329,6 +2334,8 @@ static void __composite_disconnect(struct usb_gadget *gadget)
  	struct usb_composite_dev	*cdev = get_gadget_data(gadget);
  	unsigned long			flags;
  
@@ -629,7 +632,7 @@ index df39e3487..0fbcea72d 100644
  	 * disconnect callbacks?
  	 */
 diff --git a/drivers/usb/gadget/configfs.c b/drivers/usb/gadget/configfs.c
-index 183a25f65..2689c945d 100644
+index 51df6d1d1..40e9d08bb 100644
 --- a/drivers/usb/gadget/configfs.c
 +++ b/drivers/usb/gadget/configfs.c
 @@ -11,6 +11,7 @@
@@ -767,7 +770,7 @@ index 000000000..07b82dda4
 +#endif /* CONFIG_ANDROID_USB_CONFIGFS_UEVENT */
 +#endif /* _ANDROID_USB_CONFIGFS_UEVENT_H */
 diff --git a/include/linux/usb/composite.h b/include/linux/usb/composite.h
-index c18041faf..1e9b14185 100644
+index 5c703f8e8..84b5d2f0d 100644
 --- a/include/linux/usb/composite.h
 +++ b/include/linux/usb/composite.h
 @@ -28,6 +28,7 @@
@@ -778,9 +781,9 @@ index c18041faf..1e9b14185 100644
  
  /*
   * USB function drivers should return USB_GADGET_DELAYED_STATUS if they
-@@ -499,6 +500,8 @@ struct usb_composite_dev {
- 	/* protects deactivations and delayed_status counts*/
- 	spinlock_t			lock;
+@@ -503,6 +504,8 @@ struct usb_composite_dev {
+ 	unsigned int			vbus_draw_ma;
+ 	int				apple_extra_ma;
  
 +	struct android_uevent_opts	android_opts;
 +

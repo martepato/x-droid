@@ -12,7 +12,7 @@ Change-Id: I5cec94d6db1e2ec68e2d6898919cf347d02d3372
  1 file changed, 15 insertions(+)
 
 diff --git a/security/selinux/selinuxfs.c b/security/selinux/selinuxfs.c
-index 5aaaf6941..af50d76a0 100644
+index c7d914769..f7ca710ac 100644
 --- a/security/selinux/selinuxfs.c
 +++ b/security/selinux/selinuxfs.c
 @@ -129,6 +129,19 @@ static ssize_t sel_read_enforce(struct file *filp, char __user *buf,
