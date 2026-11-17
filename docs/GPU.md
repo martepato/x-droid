@@ -340,6 +340,20 @@ So none of the PMP work was needed: the GFX power domain from the main CPU,
 the V4 mailbox at coprocessor + `0x8000`, and the A10's window and run bit
 are enough. iPhOmarchy's dark mailbox came from the A10 (V2) mailbox layout.
 
-Next (phase 3): the AGX endpoints (on the A10: init `0x20`, doorbell
-`0x21`), the G10P init-data layout (iPhOmarchy's port of
-`pvr_apple_layout.c`), the Fender power states, and a first job.
+## Experiment 3: GPU endpoints and Fender power (prepared, not run yet)
+
+`kernel/phase1-patches/0002-...`: after the handshake the test driver starts
+the endpoints the A10 firmware uses (init `0x20`, doorbell `0x21`) and logs
+whether they exist. With `xdroid_gfx_kf.fender_state=N` it asks the Fender
+for power state N (`0x10 | N` to `+0x1000`, wait up to 100 ms for the low 5
+bits, as on the A10) and, only if that is reached, logs the first `0x30`
+bytes of the GPU core (RGX, `0x204000000`; on the A10 revision at `+0x18`,
+core id at `+0x20`). iPhOmarchy saw "state 1 accepted, ack/sequencer dead"
+while the coprocessor was not running; now it is.
+
+Boot arguments for the run: `xdroid_gfx_kf.enable=1
+xdroid_gfx_kf.fender_state=1 apple_rtkit.dyndbg=+p` (the last one makes
+RTKit log `Discovered endpoint 0x..` for every endpoint the firmware has).
+
+Then (phase 3 proper): the G10P init data (iPhOmarchy's port of
+`pvr_apple_layout.c`) and a first job.

@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 19:05:47 +0100
+Subject: [PATCH 2/2] soc: apple: x-droid gfx-kf test: GPU endpoints, Fender power,
+ RGX ID
+
+After the RTKit handshake, start the GPU endpoints the A10 firmware uses
+(init 0x20, doorbell 0x21) and log whether the firmware advertises them.
+With xdroid_gfx_kf.fender_state=N, request Fender power state N (the GPU
+core's power and clock step, as pvr_apple_request_power_state() on the
+A10), wait up to 100 ms, and only if the state is reached read the first
+GPU core (RGX) registers. The test node gets the RGX window (ADT sgx
+reg[0], 0x204000000).
+---
+ arch/arm64/boot/dts/apple/t8015.dtsi |  5 ++-
+ drivers/soc/apple/xdroid-gfx-kf.c    | 66 ++++++++++++++++++++++++++++
+ 2 files changed, 69 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/apple/t8015.dtsi b/arch/arm64/boot/dts/apple/t8015.dtsi
+index 3250671..bb56ccd 100644
+--- a/arch/arm64/boot/dts/apple/t8015.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015.dtsi
+@@ -477,8 +477,9 @@
+ 		gfx_kf: gfx-kf@204d20000 {
+ 			compatible = "x-droid,t8015-gfx-kf-test";
+ 			reg = <0x2 0x04d20000 0x0 0x20000>,
+-			      <0x2 0x04d00000 0x0 0x20000>;
+-			reg-names = "iop", "fender";
++			      <0x2 0x04d00000 0x0 0x20000>,
++			      <0x2 0x04000000 0x0 0x100000>;
++			reg-names = "iop", "fender", "rgx";
+ 			mboxes = <&gfx_kf_mbox>;
+ 			power-domains = <&ps_gfx>;
+ 			firmware-name = "apple/gfx-t8015.bin";
+diff --git a/drivers/soc/apple/xdroid-gfx-kf.c b/drivers/soc/apple/xdroid-gfx-kf.c
+index 0fd7f7f..694720e 100644
+--- a/drivers/soc/apple/xdroid-gfx-kf.c
++++ b/drivers/soc/apple/xdroid-gfx-kf.c
+@@ -25,12 +25,19 @@
+  *
+  * The coprocessor window is mapped without claiming it: the mailbox node
+  * (coprocessor + 0x8000) lies inside it and claims its own part.
++ *
++ * After the handshake it starts the GPU endpoints the A10 firmware uses (init
++ * 0x20, doorbell 0x21). With xdroid_gfx_kf.fender_state=N it also asks the
++ * Fender for power state N (the GPU core's power and clock step, as
++ * pvr_apple_request_power_state() on the A10) and, only if the state is
++ * reached, reads the first GPU core (RGX) registers.
+  */
+ 
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -51,10 +58,19 @@
+ 
+ /* Fender (gfx-kf reg[1]): window copy and run bit, AppleA7IOPV4GFX */
+ #define FENDER_POWER_STATE	0x1000
++#define FENDER_POWER_STATE_MASK	0x1f
++#define FENDER_POWER_REQUEST	0x10	/* | target state */
+ #define FENDER_WINDOW		0x200c	/* 6 fields, 4-byte stride */
+ #define FENDER_RUN		0x2048
+ #define FENDER_RUN_ENABLE	BIT(0)
+ 
++/* RGX (sgx reg[0]): the GPU core; readable only with a Fender state above 0 */
++#define RGX_ID_WORDS		12	/* first 0x30 bytes; A10: revision +0x18, id +0x20 */
++
++/* GPU endpoints of the A10 firmware (pvr_apple.c) */
++#define EP_AGX_INIT		0x20
++#define EP_AGX_DOORBELL		0x21
++
+ #define WINDOW_SIZE		SZ_1M
+ #define FW_RUNTIME		0x8f000	/* image + firmware runtime data */
+ 
+@@ -62,10 +78,15 @@ static bool enable;
+ module_param(enable, bool, 0444);
+ MODULE_PARM_DESC(enable, "start the GPU coprocessor firmware at probe");
+ 
++static unsigned int fender_state;
++module_param(fender_state, uint, 0444);
++MODULE_PARM_DESC(fender_state, "Fender power state to request after the boot (0 = none)");
++
+ struct gfx_kf {
+ 	struct device *dev;
+ 	void __iomem *iop;
+ 	void __iomem *fender;
++	void __iomem *rgx;
+ 	struct apple_rtkit *rtk;
+ 	void *win;
+ 	dma_addr_t win_dma;
+@@ -169,6 +190,41 @@ static void gfx_kf_stop(void *data)
+ 	writel(readl(kf->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE, kf->fender + FENDER_RUN);
+ }
+ 
++static void gfx_kf_start_eps(struct gfx_kf *kf)
++{
++	static const u8 eps[] = { EP_AGX_INIT, EP_AGX_DOORBELL };
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(eps); i++) {
++		int err = apple_rtkit_start_ep(kf->rtk, eps[i]);
++
++		dev_info(kf->dev, "gfx-kf: start endpoint %#x: %d%s\n", eps[i], err,
++			 err == -EINVAL ? " (not advertised)" : "");
++	}
++}
++
++/* pvr_apple_request_power_state() on the A10 */
++static void gfx_kf_fender_power(struct gfx_kf *kf, u32 state)
++{
++	u32 val;
++	int err;
++
++	dev_info(kf->dev, "gfx-kf: Fender state before request: %#x\n",
++		 readl(kf->fender + FENDER_POWER_STATE));
++	writel(FENDER_POWER_REQUEST | state, kf->fender + FENDER_POWER_STATE);
++	err = readl_poll_timeout(kf->fender + FENDER_POWER_STATE, val,
++				 (val & FENDER_POWER_STATE_MASK) == state, 100, 100000);
++	dev_info(kf->dev, "gfx-kf: Fender state %u %s (%#x)\n", state,
++		 err ? "NOT reached" : "reached", val);
++	if (err || !kf->rgx)
++		return;
++
++	for (u32 off = 0; off < 4 * RGX_ID_WORDS; off += 16)
++		dev_info(kf->dev, "gfx-kf: rgx+%#04x: %08x %08x %08x %08x\n", off,
++			 readl(kf->rgx + off), readl(kf->rgx + off + 4),
++			 readl(kf->rgx + off + 8), readl(kf->rgx + off + 12));
++}
++
+ static int gfx_kf_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -198,6 +254,12 @@ static int gfx_kf_probe(struct platform_device *pdev)
+ 	kf->fender = devm_platform_ioremap_resource_byname(pdev, "fender");
+ 	if (IS_ERR(kf->fender))
+ 		return PTR_ERR(kf->fender);
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "rgx");
++	if (res) {
++		kf->rgx = devm_ioremap(dev, res->start, resource_size(res));
++		if (!kf->rgx)
++			return -ENOMEM;
++	}
+ 	gfx_kf_dump(kf, "at probe");
+ 
+ 	err = of_property_read_string(dev->of_node, "firmware-name", &fw_name);
+@@ -252,6 +314,10 @@ static int gfx_kf_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, err, "gfx-kf: RTKit boot failed\n");
+ 
+ 	dev_info(dev, "gfx-kf: RTKit boot done, the GPU coprocessor is running\n");
++
++	gfx_kf_start_eps(kf);
++	if (fender_state)
++		gfx_kf_fender_power(kf, fender_state);
+ 	return 0;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
