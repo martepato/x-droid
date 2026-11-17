@@ -6,14 +6,19 @@ its SRAM (drivers/soc/apple/pmp_t8015_v1.c), so a patched copy in firmware/
 is what the next phase 1 boot runs. Part of the GPU bring-up, docs/GPU.md.
 
     scripts/host/pmp-patch.py --show
-    scripts/host/pmp-patch.py --set CLKG=0          # experiment 1
+    scripts/host/pmp-patch.py --set DOCK=1
     scripts/host/pmp-patch.py --restore             # back to Apple's original
 
-The tunables are found by their tags, not by fixed offsets, so a different
-firmware build is either patched correctly or refused. The first run keeps
-Apple's original in .cache/pmp/ (git-ignored); every --set starts from that
-original, so patches never stack by accident. Apple's firmware is never
-committed.
+Table layout, from the firmware's own start-up code (0x01012d50 in our build:
+memcpy(dst, tag + 8, size) per switch): entries of {4CC tag stored
+byte-reversed, u32 size, value}, the value AFTER its tag. Tags are found by
+name, not fixed offsets, so a different build is patched correctly or
+refused. --show also says which switches the start-up code loads at all:
+setting one it never reads (CLKG in our build) changes nothing.
+
+The first run keeps Apple's original in .cache/pmp/ (git-ignored); every --set
+starts from that original, so patches never stack by accident. Apple's
+firmware is never committed.
 """
 
 import argparse
@@ -27,12 +32,11 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 FIRMWARE = os.path.join(REPO, "firmware", "apple", "pmp-t8015.bin")
 ORIGINAL = os.path.join(REPO, ".cache", "pmp", "pmp-t8015.orig.bin")
 
-# Every tag of the table, in the order the firmware stores them. Each entry is
-# 12 bytes: u32 size, u32 default value, 4CC stored byte-reversed.
-TAGS = ["DBUG", "DART", "DOCK", "PWRG", "CLKG", "NRGD", "NRGS", "PMON",
-        "PMUT", "SMPL", "TCAP", "TGPH", "BDID", "PBAT"]
-ENTRY = 12
+FIRST_TAG = "STKG"
+LINK_BASE = 0x01000000                      # where the image runs on the PMP
 RESET_VECTOR = bytes.fromhex("180000ea")    # b 0x68, as in every known build
+# Apple's defaults in every build seen so far; used to recognise the original.
+ORIGINAL_DEFAULTS = {"DOCK": 0, "PWRG": 1}
 
 
 def die(msg):
@@ -44,24 +48,34 @@ def sha256(data):
 
 
 def find_table(data):
-    """Return {tag: offset of its u32 value}, or die if the layout differs."""
+    """Return {tag: (offset of value, size, loaded by start-up)}."""
     if data[:4] != RESET_VECTOR:
         die("not a raw PMP image (unexpected reset vector)")
-    first = data.find(TAGS[0][::-1].encode())
-    if first < 8 or data.find(TAGS[0][::-1].encode(), first + 1) != -1:
+    first = data.find(FIRST_TAG[::-1].encode())
+    if first < 0 or data.find(FIRST_TAG[::-1].encode(), first + 1) != -1:
         die("tunable table not found exactly once")
+    # The start-up code reaches each switch it loads through a pointer to
+    # the switch's tag; a switch with no such pointer is never read.
+    pointers = {struct.unpack_from("<I", data, o)[0]
+                for o in range(0, len(data) - 3, 4)}
     table = {}
-    for i, tag in enumerate(TAGS):
-        tag_at = first + i * ENTRY
-        if data[tag_at:tag_at + 4] != tag[::-1].encode():
-            die(f"table layout differs at {tag} (offset {tag_at:#x})")
-        size = struct.unpack_from("<I", data, tag_at - 8)[0]
-        if tag in ("BDID", "PBAT"):
-            continue  # board values, not switches; never touched
-        if size != 4:
-            die(f"{tag} has size {size}, expected 4")
-        table[tag] = tag_at - 4
+    at = first
+    while True:
+        tag = data[at:at + 4][::-1]
+        size = struct.unpack_from("<I", data, at + 4)[0]
+        if not all(0x20 < c < 0x7f for c in tag) or size not in (1, 2, 4, 8):
+            break
+        table[tag.decode()] = (at + 8, size, LINK_BASE + at in pointers)
+        at = (at + 8 + size + 3) & ~3
+    for tag in ORIGINAL_DEFAULTS:
+        if tag not in table or table[tag][1] != 4:
+            die(f"table layout differs: no 4-byte {tag}")
     return table
+
+
+def value(data, entry):
+    off, size, _ = entry
+    return int.from_bytes(data[off:off + size], "little")
 
 
 def load_original():
@@ -70,21 +84,18 @@ def load_original():
             die(f"{FIRMWARE} is missing; it is generated on the phone (generate_firmware)")
         data = open(FIRMWARE, "rb").read()
         table = find_table(data)
-        value = lambda tag: struct.unpack_from("<I", data, table[tag])[0]
-        if value("CLKG") != 1 or value("PWRG") != 0:
+        if any(value(data, table[t]) != v for t, v in ORIGINAL_DEFAULTS.items()):
             die(f"{FIRMWARE} does not look like Apple's original "
-                "(CLKG/PWRG not at their defaults); put the original there first")
+                "(DOCK/PWRG not at their defaults); put the original there first")
         os.makedirs(os.path.dirname(ORIGINAL), exist_ok=True)
         shutil.copyfile(FIRMWARE, ORIGINAL)
         print(f"kept Apple's original as {os.path.relpath(ORIGINAL, REPO)}")
     return open(ORIGINAL, "rb").read()
 
 
-def show(data, label):
-    table = find_table(data)
-    values = " ".join(f"{t}={struct.unpack_from('<I', data, o)[0]:#x}"
-                      for t, o in table.items())
-    print(f"{label}: {values}")
+def show(data, label, table):
+    parts = [f"{t}={value(data, e):#x}{'' if e[2] else '(unused)'}" for t, e in table.items()]
+    print(f"{label}: {' '.join(parts)}")
 
 
 def main():
@@ -99,12 +110,13 @@ def main():
     args = ap.parse_args()
 
     original = load_original()
+    table = find_table(original)
 
     if args.show:
-        show(original, "original ")
+        show(original, "original ", table)
         if os.path.exists(FIRMWARE):
             current = open(FIRMWARE, "rb").read()
-            show(current, "firmware/")
+            show(current, "firmware/", table)
             print("firmware/ is " + ("the original" if current == original else "patched")
                   + f" (sha256 {sha256(current)[:16]})")
         return
@@ -114,28 +126,31 @@ def main():
         print("firmware/apple/pmp-t8015.bin is Apple's original again")
         return
 
-    table = find_table(original)
     patched = bytearray(original)
     for item in args.set:
-        tag, sep, value = item.partition("=")
+        tag, sep, text = item.partition("=")
         tag = tag.strip().upper()
         if not sep or tag not in table:
             die(f"bad --set {item!r}; switches: {', '.join(table)}")
+        off, size, loaded = table[tag]
         try:
-            number = int(value, 0)
+            number = int(text, 0)
         except ValueError:
             die(f"bad value in {item!r}")
-        if not 0 <= number <= 0xffffffff:
-            die(f"value out of range in {item!r}")
-        struct.pack_into("<I", patched, table[tag], number)
+        if not 0 <= number < (1 << (8 * size)):
+            die(f"value out of range for the {size}-byte {tag}")
+        if not loaded:
+            print(f"WARNING: this firmware's start-up code never reads {tag}; "
+                  "changing it has no effect")
+        patched[off:off + size] = number.to_bytes(size, "little")
 
-    changed = [t for t, o in table.items() if patched[o:o + 4] != original[o:o + 4]]
+    changed = [t for t, e in table.items() if value(patched, e) != value(original, e)]
     open(FIRMWARE, "wb").write(patched)
-    show(bytes(patched), "firmware/")
+    show(bytes(patched), "firmware/", table)
     print(f"changed: {', '.join(changed) or 'nothing'} "
           f"(sha256 {sha256(bytes(patched))[:16]})")
-    print("Next: the payload step of scripts/build/build-bootchain.sh, then boot "
-          "MODE=\"linux\" and run gpu-probe on the console.")
+    print("Next: scripts/host/build-payload.py --extra pd_ignore_unused, then "
+          "CONSOLE=agent scripts/host/boot.sh.")
 
 
 if __name__ == "__main__":

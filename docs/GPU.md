@@ -35,11 +35,16 @@ and firmware travel over USB at every boot, so nothing has to be copied to the
 phone and no jailbreak is needed. The DCSD cable gives the kernel log up to
 the moment of any crash, which iPhOmarchy does not have.
 
-- `scripts/build/build-bootchain.sh` packs `tools/regread` (`regread`,
-  `gfx-power`, `gpu-probe`) into the ramdisk, plus everything in
-  `firmware/`.
-- `BOOTARGS` can be set from the environment for an experiment.
-- Boot with `MODE="linux"` in `scripts/host/boot.sh`.
+- **Everything except the kernel and m1n1 builds on the Mac:**
+  `scripts/host/build-payload.py --extra pd_ignore_unused` compiles
+  `tools/regread` (`regread`, `gfx-power`, `gpu-probe`; needs
+  `brew install lld`), adds `firmware/`, and assembles the payload from what
+  the last full build left in `out/`. The build machine's payload step runs
+  the same script.
+- `CONSOLE=agent scripts/host/boot.sh` boots and hands the serial port to
+  `scripts/host/console.py`, which logs the whole boot and runs commands on
+  the phone (`console.py run "gpu-probe"`), so Claude can drive the
+  experiments; `console.py attach` to type yourself.
 - The phase 1 kernel is Hoolock 7.2. It has the PMP driver and `/dev/mem`,
   enough for phase 1. Phase 2 needs Orchard's tree (with `pvr_apple`) in
   this path.
@@ -74,52 +79,244 @@ signature check. iPhOmarchy already ran a patched copy (a 2-byte fix to
 stop a crash). So instead of asking Apple's firmware for the gate, we can
 change what the PMP does.
 
-## Experiment 1: PMP clock gating off
+## Experiment 1: PMP power gating off (meant as clock gating)
 
-The PMP firmware has a table of built-in switches. In our build
-(`RTKit-2062.100.81`, from iOS 16.1.1) and in iPhOmarchy's: clock gating
-`CLKG=1`, power gating `PWRG=0`. With power gating off, the coprocessor is
-more likely held by a clock gate, and `CLKG=0` turns clock gating off.
-It is a one-word change. The expected cost is power use; we know of no
-hardware risk, but nobody has run this before.
+Planned as "clock gating off" (`CLKG=0`). The patch script then read the
+switch table one entry off (see "PMP firmware: what we know"), so the word
+it changed was the value of **PWRG**: the experiment ran with power gating
+off (Apple's default is on). CLKG itself is never read by this firmware.
 
-Do it on the build machine (`firmware/` must be there, it is not in git):
+Procedure, all on the Mac:
 
 1. Baseline: `scripts/host/pmp-patch.py --restore` (the first run keeps
    Apple's original in `.cache/pmp/`).
-2. Build the payload:
+2. `scripts/host/build-payload.py --extra pd_ignore_unused`
+   (`pd_ignore_unused` keeps the kernel from switching off unclaimed power
+   domains).
+3. `CONSOLE=agent scripts/host/boot.sh`, then `console.py run` for
+   `gpu-probe`, `gfx-power on`, `gpu-probe`.
+4. Again with the patched firmware.
 
-   ```
-   STEP_FETCH=0 STEP_M1N1=0 STEP_KERNEL=0 STEP_INITRAMFS=0 \
-   BOOTARGS="earlycon console=tty0 console=ttySAC0,115200 loglevel=7 pd_ignore_unused" \
-   scripts/build/build-bootchain.sh
-   ```
+Baseline (2026-11-16, Apple's PMP firmware): the PMP firmware starts under
+Linux (`pmp-t8015-v1 232300000.pmp: RTKit: Initializing (protocol version
+12)`). GFX reads `0x0f000300`: off, target off, both "was gated" flags set.
+`pd_ignore_unused` was active and genpd registered `gfx` as already off, so
+it was off before Linux; nothing claims it in the phase 1 kernel.
 
-   `pd_ignore_unused` keeps the kernel from switching off the GFX domain,
-   which no driver claims.
-3. Copy `out/m1n1-linux-d221.bin` and `out/SHA256SUMS` to the Mac, boot with
-   `MODE="linux"`, and on the console run `gpu-probe`, `gfx-power on`,
-   `gpu-probe`.
-4. Again with `scripts/host/pmp-patch.py --set CLKG=0`.
+Results (2026-11-16, booted and driven from the Mac with `console.py`):
 
-Baseline so far (2026-11-16, Apple's PMP firmware): the PMP firmware starts
-under Linux (`pmp-t8015-v1 232300000.pmp: RTKit: Initializing (protocol
-version 12)`). GFX reads `0x0f000300`: off, target off, both "was gated"
-flags set. `pd_ignore_unused` was active and genpd registered `gfx` as
-already off, so it was off before Linux; nothing claims it in the phase 1
-kernel. `gfx-power` was written for this; its expected end state is
-`0x1f0000ff`, the value iPhOmarchy reads on their phone.
+| PMP firmware | GFX after `gfx-power on` | Fender `+0x1000/+0x1008/+0x1010/+0x1020` |
+| --- | --- | --- |
+| Apple's original | `0x1f0003ff` (on, as on iPhOmarchy's phone) | all `0x00000000` |
+| `PWRG=0` (power gating off) | `0x1f0003ff` | all `0x00000000` |
 
-Reading the result:
+So the GFX domain itself switches on fine from the main CPU, and with it on
+we are where iPhOmarchy is: the GPU coprocessor's gate mirrors read 0.
+Turning the PMP's power gating off does not open it. A short RCU stall
+report in the second boot came from printing kernel messages to the slow
+serial console, not from the patch.
 
-- The PMP lines in `gpu-probe` must show the PMP firmware started, in both
-  runs; otherwise the experiment says nothing.
-- Fender `+0x1008`/`+0x1020` zero at baseline and non-zero with `CLKG=0`:
-  the gate opened. Next is reading the coprocessor's mailbox (phase 1 done
-  when it answers).
-- No change: clock gating is not what holds it. The next lead is reverse
-  engineering the PMP firmware's own gate routine (iPhOmarchy saw gate
-  register toggles during its management messages) and patching a call to it
-  for gates 149/148/123 into the PMP's start-up.
-- A reset back to iOS: the PMP did not like it. iPhOmarchy recovered from many
-  of these by rebooting; send the serial log.
+## PMP firmware: what we know (reverse engineering, 2026-11-17)
+
+Our build, `RTKit-2062.100.81`, linked at `0x01000000`; addresses below are
+PMP addresses (file offset + `0x01000000`). Apple's code is not in git; the
+analysis runs on `.cache/pmp/pmp-t8015.orig.bin` with capstone.
+
+- **Switch table** (file `0x17c68`): entries of {tag (4CC, byte-reversed),
+  u32 size, value}; the start-up code (`0x01012d50`) copies `value` with
+  `memcpy(dst, tag + 8, size)` into a global struct at `0x0101ed40` (DART
+  `+0x18`, DOCK `+0x1c`, PWRG `+0x20`, NRGD `+0x24`, PMON `+0x28`, PMUT
+  `+0x2c`, SMPL `+0x30`, ...). Apple's defaults: `DOCK=0`, `PWRG=1`,
+  `CLKG=1`. Switches without a pointer to their tag (CLKG, DBUG, NRGS, ...)
+  are never read. iPhOmarchy's notes use the shifted reading too.
+- **Config block** at `0x01016ce8`, empty in the image; iOS's PMP driver
+  (`AppleT8015PMPFirmware`, properties `pmp-dock-fifo`, `pmp-power-gating`,
+  ...) presumably fills it and the switches before starting the PMP. Start-up
+  forces DOCK off when `cfg+0x18` is 0, and PMON/PMUT when `cfg+0x2c`/`+0x30`
+  are 0. **DOCK is not the PMGR dock FIFO**, though: the only code it gates
+  (`0x010026e0`, called from the message dispatcher) sends 32-byte trace
+  records for event codes `>= 0x86b00000` to a channel object from
+  `cfg+0x1c` (Apple's DockChannel debug output). Off under Linux, it only
+  silences tracing. (An earlier note here guessed otherwise.)
+- **Run-time registry** at `0x01017284` (count 8, slot array `0x01017264`,
+  empty in the image), the same layout iPhOmarchy found in their build. Its
+  users are RTKit's generic service code; the slots are filled at run time.
+- **Static register map** (driver objects in `.data`, `{vtable, phys, size,
+  ...}`): PMGR `0x232000000` + `0xd8000` (including the `0x9c000` block the
+  main CPU cannot read), PMP's own blocks, per-core and per-cluster CPU
+  blocks, four memory-controller-like blocks, a 256 MB window at
+  `0x200000000`. No `pmgr_mini` (`0x235200000`) and no GPU block address
+  anywhere in the code.
+- **PMGR driver** (vtable `0x010132ac`): a table of 11 domains (`0x010127ec`,
+  {id, run-time register, power-state register, gate-config register}); GFX
+  is PMP id `0x57`: power state `+0x80338` (what `gfx-power` writes) and
+  gate config `+0x9c1b0` (bit 31 on/off, bits 29:28 a 2-bit field). The
+  run-time column is only used after a registry is loaded.
+- `!clg: %08x` is the log of a memory-mapping handler ("crash log"
+  probably), not clock gating.
+
+## iOS side (reverse engineering, 2026-11-17)
+
+Source: the iOS 16.7.16 IPSW for iPhone10,3/10,6 (the one Orchard's recipe
+uses), read with HTTP range requests: `kernelcache.release.iphone10b`
+(LZFSE, decompressed with macOS's libcompression; one arm64 slice,
+prelinked, 239 kexts) and `Firmware/all_flash/DeviceTree.d221ap.im4p` (our
+board's device tree). Neither is committed; `scripts/host/ios-files.py`
+fetches both into `.cache/ios/`.
+
+- Kexts involved: `AGXG10P`, `AGXFirmwareKextG10PRTBuddy` (GPU firmware),
+  `AppleT8015PMPFirmware`, `ApplePMP`, `ApplePMGR`, `AppleT8015PMGR`.
+- **`AppleT8015PMPFirmware` patches named variables into the PMP image**
+  before starting it ("RTBuddyPatchBay"), from the PMP node's properties
+  (`pmp-dock-fifo`, `pmp-power-gating`, `pmp-clock-gating`,
+  `pmp-dram-energy`, `pmp-pmon`, `pmp-trace`, ...) and from `/chosen`
+  (`board-id`, DRAM vendor and capacity). That is why the switch table and
+  the config block are empty in the raw image Linux loads.
+- **`ApplePMGR` has a "dashboard + doorbell" path for virtual devices**:
+  `_pmpWriteDashBoardSetVirtualDeviceState(DeviceID, ...)`,
+  `_pmpWriteDashBoard`, `_ringPMPDoorbell(type, index, data)`. The doorbell
+  writes its data to PMGR scratch registers (`PMGR + 0xb8000 + 4 * slot`)
+  and then sets a bit in register map 7, `PMP_EXT_SW_GEN` (bit
+  `doorbell % 32` of word `doorbell / 32`; doorbell `0x10 + index`,
+  `0x20 + index` or `0x30 + index` by type). Register map numbering, from
+  the driver's name table: 0 PMGR, 1 MINI, 2 PMGR_SOC_EAST, 3
+  PMGR_SOC_SOUTH, 4 MPMGR_AON, 5 MPMGR, 6 AGX_PMGR, 7 PMP_EXT_SW_GEN, 8
+  PTS_PTD, 9 ACC_PWRCTL, ...
+- **But this looks like the PMP v2 path**: the driver branches on a PMP
+  version field (`>= 2`), and the iPhone X's device tree has none of the v2
+  properties (`ptd-update-reg-index`, `pio-reg-index`); Linux binds our PMP
+  as `t8015-pmp-v1`. So on our phone the v1 path handles virtual devices
+  (next item).
+- **The v1 path, end to end** (iOS 16.7.16 addresses):
+  1. `ApplePMGR::_enableDeviceGated` (`0xfffffff005678358`...): for each
+     device in the request whose device-data flags have bit `0x02`, it calls
+     `_pmpCommand(this, cmd, {device id, enable})` (`0xfffffff00566bb50`)
+     with **cmd 15 if flag `0x80` (virtual) is set**, else cmd 14.
+  2. `_pmpCommand`: PMP mode 1 (v1) passes `(cmd, args)` to the object at
+     `this+0x1a8` (ApplePMP's control function); mode 2 uses the dashboard.
+  3. `ApplePMP`'s command switch (`0xfffffff0060fc140`, byte table
+     `0xfffffff0050ea5bf`): cmd 15 sends **PM command 8**, cmd 14 PM command
+     0xe, both as `_sendPMCommand(cmd, domain 0, device 0, device id,
+     enable)`; cmd 13 sends PM command 4 per domain.
+  4. `ApplePMP::_sendPMCommand` (`0xfffffff0060fc94c`) packs
+     `(1 << 53) | (cmd << 44) | (domain << 40) | (device << 32) | (x << 16) | y`
+     and waits for an ack with `cmd + 1` in bits 51:44 and domain/device
+     echoed. So iOS turns GFX-KF on with **`0x0020800000950001`** (GFX-SGX
+     `0x0020800000940001`, GFX-BUSY `0x00208000007b0001`).
+  5. The PMP firmware (our build) dispatches on bits 51:44 at `0x01003734`;
+     key 8's handler (`0x010037ac`) drops the message unless a ready flag
+     (`0x0101edc0 + 0x28`) is set, looks the id up in a device table
+     (`0x0100432c`: count at `+0x11c`, 80-byte entries at `+0x120`, id as
+     `u16` at entry `+0xa`, table at `g->[0x5c]`), sets the device's state
+     (`0x0100487c`, `0x0100483c`) and acks with key 9.
+  6. **The device table is the PMP's own, static**: start-up
+     (`0x010121c0`) points it at 11 entries in the image (`0x01012418`):
+     CPU, ECPU, PCPU, **GPU** (type 4, id 0), ISP (24), DISP (28), VENC
+     (27), VDEC (176), JPEG (144), MSR (25), SEP (127). These are energy and
+     performance domains; ids are Apple's device-tree ids. GFX-KF (149),
+     GFX-SGX (148) and GFX-BUSY (123) are not in it, so key 8 for them finds
+     nothing and only acks, and the handler skips "on" for the GPU entry.
+  7. The memory-init handshake (`ApplePMP::_messageHandler`): the PMP sends
+     type 0 / sub 0; iOS allocates a `0xE400`-byte buffer, zeroes it (fills
+     `+0x2000` with `energy-model-dram-configs` only when DRAM energy is
+     on), replies `(1 << 48) | physical address`; the PMP answers type 0 /
+     sub 2 and iOS is ready (state 2). PM commands are type 2 (`1 << 53`).
+
+  **Conclusion: in iOS (PMP v1) the PMP does not switch the GPU's virtual
+  gates.** Enabling GFX-KF marks the virtual device on in `ApplePMGR`
+  (its parent GFX domain is a normal PMGR domain, which we already switch on)
+  and notifies the PMP's energy accounting. The premise that the PMP owns a
+  gate that keeps the coprocessor dark, which iPhOmarchy's work and our
+  experiment 1 assumed, does not hold.
+
+  iPhOmarchy's experiments used Apple's other packing (`cmd << 48`), which
+  puts the command outside bits 51:44, and their notes do not show key 8 sent
+  with the device id in bits 31:16.
+- Our device tree's PMGR node has 32 `reg` windows (`reg[0]` PMGR
+  `0x232000000`, `reg[1]` MINI `0x235200000`, `reg[17]` `0x23230c000` in
+  the PMP block, `reg[19..31]` the 13 bridges), `pmp = 1`,
+  `pmgr-dock-fifo-agent = 1`, `pmgr-dock-fifo-channel = 3`,
+  `function-pmp_control`.
+
+## How iOS starts the GPU coprocessor (2026-11-17)
+
+From the kernelcache's IOKit matching: `iop-gfx,t8015` binds
+**`AppleA7IOPV4GFX`** (kext `AppleA7IOP`). `AppleA7IOPV2GFX`, the generation
+Orchard's A10 driver mirrors, only matches `iop-gfx,s8000/t8010/t8011`. On
+the A11 the PMP is `AppleA7IOPV4PMP` and other coprocessors `AppleA7IOPV4`.
+
+`AppleA7IOPV4GFX` overrides little of `AppleA7IOPV4` (vtable compare):
+`initialize` maps `gfx-kf`'s second window (the Fender), `_mapFirmware`
+writes the Fender copy of the firmware window (`+0x200c..+0x2020`) and then
+the V4 coprocessor copy (`+0x08..+0x30`, enable `+0x38 = 1`): both identical
+to Orchard's A10 layout. The run method is the Fender run bit
+(`+0x2048` bit 0), as on the A10.
+
+`AppleA7IOP::startCPUWithOptions` (`0xfffffff00575f738`), in order:
+power/clock gates through the provider (for GFX-KF the PMGR virtual-device
+path, i.e. bookkeeping); platform function `setActive(1)`; `_mapFirmware`;
+mark running; enable the outbox interrupt (coprocessor `+0x810c` bit 0);
+**timebase sync** when `force-timebase-sync` is set (`gfx-kf` has it):
+clear `+0x80c` bit 1, write the 64-bit time to `+0x10030/+0x10038`, set bit 1;
+then run (Fender `+0x2048` bit 0).
+
+**The V4 mailbox is at coprocessor + `0x8000`**: the V4 code reads
+`+0x8000`, `+0x8100` and `+0x810c`, the same arrangement as the PMP, whose
+mailbox Linux drives at `0x232308000` (= `0x232300000 + 0x8000`,
+`apple,t8015-asc-mailbox`). For the GPU that is **`0x204d28000`**.
+iPhOmarchy's node uses the A10 layout instead: coprocessor + `0x4000`,
+`apple,t8010-a7iop-mailbox`, and maps the ADT interrupts `[260, 259, 262,
+261]` to the names in that order. By analogy with the PMP's working node
+(ADT `[230, 229, 232, 231]` -> send-empty 229, send-not-empty 230,
+recv-empty 231, recv-not-empty 232), the GPU's should be send-empty 259,
+send-not-empty 260, recv-empty 261, recv-not-empty 262. A wrong mailbox block
+explains "the mailbox is dark" and no RTKit HELLO without any power gate.
+
+Our `gfx-kf` node has no
+`function-device_reset`, no `auto-boot`; `sgx` has
+`meta-sw-interrupt = {0x232104020, 0x2321040a0, 8}` and `has-kf = 1`.
+
+V4 mailbox register use (V4 vtable methods): control `+0x8108`/`+0x810c`,
+send `+0x8800`, receive `+0x8830`, status `+0x8000`/`+0x8100`: exactly the
+offsets of Linux's `apple,t8015-asc-mailbox` driver with base
+**`0x204d28000`** (one more method reads `+0x410c`).
+
+Read-only check on the phone (2026-11-17, Apple's PMP firmware, GFX switched
+on with `gfx-power on`):
+
+| Address | Value | Meaning |
+| --- | --- | --- |
+| `0x204d28108` / `0x204d2810c` (V4 mailbox control) | `0x00020001` / `0x00020001` | empty, pointers 0: a live, unused mailbox |
+| `0x204d24108` / `0x204d2410c` (A10 location) | `0x00020001` / `0x00020001` | answers too |
+| `0x232308108` / `0x23230810c` (PMP mailbox, in use) | `0x00027701` / `0x00024401` | same format, with traffic |
+| coprocessor `+0x40`, `+0x48`, `+0x80c` | `0x00030000`, `0x79`, `0x2` | block answers |
+| Fender window `+0x200c..+0x2020`, run `+0x2048` | all 0 | nobody started it |
+
+So with only the GFX domain on, the coprocessor's registers and its V4
+mailbox are alive. Nothing here looks gated or unpowered.
+
+## Experiment 2: boot the GPU firmware (prepared, not run yet)
+
+- `scripts/host/gpu-firmware.py` extracts the GPU firmware from
+  `.cache/ios/kernelcache.macho` (`AGXFirmwareKextG10PRTBuddy`, `__const`
+  after `\0Release\0`, `0x5d320` bytes, ARM reset vector `0xea000006`)
+  into `firmware/apple/gfx-t8015.bin`.
+- `kernel/phase1-patches/0001-...` adds `drivers/soc/apple/xdroid-gfx-kf.c`
+  and, in `t8015.dtsi`, the GPU mailbox node (`0x204d28000`,
+  `apple,t8015-asc-mailbox`, interrupts 259/260/261/262) and a test node.
+  The driver sets up RTKit, copies the firmware into a 1 MiB DMA window at
+  coprocessor address 0, programs the window (Fender and coprocessor), syncs
+  the timebase, sets the Fender run bit and calls `apple_rtkit_boot()`.
+  RTKit buffers are carved from the window, as on the A10. It maps the
+  coprocessor window without claiming it (the mailbox lies inside it), and
+  does nothing unless booted with `xdroid_gfx_kf.enable=1`.
+- `build-bootchain.sh` now applies `kernel/phase1-patches` with `git am`
+  (re-applied when they change); `kernel/d221.config` enables the driver.
+- Verified: the patch applies to the pinned Hoolock files; the RTKit
+  callbacks and the counter helper match the Hoolock 7.2 headers. Not
+  compiled yet (no Linux toolchain on the Mac).
+
+What the log will say (`dmesg | grep gfx-kf`): register snapshots at probe
+and after run; then either `RTKit: Initializing (protocol version N)` and
+`gfx-kf: RTKit boot done` (phase 2 reached), or `RTKit boot failed` with the
+error (-110/-62 = no answer from the firmware).
