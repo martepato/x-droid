@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-16): started. Nothing has run on the GPU yet.** This is a
+**Status (2026-11-17): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2). The GPU core itself has not run anything yet.** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -22,8 +22,8 @@ Each phase ends with something checkable on the phone.
 | Phase | Goal | Done when |
 | --- | --- | --- |
 | 0 | Tooling | `regread`, `gfx-power`, `gpu-probe` in the phase 1 ramdisk; `pmp-patch.py` |
-| 1 | **Power** the GPU's coprocessor (GFX-KF gate) | Fender `+0x1008`/`+0x1020` read non-zero; the coprocessor's mailbox registers answer |
-| 2 | Boot the GPU firmware | RTKit HELLO from the GFX coprocessor (`pvr_apple` with iPhOmarchy's G10P additions; firmware from the phone's kernelcache, `AGXFirmwareKextG10PRTBuddy`) |
+| 1 | **Power** the GPU's coprocessor (done: only the GFX domain was needed) | Fender `+0x1008`/`+0x1020` read non-zero; the coprocessor's mailbox registers answer |
+| 2 | Boot the GPU firmware (**done 2026-11-17**) | RTKit HELLO from the GFX coprocessor (`pvr_apple` with iPhOmarchy's G10P additions; firmware from the phone's kernelcache, `AGXFirmwareKextG10PRTBuddy`) |
 | 3 | Kernel driver | Firmware initialised with the G10P layout; a first job completes (the A10 compute path as template) |
 | 4 | Shader compiler | Mesa backend for the G10P instruction set, starting from iPhOmarchy's tables. The largest piece by far |
 | 5 | Android | Mesa in the Android build, buffers shared with the display, SurfaceFlinger and apps on the GPU |
@@ -295,7 +295,7 @@ on with `gfx-power on`):
 So with only the GFX domain on, the coprocessor's registers and its V4
 mailbox are alive. Nothing here looks gated or unpowered.
 
-## Experiment 2: boot the GPU firmware (prepared, not run yet)
+## Experiment 2: boot the GPU firmware (done: phase 2 reached)
 
 - `scripts/host/gpu-firmware.py` extracts the GPU firmware from
   `.cache/ios/kernelcache.macho` (`AGXFirmwareKextG10PRTBuddy`, `__const`
@@ -316,7 +316,30 @@ mailbox are alive. Nothing here looks gated or unpowered.
   callbacks and the counter helper match the Hoolock 7.2 headers. Not
   compiled yet (no Linux toolchain on the Mac).
 
-What the log will say (`dmesg | grep gfx-kf`): register snapshots at probe
-and after run; then either `RTKit: Initializing (protocol version N)` and
-`gfx-kf: RTKit boot done` (phase 2 reached), or `RTKit boot failed` with the
-error (-110/-62 = no answer from the firmware).
+**Result (2026-11-17, kernel `7.2.0-gaf189abb84c2` with the patch, Apple's
+PMP firmware, `xdroid_gfx_kf.enable=1`): the GPU coprocessor boots.**
+
+```
+gfx-kf at probe: iop+0x40 0x30000 +0x48 0x79 +0x80c 0x2, fender+0x1000 0x0 +0x2048 0x0
+gfx-kf: apple/gfx-t8015.bin (381728 bytes) in window 0x0000000802100000
+gfx-kf after run: iop+0x40 0x30000 +0x48 0x78 +0x80c 0x2, fender+0x1000 0x0 +0x2048 0x1
+RTKit: Initializing (protocol version 12)
+gfx-kf: firmware asks for 0x2000 bytes at 0x0000000000000000
+gfx-kf after boot: iop+0x40 0xf0401 +0x48 0x6f +0x80c 0x60000003, fender+0x1000 0x0 +0x2048 0x1
+gfx-kf: RTKit boot done, the GPU coprocessor is running
+```
+
+HELLO, endpoint map and power acknowledgement arrive about 40 ms after the
+run bit; the firmware requests a 0x2000-byte buffer (carved from the
+window). After 20 s: no crash, the mailbox control words read `0x00026601`
+(traffic, like the PMP's), the GFX domain is on and held by the driver. The
+Fender power state stays 0: the GPU core only powers up once the firmware is
+initialised and asked to (phase 3).
+
+So none of the PMP work was needed: the GFX power domain from the main CPU,
+the V4 mailbox at coprocessor + `0x8000`, and the A10's window and run bit
+are enough. iPhOmarchy's dark mailbox came from the A10 (V2) mailbox layout.
+
+Next (phase 3): the AGX endpoints (on the A10: init `0x20`, doorbell
+`0x21`), the G10P init-data layout (iPhOmarchy's port of
+`pvr_apple_layout.c`), the Fender power states, and a first job.
