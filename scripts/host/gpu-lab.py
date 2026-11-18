@@ -7,6 +7,7 @@
     gpu-lab.py init [--no-send]      write the current G10P init layout and
                                      send the init message (0x81) on 0x20
     gpu-lab.py dump win|heap OFF LEN hexdump of the window or heap
+    gpu-lab.py fetch win|heap OFF LEN FILE   raw copy to the Mac (4 KiB units)
     gpu-lab.py log [-n N]            the driver's kernel log lines
     gpu-lab.py cmd "LINE"            a raw lab command (see the driver)
 
@@ -189,6 +190,19 @@ def dump(region, off, length):
         % (DBG, name, blk, first, last - first, first * blk))
 
 
+def fetch(region, off, length):
+    """Raw bytes of the window or heap, through hexdump (about 6 KiB/s)."""
+    name = {"win": "window", "heap": "heap"}[region]
+    if off % 4096 or length % 4096:
+        sys.exit("ERROR: fetch takes 4 KiB-aligned offsets and lengths")
+    _, out = run("dd if=%s/%s bs=4096 skip=%d count=%d 2>/dev/null | hexdump -v -e '4/4 \"%%08x \" \"\\n\"'"
+                 % (DBG, name, off // 4096, length // 4096), timeout=900, quiet=True)
+    words = [int(w, 16) for line in out.split("\n") for w in line.split() if len(w) == 8]
+    if len(words) != length // 4:
+        sys.exit("ERROR: fetch got %d of %d words" % (len(words), length // 4))
+    return struct.pack("<%dI" % len(words), *words)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="what", required=True)
@@ -202,6 +216,11 @@ def main():
     d.add_argument("region", choices=["win", "heap"])
     d.add_argument("off", type=lambda x: int(x, 0))
     d.add_argument("length", type=lambda x: int(x, 0))
+    fe = sub.add_parser("fetch")
+    fe.add_argument("region", choices=["win", "heap"])
+    fe.add_argument("off", type=lambda x: int(x, 0))
+    fe.add_argument("length", type=lambda x: int(x, 0))
+    fe.add_argument("file")
     lg = sub.add_parser("log")
     lg.add_argument("-n", type=int, default=30)
     c = sub.add_parser("cmd")
@@ -233,6 +252,9 @@ def main():
             dump("win", WIN_FW_INIT_COPY & ~0xf, 0xa0)
     elif args.what == "dump":
         dump(args.region, args.off, args.length)
+    elif args.what == "fetch":
+        with open(args.file, "wb") as f:
+            f.write(fetch(args.region, args.off, args.length))
     elif args.what == "log":
         show_log(args.n)
     elif args.what == "cmd":

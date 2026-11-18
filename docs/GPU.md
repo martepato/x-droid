@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data) started: the iOS init page is decoded and a lab driver for trying layouts without reboots is written, not yet built. The GPU core itself has not run anything yet.** This is a
+**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data) started: the iOS init page is decoded and the lab driver works on the phone; the firmware receives the init message but does not process it yet (lab session 1). The GPU core itself has not run anything yet.** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -448,3 +448,34 @@ what it trips over.
 
 Boot arguments for the lab: `xdroid_gfx_kf.enable=1 xdroid_gfx_kf.fender_state=1
 apple_rtkit.dyndbg=+p`.
+
+### Lab session 1 (2026-11-18): the lab works, init is not picked up
+
+- The lab works end to end: `info`, Fender power, writes into window and
+  heap, raw messages, and **firmware restart without reboot** (fresh RTKit
+  handshake each time). `gpu-lab.py fetch` copies firmware RAM to the Mac
+  (about 6 KiB/s).
+- Init layout v0 sent (`0x0081000802198000`): no answer, no crash, and the
+  firmware's copy of the init page (`0x8e158`) stays zero. A RAM diff
+  before/after the message shows the firmware's RTKit receiving it (a task
+  stack around `0x8d980` changes), but no task takes it: the GPU main task
+  (`0x1cb42`, which creates `agx_background` and then blocks in the init
+  handler `0x19318` on endpoint 0x20) has not got that far.
+- Where the main task is: its second setup call (`0x1cd42`) would set
+  `0x8e777 = 1`; it is 0. A task record at `0x89400` (saved SP `0x33f88`)
+  and its live stack (`0x33f40`) show the boot thread still inside its
+  first call, the platform setup `0x2eacc` (state 1, called through the
+  table at `0x31000` from `0x15e6a`), which reads the image's tagged
+  settings table at `0x5d000` (tags `STKG`, `RTSZ`=0x8f000, `DSRL`, `DSVS`,
+  `DSCL`, `DSZS`, `DSZL`, `TUNS`, `TUNZ`, `RTTO`, `McRA`=0x400000, `SOC_`,
+  `SOCR`, `CpAd`, `WrAd`, `DEVf`, `CNlk`, ...; packed {tag, size, value}).
+  The stack changes between snapshots, so it is running (looping or
+  waiting with a timeout), not dead.
+- Firmware memory map seen so far: mode stacks `0x34000-0x37000`, page
+  tables `0x38000-0x3c000` (identity for the image, one page mapped to
+  coprocessor address `0x32108000`, outside our window), runtime data
+  `0x89000-0x8f000`.
+
+Next: find what `0x2eacc` state 1 waits for (a settings tag the host is
+expected to fill, a register, or the AP's timebase), make it pass, then
+resend init.
