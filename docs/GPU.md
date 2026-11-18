@@ -939,3 +939,34 @@ Next: the firmware's op-41 handler (`0xed3a`) for the CDM registers it
 writes from these fields, and the kernel code that fills the firmware
 command (`cmd+0x04`, `+0x10`, `+0x1f0`, `+0x27c`) from user space's
 `AGXComputeCommandRec`.
+
+### The compute start in the firmware and in iOS's user-space driver
+
+**Firmware op 41 (CDM start, handler `0xed3a`)**, fields relative to the
+op, command block at `cmd+0x68` (the encoder passes `cmd+0x18` and
+`cmd+0x68` as the op's `+0x04`/`+0x08`):
+
+- skips the dispatch if `[cmd+0x2bc]` != 0 or the 64-bit `cmd+0x04` is not
+  below a counter (`[op+0x44]`);
+- `GPU+0x10200` = `(cmd+0x10) << 8 | (op+0x1c & 0x3f)`;
+- `GPU+0x14020/0x14024` = `cmd+0x68` +0/+4 (64-bit; most likely the CDM
+  control stream address), `GPU+0x14000/0x14004` = `cmd+0x68` +8/+0xc;
+- per cluster `i` (count at fw `0x8dbd8`): `GPU+0x11000` = `i`,
+  `GPU+0x118d0/0x118d4` = `cmd+0x78 + 8i`;
+- `GPU+0x10180` = 1: **start**. Op 1 (`0x101`) then waits for firmware
+  event 4 (compute done) and op 42 finishes.
+
+**User space** (`AGXMetalA11`, named): `dispatchThreadgroups:` ->
+`ComputeContext::executeKernel` -> `ComputeService::executeKernelCommonImpl`
+(grid and threadgroup sizes plus magic divisors) -> `ComputeContext::
+performEnqueueKernel` (0xd90 bytes) -> `ComputeUSCStateLoader::
+emitComputeProgramVariantAndArguments` -> `ESLStateLoadEncoderGen1::
+emitUscStateLoad<LdShdrTransformCompute...>`: the CDM control stream
+loads the shader core's state (program, arguments) with state-load
+commands, then launches; a 4-byte token `0xc0000160` follows each launch
+(written after `agxaReserveCDMTokenSpace`). The encoder classes are
+`CDMEncoderGen3<G10::ESLEncoder>` (compute) and `VDMEncoderGen2` (vertex).
+
+Next: the state-load and launch token layouts (`emitUscStateLoad`,
+`performEnqueueKernel`), a minimal control stream, and a G10 shader that
+only stops (from `AGXCompilerCore`'s encoder).
