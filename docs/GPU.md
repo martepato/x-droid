@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); **a compute command passes the compute data master's pre-processing** (session 8, `gpu-lab.py try --job compute2`); next is the stage that runs its microsequence on the GPU. The GPU core itself has not run anything yet.** This is a
+**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); **the firmware schedules our compute command and executes its microsequence ("SKU commands")** (session 10, `gpu-lab.py probe ... --job compute2`); next is a valid SKU program that drives the compute unit. The GPU core itself has not run anything yet.** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -799,3 +799,24 @@ Execution path for a pre-processed command, mapped with probes
 
 Next: why `0x13ac0` rejects the slot (its exits), then the first SKU
 command.
+
+### Lab session 10 (2026-11-18): the firmware runs our microsequence
+
+Two more queue fields and the slot is picked:
+
+- **`Q+0x30` = 1**: the compute handler (`0x7780`) sets the scheduling
+  entry's unit mask (`+0x28`) from the channel's word `+0x6c` (else from
+  `+0x70 + 4*[Q+0x34]`, zero here).
+- **`Q+0x44` = 1**: the queue's hardware unit mask (the A10's queue `+0x44`
+  too). The pick `0x13ac0` requires `channel(+0x78 ^ +0x68) & Q+0x44 &
+  entry+0x28` (class -> channel through the table at `0x2faac`: class 0 ->
+  channel 1, 1 -> 0, 2 -> 2).
+
+With these, the kick's compute pass (`0xd5f4`) selects the slot and the SKU
+interpreter fetches the first word of **our** microsequence (`r4` =
+`0x18c000`, the page `cmd+0x1e8` points to) and panics on it ("Unknown SKU
+command type 2"), as it should for op 2. The fetch loop advances by
+`(word >> 4) & ~7` bytes per op: the length is part of the op word.
+
+Next: the SKU command set (op handlers from the table at `0xda62`), an End
+op, and the ops that start the compute unit and wait for it.

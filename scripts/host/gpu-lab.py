@@ -270,6 +270,12 @@ def job_compute2():
         # in mask arrays 0x68fa0+0x80+16*[+0x20] and +0xc0+16*[+0x38]
         "heap %#x %#x" % (HEAP_SCRATCH + 0x20, int(os.environ.get("XD_Q20", "2"), 0)),
         "heap %#x %#x" % (HEAP_SCRATCH + 0x38, int(os.environ.get("XD_Q38", "1"), 0)),
+        # queue +0x30 = 1: the compute handler (0x7780) takes the slot's unit
+        # mask from channel word +0x6c (else +0x70 + 4*[Q+0x34], zero here)
+        "heap %#x %#x" % (HEAP_SCRATCH + 0x30, int(os.environ.get("XD_Q30", "1"), 0)),
+        # queue +0x44: hardware unit mask (A10 queue +0x44 too); the pick
+        # 0x13ac0 needs channel bits & Q+0x44 & slot unit mask
+        "heap %#x 0x1" % (HEAP_SCRATCH + 0x44),
         "heap %#x %#x" % (cmd + 0x14, fw_va(ctx)),   # cmd: context state (0x74 bytes; A10 too)
         # queue context chain read by 0x6bf4: Q+8 -> S, S+4 -> T2, T2+4 -> T3
         "heap %#x %#x" % (HEAP_SCRATCH + 0x0008, fw_va(HEAP_SCRATCH + 0x9000)),
