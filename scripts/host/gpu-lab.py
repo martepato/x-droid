@@ -249,7 +249,29 @@ def job_compute0():
     return out
 
 
-JOBS = {"wait0": job_wait0, "compute0": job_compute0}
+def job_compute2():
+    """A compute command (type 3) on ring 2 with the entry's data-master
+    field (+0x00) = 2, so the compute data master (handler 0x73e2) gets it.
+    Grows as the handler names what it needs."""
+    ent = HEAP_PAGES + 0x3000 + 0x1000 * 2
+    cmd = HEAP_SCRATCH + 0x4000
+    ctx = HEAP_SCRATCH + 0x8000
+    useq = HEAP_SCRATCH + 0xc000
+    return job_compute_on(2) + [
+        "heap %#x 0x2" % ent,                       # entry: data master 2 (compute)
+        "heap %#x %#x" % (cmd + 0x14, fw_va(ctx)),   # cmd: context state (0x74 bytes; A10 too)
+        # queue context chain read by 0x6bf4: Q+8 -> S, S+4 -> T2, T2+4 -> T3
+        "heap %#x %#x" % (HEAP_SCRATCH + 0x0008, fw_va(HEAP_SCRATCH + 0x9000)),
+        "heap %#x %#x" % (HEAP_SCRATCH + 0x9004, fw_va(HEAP_SCRATCH + 0xa000)),
+        "heap %#x %#x" % (HEAP_SCRATCH + 0xa004, fw_va(HEAP_SCRATCH + 0xb000)),
+        # microsequence (A10: cmd+0x1e8 pointer, +0x1ec size): End only
+        "heap %#x %#x" % (cmd + 0x1e8, fw_va(useq)),
+        "heap %#x 0x4" % (cmd + 0x1ec),
+        "heap %#x 0x2" % useq,                         # op 2: End (A10)
+    ]
+
+
+JOBS = {"wait0": job_wait0, "compute0": job_compute0, "compute2": job_compute2}
 JOBS.update({"compute-ring%d" % k: (lambda k=k: job_compute_on(k)) for k in range(13)})
 
 

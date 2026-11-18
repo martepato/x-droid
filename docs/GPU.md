@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); the compute command is being mapped (session 6). The GPU core itself has not run anything yet.** This is a
+**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); **a compute command passes the compute data master's pre-processing** (session 8, `gpu-lab.py try --job compute2`); next is the stage that runs its microsequence on the GPU. The GPU core itself has not run anything yet.** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -716,3 +716,46 @@ Compute command (type 3, zeroed, `try --job compute0`/`compute-ringN`):
 Next: read `0x210a0` for how a data master and its ring are chosen (group
 `g` vs ring within the group vs an entry/queue field), then put the compute
 command where the compute handler (`0x28fc` or `0x73e2`) gets it.
+
+### Lab session 8 (2026-11-18): the compute data master
+
+**Ring entry `+0x00` is the data master**: 0 geometry, 1 fragment, 2
+compute. `0x210a0` walks the rings in groups of three (`3g` geometry, `3g+1`
+fragment, `3g+2` compute, groups = priorities; ring 12 handled first and
+separately); each path checks the entry's `+0x00` before using it (compute:
+`0x2174c`, must be 2) and hands the queue to the scheduler with its handler
+index (0 at `0x216a8`, 1 at `0x215a0`, 2 at `0x21856`). Our zeroed entries
+matched only the geometry check, which is why every ring 3g "worked" and
+the others were skipped.
+
+**`gpu-lab.py try --job compute2`**: type-3 command on ring 2 with entry
+`+0x00` = 2. The compute handler (`0x73e2`) accepts command types 3, 7 and
+9 and reads, for type 3:
+
+| command field | meaning (A10 equivalent) |
+| --- | --- |
+| `+0x14` | context state, 0x74 bytes (A10 `+0x14` too) |
+| `+0x0c`, `+0x18`/`+0x1c`, `+0x20` | more buffers passed to `0x6bf4` / cache-cleaned |
+| `+0x1e8`, `+0x1ec` | microsequence pointer and size (A10: same offsets) |
+| `+0x274`, `+0x278` | slot bind: bits 8-14 of `+0x274` pick the scheduling entry |
+| `+0x284` | passed to `0x6bf4` |
+
+`0x6bf4` returns at once if the context state's `+0x60` is set, else
+follows a per-queue context chain `Q+0x08` -> S, `S+4` -> T2, `T2+4` -> T3.
+With the context chain, a context state and a microsequence pointer, the
+command **completes the pre-processing stage**: ring 2 and the queue are
+consumed and the status block is written, as for `wait0`.
+
+The microsequence is not run there. Its interpreter is `0xd694`
+(called from `0xd5dc..0xd658`): opcodes are the low 6 bits of each word,
+1-`0x2c` via a jump table; anything else panics with "Unknown SKU command
+type %u". Op 2 (the A10's End) and op 0 (the A10's WaitIRQ) are not valid
+here, and ops 11/12 (the A10's StartCompute/FinalizeCompute) are register
+polls (`[GPU + (word >> 12)] & mask == value`, 32/64-bit). So the A11's
+microsequences ("SKU commands") are a different, register-level program
+format; our End-only sequence passed only because nothing executed it yet.
+
+Next: what moves a pre-processed compute command to execution (the callers
+of `0xd694`), then the SKU command set (which ops start the CDM, wait for
+its interrupt, write the completion stamp). iOS's AGXG10P builds these
+programs, so its code is the reference for the op encodings.
