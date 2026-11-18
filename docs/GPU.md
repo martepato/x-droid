@@ -674,3 +674,45 @@ command data.
 
 Next after the reboot: `try --job compute0` with the core powered, then
 follow the compute command's fields as before.
+
+### Lab session 7 (2026-11-18): toward the compute command
+
+After a phone reboot (the wedged Fender cleared) the GPU core powers up
+again. Note for later reboots: `console.py wait` can answer from the *old*
+Linux shell before the phone is restarted; check `/proc/uptime`.
+
+New layout pieces (all in `layout_g10p()` / `job_wait0()`, `wait0` still
+completes):
+
+- `Q+0x0c`: scheduling entries, 128 x `0x2c` bytes (the A10's queue `+0x0c`
+  too); a compute command binds slot entry `(cmd+0x274 >> 8) & 0x7f`
+  through it (`0x12582`).
+- MMU generations (`0x19cd4`): `T+0x9148` -> per-context generation
+  (`0x400000` forces a full invalidation, as on the A10), `X+0x100` -> the
+  firmware's acknowledged generations.
+- **`T+0xb1bc` = 1**: the host's request to initialise the scheduler. The
+  power-up path (`0x1c40a`) then installs the data-master handlers from
+  `0x2f870..` (`0xc206`, `0x28fc`, `0x73e2`) and clears the flag. Without it
+  the scheduler calls a null handler on the first real command.
+
+Compute command (type 3, zeroed, `try --job compute0`/`compute-ringN`):
+
+- On ring 0 the scheduler hands it to handler 0, which asserts:
+  "AGFTADataMasterPreProcessingCallback :: Unexpected command type 3"
+  (handler 0 is the geometry data master).
+- Scan of rings 1-12: rings 0, 3, 6, 9 reach the geometry handler (same
+  assertion); all others consume the entry (consumer index 1) without
+  touching the queue, with or without a doorbell, also with the A10's
+  compute entry layout (queue `+0x08`, engine `+0x0c`, head `+0x10`).
+- The main loop runs an event table at `0x2fc4c` ({64-bit mask, handler,
+  2 args}, 20 bytes): bits 0/1/2 -> `0x210a0(data master 0/1/2)`, plus
+  handlers `0x1e4c2`, `0x1eca8`, `0x1f4be`, `0x23f38` (args 0..0x11, the
+  power/state task seen in session 3), `0x24ad6`.
+- `0x210a0` reads rings in groups of three (`3g`, `3g+1`, `3g+2`, each 256
+  x 0x20 bytes, cache-invalidated with `0x1bdec`) and updates their
+  `+0x10` indices together; the path seen so far passes handler index 0 to
+  the scheduler.
+
+Next: read `0x210a0` for how a data master and its ring are chosen (group
+`g` vs ring within the group vs an entry/queue field), then put the compute
+command where the compute handler (`0x28fc` or `0x73e2`) gets it.

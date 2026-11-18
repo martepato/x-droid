@@ -163,6 +163,18 @@ def layout_g10p(win_pa, heap_pa):
     m.w32("heap", HEAP_T + 0x914c, fw_va(roots))
     m.w64("heap", roots, heap_pa + HEAP_GPU_ROOT)
     m.w32("heap", HEAP_T + 0x9150, 1)
+    # MMU generations (scheduler 0x19cd4): T+0x9148 per-context generation,
+    # X+0x100 the firmware's acknowledged generations. A10: T+0x7dc and
+    # X+0x188, generation 0x400000 to force a full invalidation.
+    gens, acked = next(pages), next(pages)
+    m.w32("heap", HEAP_T + 0x9148, fw_va(gens))
+    m.w32("heap", gens, 0x400000)
+    m.w32("heap", HEAP_X + 0x100, fw_va(acked))
+    # T+0xb1bc: host request to (re)initialise the scheduler; the power-up
+    # path (0x1c40a) then installs the engine handlers (0xc206, 0x28fc,
+    # 0x73e2 from 0x2f870..) and clears it. Without it the scheduler calls
+    # a null handler as soon as a real command arrives.
+    m.w32("heap", HEAP_T + 0xb1bc, 1)
     # P fields iOS's init builder sets (0xfffffff006b81b38..ba4): +0x1644 = 1,
     # +0x1650/+0x1654 = 1, +0x165c..+0x168b all ones (unit masks? the A10
     # has one scheduling unit per engine at P+0x16c0..), +0x168c = 0
@@ -186,12 +198,12 @@ def layout_g10p(win_pa, heap_pa):
     return m
 
 
-def job_wait0():
+def job_wait0(ring=0):
     """One queue on work ring 0 holding one type-4 command (wait for a stamp
     to reach 0: satisfied at once). The firmware binds the queue to scheduler
     slot 0 and completes the command without touching the GPU core."""
-    ring0_idx = HEAP_PAGES + 0x2000          # ring 0's index block
-    ring0_ent = HEAP_PAGES + 0x3000          # ring 0's entries
+    ring0_idx = HEAP_PAGES + 0x2000 + 0x40 * ring    # the ring's index block
+    ring0_ent = HEAP_PAGES + 0x3000 + 0x1000 * ring  # the ring's entries
     q, status, qstate, cmdring, cmd, stamp = (HEAP_SCRATCH + 0x1000 * i for i in range(6))
     w = [
         (ring0_ent + 0x04, fw_va(q)),        # entry: queue
@@ -200,6 +212,7 @@ def job_wait0():
         (q + 0x00, fw_va(qstate)),           # queue: state
         (q + 0x04, fw_va(cmdring)),          #        command ring (pointers)
         (q + 0x84, fw_va(status)),           #        status block
+        (q + 0x0c, fw_va(HEAP_SCRATCH + 0x6000)),  # scheduling entries, 128 x 0x2c (A10 too)
         (qstate + 0x50, 0x100),              # state: ring size
         (cmdring + 0x00, fw_va(cmd)),        # command 0
         (cmd + 0x00, 4),                     # type 4: wait for stamp
@@ -211,17 +224,33 @@ def job_wait0():
     return ["heap %#x %#x" % kv for kv in w]
 
 
-def job_compute0():
-    """Like wait0, but the command is a zeroed type-3 (compute) command of
-    0x2c0 bytes: shows what the firmware reads from a compute command."""
-    w = job_wait0()
+def job_compute_on(ring):
     cmd = HEAP_SCRATCH + 0x4000
-    keep = [x for x in w if not x.startswith("heap %#x " % (cmd + 4)) and
-            not x.startswith("heap %#x " % (cmd + 8)) and not x.startswith("heap %#x " % (cmd + 0xc))]
-    return [("heap %#x 0x3" % cmd) if x.startswith("heap %#x " % cmd) else x for x in keep]
+    out = []
+    for x in job_wait0(ring=ring):
+        if x.startswith("heap %#x " % cmd):
+            out.append("heap %#x 0x3" % cmd)
+        elif not any(x.startswith("heap %#x " % (cmd + o)) for o in (4, 8, 0xc)):
+            out.append(x)
+    return out
+
+
+def job_compute0():
+    """A zeroed type-3 (compute) command of 0x2c0 bytes on work ring 2 (the
+    compute data master, as on the A10; ring 0 is geometry and its handler
+    rejects other types): shows what the firmware reads from it."""
+    cmd = HEAP_SCRATCH + 0x4000
+    out = []
+    for x in job_wait0(ring=2):
+        if x.startswith("heap %#x " % cmd):
+            out.append("heap %#x 0x3" % cmd)
+        elif not any(x.startswith("heap %#x " % (cmd + o)) for o in (4, 8, 0xc)):
+            out.append(x)
+    return out
 
 
 JOBS = {"wait0": job_wait0, "compute0": job_compute0}
+JOBS.update({"compute-ring%d" % k: (lambda k=k: job_compute_on(k)) for k in range(13)})
 
 
 def run(cmd, timeout=60, quiet=False):
