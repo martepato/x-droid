@@ -479,3 +479,43 @@ apple_rtkit.dyndbg=+p`.
 Next: find what `0x2eacc` state 1 waits for (a settings tag the host is
 expected to fill, a register, or the AP's timebase), make it pass, then
 resend init.
+
+### Lab session 2 (2026-11-18): the firmware's state is not all in the window
+
+- Every byte of the window was read back: the firmware writes only its own
+  data segment (mode stacks, page tables at `0x38000`, runtime data at
+  `0x89000-0x8f000`) and the RTKit buffer. Its task records (not even
+  `rtk_ep_work`'s, which must exist) and message queues are not there; the
+  init message's words appear nowhere. The firmware heap lives in memory
+  outside the window, so RAM snapshots cannot show where the main task
+  waits. The IRQ stack (`0x34fe4..0x35000`, saved by the vector table at
+  `0x10e0`) is constant over 40 samples: the firmware is idle.
+- Settings table at `0x5d000` (packed {tag, size, value}): `STKG` 0xaff,
+  `RTSZ` 0x8f000, `DSRL`, `DSVS`, `DSCL`, `DSZS`, `DSZL`, `TUNS`, `TUNZ`,
+  `RTTO`, `McRA` 0x400000, `SOC_`/`SOCR` all ones, `CpAd`, `WrAd`, `DEVf`,
+  `NClk` 0x16e3600 (24 MHz). `WrAd` would override the coprocessor's
+  register base, but the image's own default (object at `0x37598`) already
+  has `0x204d20000` (+ RGX `0x204000000`), so it is not the blocker.
+- The main task's platform call (`0x2eacc` state 1) is the firmware's RTKit
+  bring-up: it creates `rtk_ep_work`, registers the endpoints and returns
+  through `0x2efd6`; tasks created in the firmware: `power`,
+  `agx_background`, `agx_recovery`, `agx_interrupt`, `agx_power`,
+  `agx_sampler`, `rtk_ep_work`.
+
+Patch 0004 lets the lab patch the image that restart loads (`fwpoke`,
+`fwreset`), and `gpu-lab.py probe ADDR...` plants a Thumb `udf` at each
+address in turn: a crash (with RTKit's crash log) means the firmware got
+there. Checkpoints along the main task:
+
+| address | after |
+| --- | --- |
+| `0x1cb48` | main task entry (sanity check) |
+| `0x15e6c` | the RTKit bring-up `0x2eacc` returned |
+| `0x15ee4` | the `power` task was created |
+| `0x1cb4c` | first setup call `0x15e4e` returned |
+| `0x1cb52`, `0x1cb56`, `0x1cb5a` | `0x1cd42`, `0x29190`, `0x1cd94` |
+| `0x1cb74` | `agx_background` created |
+| `0x19332` | init handler, just before it waits on endpoint 0x20 |
+
+The first one not reached (with the one before it reached) brackets the
+wait.

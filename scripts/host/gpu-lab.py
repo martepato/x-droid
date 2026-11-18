@@ -8,6 +8,10 @@
                                      send the init message (0x81) on 0x20
     gpu-lab.py dump win|heap OFF LEN hexdump of the window or heap
     gpu-lab.py fetch win|heap OFF LEN FILE   raw copy to the Mac (4 KiB units)
+    gpu-lab.py probe ADDR [ADDR...]  plant a Thumb undefined instruction at
+                                     each firmware address in turn, restart,
+                                     report whether the firmware got there
+                                     (it crashes) - needs patch 0004
     gpu-lab.py log [-n N]            the driver's kernel log lines
     gpu-lab.py cmd "LINE"            a raw lab command (see the driver)
 
@@ -203,6 +207,35 @@ def fetch(region, off, length):
     return struct.pack("<%dI" % len(words), *words)
 
 
+FW_IMAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))), "firmware", "apple", "gfx-t8015.bin")
+
+
+def probe(addr, settle):
+    """Undefined instruction (Thumb udf #0x5a) at addr; did the firmware reach it?"""
+    img = open(FW_IMAGE, "rb").read()
+    word_off = addr & ~3
+    word = struct.unpack_from("<I", img, word_off)[0]
+    shift = 16 if addr & 2 else 0
+    patched = (word & ~(0xffff << shift)) | (0xde5a << shift)
+    _, before = run("dmesg | wc -l", quiet=True)
+    lab_many(["fwpoke %#x %#x" % (word_off, patched)])
+    run("echo restart > %s/cmd" % DBG, timeout=60, quiet=True)   # may fail after a crash
+    run("sleep %d" % settle, quiet=True)
+    _, out = run("dmesg | tail -n +%d | grep -E 'gfx-kf|RTKit'" % (int(before.split()[-1]) + 1),
+                 quiet=True)
+    lab_many(["fwreset"])
+    crashed = "crash" in out.lower()
+    failed = "failed" in out.lower()
+    print("%#07x: %s" % (addr, "REACHED (firmware crashed)" if crashed else
+                         "restart failed (reached before the handshake?)" if failed else
+                         "not reached"))
+    for line in out.splitlines():
+        if any(k in line.lower() for k in ("crash", "pc", "exception", "far", "lr", "fail")):
+            print("    " + line.split("] ", 1)[-1])
+    return crashed
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="what", required=True)
@@ -221,6 +254,9 @@ def main():
     fe.add_argument("off", type=lambda x: int(x, 0))
     fe.add_argument("length", type=lambda x: int(x, 0))
     fe.add_argument("file")
+    pr = sub.add_parser("probe")
+    pr.add_argument("addr", nargs="+", type=lambda x: int(x, 0))
+    pr.add_argument("--settle", type=int, default=2)
     lg = sub.add_parser("log")
     lg.add_argument("-n", type=int, default=30)
     c = sub.add_parser("cmd")
@@ -255,6 +291,9 @@ def main():
     elif args.what == "fetch":
         with open(args.file, "wb") as f:
             f.write(fetch(args.region, args.off, args.length))
+    elif args.what == "probe":
+        for a in args.addr:
+            probe(a, args.settle)
     elif args.what == "log":
         show_log(args.n)
     elif args.what == "cmd":
