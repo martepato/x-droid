@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). The GPU core itself has not run anything yet.** This is a
+**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data) started: the iOS init page is decoded and a lab driver for trying layouts without reboots is written, not yet built. The GPU core itself has not run anything yet.** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -381,5 +381,70 @@ gfx-kf: rgx+0x10: 00000000 00000000 000007e1 00000000
   firmware sets up during init. Reading further while state 1 holds is safe
   with `regread 0x204000000 <n>` after checking `regread 0x204d01000 1` is 1.
 
-Next (phase 3 proper): the G10P init data (iPhOmarchy's port of
-`pvr_apple_layout.c`) sent on endpoint `0x20`, then a first job.
+Next (phase 3 proper): the G10P init data sent on endpoint `0x20`, then a
+first job.
+
+## Phase 3: the init data
+
+On the A10, `pvr_apple_layout.c` builds everything the firmware needs from
+scratch: an init page in the window, memory descriptors that map a heap at
+firmware VA `0x100000`, and in that heap the main context X, the device
+context P, the MMU context table T and the rings. iPhOmarchy's offline work
+on the A11 firmware (`GPU-WIP/kb/A11-GPU-G10P-LAYOUT.md`) shows the same
+skeleton with different contents: X is far larger, P moved to `X+0xfc`, the
+init page shrank to `0x98` bytes. So the A10 layout cannot be reused field
+for field.
+
+### Init data from the iOS side
+
+AGXG10P (iOS 16.7.16 kernelcache) sends the init message at
+`0xfffffff006b8d5c4`: `0x81 << 48 | phys(this+0x1040)` through RTBuddy, the
+same message the A10 driver sends. The page is filled at
+`0xfffffff006b81a20`:
+
+| init + | iOS writes | A10 driver | firmware (0x19318) |
+| --- | --- | --- | --- |
+| `0x00` | `0x00980600c1006ab0`: 16-bit sizes `0x6ab0` (X: the firmware touches X up to `+0x6aa5`), `0xc100` (T?), `0x600`, `0x98` (this page) | 0 | not checked by the handler |
+| `0x08` | phys of `this+0x1048` | phys of an empty sequence program | |
+| `0x18` | firmware VA of `this+0x288` (X) | X | X |
+| `0x1c` | firmware VA of `this+0x300` (T) | T | T |
+| `0x20` | firmware VA of `this+0x1098` | (none) | stored to fw `0x8e154`: the mapping-ring control |
+| `0x24..0x8b` | 0x68 bytes copied from a configuration object (`[[this+0x1f0]+0x26a0]+0x18`) | 0 | read (iPhOmarchy: byte triples and word pairs) |
+| `0x8c` | phys of `this+0x1050` (descriptor page) | descriptor page | mapped, `0x4000` bytes |
+| `0x94` | descriptor count (set elsewhere) | 2 | loop over 16-byte descriptors |
+
+The same function then fills `this+0x270` (P, the device context) at
+`+0x880`, `+0x978`, `+0x163c..+0x168c`. The firmware copies `0x98` bytes to
+its own RAM (`0x8e158`), maps the descriptors, then calls `0x15cf2`, which
+reads P (`X+0xfc`) and P's I/O table at `+0x640` (as on the A10: Fender
+first, RGX at entry 3).
+
+### The lab (patch 0003, `scripts/host/gpu-lab.py`)
+
+Working the layout out by rebuilding the kernel and rebooting for every
+guess would take hundreds of boots. Instead the test driver got a lab
+interface: a 4 MiB heap, and debugfs files to write words into the window
+and the heap, send raw messages, request Fender states and restart the
+firmware from a fresh image. Firmware messages and crash logs (RTKit
+endpoint 1, which this firmware has) go to the kernel log, and the
+firmware's own RAM is part of the window, so after every attempt we can read
+what it copied, what it wrote and where it stopped. `gpu-lab.py` drives this
+from the Mac over the serial console:
+
+```
+gpu-lab.py info              addresses and state
+gpu-lab.py fender 1          GPU core on
+gpu-lab.py init              write layout_g10p() and send the init message
+gpu-lab.py log               what the firmware answered
+gpu-lab.py dump win 0x8e000 0x1000
+gpu-lab.py restart           fresh firmware, keep the heap
+```
+
+`layout_g10p()` version 0 is the iOS init page above with X, T and the ring
+control as zeroed heap pages, X+0xfc pointing to P, and P's I/O table as on
+the A10 with the A11's Fender (`0x204d00000`) and RGX (`0x204000000`). It
+will be wrong; the point is to see what the firmware does with it, then add
+what it trips over.
+
+Boot arguments for the lab: `xdroid_gfx_kf.enable=1 xdroid_gfx_kf.fender_state=1
+apple_rtkit.dyndbg=+p`.

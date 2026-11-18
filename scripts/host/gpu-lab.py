@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Drive the GPU init-data lab on the phone (kernel/phase1-patches/0003).
+
+    gpu-lab.py info                  window/heap addresses, Fender, RTKit state
+    gpu-lab.py restart               firmware from a fresh image (no reboot)
+    gpu-lab.py fender N              Fender power state N
+    gpu-lab.py init [--no-send]      write the current G10P init layout and
+                                     send the init message (0x81) on 0x20
+    gpu-lab.py dump win|heap OFF LEN hexdump of the window or heap
+    gpu-lab.py log [-n N]            the driver's kernel log lines
+    gpu-lab.py cmd "LINE"            a raw lab command (see the driver)
+
+Needs the phase 1 kernel booted with xdroid_gfx_kf.enable=1 and the console
+server from boot.sh (CONSOLE=agent). Everything goes through console.py, so
+it works the same for a person and for Claude. docs/GPU.md has the plan.
+
+The layout (layout_g10p) is the working hypothesis for the A11's init data;
+it grows as the firmware tells us what it is missing.
+"""
+
+import argparse
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import console  # noqa: E402
+
+DBG = "/sys/kernel/debug/gfx-kf"
+
+# Window offsets (coprocessor address == window offset), as on the A10
+WIN_INIT = 0x98000
+WIN_DESC = 0x9c000
+WIN_FW_INIT_COPY = 0x8e158   # the firmware's copy of the init page (0x98 bytes)
+
+# Heap: mapped by descriptor 0 at firmware VA 0x100000 (the A10's choice)
+FW_VA_HEAP = 0x100000
+HEAP_SIZE = 0x400000
+HEAP_X = 0x00000     # main context, 0x6ab0 bytes (iOS init header)
+HEAP_P = 0x08000     # device context (X+0xfc)
+HEAP_T = 0x10000     # MMU context table, 0xc100 bytes (iOS init header)
+HEAP_RING = 0x20000  # mapping-ring control (init+0x20)
+HEAP_SEQ = 0x21000   # empty sequence program (init+0x08)
+HEAP_IO_RAM = 0x300000   # RAM behind I/O entries we do not know yet
+
+# I/O table in P: 0x18-byte entries {pa, -, size, 0, 1} (A10 P+0x640)
+P_IO_TABLE = 0x640
+FENDER_PA, FENDER_SIZE = 0x204d00000, 0x5000
+RGX_PA, RGX_SIZE = 0x204000000, 0x20000
+IO_FENDER, IO_RGX, IO_ENTRIES = 0, 3, 7
+
+MSG_INIT = 0x81 << 48
+
+
+def fw_va(heap_off):
+    return FW_VA_HEAP + heap_off
+
+
+class Mem:
+    """Sparse 32-bit writes into the window and the heap."""
+
+    def __init__(self):
+        self.words = {"win": {}, "heap": {}}
+
+    def w32(self, region, off, val):
+        assert off % 4 == 0 and 0 <= val < 1 << 32
+        self.words[region][off] = val
+
+    def w64(self, region, off, val):
+        self.w32(region, off, val & 0xffffffff)
+        self.w32(region, off + 4, val >> 32)
+
+    def w16pair(self, region, off, lo, hi):
+        self.w32(region, off, (lo & 0xffff) | (hi & 0xffff) << 16)
+
+    def commands(self, per_line=40):
+        out = []
+        for region, words in self.words.items():
+            offs = sorted(words)
+            i = 0
+            while i < len(offs):
+                run = [offs[i]]
+                while (i + len(run) < len(offs) and len(run) < per_line
+                       and offs[i + len(run)] == run[-1] + 4):
+                    run.append(offs[i + len(run)])
+                out.append("poke %s %#x %s" % (region, run[0],
+                                               " ".join("%#x" % words[o] for o in run)))
+                i += len(run)
+        return out
+
+
+def layout_g10p(win_pa, heap_pa):
+    """Init data for the A11 firmware, version 0.
+
+    Init page: what iOS's AGXG10P writes (docs/GPU.md, "Init data from the
+    iOS side"): header words, sequence PA, X, T, ring control, descriptor
+    page. The 0x68 configuration bytes at +0x24 stay zero, as on the A10.
+    X, P and T are zeroed pages except for X+0xfc (P) and P's I/O table,
+    which the firmware uses right after the copy (handler 0x19318 ->
+    0x15cf2 reads P+0x640).
+    """
+    m = Mem()
+    # init page
+    m.w64("win", WIN_INIT + 0x00, 0x00980600c1006ab0)
+    m.w64("win", WIN_INIT + 0x08, heap_pa + HEAP_SEQ)
+    m.w32("win", WIN_INIT + 0x18, fw_va(HEAP_X))
+    m.w32("win", WIN_INIT + 0x1c, fw_va(HEAP_T))
+    m.w32("win", WIN_INIT + 0x20, fw_va(HEAP_RING))
+    m.w64("win", WIN_INIT + 0x8c, win_pa + WIN_DESC)
+    m.w32("win", WIN_INIT + 0x94, 1)
+    # descriptor 0: {fw va, pfn, 0, u16 pages, u16 flags}, 4 KiB pages
+    m.w32("win", WIN_DESC + 0x0, FW_VA_HEAP)
+    m.w32("win", WIN_DESC + 0x4, heap_pa >> 12)
+    m.w32("win", WIN_DESC + 0x8, 0)
+    m.w16pair("win", WIN_DESC + 0xc, HEAP_SIZE >> 12, 0)
+    # X -> P
+    m.w32("heap", HEAP_X + 0xfc, fw_va(HEAP_P))
+    # P: I/O table
+    for k in range(IO_ENTRIES):
+        if k == IO_FENDER:
+            pa, size = FENDER_PA, FENDER_SIZE
+        elif k == IO_RGX:
+            pa, size = RGX_PA, RGX_SIZE
+        else:
+            pa, size = heap_pa + HEAP_IO_RAM + 0x20000 * k, 0x20000
+        e = HEAP_P + P_IO_TABLE + 0x18 * k
+        m.w64("heap", e + 0x0, pa)
+        m.w32("heap", e + 0xc, size)
+        m.w32("heap", e + 0x14, 1)
+    return m
+
+
+def run(cmd, timeout=60, quiet=False):
+    code, out = console.run(cmd, timeout, quiet=quiet)
+    if code is None:
+        sys.exit("ERROR: no answer from the phone for: %s" % cmd[:80])
+    return code, out
+
+
+def lab(line):
+    code, out = run("echo '%s' > %s/cmd" % (line, DBG), quiet=True)
+    if code:
+        print(out)
+        sys.exit("ERROR: lab command failed (%d): %s" % (code, line[:80]))
+
+
+def lab_many(lines, chunk=700):
+    """Several lab commands per write (the driver takes one per line)."""
+    batch = []
+    for line in lines + [None]:
+        if line is None or (batch and sum(len(b) + 3 for b in batch) + len(line) > chunk):
+            if batch:
+                args = " ".join("'%s'" % b for b in batch)
+                code, out = run("printf '%%s\\n' %s > %s/cmd" % (args, DBG), quiet=True)
+                if code:
+                    print(out)
+                    sys.exit("ERROR: lab commands failed (%d): %s" % (code, batch[0][:80]))
+            batch = []
+        if line is not None:
+            batch.append(line)
+
+
+def ensure_debugfs():
+    run("[ -d %s ] || mount -t debugfs none /sys/kernel/debug" % DBG, quiet=True)
+    code, _ = run("[ -d %s ]" % DBG, quiet=True)
+    if code:
+        sys.exit("ERROR: %s missing: is the 0003 kernel booted with xdroid_gfx_kf.enable=1?" % DBG)
+
+
+def info():
+    _, out = run("cat %s/info" % DBG, quiet=True)
+    vals = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            vals[parts[0]] = parts[1]
+    return out, vals
+
+
+def show_log(n):
+    run("dmesg | grep -E 'gfx-kf|RTKit' | tail -n %d" % n)
+
+
+def dump(region, off, length):
+    name = {"win": "window", "heap": "heap"}[region]
+    blk = 4096
+    first, last = off // blk, (off + length + blk - 1) // blk
+    run("dd if=%s/%s bs=%d skip=%d count=%d 2>/dev/null | hexdump -C | sed 's/^/+%#x /'"
+        % (DBG, name, blk, first, last - first, first * blk))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="what", required=True)
+    sub.add_parser("info")
+    sub.add_parser("restart")
+    f = sub.add_parser("fender")
+    f.add_argument("state", type=int)
+    i = sub.add_parser("init")
+    i.add_argument("--no-send", action="store_true")
+    d = sub.add_parser("dump")
+    d.add_argument("region", choices=["win", "heap"])
+    d.add_argument("off", type=lambda x: int(x, 0))
+    d.add_argument("length", type=lambda x: int(x, 0))
+    lg = sub.add_parser("log")
+    lg.add_argument("-n", type=int, default=30)
+    c = sub.add_parser("cmd")
+    c.add_argument("line")
+    args = ap.parse_args()
+
+    ensure_debugfs()
+    if args.what == "info":
+        print(info()[0])
+    elif args.what == "restart":
+        lab("restart")
+        show_log(8)
+    elif args.what == "fender":
+        lab("fender %d" % args.state)
+        show_log(3)
+    elif args.what == "init":
+        _, vals = info()
+        win_pa, heap_pa = int(vals["window"], 0), int(vals["heap"], 0)
+        m = layout_g10p(win_pa, heap_pa)
+        lab("zero win %#x %#x" % (WIN_INIT, 0x100000 - WIN_INIT))
+        lab("zero heap 0 %#x" % HEAP_SIZE)
+        lab_many(m.commands())
+        print("wrote %d words" % sum(len(w) for w in m.words.values()))
+        if not args.no_send:
+            lab("send 0x20 %#x" % (MSG_INIT | (win_pa + WIN_INIT)))
+            run("sleep 1", quiet=True)
+            show_log(15)
+            print("firmware's copy of the init page:")
+            dump("win", WIN_FW_INIT_COPY & ~0xf, 0xa0)
+    elif args.what == "dump":
+        dump(args.region, args.off, args.length)
+    elif args.what == "log":
+        show_log(args.n)
+    elif args.what == "cmd":
+        lab(args.line)
+        show_log(5)
+
+
+if __name__ == "__main__":
+    main()
