@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); the work-ring format is being mapped toward a first job. The GPU core itself has not run anything yet.** This is a
+**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); next is a command that makes the GPU core work. The GPU core itself has not run anything yet.** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -608,3 +608,51 @@ gpu-lab.py try --poke "heap 0x32020 0x1" --poke "heap 0x33004 VA+0x80000" \
 Next: where the scheduler finds that object (tables at fw `0x69538`), then
 the queue's command ring and a command that completes without touching the
 hardware (the A10 has such a "skip" job), which proves the submission path.
+
+### Lab session 5 (2026-11-18): the first command completes
+
+**`gpu-lab.py try --job wait0`**: one queue on work ring 0 with one type-4
+command (wait until a stamp reaches 0, already true). The firmware takes the
+ring entry, binds the queue to scheduler slot 0, processes the command and
+reports it done: ring 0 consumer `+0x00` = 1 (and `+0x10` = 1), queue
+consumer `Q+0x10` = 1 = `Q+0x18`, `Q+0x14` = `Q+0x50` = 1, the queue
+state's `+0x30` = 1, status block `+0x0` = `0x00040000`, `+0x4` = `0x14`,
+`+0xc` = `0x00010000`. No crash. The GPU core itself is not involved yet.
+
+The submission format as far as known:
+
+| structure | field | meaning |
+| --- | --- | --- |
+| work ring k (`X+8k`) | `[0]` index block | `+0x00` firmware consumer, `+0x10` second firmware index, `+0x20` host producer |
+| | `[4]` entries | 0x20 bytes each |
+| ring entry | `+0x04` | queue Q |
+| | `+0x08` | Q's new command write index (equal to Q's consumer: nothing to do, and the scheduler then crashes on an unbound slot) |
+| | `+0x0c` (byte) | scheduler slot / engine id |
+| queue Q | `+0x00` | queue state (`+0x30` gets the write index, `+0x50` ring size, 256) |
+| | `+0x04` | command ring: 32-bit pointers to commands |
+| | `+0x10`, `+0x14`, `+0x18` | consumer, ?, write index (firmware) |
+| | `+0x84` | status block (byte `+2` = 4 while running) |
+| | `+0x20`, `+0x38` (bytes), `+0x0c` | copied into the scheduler slot at bind (`0x124de`) |
+| command | `+0x00` | type (dispatch `0x14cce`) |
+
+Command types by the size the firmware cleans: 0 = `0x5b0` (A10 geometry
+`0x600`), 1 = `0x900` (A10 fragment `0x908`), 2 = `0x630`, 3 = `0x2c0` (A10
+compute `0x2c8`, also type 3), 4 = `0x1c`, 5 = `0x14`, 6 = `0x1c`, 7 =
+`0x40`, 8 = none (skipped), 9 = `0x44`. Type 4 is a stamp wait: `+0x04`
+stamp address, `+0x08` target, `+0x0c` `0x80` = no further dependency,
+`+0x10` bits 8-14 go to the slot bind; a no-op (type 8) alone leaves the
+slot unbound and the scheduler crashes (`0x12a66`).
+
+Lab reliability: the lab's reset is now **unbinding and rebinding the
+driver** (the domain powers down on unbind, probe boots fresh firmware).
+`restart` after a failed boot is poisoned: RTKit still thinks the firmware
+runs, sends its shutdown request to the stopped coprocessor, and the next
+boot acknowledges that stale request (AP state 0x10) and fails. `try`
+rebinds; `probe` rebinds, patches the image, rewrites the layout
+(`--send`) and does a clean restart of the live firmware.
+
+Next: the compute command (type 3, `0x2c0` bytes; the A10's is `0x2c8` with
+a microsequence of StartCompute/WaitIRQ/FinalizeCompute/End) with a GPU
+program that only halts, and a completion stamp the host can read. That
+needs the GPU page tables (context 0 root at `heap + 0x100000`) to map the
+command data.

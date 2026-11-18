@@ -163,6 +163,14 @@ def layout_g10p(win_pa, heap_pa):
     m.w32("heap", HEAP_T + 0x914c, fw_va(roots))
     m.w64("heap", roots, heap_pa + HEAP_GPU_ROOT)
     m.w32("heap", HEAP_T + 0x9150, 1)
+    # P fields iOS's init builder sets (0xfffffff006b81b38..ba4): +0x1644 = 1,
+    # +0x1650/+0x1654 = 1, +0x165c..+0x168b all ones (unit masks? the A10
+    # has one scheduling unit per engine at P+0x16c0..), +0x168c = 0
+    m.w32("heap", HEAP_P + 0x1644, 1)
+    m.w32("heap", HEAP_P + 0x1650, 1)
+    m.w32("heap", HEAP_P + 0x1654, 1)
+    for off in range(0x165c, 0x168c, 4):
+        m.w32("heap", HEAP_P + off, 0xffffffff)
     # P: I/O table
     for k in range(IO_ENTRIES):
         if k == IO_FENDER:
@@ -176,6 +184,34 @@ def layout_g10p(win_pa, heap_pa):
         m.w32("heap", e + 0xc, size)
         m.w32("heap", e + 0x14, 1)
     return m
+
+
+def job_wait0():
+    """One queue on work ring 0 holding one type-4 command (wait for a stamp
+    to reach 0: satisfied at once). The firmware binds the queue to scheduler
+    slot 0 and completes the command without touching the GPU core."""
+    ring0_idx = HEAP_PAGES + 0x2000          # ring 0's index block
+    ring0_ent = HEAP_PAGES + 0x3000          # ring 0's entries
+    q, status, qstate, cmdring, cmd, stamp = (HEAP_SCRATCH + 0x1000 * i for i in range(6))
+    w = [
+        (ring0_ent + 0x04, fw_va(q)),        # entry: queue
+        (ring0_ent + 0x08, 1),               #        new command write index
+        (ring0_ent + 0x0c, 0),               #        scheduler slot / engine id
+        (q + 0x00, fw_va(qstate)),           # queue: state
+        (q + 0x04, fw_va(cmdring)),          #        command ring (pointers)
+        (q + 0x84, fw_va(status)),           #        status block
+        (qstate + 0x50, 0x100),              # state: ring size
+        (cmdring + 0x00, fw_va(cmd)),        # command 0
+        (cmd + 0x00, 4),                     # type 4: wait for stamp
+        (cmd + 0x04, fw_va(stamp)),          #   stamp address
+        (cmd + 0x08, 0),                     #   target
+        (cmd + 0x0c, 0x80),                  #   no other dependency
+        (ring0_idx + 0x20, 1),               # ring 0 producer index: last
+    ]
+    return ["heap %#x %#x" % kv for kv in w]
+
+
+JOBS = {"wait0": job_wait0}
 
 
 def run(cmd, timeout=60, quiet=False):
@@ -254,11 +290,29 @@ FW_IMAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))), "firmware", "apple", "gfx-t8015.bin")
 
 
+def rebind():
+    """Fresh start: unbind the lab driver (the GFX domain powers down) and
+    bind it again (probe boots the firmware, Fender state from the module
+    parameter). The only reset that always works: after a failed boot RTKit
+    still thinks the firmware runs, and restart's shutdown request to the
+    stopped coprocessor poisons the next boot."""
+    dev, drv = "204d20000.gfx-kf", "/sys/bus/platform/drivers/xdroid-gfx-kf"
+    run("echo %s > %s/unbind" % (dev, drv), quiet=True)
+    code, _ = run("echo %s > %s/bind" % (dev, drv), timeout=60, quiet=True)
+    if code:
+        sys.exit("ERROR: rebinding the lab driver failed")
+    ensure_debugfs()
+
+
 def restart_retry(tries=3):
-    """Domain power cycle and restart; a late acknowledgement from the old
-    firmware can make the first boot fail (RTKit sees AP state 0x10)."""
-    for _ in range(tries):
-        reset_domain()
+    """Restart the firmware. A crashed coprocessor needs a GFX domain power
+    cycle first. A live one must not get one: restart would send its
+    shutdown request to a dead coprocessor, the request stays in the mailbox
+    and the next boot acknowledges it (RTKit sees AP state 0x10 and fails)."""
+    for attempt in range(tries):
+        _, out = run("cat %s/info" % DBG, quiet=True)
+        if "running" not in out or attempt:
+            reset_domain()
         code, _ = run("echo restart > %s/cmd" % DBG, timeout=60, quiet=True)
         if code == 0:
             return
@@ -305,6 +359,21 @@ def crash_pc(log):
     return words.get(hdr[0] + 0x18 + 4 * 15) if hdr else None
 
 
+def write_layout(extra=()):
+    """layout_g10p() (and extra 'heap|win OFF VALUE...' pokes) into fresh buffers."""
+    _, vals = info()
+    win_pa, heap_pa = int(vals["window"], 0), int(vals["heap"], 0)
+    m = layout_g10p(win_pa, heap_pa)
+    lab("zero win %#x %#x" % (WIN_INIT, 0x100000 - WIN_INIT))
+    lab("zero heap 0 %#x" % HEAP_SIZE)
+    pokes = [re.sub(r"VA\+(0x[0-9a-fA-F]+)", lambda x: "%#x" % fw_va(int(x.group(1), 16)), p)
+             for p in extra]
+    pokes = [re.sub(r"HEAP\+(0x[0-9a-fA-F]+)", lambda x: "%#x" % (heap_pa + int(x.group(1), 16)), p)
+             for p in pokes]
+    lab_many(m.commands() + ["poke " + p for p in pokes])
+    return win_pa, heap_pa
+
+
 def probe(addr, settle, send=False):
     """Undefined instruction (Thumb udf #0x5a) at addr; did the firmware reach it?"""
     img = open(FW_IMAGE, "rb").read()
@@ -312,8 +381,10 @@ def probe(addr, settle, send=False):
     word = struct.unpack_from("<I", img, word_off)[0]
     shift = 16 if addr & 2 else 0
     patched = (word & ~(0xffff << shift)) | (0xde5a << shift)
-    lab_many(["fwreset", "fwpoke %#x %#x" % (word_off, patched)])
-    reset_domain()   # RTKit reports the old firmware as crashed here: count lines after it
+    rebind()
+    lab_many(["fwpoke %#x %#x" % (word_off, patched)])
+    if send:
+        write_layout()
     mark = "gpu-lab-mark-%08x" % (addr ^ int.from_bytes(os.urandom(4), "little"))
     run("echo %s > /dev/kmsg" % mark, quiet=True)
     run("echo restart > %s/cmd" % DBG, timeout=60, quiet=True)   # fails if it crashed early
@@ -367,6 +438,7 @@ def main():
                    help="lab command after the init message (repeatable), e.g. "
                         "'send 0x21 0x83000000000000'; HEAP+OFF and WIN+OFF expand to "
                         "physical addresses, VA+OFF to the heap's firmware VA")
+    t.add_argument("--job", choices=sorted(JOBS), help="queue a known job (see job_*)")
     t.add_argument("--poke", action="append", default=[],
                    help="extra 'heap OFF VALUE' or 'win OFF VALUE' words before init")
     lg = sub.add_parser("log")
@@ -379,8 +451,7 @@ def main():
     if args.what == "info":
         print(info()[0])
     elif args.what == "restart":
-        reset_domain()
-        lab("restart")
+        restart_retry()
         show_log(8)
     elif args.what == "fender":
         lab("fender %d" % args.state)
@@ -405,19 +476,11 @@ def main():
         with open(args.file, "wb") as f:
             f.write(fetch(args.region, args.off, args.length))
     elif args.what == "try":
-        lab_many(["fwreset"])
-        restart_retry()
+        rebind()
         lab("fender 1")
-        _, vals = info()
-        win_pa, heap_pa = int(vals["window"], 0), int(vals["heap"], 0)
-        m = layout_g10p(win_pa, heap_pa)
-        lab("zero win %#x %#x" % (WIN_INIT, 0x100000 - WIN_INIT))
-        lab("zero heap 0 %#x" % HEAP_SIZE)
-        pokes = [re.sub(r"VA\+(0x[0-9a-fA-F]+)", lambda x: "%#x" % fw_va(int(x.group(1), 16)), p)
-                 for p in args.poke]
-        pokes = [re.sub(r"HEAP\+(0x[0-9a-fA-F]+)", lambda x: "%#x" % (heap_pa + int(x.group(1), 16)), p)
-                 for p in pokes]
-        lab_many(m.commands() + ["poke " + p for p in pokes])
+        if args.job:
+            args.poke = JOBS[args.job]() + args.poke
+        win_pa, heap_pa = write_layout(args.poke)
         mark = "gpu-lab-try-%08x" % int.from_bytes(os.urandom(4), "little")
         run("echo %s > /dev/kmsg" % mark, quiet=True)
         lab("send 0x20 %#x" % (MSG_INIT | (win_pa + WIN_INIT)))
