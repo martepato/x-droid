@@ -1024,3 +1024,32 @@ in Asahi's notes on the M1 (G13) instruction set, so the G10 encoding is
 related to the documented one, not to the A10's PowerVR. Likely reading of
 the progress marker: set a register to 1, store it to an address taken
 from uniform registers, wait, stop: the first test kernel.
+
+### Apple's compiler for the A11 GPU, on the Mac
+
+Xcode's Metal toolchain (a system cryptex, mounted by `xcrun metal`) has
+`applegpu-nt` and `metal-tt`, and lists **`applegpu_g10p` as an available
+architecture for iOS 16** (`applegpu-nt -available-archs ios 16.0`). So
+Apple's own compiler turns Metal into A11 GPU machine code offline:
+**`scripts/host/g10-compile.py kernel.metal FUNCTION`** (metal -> AIR,
+then `applegpu-nt -arch applegpu_g10p` with a pipeline script). The output
+is a "Mach-O GPU executable applegpu_g10p" whose `__TEXT,__compute` section
+is a GPU object of exactly the kind in `ds.g10p` (`__TEXT,__text` plus the
+same `__GPU_METADATA`/`__GPU_LD_MD`/`__GPU_ARCH_LD_MD` FlatBuffers,
+`agc.main` entry). `metal-objdump` has no instruction printer for it, but
+compiling variations and diffing gives the instruction set (the method
+Asahi used on M1).
+
+First results:
+
+```
+out[0] = 1:                       52 00 01 00 00 00   45 01 00 09 00 c0   12 00   08 01
+Apple's progress marker:          12 00 01 00         45 00 00 09 00 f0   10 00   08 01
+out[tid] = 0x600dc0de + tid:      e2 06 10 04  d2 00 de c0 0d 60  0e 10 86 c0 15 00
+                                  c2 00 00 00  c2 02 02 00  0e 00 c0 c6 1a 02
+                                  45 11 00 01 00 c0  12 00  08 01
+```
+
+`52` loads a 32-bit immediate (6 bytes), `12 xx yy zz` looks like a 16-bit
+immediate load, `45` is the device store (address from uniform registers),
+`08 01` stops.
