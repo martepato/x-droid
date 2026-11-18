@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Fetch iOS's dyld shared cache (user-space frameworks and drivers) for RE.
 
-    scripts/host/ios-dyld.py fetch     # system cryptex dmg -> .cache/ios/ (2.7 GB)
-    scripts/host/ios-dyld.py extract   # mount it read-only, copy the dyld cache
+    scripts/host/ios-dyld.py fetch        # system cryptex dmg -> .cache/ios/ (2.7 GB)
+    scripts/host/ios-dyld.py extract      # mount it read-only, copy the dyld cache
+    scripts/host/ios-dyld.py fetch-os     # main OS dmg -> .cache/ios/ (4.7 GB)
+    scripts/host/ios-dyld.py extract-os   # copy AGXMetalA11.bundle's files (ds.g10p, ...)
 
 The GPU's command buffers, including the SKU programs the GPU firmware
 runs, are built by iOS's user-space Metal driver, which lives in the dyld
@@ -30,6 +32,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 OUT = os.path.join(REPO, ".cache", "ios")
 DMG = os.path.join(OUT, "system-cryptex.dmg")
+OS_DMG = os.path.join(OUT, "os.dmg")
+BUNDLE = "System/Library/Extensions/AGXMetalA11.bundle"
 DYLD = os.path.join(OUT, "dyld")
 
 spec = importlib.util.spec_from_file_location("ios_files", os.path.join(HERE, "ios-files.py"))
@@ -49,7 +53,7 @@ def ipsw_url():
         return json.load(r)["ipsw"]["url"]
 
 
-def fetch():
+def fetch(role="Cryptex1,SystemOS", DMG=DMG):
     """Download the member through range requests with retries, inflating
     as it goes (zipfile's own streaming gave up on a network hiccup)."""
     os.makedirs(OUT, exist_ok=True)
@@ -57,7 +61,7 @@ def fetch():
     remote = ios_files.HTTPRange(url)
     archive = zipfile.ZipFile(io.BufferedReader(remote, buffer_size=1 << 20))
     manifest = plistlib.loads(archive.read("BuildManifest.plist"))
-    member = manifest["BuildIdentities"][0]["Manifest"]["Cryptex1,SystemOS"]["Info"]["Path"]
+    member = manifest["BuildIdentities"][0]["Manifest"][role]["Info"]["Path"]
     info = archive.getinfo(member)
     size = info.file_size
     if os.path.exists(DMG) and os.path.getsize(DMG) == size:
@@ -104,14 +108,34 @@ def fetch():
     os.replace(part, DMG)
 
 
-def extract():
-    if not os.path.exists(DMG):
-        die("run 'fetch' first")
-    out = subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-plist", DMG],
+def mount(dmg):
+    if not os.path.exists(dmg):
+        die("%s is missing: run the fetch first" % dmg)
+    out = subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-plist", dmg],
                          check=True, capture_output=True).stdout
     mounts = [e["mount-point"] for e in plistlib.loads(out)["system-entities"] if "mount-point" in e]
     if not mounts:
         die("hdiutil mounted nothing")
+    return mounts[0]
+
+
+def extract_os():
+    root = mount(OS_DMG)
+    try:
+        dst = os.path.join(OUT, os.path.basename(BUNDLE))
+        if os.path.exists(dst):
+            shutil.rmtree(dst)
+        shutil.copytree(os.path.join(root, BUNDLE), dst, symlinks=True)
+        for dirpath, _, files in os.walk(dst):
+            for name in sorted(files):
+                path = os.path.join(dirpath, name)
+                print("    %-60s %10d" % (os.path.relpath(path, OUT), os.path.getsize(path)))
+    finally:
+        subprocess.run(["hdiutil", "detach", root], check=False, capture_output=True)
+
+
+def extract():
+    mounts = [mount(DMG)]
     try:
         caches = os.path.join(mounts[0], "System", "Library", "Caches", "com.apple.dyld")
         os.makedirs(DYLD, exist_ok=True)
@@ -123,6 +147,8 @@ def extract():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or sys.argv[1] not in ("fetch", "extract"):
-        die("usage: ios-dyld.py fetch | extract")
-    {"fetch": fetch, "extract": extract}[sys.argv[1]]()
+    cmds = {"fetch": fetch, "extract": extract, "extract-os": extract_os,
+            "fetch-os": lambda: fetch("OS", OS_DMG)}
+    if len(sys.argv) != 2 or sys.argv[1] not in cmds:
+        die("usage: ios-dyld.py " + " | ".join(cmds))
+    cmds[sys.argv[1]]()

@@ -1000,3 +1000,27 @@ Plan:
 3. Mimic `performEnqueueKernel` for a minimal CDM control stream.
 4. GPU page tables to place the shader and the stream in GPU memory.
 5. Run it on the phone: the marker in memory = the GPU core executed code.
+
+### Apple's precompiled G10 kernels (`ds.g10p`)
+
+`scripts/host/ios-dyld.py fetch-os` / `extract-os` take the main OS image
+(4.7 GB) and copy `AGXMetalA11.bundle` (`ds.g10p`, metallibs, and eight
+groups of `N_0..N_3.bin` blobs, not yet read). `tools/re/ds.py` reads
+`ds.g10p`: 94 GPU Mach-O objects, each with `__TEXT,__text` and
+FlatBuffer-like metadata (`__GPU_METADATA`, `__GPU_LD_MD`,
+`__GPU_ARCH_LD_MD`). Kernels of interest:
+
+| record | name | code |
+| --- | --- | --- |
+| 0 | `progress_marker_compute` (`compute-progress-marker-driver-gen3`) | `12 00 01 00` `45 00 00 09 00 f0` `10 00` `08 01` (14 bytes) |
+| 59, 89 | (eot) / `agc.background` | `08 01` |
+| 79 | `zero_instance_counts` | `52 00 00 00 00 00` x4, `45 01 a0 08 00 d8 f2 00`, `41 01 00 80`, `08 01` |
+| 93 | `clearvertex` | 34 bytes, ends `41 01 00 80 08 01` |
+| 49 | `gpu_gather_compute` | 632 bytes |
+
+`08 01` is the end-of-program instruction (the 2-byte kernels are only
+that; every kernel ends with it). Opcode `0x45` is the device-memory store
+in Asahi's notes on the M1 (G13) instruction set, so the G10 encoding is
+related to the documented one, not to the A10's PowerVR. Likely reading of
+the progress marker: set a register to 1, store it to an address taken
+from uniform registers, wait, stop: the first test kernel.
