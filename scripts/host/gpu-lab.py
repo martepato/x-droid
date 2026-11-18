@@ -211,7 +211,17 @@ def job_wait0():
     return ["heap %#x %#x" % kv for kv in w]
 
 
-JOBS = {"wait0": job_wait0}
+def job_compute0():
+    """Like wait0, but the command is a zeroed type-3 (compute) command of
+    0x2c0 bytes: shows what the firmware reads from a compute command."""
+    w = job_wait0()
+    cmd = HEAP_SCRATCH + 0x4000
+    keep = [x for x in w if not x.startswith("heap %#x " % (cmd + 4)) and
+            not x.startswith("heap %#x " % (cmd + 8)) and not x.startswith("heap %#x " % (cmd + 0xc))]
+    return [("heap %#x 0x3" % cmd) if x.startswith("heap %#x " % cmd) else x for x in keep]
+
+
+JOBS = {"wait0": job_wait0, "compute0": job_compute0}
 
 
 def run(cmd, timeout=60, quiet=False):
@@ -297,6 +307,10 @@ def rebind():
     still thinks the firmware runs, and restart's shutdown request to the
     stopped coprocessor poisons the next boot."""
     dev, drv = "204d20000.gfx-kf", "/sys/bus/platform/drivers/xdroid-gfx-kf"
+    # Power the GPU core down through the firmware first: cutting the domain
+    # with the core on (Fender state 1) wedged the Fender until a phone
+    # reboot (lab session 6). Fails harmlessly if the firmware is dead.
+    run("echo 'fender 0' > %s/cmd" % DBG, quiet=True)
     run("echo %s > %s/unbind" % (dev, drv), quiet=True)
     code, _ = run("echo %s > %s/bind" % (dev, drv), timeout=60, quiet=True)
     if code:
@@ -414,6 +428,7 @@ def main():
     sub = ap.add_subparsers(dest="what", required=True)
     sub.add_parser("info")
     sub.add_parser("restart")
+    sub.add_parser("rebind")
     f = sub.add_parser("fender")
     f.add_argument("state", type=int)
     i = sub.add_parser("init")
@@ -452,6 +467,9 @@ def main():
         print(info()[0])
     elif args.what == "restart":
         restart_retry()
+    elif args.what == "rebind":
+        rebind()
+        print(info()[0])
         show_log(8)
     elif args.what == "fender":
         lab("fender %d" % args.state)
@@ -477,7 +495,11 @@ def main():
             f.write(fetch(args.region, args.off, args.length))
     elif args.what == "try":
         rebind()
-        lab("fender 1")
+        _, vals = info()
+        if int(vals.get("fender", "0"), 0) & 0x1f != 1:   # probe already powered it
+            code, _ = run("echo 'fender 1' > %s/cmd" % DBG, quiet=True)
+            if code:
+                print("(GPU core power-up failed: Fender %s; going on without it)" % vals.get("fender"))
         if args.job:
             args.poke = JOBS[args.job]() + args.poke
         win_pa, heap_pa = write_layout(args.poke)

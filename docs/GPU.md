@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); next is a command that makes the GPU core work. The GPU core itself has not run anything yet.** This is a
+**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); the compute command is being mapped (session 6). The GPU core itself has not run anything yet.** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -656,3 +656,21 @@ a microsequence of StartCompute/WaitIRQ/FinalizeCompute/End) with a GPU
 program that only halts, and a completion stamp the host can read. That
 needs the GPU page tables (context 0 root at `heap + 0x100000`) to map the
 command data.
+
+### Lab session 6 (2026-11-18): compute command, and a wedged Fender
+
+- `gpu-lab.py try --job compute0` (type-3 command, zeroed): the type-3 path
+  (`0x14eca`) binds the slot with the command's `+0x274` and `+0x278` (byte),
+  then the firmware starts the GPU power-up path (`0x1c594` -> `0x12dc` ->
+  `0x26608`), which touches GPU core registers. With the core unpowered that
+  is a data abort (mode `0x17`): the compute path can only be mapped with a
+  working Fender.
+- **The Fender wedged**: after a rebind (domain cut by unbind) done while the
+  GPU core was on (Fender state 1, firmware alive), every power request
+  (even state 0) stays pending at `0x11`, at probe and after further
+  rebinds; the PMP's GPU gates (`0x235280000`, `+8`) still read on
+  (`0x1f0000ff`). Only a phone reboot clears it. `rebind` now requests
+  Fender state 0 through the firmware before unbinding.
+
+Next after the reboot: `try --job compute0` with the core powered, then
+follow the compute command's fields as before.
