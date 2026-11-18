@@ -8,6 +8,9 @@
                                      send the init message (0x81) on 0x20
     gpu-lab.py dump win|heap OFF LEN hexdump of the window or heap
     gpu-lab.py fetch win|heap OFF LEN FILE   raw copy to the Mac (4 KiB units)
+    gpu-lab.py try                   restart, Fender 1, write the layout, send
+                                     init, print the outcome (crash registers
+                                     and call stack, or messages)
     gpu-lab.py probe ADDR [ADDR...]  plant a Thumb undefined instruction at
                                      each firmware address in turn, restart,
                                      report whether the firmware got there
@@ -25,6 +28,7 @@ it grows as the firmware tells us what it is missing.
 
 import argparse
 import os
+import re
 import struct
 import sys
 
@@ -41,11 +45,15 @@ WIN_FW_INIT_COPY = 0x8e158   # the firmware's copy of the init page (0x98 bytes)
 # Heap: mapped by descriptor 0 at firmware VA 0x100000 (the A10's choice)
 FW_VA_HEAP = 0x100000
 HEAP_SIZE = 0x400000
+# Firmware VA 0x1f0000 maps the firmware's own page table (page table at
+# image 0x38000): a heap mapping across it hangs the descriptor loop.
+HEAP_MAPPED = 0xe0000    # 0x100000-0x1e0000
 HEAP_X = 0x00000     # main context, 0x6ab0 bytes (iOS init header)
 HEAP_P = 0x08000     # device context (X+0xfc)
 HEAP_T = 0x10000     # MMU context table, 0xc100 bytes (iOS init header)
 HEAP_RING = 0x20000  # mapping-ring control (init+0x20)
 HEAP_SEQ = 0x21000   # empty sequence program (init+0x08)
+HEAP_PAGES = 0x30000  # from here: zeroed pages handed out by layout_g10p
 HEAP_IO_RAM = 0x300000   # RAM behind I/O entries we do not know yet
 
 # I/O table in P: 0x18-byte entries {pa, -, size, 0, 1} (A10 P+0x640)
@@ -105,6 +113,7 @@ def layout_g10p(win_pa, heap_pa):
     0x15cf2 reads P+0x640).
     """
     m = Mem()
+    pages = iter(range(HEAP_PAGES, HEAP_MAPPED, 0x1000))  # zeroed 4 KiB pages
     # init page
     m.w64("win", WIN_INIT + 0x00, 0x00980600c1006ab0)
     m.w64("win", WIN_INIT + 0x08, heap_pa + HEAP_SEQ)
@@ -117,9 +126,28 @@ def layout_g10p(win_pa, heap_pa):
     m.w32("win", WIN_DESC + 0x0, FW_VA_HEAP)
     m.w32("win", WIN_DESC + 0x4, heap_pa >> 12)
     m.w32("win", WIN_DESC + 0x8, 0)
-    m.w16pair("win", WIN_DESC + 0xc, HEAP_SIZE >> 12, 0)
+    m.w16pair("win", WIN_DESC + 0xc, HEAP_MAPPED >> 12, 0)
     # X -> P
     m.w32("heap", HEAP_X + 0xfc, fw_va(HEAP_P))
+    # X fields the firmware dereferenced after init (one zeroed page each):
+    # +0xf4 read by 0xba58 from the main task (A10: firmware trace control),
+    # +0xf8 its A10 partner (trace records)
+    for off in (0xf4, 0xf8):
+        m.w32("heap", HEAP_X + off, fw_va(next(pages)))
+    # 13 rings at X+0x00..+0x60, 8 bytes each: [0] index block (the firmware
+    # compares +0x00 and +0x20: two indices on separate cache lines, read by
+    # the pending-work check 0x6d94), [4] presumably the ring entries
+    idx_page = next(pages)
+    for k in range(13):
+        m.w32("heap", HEAP_X + 8 * k, fw_va(idx_page + 0x40 * k))
+        m.w32("heap", HEAP_X + 8 * k + 4, fw_va(next(pages)))
+    # X+0xec: a large firmware state object (0x23f38 uses +0x10, +0x54 and
+    # +0x40b8; the A10's power-state struct is >= 0x4314 bytes): 5 pages
+    big = [next(pages) for _ in range(5)]
+    m.w32("heap", HEAP_X + 0xec, fw_va(big[0]))
+    # its neighbours, iPhOmarchy's busy block (A10: event ring, unit pages)
+    for off in (0xe0, 0xe4, 0xe8, 0xf0):
+        m.w32("heap", HEAP_X + off, fw_va(next(pages)))
     # P: I/O table
     for k in range(IO_ENTRIES):
         if k == IO_FENDER:
@@ -211,21 +239,69 @@ FW_IMAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))), "firmware", "apple", "gfx-t8015.bin")
 
 
-def probe(addr, settle):
+def reset_domain():
+    """Power-cycle the GFX domain: the only reset that revives a crashed coprocessor."""
+    run("gfx-power off >/dev/null && gfx-power on >/dev/null", quiet=True)
+
+
+def crash_words(log):
+    words = {}
+    for m in re.finditer(r"crashlog: ([0-9a-f]{8}): ((?:[0-9a-f]{8} ){4})", log):
+        for i, w in enumerate(m.group(2).split()):
+            words[int(m.group(1), 16) + 4 * i] = int(w, 16)
+    return words
+
+
+def crash_summary(log):
+    """Registers ('Cgra') and call stack ('Cstc') of a firmware crash, as text."""
+    words = crash_words(log)
+    regs = [o for o, w in words.items() if w == 0x43726741]
+    stack = [o for o, w in words.items() if w == 0x43637374]
+    out = []
+    if regs:
+        r = [words.get(regs[0] + 0x18 + 4 * i, 0) for i in range(17)]
+        out.append(" ".join("r%d=%#x" % (i, r[i]) for i in range(13)))
+        out.append("sp=%#x lr=%#x pc=%#x cpsr=%#x" % (r[13], r[14], r[15], r[16]))
+    if stack:
+        n = words.get(stack[0] + 0xc, 0) // 8
+        out.append("stack: " + " ".join("%#x" % words.get(stack[0] + 0x18 + 8 * i, 0)
+                                          for i in range(min(n, 12))))
+    return "\n".join(out) or "no register section"
+
+
+def crash_pc(log):
+    """PC from the crash log's register section ('Cgra'): header, 8 bytes, r0..r15."""
+    words = {}
+    for m in re.finditer(r"crashlog: ([0-9a-f]{8}): ((?:[0-9a-f]{8} ){4})", log):
+        for i, w in enumerate(m.group(2).split()):
+            words[int(m.group(1), 16) + 4 * i] = int(w, 16)
+    hdr = [o for o, w in words.items() if w == 0x43726741]
+    return words.get(hdr[0] + 0x18 + 4 * 15) if hdr else None
+
+
+def probe(addr, settle, send=False):
     """Undefined instruction (Thumb udf #0x5a) at addr; did the firmware reach it?"""
     img = open(FW_IMAGE, "rb").read()
     word_off = addr & ~3
     word = struct.unpack_from("<I", img, word_off)[0]
     shift = 16 if addr & 2 else 0
     patched = (word & ~(0xffff << shift)) | (0xde5a << shift)
-    _, before = run("dmesg | wc -l", quiet=True)
-    lab_many(["fwpoke %#x %#x" % (word_off, patched)])
-    run("echo restart > %s/cmd" % DBG, timeout=60, quiet=True)   # may fail after a crash
+    lab_many(["fwreset", "fwpoke %#x %#x" % (word_off, patched)])
+    reset_domain()   # RTKit reports the old firmware as crashed here: count lines after it
+    mark = "gpu-lab-mark-%08x" % (addr ^ int.from_bytes(os.urandom(4), "little"))
+    run("echo %s > /dev/kmsg" % mark, quiet=True)
+    run("echo restart > %s/cmd" % DBG, timeout=60, quiet=True)   # fails if it crashed early
+    if send:
+        _, vals = info()
+        lab_many(["send 0x20 %#x" % (MSG_INIT | (int(vals["window"], 0) + WIN_INIT))])
     run("sleep %d" % settle, quiet=True)
-    _, out = run("dmesg | tail -n +%d | grep -E 'gfx-kf|RTKit'" % (int(before.split()[-1]) + 1),
-                 quiet=True)
+    _, out = run("dmesg | sed -n '/%s/,$p' | grep -E 'gfx-kf|RTKit'" % mark, quiet=True)
     lab_many(["fwreset"])
-    crashed = "crash" in out.lower()
+    crashed = "firmware crashed" in out
+    pc = crash_pc(out)
+    if crashed:
+        print("    crash PC %s" % ("%#x" % pc if pc is not None else "unknown (no register section)"))
+        crashed = pc == addr
     failed = "failed" in out.lower()
     print("%#07x: %s" % (addr, "REACHED (firmware crashed)" if crashed else
                          "restart failed (reached before the handshake?)" if failed else
@@ -257,6 +333,10 @@ def main():
     pr = sub.add_parser("probe")
     pr.add_argument("addr", nargs="+", type=lambda x: int(x, 0))
     pr.add_argument("--settle", type=int, default=2)
+    pr.add_argument("--send", action="store_true",
+                    help="send the init message after the restart (layout from init --no-send)")
+    t = sub.add_parser("try")
+    t.add_argument("--settle", type=int, default=3)
     lg = sub.add_parser("log")
     lg.add_argument("-n", type=int, default=30)
     c = sub.add_parser("cmd")
@@ -267,6 +347,7 @@ def main():
     if args.what == "info":
         print(info()[0])
     elif args.what == "restart":
+        reset_domain()
         lab("restart")
         show_log(8)
     elif args.what == "fender":
@@ -291,9 +372,33 @@ def main():
     elif args.what == "fetch":
         with open(args.file, "wb") as f:
             f.write(fetch(args.region, args.off, args.length))
+    elif args.what == "try":
+        lab_many(["fwreset"])
+        reset_domain()
+        lab("restart")
+        lab("fender 1")
+        _, vals = info()
+        win_pa, heap_pa = int(vals["window"], 0), int(vals["heap"], 0)
+        m = layout_g10p(win_pa, heap_pa)
+        lab("zero win %#x %#x" % (WIN_INIT, 0x100000 - WIN_INIT))
+        lab("zero heap 0 %#x" % HEAP_SIZE)
+        lab_many(m.commands())
+        mark = "gpu-lab-try-%08x" % int.from_bytes(os.urandom(4), "little")
+        run("echo %s > /dev/kmsg" % mark, quiet=True)
+        lab("send 0x20 %#x" % (MSG_INIT | (win_pa + WIN_INIT)))
+        run("sleep %d" % args.settle, quiet=True)
+        _, out = run("dmesg | sed -n '/%s/,$p' | grep -E 'gfx-kf|RTKit'" % mark, quiet=True)
+        if "firmware crashed" in out:
+            print("firmware crashed:")
+            print(crash_summary(out))
+        else:
+            print("no crash; messages:")
+            for line in out.splitlines():
+                if "crashlog" not in line and "send endpoint" not in line:
+                    print("  " + line.split("] ", 1)[-1])
     elif args.what == "probe":
         for a in args.addr:
-            probe(a, args.settle)
+            probe(a, args.settle, args.send)
     elif args.what == "log":
         show_log(args.n)
     elif args.what == "cmd":

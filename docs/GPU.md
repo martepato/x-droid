@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data) started: the iOS init page is decoded and the lab driver works on the phone; the firmware receives the init message but does not process it yet (lab session 1). The GPU core itself has not run anything yet.** This is a
+**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data and keeps running** (lab session 3, layout in `scripts/host/gpu-lab.py`); next is a first job. The GPU core itself has not run anything yet.** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -519,3 +519,50 @@ there. Checkpoints along the main task:
 
 The first one not reached (with the one before it reached) brackets the
 wait.
+
+### Lab session 3 (2026-11-18): the firmware accepts init
+
+Crash checkpoints (patch 0004, `gpu-lab.py probe`) work; three lessons made
+them reliable:
+
+- A crashed coprocessor only comes back after a GFX power-domain cycle
+  (`gfx-power off/on`); `probe`, `try` and `restart` do that first. RTKit
+  then reports the old firmware as "crashed" with an empty log: only a
+  crash log with a register section (`Cgra`) whose PC is the checkpoint
+  counts.
+- The crash dumps fill the kernel log buffer, so `probe` finds its output
+  after a marker written to `/dev/kmsg` (`dmesg -n 1` keeps them off the
+  serial console).
+- The coprocessor has a write-back data cache: RAM snapshots miss what the
+  firmware wrote recently (its copy of the init page, task records). Crash
+  logs and the uncached heap mapping are reliable.
+
+What the checkpoints showed: the main task reaches the init handler
+(`0x19318`) early and waits on endpoint 0x20; our message arrives, the type
+check passes, the page is mapped and copied, the descriptor page mapped.
+With the heap mapped as 4 MiB from VA `0x100000` the firmware never came
+back from mapping it; `0xe0000` bytes (`0x100000-0x1e0000`, below the
+firmware's own page-table mapping at `0x1f0000`) map fine. The handler then
+runs to its end (`0x19942`). After that, each crash named the next field
+(`gpu-lab.py try` prints registers and call stack):
+
+| crash | cause | layout fix |
+| --- | --- | --- |
+| `0xba62` from main `0x1cc04` | `X+0xf4` is null (read as a structure) | zeroed page at `X+0xf4` (and `X+0xf8`, its A10 partner) |
+| `0x6da0` (pending-work check `0x6d94`) | 13 rings at `X+0x00..+0x60`, 8 bytes each: `[0]` an index block compared at `+0x00`/`+0x20` | index blocks (0x40 bytes each) and a page per ring at `[4]` |
+| `0x241ce` in a firmware task (handler table `0x2fd14`) | `X+0xec` is a large state object (`+0x10`, `+0x54`, `+0x40b8`) | 0x5000 zeroed bytes; pages for `X+0xe0/e4/e8/f0` too |
+
+**With that, init goes through and the firmware stays up** (RTKit running,
+Fender state 1, no messages). It writes into our structures:
+
+- P's I/O table: firmware VAs at entry `+0x8` for entries 0 (Fender,
+  `0xc0d00000`), 2 (`0xc2041000`), 5 (`0xc2021000`) and 6 (`0xc2001000`);
+- T `+0x9170` = 1 and T `+0xb188` = 1 (the main task writes the latter via
+  `0x8e424`, the firmware's T pointer);
+- `X+0xf4`'s page `+0` = 1, and `X+0xec`'s object `+0x10` = 4 (the state
+  the task stores).
+
+Next: what the host is told (the A10 polls a ready flag), the GPU MMU root
+(`P+0x162c`/`+0x1630`, copied to firmware `0x327e0` after init), the I/O
+table entries we only guessed (RGX at entry 3 got no VA), then the queues
+for a first job.
