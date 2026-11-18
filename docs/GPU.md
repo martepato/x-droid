@@ -970,3 +970,33 @@ commands, then launches; a 4-byte token `0xc0000160` follows each launch
 Next: the state-load and launch token layouts (`emitUscStateLoad`,
 `performEnqueueKernel`), a minimal control stream, and a G10 shader that
 only stops (from `AGXCompilerCore`'s encoder).
+
+### How a compute dispatch is put together, and the plan to the first shader
+
+The state-load instructions ("ESL": `LoadShader` and state DMAs) are not
+written by the driver from scratch: the shader compiler hands each shader
+with a precompiled state-load template, and `ESLStateLoadEncoderGen1::
+emitUscStateLoad` copies it and patches addresses in (shifted to bit 24 and
+up). The driver itself only encodes the state DMAs (`addImageStateDMA`,
+`addIndirectUniformDMA`, `finish`, ...). A dispatch therefore needs three
+formats: CDM control-stream tokens, ESL state-load instructions, and the
+shader in the G10 instruction set.
+
+iOS's compiler cannot run on the Mac (it is an iOS library inside the
+shared cache), but iPhOmarchy found Apple's **precompiled driver shaders**
+for this GPU: `ds.g10p` in `AGXMetalA11.bundle` (94 Mach-O GPU objects,
+container format solved, notes in their `A11-GPU-G10P-ISA.md`), among them a
+compute kernel `compute-progress-marker-driver-gen3`. A tiny Apple-compiled
+compute kernel that writes a marker is the ideal first GPU-core test. The
+file is on the main OS volume (IPSW member `087-86698-044.dmg`, 4.7 GB),
+not in the system cryptex.
+
+Plan:
+
+1. Fetch the OS image, take `ds.g10p`, extract the progress-marker kernel.
+2. From the driver (`ComputeProgramVariant` constructor,
+   `AGCDeserializedReply`, `emitUscStateLoad`) work out how a compiled
+   kernel becomes `LoadShader` plus program setup.
+3. Mimic `performEnqueueKernel` for a minimal CDM control stream.
+4. GPU page tables to place the shader and the stream in GPU memory.
+5. Run it on the phone: the marker in memory = the GPU core executed code.
