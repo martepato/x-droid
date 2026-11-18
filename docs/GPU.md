@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-17): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2). The GPU core itself has not run anything yet.** This is a
+**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). The GPU core itself has not run anything yet.** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -340,7 +340,7 @@ So none of the PMP work was needed: the GFX power domain from the main CPU,
 the V4 mailbox at coprocessor + `0x8000`, and the A10's window and run bit
 are enough. iPhOmarchy's dark mailbox came from the A10 (V2) mailbox layout.
 
-## Experiment 3: GPU endpoints and Fender power (prepared, not run yet)
+## Experiment 3: GPU endpoints and Fender power
 
 `kernel/phase1-patches/0002-...`: after the handshake the test driver starts
 the endpoints the A10 firmware uses (init `0x20`, doorbell `0x21`) and logs
@@ -355,5 +355,31 @@ Boot arguments for the run: `xdroid_gfx_kf.enable=1
 xdroid_gfx_kf.fender_state=1 apple_rtkit.dyndbg=+p` (the last one makes
 RTKit log `Discovered endpoint 0x..` for every endpoint the firmware has).
 
-Then (phase 3 proper): the G10P init data (iPhOmarchy's port of
-`pvr_apple_layout.c`) and a first job.
+### Result (2026-11-18): endpoints up, GPU core powered
+
+```
+RTKit: received endpoint bitmap 0x3 with base 0x0    (system endpoints 0x00, 0x01)
+RTKit: received endpoint bitmap 0x3 with base 0x1    (0x20, 0x21)
+gfx-kf: start endpoint 0x20: 0
+gfx-kf: start endpoint 0x21: 0
+gfx-kf: Fender state before request: 0x0
+gfx-kf: Fender state 1 reached (0x1)
+gfx-kf: rgx+0x10: 00000000 00000000 000007e1 00000000
+```
+
+- The A11 firmware has exactly the A10's application endpoints, init
+  `0x20` and doorbell `0x21`, and only system endpoints 0 and 1 (no syslog
+  or crashlog endpoint). Both start without error; the firmware sends nothing
+  on them by itself (it waits for the host's init data, as on the A10).
+- The Fender takes power state 1 within the 100 ms poll, so the "dead
+  sequencer" iPhOmarchy saw was the coprocessor not running. Minutes later it
+  still reads 1, the GFX domain `0x1f0003ff`, no crash.
+- The GPU core's window (`0x204000000`) is readable without a bus error. In
+  its first KiB only `+0x18` is nonzero: `0x000007e1` (the A10's revision
+  register). Everything else, including `+0x00` (clock control on Rogue), is
+  0; most likely the core's clocks are still gated, which on the A10 the
+  firmware sets up during init. Reading further while state 1 holds is safe
+  with `regread 0x204000000 <n>` after checking `regread 0x204d01000 1` is 1.
+
+Next (phase 3 proper): the G10P init data (iPhOmarchy's port of
+`pvr_apple_layout.c`) sent on endpoint `0x20`, then a first job.
