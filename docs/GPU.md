@@ -1053,3 +1053,29 @@ out[tid] = 0x600dc0de + tid:      e2 06 10 04  d2 00 de c0 0d 60  0e 10 86 c0 15
 `52` loads a 32-bit immediate (6 bytes), `12 xx yy zz` looks like a 16-bit
 immediate load, `45` is the device store (address from uniform registers),
 `08 01` stops.
+
+### Where the state load comes from
+
+A compiled kernel's metadata (`tools/re/fbs.py` dumps the FlatBuffers) is
+small: `__GPU_LD_MD` names the kernel and its type ("compute"), a few
+flags; `__GPU_METADATA` holds `agc.main`, counts and mostly empty vectors.
+There is no state-load program in it. The driver builds it when it creates
+the pipeline: `ComputeProgramVariant`'s constructor calls
+`ProgramVariantESLState<ComputeArgumentTable, 6>::ProgramVariantESLState(
+type, device, AGCDeserializedReply, ...)` (`0x209ec4448`, 0x41dc bytes),
+which drives `ESLStateLoadEncoderGen1` (constructor, `addIndirectUniformDMA`,
+`addImageStateDMA`, `addIndirectSamplerStateDMA`, `finish`) from the reply.
+Decoding that constructor gives the `LoadShader`/state-DMA encoding; with
+it, the CDM stream (from `performEnqueueKernel`) and GPU page tables, a
+kernel compiled by `g10-compile.py` can run on the phone.
+
+What is in hand for the first dispatch:
+
+| piece | status |
+| --- | --- |
+| firmware init, queues, scheduler, SKU programs | working (sessions 3-11) |
+| compute start (op 41, CDM registers) | known from firmware and kernel driver |
+| shader machine code | Apple's compiler, on the Mac (`g10-compile.py`) |
+| state load (ESL) | builder located (`ProgramVariantESLState`), not decoded |
+| CDM control stream | builder located (`performEnqueueKernel`), partly read |
+| GPU page tables | GART with two levels (`AGXGartPageDirEntry`/`PageTabEntry`), parameters copied from a config structure, not decoded |
