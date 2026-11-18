@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); **the firmware schedules our compute command and executes its microsequence ("SKU commands")** (session 10, `gpu-lab.py probe ... --job compute2`); next is a valid SKU program that drives the compute unit. The GPU core itself has not run anything yet.** This is a
+**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); **a compute command runs its full life cycle: scheduled, microsequence executed, retired, completion stamp written, event posted to the host** (session 11, `XD_Q20=2 XD_Q38=1 gpu-lab.py try --job compute2`); the GPU core has not run a shader yet. The GPU core itself has not run anything yet.** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -820,3 +820,49 @@ command type 2"), as it should for op 2. The fetch loop advances by
 
 Next: the SKU command set (op handlers from the table at `0xda62`), an End
 op, and the ops that start the compute unit and wait for it.
+
+### Lab session 11 (2026-11-18): a full compute command life cycle
+
+**The SKU command set** (interpreter `0xd694`, jump table `0xda62`, ops
+1-0x2c). Op word: bits 0-5 opcode, further fields per op (bits 8-11 or
+28-31 = 2: the operand is an immediate in the next word, else a register of
+the interpreter's register file). A handler consumes its operand words and
+the common path (`0xf42c`) adds 4 for the op word.
+
+| op | meaning |
+| --- | --- |
+| 1 | wait for a firmware event bit (`word >> 6`, mask at fw `0x8e294`): the WaitIRQ analogue |
+| 4 / 5 / 6 | write a GPU register, 8 / 32 / 64-bit, offset `word >> 12` |
+| 8 / 9 / 10 | read a GPU register into the register file |
+| 11 / 12 | poll a GPU register until `(reg & mask) == value`, 32 / 64-bit |
+| 14 / 15 | store 32 / 64 bits to a firmware address: `[op] [address] [value]` |
+| 16 / 17 | load 32 / 64 bits from memory into the register file |
+| 21 / 23 / 30 | compare / add immediate / conditional relative jump |
+| 34-42 | large ops with many pointers (data-master starts, presumably) |
+| 43 | **finalize**, 0x20 bytes: retires the command (`0x13814`) and stores `[+0x10]` at address `[+0x0c]` |
+| 44 | touches GPU registers around `0x18030` after `0x12732` |
+| 2, 7, 13, 18-20, 28, 29, 40 | invalid: "Unknown SKU command type" |
+
+**Test program** (`job_compute2`): op 14 stores `0x11111111`, op 43
+finalizes and stores `0x22222222`. Both appear; the command retires.
+
+**After the retirement** the firmware needs (each found by its crash):
+
+- context state `+0x00` -> a fence word (compared with `+0x08`, `0x65f6`),
+  `+0x64` the next context block;
+- **`cmd+0x26c`: completion stamp record** (0x18 bytes: `+0x0` address,
+  `+0x8` = `cmd+0x274` value, `+0xc` flags), the A10's host stamp
+  (address `+0x26c`, value `+0x274`). Bits 8-14 of the value also select the
+  scheduling entry at bind;
+- **`X+0x68`/`X+0x6c`: the event ring to the host** (index block with the
+  firmware producer at `+0x20`; entries). After the command, entry 0 reads
+  `{1, 1, 0, 0, 0, 0x37100, 0x186000 (scheduling entry), 0, 0x180000
+  (queue)}` and the producer index is 1.
+
+Result: stamps `0x11111111`, `0x22222222`, `0x33000033`, one event, no
+crash, firmware still running. `wait0` still completes.
+
+Next: the compute start op (one of 34-42; the A10's StartCompute takes CDM
+register arguments, a context state and a PDS halt program), GPU page
+tables for the command data, and a halt-only shader. iOS's AGXG10P is the
+reference for the op layouts.

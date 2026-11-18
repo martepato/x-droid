@@ -55,6 +55,7 @@ HEAP_RING = 0x20000  # mapping-ring control (init+0x20)
 HEAP_SEQ = 0x21000   # empty sequence program (init+0x08)
 HEAP_PAGES = 0x30000  # from here: zeroed pages handed out by layout_g10p
 HEAP_SCRATCH = 0x80000   # 0x80000-0xe0000: zeroed, mapped, free for experiments
+HEAP_EVENTS = 0xd0000    # firmware -> host event ring entries (X+0x6c)
 HEAP_IO_RAM = 0x300000   # RAM behind I/O entries we do not know yet
 HEAP_GPU_ROOT = 0x100000  # context 0 GPU page-table root (GPU reads it by PA)
 
@@ -143,6 +144,11 @@ def layout_g10p(win_pa, heap_pa):
     for k in range(13):
         m.w32("heap", HEAP_X + 8 * k, fw_va(idx_page + 0x40 * k))
         m.w32("heap", HEAP_X + 8 * k + 4, fw_va(next(pages)))
+    # X+0x68/+0x6c: the firmware's event ring towards the host (index block,
+    # firmware producer at +0x20; entries): posted after a command completes
+    # (0x6b36). The A10 had its event ring at X+0xdc/+0xe0.
+    m.w32("heap", HEAP_X + 0x68, fw_va(idx_page + 0x40 * 13))
+    m.w32("heap", HEAP_X + 0x6c, fw_va(HEAP_EVENTS))
     # X+0xec: a large firmware state object (0x23f38 uses +0x10, +0x54 and
     # +0x40b8; the A10's power-state struct is >= 0x4314 bytes): 5 pages
     big = [next(pages) for _ in range(5)]
@@ -264,6 +270,7 @@ def job_compute2():
     cmd = HEAP_SCRATCH + 0x4000
     ctx = HEAP_SCRATCH + 0x8000
     useq = HEAP_SCRATCH + 0xc000
+    stamp = HEAP_SCRATCH + 0xd000
     return job_compute_on(2) + [
         "heap %#x 0x2" % ent,                       # entry: data master 2 (compute)
         # queue +0x20 / +0x38: copied into the slot; 0x12924 sets the slot's bit
@@ -277,14 +284,32 @@ def job_compute2():
         # 0x13ac0 needs channel bits & Q+0x44 & slot unit mask
         "heap %#x 0x1" % (HEAP_SCRATCH + 0x44),
         "heap %#x %#x" % (cmd + 0x14, fw_va(ctx)),   # cmd: context state (0x74 bytes; A10 too)
+        # context state +0x00: pointer to a fence word compared with +0x08
+        # after completion (0x65f6); +0x64 links the next block (0 = end)
+        "heap %#x %#x" % (ctx, fw_va(HEAP_SCRATCH + 0xe000)),
         # queue context chain read by 0x6bf4: Q+8 -> S, S+4 -> T2, T2+4 -> T3
         "heap %#x %#x" % (HEAP_SCRATCH + 0x0008, fw_va(HEAP_SCRATCH + 0x9000)),
         "heap %#x %#x" % (HEAP_SCRATCH + 0x9004, fw_va(HEAP_SCRATCH + 0xa000)),
+        # S+0x08: where the post-completion path (0x65f6) stores the value of
+        # the command's +0x284 record (a per-context "last completed" word)
+        "heap %#x %#x" % (HEAP_SCRATCH + 0x9008, fw_va(HEAP_SCRATCH + 0xf000)),
         "heap %#x %#x" % (HEAP_SCRATCH + 0xa004, fw_va(HEAP_SCRATCH + 0xb000)),
-        # microsequence (A10: cmd+0x1e8 pointer, +0x1ec size): End only
+        # microsequence ("SKU commands", interpreter 0xd694; cmd+0x1e8 pointer,
+        # +0x1ec size as on the A10). Op word: bits 0-5 opcode, bits 28-31 = 2
+        # for an immediate operand. Test program:
+        #   op 14 (store 32 bits): [op] [address] [value]       -> stamp+0
+        #   op 43 (finalize, 0x20 bytes): retires the command through
+        #         0x13814 and stores [+0x10] at address [+0x0c]  -> stamp+4
         "heap %#x %#x" % (cmd + 0x1e8, fw_va(useq)),
-        "heap %#x 0x4" % (cmd + 0x1ec),
-        "heap %#x 0x2" % useq,                         # op 2: End (A10)
+        "heap %#x 0x2c" % (cmd + 0x1ec),
+        "heap %#x 0x2000000e %#x 0x11111111" % (useq, fw_va(stamp)),
+        "heap %#x 0x2b 0x0 0x0 %#x 0x22222222 0x0 0x0 0x0" % (useq + 0xc, fw_va(stamp + 4)),
+        # cmd+0x26c: completion stamp record (0x18 bytes, written after the
+        # command retires, 0x6a3c): +0x0 address, +0x8 (= cmd+0x274) value,
+        # +0xc flags. The A10's host stamp too (+0x26c address, +0x274
+        # value). Bits 8-14 of the value also pick the scheduling entry at
+        # bind, so they stay 0 here (entry 0).
+        "heap %#x %#x 0x0 0x33000033 0x0" % (cmd + 0x26c, fw_va(stamp + 8)),
     ]
 
 
