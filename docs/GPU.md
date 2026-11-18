@@ -866,3 +866,42 @@ Next: the compute start op (one of 34-42; the A10's StartCompute takes CDM
 register arguments, a context state and a PDS halt program), GPU page
 tables for the command data, and a halt-only shader. iOS's AGXG10P is the
 reference for the op layouts.
+
+### Where this stands, and what is left (2026-11-18)
+
+Names from the firmware's strings: the data masters are **TA**, **3D** and
+**CL** (compute); registers are `AGX_CR_*` (`AGX_CR_USC_CDM_SERV`,
+`..._VDM_...`, `..._PDM_...`): this is Apple's own GPU family (the "AGX"
+line Asahi Linux reverse-engineered for M1, G13), in its first generation
+(G10, A11). The invalid SKU ops are types iOS defines but this firmware
+does not support (`AGFSKUCommandTypeRegWriteStream`, `...Jump`, `...Call`,
+`...Return`).
+
+The SKU programs for TA/3D/CL starts are most likely written by iOS's
+**user-space** Metal driver, not by the kernel (the kernel extension
+contains no such op words): their layouts are in the dyld shared cache of
+the root filesystem, which `scripts/host/ios-files.py` does not fetch yet.
+
+What is done: the GPU coprocessor boots, the firmware accepts our init
+data, programs the GPU MMU with our root, and runs a compute command's
+whole life cycle with a microsequence we wrote.
+
+What is left before anything is drawn, roughly in order:
+
+1. The CL start op and the CDM registers it programs (from the firmware's
+   op handlers 34-42, ideally with iOS's user-space driver as reference).
+2. GPU page tables (the format behind `+0x17038`; likely ARM64-style as on
+   M1's UAT, to be tested).
+3. A shader in the G10 instruction set that only stops, then one that
+   writes memory: the first proof the GPU core executes anything. The G10
+   ISA is an ancestor of the G13 ISA Asahi documented; iPhOmarchy solved
+   its instruction lengths offline.
+4. Rendering: TA (tiler) and 3D data masters, parameter buffers, vertex
+   and fragment shaders: much more register state than compute.
+5. A real driver stack for Android: kernel DRM driver, Mesa driver with a
+   G10 compiler (Asahi's AGX compiler is the closest starting point),
+   gralloc/EGL/Vulkan integration.
+
+Unlike Asahi on M1 (which traced macOS under its m1n1 hypervisor), we
+cannot watch iOS drive this GPU, so every field is found by experiment or
+static reading.
