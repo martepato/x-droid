@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data and keeps running** (lab session 3, layout in `scripts/host/gpu-lab.py`); next is a first job. The GPU core itself has not run anything yet.** This is a
+**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); the work-ring format is being mapped toward a first job. The GPU core itself has not run anything yet.** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -566,3 +566,45 @@ Next: what the host is told (the A10 polls a ready flag), the GPU MMU root
 (`P+0x162c`/`+0x1630`, copied to firmware `0x327e0` after init), the I/O
 table entries we only guessed (RGX at entry 3 got no VA), then the queues
 for a first job.
+
+### Lab session 4 (2026-11-18): doorbell, GPU MMU root, work rings
+
+`gpu-lab.py try` now takes `--poke 'heap OFF VALUE'` (before init; `VA+OFF`
+and `HEAP+OFF` expand to the heap's firmware VA / physical address) and
+`--then 'LAB COMMAND'` (after init), and retries the restart (a late power
+acknowledgement from the old firmware can fail the first boot).
+
+- **Doorbell** (`send 0x21 0x83000000000000`, the A10's kick) wakes the main
+  task. It first drains the **mapping-update ring** (`init+0x20` -> control
+  block: `[0]` index block, consumer `+0x00`, producer `+0x10`, 8-bit; `[4]`
+  256 entries of 16 bytes in the memory-descriptor format, flag bit 0 =
+  map/unmap; consumer `0x1999c`).
+- Then the GPU power-up path (`0x1c4xx`) programs the **GPU MMU**: `T+0x914c`
+  points to 64-bit page-table roots per context, `T+0x9150..` are bitmasks
+  of valid contexts; for each, the firmware writes the context number to GPU
+  `+0x17030` and `root >> 12` to `+0x17038` (`0x19abe`). Verified on the
+  phone: GPU register `0x204017038` reads `0x00802500`, our root page
+  (`heap + 0x100000`). The layout gives context 0 an empty 16 KiB root.
+- After a kick the firmware also writes X `+0x69ac` = 1, X `+0x69c4` =
+  `0xabcdabcd`, and fills the `X+0xec` state object up to `+0x4190`
+  (timestamps at `+0x40d8`/`+0x4100`, `+0x40dc` = 6).
+- **Work rings** (13 at `X+8k`): index block `+0x00` is the firmware's
+  consumer, `+0x20` the host's producer; entries are 0x20 bytes. A
+  non-empty ring is processed straight after init, no kick needed
+  (`0x2167c`, from main via `0x1da4a`). Entry: `+0x04` queue pointer Q,
+  `+0x08` a value copied to `Q+0x18` and `[Q+0]+0x30`, `+0x0c` (byte) an id
+  passed to the scheduler `0x147de`. Q: `+0x00` queue state pointer,
+  `+0x84` status block pointer (the firmware sets its byte `+2` to 4),
+  `+0x20`/`+0x38`/`+0x50`/`+0x7c` read, `+0x64` set to 1.
+- Current stop: with ring 0 entry 0 -> Q (scratch `0x80000`), Q+0x84 ->
+  `0x81000`, Q+0 -> `0x82000`, the scheduler (`0x147de` -> `0x129b0`)
+  crashes at `0x12a66` on a null per-id object:
+
+```
+gpu-lab.py try --poke "heap 0x32020 0x1" --poke "heap 0x33004 VA+0x80000" \
+  --poke "heap 0x80084 VA+0x81000" --poke "heap 0x80000 VA+0x82000"
+```
+
+Next: where the scheduler finds that object (tables at fw `0x69538`), then
+the queue's command ring and a command that completes without touching the
+hardware (the A10 has such a "skip" job), which proves the submission path.

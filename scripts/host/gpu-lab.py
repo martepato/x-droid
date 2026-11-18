@@ -54,7 +54,9 @@ HEAP_T = 0x10000     # MMU context table, 0xc100 bytes (iOS init header)
 HEAP_RING = 0x20000  # mapping-ring control (init+0x20)
 HEAP_SEQ = 0x21000   # empty sequence program (init+0x08)
 HEAP_PAGES = 0x30000  # from here: zeroed pages handed out by layout_g10p
+HEAP_SCRATCH = 0x80000   # 0x80000-0xe0000: zeroed, mapped, free for experiments
 HEAP_IO_RAM = 0x300000   # RAM behind I/O entries we do not know yet
+HEAP_GPU_ROOT = 0x100000  # context 0 GPU page-table root (GPU reads it by PA)
 
 # I/O table in P: 0x18-byte entries {pa, -, size, 0, 1} (A10 P+0x640)
 P_IO_TABLE = 0x640
@@ -148,6 +150,19 @@ def layout_g10p(win_pa, heap_pa):
     # its neighbours, iPhOmarchy's busy block (A10: event ring, unit pages)
     for off in (0xe0, 0xe4, 0xe8, 0xf0):
         m.w32("heap", HEAP_X + off, fw_va(next(pages)))
+    # mapping-update ring (init+0x20, consumer 0x1999c on a doorbell kick):
+    # [0] index block (consumer +0x00, producer +0x10, 8-bit), [4] 256
+    # entries of 16 bytes in the memory-descriptor format
+    m.w32("heap", HEAP_RING + 0x0, fw_va(next(pages)))
+    m.w32("heap", HEAP_RING + 0x4, fw_va(next(pages)))
+    # GPU MMU roots (power-up path 0x19abe after a doorbell): T+0x914c points
+    # to 64-bit root PAs per context, T+0x9150.. are bitmasks of valid
+    # contexts; the firmware writes the context to GPU +0x17030 and the root
+    # >> 12 to +0x17038. Context 0: an empty (zeroed) 16 KiB root, PA only.
+    roots = next(pages)
+    m.w32("heap", HEAP_T + 0x914c, fw_va(roots))
+    m.w64("heap", roots, heap_pa + HEAP_GPU_ROOT)
+    m.w32("heap", HEAP_T + 0x9150, 1)
     # P: I/O table
     for k in range(IO_ENTRIES):
         if k == IO_FENDER:
@@ -237,6 +252,17 @@ def fetch(region, off, length):
 
 FW_IMAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))), "firmware", "apple", "gfx-t8015.bin")
+
+
+def restart_retry(tries=3):
+    """Domain power cycle and restart; a late acknowledgement from the old
+    firmware can make the first boot fail (RTKit sees AP state 0x10)."""
+    for _ in range(tries):
+        reset_domain()
+        code, _ = run("echo restart > %s/cmd" % DBG, timeout=60, quiet=True)
+        if code == 0:
+            return
+    sys.exit("ERROR: firmware restart failed %d times" % tries)
 
 
 def reset_domain():
@@ -337,6 +363,12 @@ def main():
                     help="send the init message after the restart (layout from init --no-send)")
     t = sub.add_parser("try")
     t.add_argument("--settle", type=int, default=3)
+    t.add_argument("--then", action="append", default=[],
+                   help="lab command after the init message (repeatable), e.g. "
+                        "'send 0x21 0x83000000000000'; HEAP+OFF and WIN+OFF expand to "
+                        "physical addresses, VA+OFF to the heap's firmware VA")
+    t.add_argument("--poke", action="append", default=[],
+                   help="extra 'heap OFF VALUE' or 'win OFF VALUE' words before init")
     lg = sub.add_parser("log")
     lg.add_argument("-n", type=int, default=30)
     c = sub.add_parser("cmd")
@@ -374,18 +406,29 @@ def main():
             f.write(fetch(args.region, args.off, args.length))
     elif args.what == "try":
         lab_many(["fwreset"])
-        reset_domain()
-        lab("restart")
+        restart_retry()
         lab("fender 1")
         _, vals = info()
         win_pa, heap_pa = int(vals["window"], 0), int(vals["heap"], 0)
         m = layout_g10p(win_pa, heap_pa)
         lab("zero win %#x %#x" % (WIN_INIT, 0x100000 - WIN_INIT))
         lab("zero heap 0 %#x" % HEAP_SIZE)
-        lab_many(m.commands())
+        pokes = [re.sub(r"VA\+(0x[0-9a-fA-F]+)", lambda x: "%#x" % fw_va(int(x.group(1), 16)), p)
+                 for p in args.poke]
+        pokes = [re.sub(r"HEAP\+(0x[0-9a-fA-F]+)", lambda x: "%#x" % (heap_pa + int(x.group(1), 16)), p)
+                 for p in pokes]
+        lab_many(m.commands() + ["poke " + p for p in pokes])
         mark = "gpu-lab-try-%08x" % int.from_bytes(os.urandom(4), "little")
         run("echo %s > /dev/kmsg" % mark, quiet=True)
         lab("send 0x20 %#x" % (MSG_INIT | (win_pa + WIN_INIT)))
+        run("sleep 1", quiet=True)
+        for line in args.then:
+            line = re.sub(r"HEAP\+(0x[0-9a-fA-F]+)", lambda x: "%#x" % (heap_pa + int(x.group(1), 16)), line)
+            line = re.sub(r"WIN\+(0x[0-9a-fA-F]+)", lambda x: "%#x" % (win_pa + int(x.group(1), 16)), line)
+            line = re.sub(r"VA\+(0x[0-9a-fA-F]+)", lambda x: "%#x" % fw_va(int(x.group(1), 16)), line)
+            code, _ = run("echo '%s' > %s/cmd" % (line, DBG), quiet=True)
+            if code:
+                print("(%s failed: firmware already crashed?)" % line)
         run("sleep %d" % args.settle, quiet=True)
         _, out = run("dmesg | sed -n '/%s/,$p' | grep -E 'gfx-kf|RTKit'" % mark, quiet=True)
         if "firmware crashed" in out:
