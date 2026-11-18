@@ -905,3 +905,37 @@ What is left before anything is drawn, roughly in order:
 Unlike Asahi on M1 (which traced macOS under its m1n1 hypervisor), we
 cannot watch iOS drive this GPU, so every field is found by experiment or
 static reading.
+
+### iOS's own SKU programs (2026-11-18)
+
+`scripts/host/ios-dyld.py` fetches the IPSW's system cryptex (2.7 GB, into
+`.cache/ios/`) and copies out the dyld shared cache; `tools/re/` has the
+readers (`kc.py` kernelcache, `fw.py` GPU firmware, `dsc.py` dyld cache
+with its local symbols: the A11 Metal driver `AGXMetalA11.bundle` has 5334
+named functions in an `AGX::G10` namespace, and `AGXCompilerCore` holds the
+shader compiler backend).
+
+The SKU programs are written by the **kernel** driver: AGXG10P has an
+`AGXSKUEncoder` (`agxk_sku_encoder.cpp`) that appends ops to a stream at
+`[encoder+0x68]`. Emitters found (op word, size):
+
+| op word | size | use |
+| --- | --- | --- |
+| `0x22` (34), `0x23` (35), wait `0x801` | 0x60, 0x34 | one data master's start/end (event 0x20) |
+| `0x24`..`0x27` (36-39), wait `0x201` | 0x74, 0x48, 0x48, 0x34 | another data master (event 8) |
+| `0x29` (41), `0x2a` (42), wait `0x101` | 0x48, 0x2c | **compute (CL)**: start/end (event 4) |
+| `0x19` (25) / `0x80000019` | 0x20 | timestamp (`AGXSKUEncoder::encodeTimeStamp`) |
+| `0x9000001f` / `0x1000001f` (31) | 0x10 | conditional wait/barrier around the CL ops |
+| `0x40000018` (24) | 4 | **end of program**; the encoder then stores the program address and size into `cmd+0x1e8`/`+0x1ec` |
+
+The compute program (`0xfffffff006b94380..`): [op 31] op 41 (CDM start:
+`+0x04` two command addresses, `+0x14` `cmd+0x10`, `+0x24` `cmd+0x27c`,
+`+0x2c` = `cmd+0x1f0`, `+0x38` = `cmd+0x2bc`, `+0x3c` `cmd+0x04` (8 bytes),
+...) op 25 (timestamp) op 1 (`0x101`: wait for event 4, compute done)
+[op 31] op 25 op 42 (CDM end: `+0x1c` `cmd+0x270` (8 bytes), `+0x24` the
+stream address after it, ...) op 24.
+
+Next: the firmware's op-41 handler (`0xed3a`) for the CDM registers it
+writes from these fields, and the kernel code that fills the firmware
+command (`cmd+0x04`, `+0x10`, `+0x1f0`, `+0x27c`) from user space's
+`AGXComputeCommandRec`.
