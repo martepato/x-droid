@@ -759,3 +759,43 @@ Next: what moves a pre-processed compute command to execution (the callers
 of `0xd694`), then the SKU command set (which ops start the CDM, wait for
 its interrupt, write the completion stamp). iOS's AGXG10P builds these
 programs, so its code is the reference for the op encodings.
+
+### Lab session 9 (2026-11-18): from pre-processing to the kick
+
+Execution path for a pre-processed command, mapped with probes
+(`gpu-lab.py probe ADDR --send --job compute2` now writes the job too):
+
+- The firmware power state machine (`0x232fa`, event handler `0x23f38`)
+  calls the **kick** `0xd30c` when the busy flag `0x5d574` is clear. The
+  kick marks started commands (`cmd+0x860` = 1) and calls the **SKU
+  interpreter** `0xd694` once per data master (0 at `0xd5dc`, 1, 2 at
+  `0xd5f4`, 3), or only for data master 0 when slots of priority 0 are
+  pending (`0xd652`).
+- **Queue `+0x20` = data master, queue `+0x38` = priority.** At bind
+  (`0x124de` -> `0x12924`) the slot's bit is set in three scheduler mask
+  arrays at fw `0x68fa0`: `+0x80 + 16*dm`, `+0xc0 + 16*priority`,
+  `+0x50 + 16*class` (class 2 for type-3 commands, hard-coded at
+  `0x14ed8`). Priority-0 slots are only scheduled in the data-master-0
+  pass and are excluded from the others, so a compute queue needs
+  `Q+0x38` != 0 (job `compute2`: `Q+0x20` = 2, `Q+0x38` = 1, overridable
+  with `XD_Q20`/`XD_Q38`).
+- The interpreter walks three hardware channels (fw `0x5d540 + 0x70*n`,
+  set up by `0xcc80`): class 1, 0 and 2 (channel 2 = compute). Channel unit
+  masks come from P through the init handler: **`P+0x15f8`** per-channel
+  disable bits, **`P+0x1604`** channel 0, **`P+0x1600`** channel 1,
+  **`P+0x1608`** channel 2 (copied to fw `0x32758..0x32768`; also
+  `P+0x15fc` -> `+0x75c`, `P+0x160c` -> `+0x76c`, `P+0x1634` -> `+0x790`).
+  The layout now sets the three masks to all ones.
+- With that, the interpreter finds the slot (`0x10b9c`, `0xd6e6`), but the
+  scheduling-entry selector `0x144a2` (three tiers by masks at
+  `0x68fa0+0x120` and `+0x20`, each calling the round-robin pick
+  `0x13ac0`) returns nothing, so no SKU command is fetched (`0xda4e`).
+- `0x8070` (power-up) programs GPU registers from P: `P+0x18/0x1c`,
+  `P+0x50..0x74` and `P+0x350..0x374` pairs (the A11's GPU address
+  windows, cf. the A10's `P+0x00..0x27`).
+- The crash dumps flush the coprocessor's cache well enough to read the
+  scheduler's masks from the window afterwards (not always the config
+  block at `0x32000`).
+
+Next: why `0x13ac0` rejects the slot (its exits), then the first SKU
+command.

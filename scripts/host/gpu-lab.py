@@ -175,6 +175,13 @@ def layout_g10p(win_pa, heap_pa):
     # 0x73e2 from 0x2f870..) and clears it. Without it the scheduler calls
     # a null handler as soon as a real command arrives.
     m.w32("heap", HEAP_T + 0xb1bc, 1)
+    # Hardware channel unit masks (init copies P+0x15f8.. to fw 0x32758..;
+    # 0xcc80 builds the channels from them): P+0x15f8 per-channel disable
+    # bits (0 = all enabled), P+0x1604 channel 0, P+0x1600 channel 1,
+    # P+0x1608 channel 2 (compute, class 2). Zero masks = no unit available:
+    # the scheduler never picks a command.
+    for off in (0x1600, 0x1604, 0x1608):
+        m.w32("heap", HEAP_P + off, 0xffffffff)
     # P fields iOS's init builder sets (0xfffffff006b81b38..ba4): +0x1644 = 1,
     # +0x1650/+0x1654 = 1, +0x165c..+0x168b all ones (unit masks? the A10
     # has one scheduling unit per engine at P+0x16c0..), +0x168c = 0
@@ -259,6 +266,10 @@ def job_compute2():
     useq = HEAP_SCRATCH + 0xc000
     return job_compute_on(2) + [
         "heap %#x 0x2" % ent,                       # entry: data master 2 (compute)
+        # queue +0x20 / +0x38: copied into the slot; 0x12924 sets the slot's bit
+        # in mask arrays 0x68fa0+0x80+16*[+0x20] and +0xc0+16*[+0x38]
+        "heap %#x %#x" % (HEAP_SCRATCH + 0x20, int(os.environ.get("XD_Q20", "2"), 0)),
+        "heap %#x %#x" % (HEAP_SCRATCH + 0x38, int(os.environ.get("XD_Q38", "1"), 0)),
         "heap %#x %#x" % (cmd + 0x14, fw_va(ctx)),   # cmd: context state (0x74 bytes; A10 too)
         # queue context chain read by 0x6bf4: Q+8 -> S, S+4 -> T2, T2+4 -> T3
         "heap %#x %#x" % (HEAP_SCRATCH + 0x0008, fw_va(HEAP_SCRATCH + 0x9000)),
@@ -439,7 +450,7 @@ def write_layout(extra=()):
     return win_pa, heap_pa
 
 
-def probe(addr, settle, send=False):
+def probe(addr, settle, send=False, job=None):
     """Undefined instruction (Thumb udf #0x5a) at addr; did the firmware reach it?"""
     img = open(FW_IMAGE, "rb").read()
     word_off = addr & ~3
@@ -449,10 +460,11 @@ def probe(addr, settle, send=False):
     rebind()
     lab_many(["fwpoke %#x %#x" % (word_off, patched)])
     if send:
-        write_layout()
+        write_layout(JOBS[job]() if job else ())
     mark = "gpu-lab-mark-%08x" % (addr ^ int.from_bytes(os.urandom(4), "little"))
     run("echo %s > /dev/kmsg" % mark, quiet=True)
     run("echo restart > %s/cmd" % DBG, timeout=60, quiet=True)   # fails if it crashed early
+    run("echo 'fender 1' > %s/cmd" % DBG, quiet=True)   # restart leaves the core off
     if send:
         _, vals = info()
         lab_many(["send 0x20 %#x" % (MSG_INIT | (int(vals["window"], 0) + WIN_INIT))])
@@ -497,7 +509,8 @@ def main():
     pr.add_argument("addr", nargs="+", type=lambda x: int(x, 0))
     pr.add_argument("--settle", type=int, default=2)
     pr.add_argument("--send", action="store_true",
-                    help="send the init message after the restart (layout from init --no-send)")
+                    help="write the layout and send the init message after the restart")
+    pr.add_argument("--job", choices=sorted(JOBS), help="with --send: queue this job too")
     t = sub.add_parser("try")
     t.add_argument("--settle", type=int, default=3)
     t.add_argument("--then", action="append", default=[],
@@ -577,7 +590,7 @@ def main():
                     print("  " + line.split("] ", 1)[-1])
     elif args.what == "probe":
         for a in args.addr:
-            probe(a, args.settle, args.send)
+            probe(a, args.settle, args.send, args.job)
     elif args.what == "log":
         show_log(args.n)
     elif args.what == "cmd":
