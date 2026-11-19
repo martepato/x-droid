@@ -83,6 +83,12 @@ GPU_SHADER = 0x110000    # heap page mapped at USC_BASE
 GPU_STREAM = 0x114000    # heap page mapped at GPU_DATA_VA: the CDM control stream
 GPU_BUFFER = 0x118000    # heap page mapped at GPU_DATA_VA + 0x4000: the shader's output
 GPU_SPARE = 0x11c000     # zeroed page behind every other GPU page we map
+# Preamble loads (uniform DMA) address memory as a 32-bit word offset in a
+# register from STATE_BASE (session 12: r0 = 0x4100 faulted at
+# 0x17_0001_0400); the firmware's power-up path writes the 0x17 into
+# GPU+0x11874. The layout maps STATE_BASE to the output page.
+STATE_BASE = 0x1700000000
+GPU_L1C, GPU_L2C = 0x120000, 0x10c800
 
 
 def gart_config_g10():
@@ -109,6 +115,19 @@ def gpu_map(heap_pa, va, heap_off, l1, l2, leaf_bits=1):
     return ["heap %#x %#x" % (HEAP_GPU_ROOT + 4 * i0, l0e),
             "heap %#x %#x %#x" % (l1 + 8 * i1, l1e & 0xffffffff, l1e >> 32),
             "heap %#x %#x %#x" % (l2 + 8 * i2, l2e & 0xffffffff, l2e >> 32)]
+
+
+def poke_blob(heap_off, data, per_line=32):
+    """'heap OFF W...' lines for data, at most per_line words each, zero
+    runs skipped (the heap starts zeroed)."""
+    data = data + b"\0" * (-len(data) % 4)
+    words = struct.unpack("<%dI" % (len(data) // 4), data)
+    out = []
+    for i in range(0, len(words), per_line):
+        chunk = words[i:i + per_line]
+        if any(chunk):
+            out.append("heap %#x %s" % (heap_off + 4 * i, " ".join("%#x" % w for w in chunk)))
+    return out
 
 
 def words_of(data):
@@ -398,7 +417,7 @@ def shader_store(addr, value):
             + bytes.fromhex("45 11 00 01 00 c0  12 00  08 01"))
 
 
-def cdm_stream(shader_off, regs=2):
+def cdm_stream(shader_off, regs=2, threads=1, group=1):
     """CDM control stream for one direct dispatch of 1x1x1 threads (iOS
     performEnqueueKernel / emitComputeProgramVariantAndArguments):
     launch {header, preamble offset | register chunks << 2, total threads
@@ -406,11 +425,53 @@ def cdm_stream(shader_off, regs=2):
     0x80000000 ends the stream (ComputeContext::endComputePass). Header 3 =
     no shared memory, no uniforms, no textures."""
     assert shader_off % 64 == 0
-    launch = [3, shader_off | (regs & 0xf) << 2, 1, 1, 1, 1, 1, 1]
+    hdr = int(os.environ.get("XD_HDR", "3"), 0)    # 0x13: uniforms (bits 8:4)
+    launch = [hdr, shader_off | (regs & 0xf) << 2, threads, 1, 1, group, 1, 1]
     return struct.pack("<10I", *launch, 0xc0000160, 0x80000000)
 
 
 DISPATCH_MAGIC = 0xc0de600d
+
+# Apple's compiler output (g10-compile.py) for
+#   kernel void k1(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]])
+#   { out[tid] = 0x600dc0de + tid; }
+# It reads the buffer address from u0:u1.
+KERNEL_K1 = bytes.fromhex("e2061004 d200dec00d60 0e1086c01500 c2000000 c2020200"
+                          "0e00c0c61a02 451100010 0c0 1200 0801".replace(" ", ""))
+
+
+def g10_mov(reg, imm):
+    """52 RR imm32: 32-bit immediate into register reg (RR = reg * 2)."""
+    return bytes([0x52, 2 * reg]) + struct.pack("<I", imm)
+
+
+def g10_uload(dest, count, base=0, extra=0):
+    """The preamble's uniform load (ESLStateLoadEncoderGen1::
+    addIndirectUniformDMA, offset 0): 8 bytes, 0x1b (0x3b for dest >= 0x80)
+    | dest << 9 | count << 21 (32 = 0) | base register << 27, from the
+    64-bit address in that register pair. XD_ULD_EXTRA ORs in more bits
+    (0x40 = bit 16 of the driver's register spec, 0x80 its flag)."""
+    w = (0x1b if dest < 0x80 else 0x3b) | (dest & 0x7f) << 9 | (count & 0x1f) << 21 | base << 27 | extra
+    return struct.pack("<Q", w)
+
+
+def g10_launch_main(off, chunks=1, mode=0):
+    """The 8-byte word finish() emits first (ESLStateLoadEncoderGen1 +0x60,
+    built by the ProgramVariantESLState constructor at 0x209ec8264):
+    0xf | register chunks << 4 (16 = 0) | 1 << 16 | mode << 36 | main
+    shader offset >> 6 << 38. Starts the per-thread main shader; the state
+    program then stops (08 01)."""
+    assert off % 64 == 0
+    return struct.pack("<Q", 0x1000f | (chunks & 0xf) << 4 | (mode & 3) << 36 | (off >> 6) << 38)
+
+
+G10_WAIT = bytes.fromhex("3800")      # what finish() emits before the jump
+G10_STOP = bytes.fromhex("0801")
+
+
+def g10_jump(off):
+    """finish()'s jump to the main shader: 40 c0 + 32-bit offset from USC_BASE."""
+    return bytes.fromhex("40c0") + struct.pack("<I", off)
 
 
 def job_dispatch(heap_pa):
@@ -429,9 +490,9 @@ def job_dispatch(heap_pa):
     useq = HEAP_SCRATCH + 0xc000
     stamp = HEAP_SCRATCH + 0xd000
     misc = HEAP_SCRATCH + 0x10000       # op 41's counter (u64 = 1) and zero words
-    stream = cdm_stream(shader_off, regs)
     stream_va, out_va = GPU_DATA_VA, GPU_DATA_VA + GPU_PAGE
-    code = shader_store(out_va, DISPATCH_MAGIC)
+    code, data, threads, group = program(os.environ.get("XD_SHADER", "store"), shader_off, out_va)
+    stream = cdm_stream(shader_off, regs, threads, group)
     # block +8 (GPU+0x14000): with the stream end there the CDM read from
     # +0x28 on until it faulted; XD_CDM8=end restores that
     cdm8 = stream_va + len(stream) if os.environ.get("XD_CDM8") == "end" else stream_va
@@ -463,11 +524,53 @@ def job_dispatch(heap_pa):
         "heap %#x %#x %#x" % (cmd + 0x68, stream_va & 0xffffffff, stream_va >> 32),
         "heap %#x %#x %#x" % (cmd + 0x70, cdm8 & 0xffffffff, cdm8 >> 32),
         "heap %#x %s" % (GPU_STREAM, words_of(stream)),
-        "heap %#x %s" % (GPU_SHADER + shader_off, words_of(code)),
-    ] + gpu_map(heap_pa, USC_BASE, GPU_SHADER, GPU_L1A, GPU_L2A, leaf) \
+    ] + poke_blob(GPU_SHADER + shader_off, code) \
+      + [x for off, blob in data for x in poke_blob(GPU_BUFFER + off, blob)] + gpu_map(heap_pa, USC_BASE, GPU_SHADER, GPU_L1A, GPU_L2A, leaf) \
       + gpu_map(heap_pa, stream_va, GPU_STREAM, GPU_L1B, GPU_L2B, leaf) \
       + gpu_map(heap_pa, out_va, GPU_BUFFER, GPU_L1B, GPU_L2B, leaf) \
+      + gpu_map(heap_pa, STATE_BASE, GPU_BUFFER, GPU_L1C, GPU_L2C, leaf) \
       + fill_l2(heap_pa, GPU_L2A, {0}, leaf) + fill_l2(heap_pa, GPU_L2B, {0, 1}, leaf)
+
+
+UBLOCK = 0x3f00     # output-page offset of the uniform block the preamble loads
+
+
+def program(name, off, out_va):
+    """(shader bytes at USC offset off, [(output-page offset, bytes)],
+    threads, threadgroup size) for XD_SHADER=name:
+    store   the hand-made store (session 12): out[0] = DISPATCH_MAGIC
+    uload   preamble loads u0:u1 from out+UBLOCK (= out_va + 0x40) through
+            STATE_BASE, waits,
+            stores 0xc0de6001 through [u0:u1]: tests the uniform load
+    kernel  state program: load u0:u1 = out_va, start Apple's compiled k1
+            (or XD_KERNEL hex) at off + 0x200 per thread, stop:
+            out[i] = 0x600dc0de + i for XD_THREADS threads (default 1) in
+            groups of XD_GROUP (XD_START=jump: session 12's branch, one lane)"""
+    uload = g10_uload(0, int(os.environ.get("XD_ULD_COUNT", "2"), 0), 0,
+                      int(os.environ.get("XD_ULD_EXTRA", "0"), 0))
+    # uniform block at output page +UBLOCK, seen through STATE_BASE
+    pre = g10_mov(0, UBLOCK // 4) + g10_mov(1, 0) + uload + G10_WAIT
+    if name == "store":
+        return shader_store(out_va, DISPATCH_MAGIC), [], 1, 1
+    if name == "uload":
+        code = (pre + g10_mov(0, 0xc0de6001) + bytes.fromhex("45 01 00 09 00 c0  12 00")
+                + G10_STOP)
+        return code, [(UBLOCK, struct.pack("<QQ", out_va + 0x40, 0))], 1, 1
+    if name == "kernel":
+        threads = int(os.environ.get("XD_THREADS", "1"), 0)
+        group = int(os.environ.get("XD_GROUP", str(min(threads, 32))), 0)
+        main = off + 0x200
+        if os.environ.get("XD_START", "word") == "jump":     # session 12: one lane only
+            code = pre + g10_jump(main)
+        else:
+            code = (g10_mov(0, UBLOCK // 4) + g10_mov(1, 0) + uload
+                    + g10_launch_main(main, int(os.environ.get("XD_MAIN_CHUNKS", "1"), 0),
+                                      int(os.environ.get("XD_MAIN_MODE", "0"), 0))
+                    + G10_STOP)
+        kern = bytes.fromhex(os.environ["XD_KERNEL"]) if "XD_KERNEL" in os.environ else KERNEL_K1
+        code = code + b"\0" * (0x200 - len(code)) + kern
+        return code, [(UBLOCK, struct.pack("<QQ", out_va, 0))], threads, group
+    sys.exit("ERROR: XD_SHADER must be store, uload or kernel")
 
 
 def fill_l2(heap_pa, l2, used, leaf):
@@ -802,7 +905,22 @@ def main():
         for region, off, length in JOB_DUMPS.get(args.job, []):
             print("%s %#x:" % (region, off))
             dump(region, off, length)
+        if args.job == "dispatch" and os.environ.get("XD_SHADER") == "kernel" \
+                and "XD_KERNEL" not in os.environ:
+            n = int(os.environ.get("XD_THREADS", "1"), 0)
+            _, out = run("dd if=%s/heap bs=4096 skip=%d count=4 2>/dev/null | od -An -v -tx4 | head -n %d"
+                         % (DBG, GPU_BUFFER // 4096, (n + 3) // 4), timeout=300, quiet=True)
+            got = [int(w, 16) for w in out.split()][:n]
+            bad = [i for i, w in enumerate(got) if w != (0x600dc0de + i) & 0xffffffff]
+            print("compiled kernel: %d threads, %d correct, %s" % (
+                n, n - len(bad) - (n - len(got)),
+                "ALL CORRECT" if not bad and len(got) == n else "first bad: %s" % bad[:8]))
         if args.job == "dispatch":
+            _, out = run("[ -x /tmp/peek ] && { /tmp/peek 0x204017018; /tmp/peek 0x204017028; "
+                         "/tmp/peek 0x204017040 2; } || echo 'no /tmp/peek (push-file.py "
+                         "tools/peek/peek /tmp/peek)'", quiet=True)
+            print("MMU fault registers (pending, status, info, VA >> 8):")
+            print(out)
             _, out = run("dd if=%s/heap bs=4096 skip=%d count=1 2>/dev/null | head -c 4 | od -An -tx4"
                          % (DBG, GPU_BUFFER // 4096), quiet=True)
             got = out.strip()

@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); **a compute command runs its full life cycle: scheduled, microsequence executed, retired, completion stamp written, event posted to the host** (session 11, `XD_Q20=2 XD_Q38=1 gpu-lab.py try --job compute2`); **and the GPU core runs a shader: a compute dispatch through our page tables and CDM stream stores a word to GPU memory and completes** (session 12, `gpu-lab.py try --job dispatch`).** This is a
+**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); **a compute command runs its full life cycle: scheduled, microsequence executed, retired, completion stamp written, event posted to the host** (session 11, `XD_Q20=2 XD_Q38=1 gpu-lab.py try --job compute2`); **and the GPU core runs Apple-compiled Metal compute kernels: 4000 threads in 16 threadgroups, all results correct** (session 13, `XD_SHADER=kernel XD_THREADS=4000 XD_GROUP=250 gpu-lab.py try --job dispatch`).** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -1250,3 +1250,56 @@ console with `scripts/host/push-file.py tools/peek/peek /tmp/peek`
 Next: real compiled kernels (the preamble's uniform load and the jump to
 the main shader, `38 00` + `40 c0 ...`), threadgroups larger than one
 thread, then the TA/3D data masters for rendering.
+
+### Session 13 (2026-11-19): Apple-compiled kernels, thousands of threads
+
+`XD_SHADER=kernel XD_THREADS=4000 XD_GROUP=250 gpu-lab.py try --job
+dispatch` runs Apple's compiled `out[tid] = 0x600dc0de + tid`
+(`KERNEL_K1`, from `g10-compile.py`) over 4000 threads in 16 threadgroups
+and prints `compiled kernel: 4000 threads, 4000 correct, ALL CORRECT`.
+`XD_KERNEL=<hex>` runs any other compiled kernel the same way (one buffer
+argument at `u0:u1`).
+
+**The state-load program** (what launch word 1 points at; iOS's ESL,
+`ESLStateLoadEncoderGen1`) for a compute dispatch is:
+
+```
+52 00 <word offset>        r0 = offset of the uniform data (32-bit words)
+52 02 00000000             r1 = 0 (unused)
+<uniform load, 8 bytes>    u0.. <- memory at STATE_BASE + r0 * 4
+<start word, 8 bytes>      run the main shader per thread
+08 01                      stop
+```
+
+- **Uniform load** (`addIndirectUniformDMA` with offset 0):
+  `0x1b | dest << 9 | count << 21 | base register << 27` (`0x3b` for
+  dest >= 0x80; count 32 = 0). The register holds a *word offset* from a
+  fixed base, `0x17_0000_0000` (found by the fault `0x17_0001_0400` for
+  `r0 = 0x4100`; the firmware's power-up path writes the `0x17` into
+  `GPU+0x11874`, and `0x11` into `GPU+0x1187c`). The layout maps that base
+  to the output page. Larger offsets go through `d2 02 imm32` and an
+  `0e` add first in iOS.
+- **Start word** (`ESLStateLoadEncoderGen1+0x60`, built at
+  `0x209ec8264`, emitted first by `finish()`): `0xf | register chunks << 4
+  | 1 << 16 | mode << 36 | (main shader offset >> 6) << 38`. Without it the
+  hardware never starts the per-thread phase.
+- `38 00` + `40 c0 <32-bit offset>` (what `finish()` emits when the
+  compiler supplied a uniform preamble) is a plain branch: code after it
+  runs once, in the state program's single lane, with garbage thread IDs
+  (`thread_position_in_grid` read `0x883ba72f`, an atomic counter over 4
+  threads counted 1). Session 12's `store` program worked only because it
+  needs no thread ID. `XD_START=jump` reproduces this.
+- `08 01` ends the state program; the main shader keeps running.
+- Launch header word 0: `3` or `0x13` (uniform field set) both work here.
+
+**G10 instructions met in compiled kernels** (for reading compiler output):
+`e2 RR 10 04` thread_position_in_grid, `a2 RR 30 00`
+thread_position_in_threadgroup, `a2 RR 33 00` thread_index_in_simdgroup,
+`a2 RR 04 00` threads_per_threadgroup, `62 RR 00 00`
+threadgroup_position_in_grid, `c2 RR UU 00` move from uniform, `92 RR
+imm16` 16-bit immediate, `0e ...` integer add (with shift), `45 ...`
+device store, `12 00` wait, `08 01` stop.
+
+Next: the uniform layout iOS gives a compiled kernel beyond buffer 0 (the
+argument table, from the compiler's metadata), threadgroup memory (launch
+header bits 3:0), then the render data masters.
