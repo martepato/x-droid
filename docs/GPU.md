@@ -1078,7 +1078,7 @@ What is in hand for the first dispatch:
 | shader machine code | Apple's compiler, on the Mac (`g10-compile.py`) |
 | state load (ESL) | builder located (`ProgramVariantESLState`), not decoded |
 | CDM control stream | builder located (`performEnqueueKernel`), partly read |
-| GPU page tables | GART with two levels (`AGXGartPageDirEntry`/`PageTabEntry`), parameters copied from a config structure, not decoded |
+| GPU page tables | decoded (session 12, below): three levels, 16 KiB pages |
 
 ### The state load is a preamble shader
 
@@ -1133,3 +1133,77 @@ Asahi's documented M1 CDM stream; the type numbers differ):
 So the whole dispatch is: CDM stream = [launch -> preamble] [0xc0000160]
 [terminate]; the preamble loads uniforms and jumps to the kernel; the
 firmware's op 41 points the CDM at the stream (`GPU+0x14020`).
+
+### Session 12 (2026-11-19): GPU page tables, shader base, a first real dispatch job
+
+**GPU page tables** (iOS `AGXGartG10`; the parameters come from
+`AGXSharedGartTableBackingG10`, filled at `0xfffffff006b94960`, the same
+0x68 bytes iOS copies into init page `+0x24..+0x8b`):
+
+| level | VA bits | entry | contents |
+| --- | --- | --- | --- |
+| L0 (root, `GPU+0x17038` = PA >> 12) | 39:30 | 32-bit | `((L1 PA >> 12) << 4) \| 1` |
+| L1 | 29:21 | 64-bit | `L2 PA (1 KiB aligned) \| 3` |
+| L2 | 20:14 | 64-bit | `page PA \| 1 \| prot0 << 1 \| prot4 << 62` |
+
+16 KiB pages, 40-bit VAs. The leaf's bit 1 is a permission from the
+mapping's flags (set when flag bit 2 is clear: most likely read-only;
+untested), bit 62 is set for the kernel's own regions. The config block
+(`gpu-lab.py gart_config_g10()`): page size `0x4000`, shift 14, 3 levels,
+then per level {entry size, low bits, OA shift, VA shift, entries, page
+size, valid = 1, OA mask, VA mask}; the firmware reads `+0x24` (page size),
+`+0x29/+0x2a` (L0 low bits / OA shift), `+0x38` (L0 OA mask), `+0x48` (L1
+entry size) to walk the tables itself.
+
+iOS's GPU VA regions (table at `0xfffffff00554d7b8`): `0x11_0000_0000`
+(4 GiB, shaders), `0x13_0000_0000` (4 GiB), `0x14_0000_0000`,
+`0x15_0000_0000` (16 GiB), and kernel/firmware regions from
+`0x80_0000_0000`.
+
+**Shader base.** iOS's firmware-init routine (`0xfffffff006b743f0`,
+`AGXFirmware...`: it writes X `+0x00..+0x104`, T and P) sets P
+`+0x00..+0x27` to `{0, 0x14, 0xffc00000, 0x11_0000_0000,
+0x11_0000_0000, 0x18_ffff_8000}`; the firmware's power-up path (`0x8070`)
+writes P `+0x18` to `GPU+0x10000/+0x10004`. All shader addresses (CDM
+launch word 1, the preamble's jump) are 32-bit offsets from that base
+(`ComputeProgramVariant` adds `0x11_0000_0000` to its heap offsets). Our
+layout left P zero; it now has iOS's values (also T `+0x44` = `0x78`,
+T `+0x9170` = 1). Other P fields iOS fills: `+0x28` (firmware VA of GPU VA
+`0x80_05a0_0000`, a range the microsequence interpreter checks), `+0x30`,
+`+0x38..+0x337`/`+0x338..+0x637` (32 address pairs, of which the firmware
+programs entry 1 into `GPU+0x13100`/`+0x12108`), `+0x638`, the I/O table
+`+0x640` (24 entries), flags `+0x894..+0x9a4`, `+0x15e0`.
+
+**Op 41 (CDM start), exact layout** (handler `0xed3a`): `+0x08` -> the
+command's CDM block (`cmd+0x68`: `+0` -> `GPU+0x14020` stream start, `+8`
+-> `GPU+0x14000`, then one u64 per cluster -> `GPU+0x118d0`), `+0x14` and
+`+0x1c` -> `GPU+0x10200 = +0x14 << 8 | (+0x1c & 0x3f)`, `+0x2c` and `+0x38`
+point to words that must be 0, `+0x3c` a u64 that must be below the u64 at
+`*(+0x44)`; then `GPU+0x10180` = 1 starts. Op 1 is the single word `0x101`
+(wait for compute done). The stream ends with `0x80000000`
+(`endComputePass`).
+
+**The G10 instructions a store needs**, from Apple's compiler
+(`g10-compile.py`, kernel variants diffed): `52 RR imm32` moves a 32-bit
+immediate into register `RR / 2`; `45 DD AA FF 00 c0` is the device store
+(data register `DD >> 3`, address register in the low nibble of `AA` with
+an element offset in its high nibble, `FF` bit 3 = address in uniforms,
+else in GPRs; `c4` for 64 bits); `12 00` waits for it; `08 01` stops.
+`out[0] = x` compiles to `52 00 x` + `45 01 00 09 00 c0` (address in `u0:u1`,
+the buffer argument the preamble loads).
+
+**Launch header for a trivial shader** (`ComputeProgramVariant` ctor):
+word 0 = 3 (no shared memory, uniforms or textures), word 1 = offset |
+register chunks << 2 (chunk = 16 half-registers, `TmpRegChunk` = 16,
+16 chunks encode as 0).
+
+**`gpu-lab.py try --job dispatch`** puts it together: GPU page tables in
+context 0 (root `heap + 0x100000`) map a shader page at `0x11_0000_0000`
+and a stream page and an output page at `0x15_0000_0000`; the shader is a
+hand-assembled preamble `r0:r1 = 0x15_0000_4000, r2 = 0xc0de600d, store,
+stop`; the stream is {launch -> offset `0x100`, barrier, end}; the
+microsequence is stamp, op 41, op 1, stamp, op 43. It prints whether the
+output word reads `c0de600d`. Knobs: `XD_PTE` (leaf low bits, default 1;
+3 sets the permission bit), `XD_REGS` (register chunks), `XD_PTCFG=0` /
+`XD_IOSINIT=0` (leave the init config / the P and T words zero, as in
+sessions 1-11).

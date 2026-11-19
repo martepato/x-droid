@@ -67,6 +67,52 @@ IO_FENDER, IO_RGX, IO_ENTRIES = 0, 3, 7
 
 MSG_INIT = 0x81 << 48
 
+# GPU virtual memory (iOS's AGXGartG10, docs/GPU.md "GPU page tables"):
+# 40-bit VAs, 16 KiB pages, three levels. L0: VA[39:30], 32-bit entries
+# ((table PA >> 12) << 4) | 1; L1: VA[29:21], 64-bit entries (L2 PA,
+# 1 KiB aligned) | 3; L2: VA[20:14], 64-bit entries PA | 1 | bit 1 (a
+# permission, from the mapping's flags) | bit 62. Shaders live in the
+# 4 GiB at USC_BASE (iOS's VA region 1).
+USC_BASE = 0x1100000000
+GPU_DATA_VA = 0x1500000000           # iOS's VA region 5 (user buffers)
+GPU_PAGE = 0x4000
+GPU_L1A, GPU_L1B = 0x104000, 0x108000   # heap offsets of two L1 tables (16 KiB)
+GPU_L2A, GPU_L2B = 0x10c000, 0x10c400   # and two L2 tables (1 KiB)
+GPU_SHADER = 0x110000    # heap page mapped at USC_BASE
+GPU_STREAM = 0x114000    # heap page mapped at GPU_DATA_VA: the CDM control stream
+GPU_BUFFER = 0x118000    # heap page mapped at GPU_DATA_VA + 0x4000: the shader's output
+
+
+def gart_config_g10():
+    """The 0x68 bytes iOS puts at init page +0x24: page size, shift, levels,
+    then per level {entry size, low bits, OA shift, VA shift, entries,
+    page size, valid bit, OA mask, VA mask}."""
+    cfg = bytearray(0x68)
+    struct.pack_into("<HBB", cfg, 0, 0x4000, 14, 3)
+    levels = [(4, 4, 12, 30, 4096, 0xfffffff0, 0xffc0000000),
+              (8, 10, 10, 21, 2048, 0xfffffffc00, 0x3fe00000),
+              (8, 12, 12, 14, 512, 0xfffffff000, 0x1fc000)]
+    for n, (esize, low, oa, va, count, oamask, vamask) in enumerate(levels):
+        struct.pack_into("<BBBBHHQQQ", cfg, 4 + 0x20 * n, esize, low, oa, va, count, 0x4000,
+                         1, oamask, vamask)
+    return bytes(cfg)
+
+
+def gpu_map(heap_pa, va, heap_off, l1, l2, leaf_bits=1):
+    """Pokes mapping one 16 KiB GPU page (context 0, root at HEAP_GPU_ROOT)."""
+    i0, i1, i2 = (va >> 30) & 0x3ff, (va >> 21) & 0x1ff, (va >> 14) & 0x7f
+    l0e = (((heap_pa + l1) >> 12) << 4) | 1
+    l1e = (heap_pa + l2) | 3
+    l2e = (heap_pa + heap_off) | leaf_bits
+    return ["heap %#x %#x" % (HEAP_GPU_ROOT + 4 * i0, l0e),
+            "heap %#x %#x %#x" % (l1 + 8 * i1, l1e & 0xffffffff, l1e >> 32),
+            "heap %#x %#x %#x" % (l2 + 8 * i2, l2e & 0xffffffff, l2e >> 32)]
+
+
+def words_of(data):
+    data = data + b"\0" * (-len(data) % 4)
+    return " ".join("%#x" % w for w in struct.unpack("<%dI" % (len(data) // 4), data))
+
 
 def fw_va(heap_off):
     return FW_VA_HEAP + heap_off
@@ -110,7 +156,8 @@ def layout_g10p(win_pa, heap_pa):
 
     Init page: what iOS's AGXG10P writes (docs/GPU.md, "Init data from the
     iOS side"): header words, sequence PA, X, T, ring control, descriptor
-    page. The 0x68 configuration bytes at +0x24 stay zero, as on the A10.
+    page, and since session 12 the 0x68 page-table configuration bytes at
+    +0x24 (XD_PTCFG=0 leaves them zero, as before).
     X, P and T are zeroed pages except for X+0xfc (P) and P's I/O table,
     which the firmware uses right after the copy (handler 0x19318 ->
     0x15cf2 reads P+0x640).
@@ -125,6 +172,12 @@ def layout_g10p(win_pa, heap_pa):
     m.w32("win", WIN_INIT + 0x20, fw_va(HEAP_RING))
     m.w64("win", WIN_INIT + 0x8c, win_pa + WIN_DESC)
     m.w32("win", WIN_INIT + 0x94, 1)
+    # +0x24..+0x8b: the GPU page-table geometry, iOS's AGXSharedGartTableBackingG10
+    # +0x18..+0x7f (filled by 0xfffffff006b94960, copied by 0xfffffff006b99fb0)
+    if os.environ.get("XD_PTCFG", "1") != "0":
+        cfg = gart_config_g10()
+        for i in range(0, len(cfg), 4):
+            m.w32("win", WIN_INIT + 0x24 + i, struct.unpack_from("<I", cfg, i)[0])
     # descriptor 0: {fw va, pfn, 0, u16 pages, u16 flags}, 4 KiB pages
     m.w32("win", WIN_DESC + 0x0, FW_VA_HEAP)
     m.w32("win", WIN_DESC + 0x4, heap_pa >> 12)
@@ -181,6 +234,19 @@ def layout_g10p(win_pa, heap_pa):
     # 0x73e2 from 0x2f870..) and clears it. Without it the scheduler calls
     # a null handler as soon as a real command arrives.
     m.w32("heap", HEAP_T + 0xb1bc, 1)
+    # Further words iOS's firmware-init routine (0xfffffff006b743f0) writes:
+    # P+0x00..0x27, of which the power-up path 0x8070 programs P+0x18 into
+    # GPU+0x10000 (the shader base: shader addresses in CDM launches and
+    # preambles are 32-bit offsets from 0x11_0000_0000); T+0x44 = 0x78,
+    # T+0x9170 = 1 (next to the MMU roots).
+    if os.environ.get("XD_IOSINIT", "1") != "0":
+        m.w32("heap", HEAP_P + 0x04, 0x14)
+        m.w64("heap", HEAP_P + 0x08, 0xffc00000)
+        m.w64("heap", HEAP_P + 0x10, USC_BASE)
+        m.w64("heap", HEAP_P + 0x18, USC_BASE)
+        m.w64("heap", HEAP_P + 0x20, 0x18ffff8000)
+        m.w32("heap", HEAP_T + 0x44, 0x78)
+        m.w32("heap", HEAP_T + 0x9170, 1)
     # Hardware channel unit masks (init copies P+0x15f8.. to fw 0x32758..;
     # 0xcc80 builds the channels from them): P+0x15f8 per-channel disable
     # bits (0 = all enabled), P+0x1604 channel 0, P+0x1600 channel 1,
@@ -313,8 +379,95 @@ def job_compute2():
     ]
 
 
-JOBS = {"wait0": job_wait0, "compute0": job_compute0, "compute2": job_compute2}
+def shader_store(addr, value):
+    """A G10 program that stores one 32-bit word, built from Apple's compiler
+    output (scripts/host/g10-compile.py on 'out[tid] = 0x12345678'):
+    52 RR imm32 = mov 32-bit immediate (RR = register * 2), 45 11 00 01 00 c0
+    = device store r2 -> [r0:r1] (address from GPRs), 12 00 = wait for the
+    store, 08 01 = stop."""
+    mov = lambda reg, imm: bytes([0x52, 2 * reg]) + struct.pack("<I", imm)
+    return (mov(0, addr & 0xffffffff) + mov(1, addr >> 32) + mov(2, value)
+            + bytes.fromhex("45 11 00 01 00 c0  12 00  08 01"))
+
+
+def cdm_stream(shader_off, regs=2):
+    """CDM control stream for one direct dispatch of 1x1x1 threads (iOS
+    performEnqueueKernel / emitComputeProgramVariantAndArguments):
+    launch {header, preamble offset | register chunks << 2, total threads
+    x/y/z, threadgroup size x/y/z}, 0xc0000160 after the launch,
+    0x80000000 ends the stream (ComputeContext::endComputePass). Header 3 =
+    no shared memory, no uniforms, no textures."""
+    assert shader_off % 64 == 0
+    launch = [3, shader_off | (regs & 0xf) << 2, 1, 1, 1, 1, 1, 1]
+    return struct.pack("<10I", *launch, 0xc0000160, 0x80000000)
+
+
+DISPATCH_MAGIC = 0xc0de600d
+
+
+def job_dispatch(heap_pa):
+    """compute2 plus a real compute start: GPU page tables (context 0) map a
+    shader page at USC_BASE and a stream page and an output page at
+    GPU_DATA_VA; the microsequence is iOS's compute program without the
+    timestamps: op 14 (stamp+0xc = 0x11111111, program started), op 41
+    (CDM start, 0x48 bytes, handler 0xed3a), op 1 0x101 (wait for compute
+    done), op 14 (stamp+0 = 0x44444444), op 43 (finalize, stamp+4). The
+    shader stores DISPATCH_MAGIC at GPU_DATA_VA + 0x4000 = heap GPU_BUFFER:
+    the first proof the GPU core runs code."""
+    leaf = int(os.environ.get("XD_PTE", "1"), 0)       # leaf PTE low bits
+    regs = int(os.environ.get("XD_REGS", "2"), 0)      # launch register chunks
+    shader_off = 0x100
+    cmd = HEAP_SCRATCH + 0x4000
+    useq = HEAP_SCRATCH + 0xc000
+    stamp = HEAP_SCRATCH + 0xd000
+    misc = HEAP_SCRATCH + 0x10000       # op 41's counter (u64 = 1) and zero words
+    stream = cdm_stream(shader_off, regs)
+    stream_va, out_va = GPU_DATA_VA, GPU_DATA_VA + GPU_PAGE
+    code = shader_store(out_va, DISPATCH_MAGIC)
+    op41 = [0x29, fw_va(cmd + 0x18), fw_va(cmd + 0x68), 0, 0,
+            0,                       # +0x14: GPU+0x10200 bits 8+ (cmd+0x10)
+            0, 0,                    # +0x1c: GPU+0x10200 bits 0-5 (context)
+            0, 0, 0,
+            fw_va(misc + 0x10),      # +0x2c: must point to 0 (else 0x104e0)
+            0, 0,
+            fw_va(misc + 0x10),      # +0x38: kill flag (cmd+0x2bc in iOS), 0 = run
+            0, 0,                    # +0x3c: u64 sequence, must be below *(+0x44)
+            fw_va(misc)]             # +0x44: -> u64 counter
+    prog = ([0x2000000e, fw_va(stamp + 0xc), 0x11111111] + op41 + [0x101]
+            + [0x2000000e, fw_va(stamp), 0x44444444]
+            + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0])
+    keep = [x for x in job_compute2()
+            if not x.startswith(("heap %#x " % (cmd + 0x1e8), "heap %#x " % (cmd + 0x1ec),
+                                 "heap %#x " % useq, "heap %#x " % (useq + 0xc)))]
+    return keep + [
+        "heap %#x %#x" % (cmd + 0x1e8, fw_va(useq)),
+        "heap %#x %#x" % (cmd + 0x1ec, 4 * len(prog)),
+        "heap %#x %s" % (useq, " ".join("%#x" % w for w in prog)),
+        "heap %#x 0x1 0x0" % misc,
+        # cmd+0x68: the CDM block op 41 programs: +0 -> GPU+0x14020 (stream
+        # start), +8 -> GPU+0x14000 (here the stream end), +0x10.. one u64
+        # per cluster -> GPU+0x118d0
+        "heap %#x %#x %#x" % (cmd + 0x68, stream_va & 0xffffffff, stream_va >> 32),
+        "heap %#x %#x %#x" % (cmd + 0x70, (stream_va + len(stream)) & 0xffffffff,
+                              (stream_va + len(stream)) >> 32),
+        "heap %#x %s" % (GPU_STREAM, words_of(stream)),
+        "heap %#x %s" % (GPU_SHADER + shader_off, words_of(code)),
+    ] + gpu_map(heap_pa, USC_BASE, GPU_SHADER, GPU_L1A, GPU_L2A, leaf) \
+      + gpu_map(heap_pa, stream_va, GPU_STREAM, GPU_L1B, GPU_L2B, leaf) \
+      + gpu_map(heap_pa, out_va, GPU_BUFFER, GPU_L1B, GPU_L2B, leaf)
+
+
+# what to show after a job (region, offset, length)
+JOB_DUMPS = {"dispatch": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x20)]}
+
+JOBS = {"wait0": job_wait0, "compute0": job_compute0, "compute2": job_compute2,
+        "dispatch": job_dispatch}
 JOBS.update({"compute-ring%d" % k: (lambda k=k: job_compute_on(k)) for k in range(13)})
+
+
+def job_lines(name, heap_pa):
+    fn = JOBS[name]
+    return fn(heap_pa) if fn.__code__.co_varnames[:fn.__code__.co_argcount] == ("heap_pa",) else fn()
 
 
 def run(cmd, timeout=60, quiet=False):
@@ -491,7 +644,7 @@ def probe(addr, settle, send=False, job=None):
     rebind()
     lab_many(["fwpoke %#x %#x" % (word_off, patched)])
     if send:
-        write_layout(JOBS[job]() if job else ())
+        write_layout(job_lines(job, int(info()[1]["heap"], 0)) if job else ())
     mark = "gpu-lab-mark-%08x" % (addr ^ int.from_bytes(os.urandom(4), "little"))
     run("echo %s > /dev/kmsg" % mark, quiet=True)
     run("echo restart > %s/cmd" % DBG, timeout=60, quiet=True)   # fails if it crashed early
@@ -596,7 +749,7 @@ def main():
             if code:
                 print("(GPU core power-up failed: Fender %s; going on without it)" % vals.get("fender"))
         if args.job:
-            args.poke = JOBS[args.job]() + args.poke
+            args.poke = job_lines(args.job, int(vals["heap"], 0)) + args.poke
         win_pa, heap_pa = write_layout(args.poke)
         mark = "gpu-lab-try-%08x" % int.from_bytes(os.urandom(4), "little")
         run("echo %s > /dev/kmsg" % mark, quiet=True)
@@ -619,6 +772,15 @@ def main():
             for line in out.splitlines():
                 if "crashlog" not in line and "send endpoint" not in line:
                     print("  " + line.split("] ", 1)[-1])
+        for region, off, length in JOB_DUMPS.get(args.job, []):
+            print("%s %#x:" % (region, off))
+            dump(region, off, length)
+        if args.job == "dispatch":
+            _, out = run("dd if=%s/heap bs=4096 skip=%d count=1 2>/dev/null | head -c 4 | od -An -tx4"
+                         % (DBG, GPU_BUFFER // 4096), quiet=True)
+            got = out.strip()
+            print("GPU output word: %s -> %s" % (got, "SHADER RAN" if got == "%08x" % DISPATCH_MAGIC
+                                                  else "not written"))
     elif args.what == "probe":
         for a in args.addr:
             probe(a, args.settle, args.send, args.job)
