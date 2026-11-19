@@ -1371,3 +1371,45 @@ name): the kernel copies `AGXRenderCommandRec` (x20) into its
 `+0x418` -> `+0x728`, `+0x6b8`, `+0x458` -> `+0x4d0`, `+0x718` -> `+0x730`).
 Still open: descriptor -> firmware 3D command (block A at `+0x3b0`, block B
 at `+0x68`), and the same for TA.
+
+### Session 13, tiler (TA) on the phone (2026-11-19)
+
+`gpu-lab.py try --job ta`: a type-0 TA command on ring 0 runs through the
+TA handler (`0xc206`) and op 34 to the TA kick; the tiler reads our VDM
+stream and consumes the terminate token, but never raises "TA done".
+
+- **Register names** come from Asahi's M1 driver (`queue/render.rs`, copy
+  in `.cache/mesa/`): G10 keeps M1's `0x101xx`/`0x15xxx`/`0x16xxx`
+  registers; its tiling engine is at G14's address - `0x7400`. 3D
+  registers: utile_config `0x10008`, background program `0x15368/70`,
+  end-of-tile program `0x15378/80`, isp_ctl `0x15020`, zls_ctrl `0x15318`,
+  bgobjdepth/vals `0x15300/08`, tile_config `0x10038`, ...
+- **TA block A** (TA command `+0x3b4`) = M1's TilingParameters in order:
+  rgn_size `0x14c88`, unk_4 `0x10130`, PPP_CTRL `0x10120`, PPP_SCREEN
+  `0x10128`, TE_SCREEN `0x14c78`, TE_MTILE1/2 `0x14c68/70`, TE_MTILE
+  `0x14c80`. **Block B** (`+0x30`): unk_0 `0x10140` (0x200), `0x14820` ?,
+  `0x14c98` ?, TPC address `0x14ca0`, utile_config `0x10148`,
+  ppp_multisamplectl `0x10138`, preempt buffers `0x10110/18`, tilemap
+  `0x14c38`, heapmeta `0x14c30`, **VDM_CTRL_STREAM_BASE `0x14c20`** (found
+  by bisecting: a terminate token at that address ends the faults; after
+  the run `0x14c28` = base + 4, the VDM's read pointer).
+- **VDM tokens**: G13's 3-bit types in bits 29-31 (link `0x80000000 |
+  addr_hi, addr_lo`; terminate `0xc0000000`, as iOS's fast-2D stream).
+- **TA command fields** (handler `0xc206`, compute equivalents in
+  brackets): `+0x14` context state [`+0x14`], `+0x20` -> 0x88-byte block
+  (its `+8` <- `+0x18`), `+0x24` -> parameter-buffer Info (also op 34
+  `+0x10`), `+0x464/+0x468` microsequence [`+0x1e8/+0x1ec`], `+0x560`
+  [`+0x284`], `+0x584/+0x588` [`+0x294/+0x298`]. 3D command: `+0x10`,
+  `+0x498/+0x49c`, `+0x5d0`, `+0x8d8/+0x8dc`.
+- **Op 34 / op 36 layouts** and their must-be-zero pointers: in
+  `job_ta()` and the notes above; done events come from `GPU+0x10a08`
+  (masked by fw `0x327e8`), TA = bit 5.
+- **Parameter buffer**: G10's PB Info matches M1's buffer manager Info
+  (`cur_id` = -1 at `+0xc`; kernel `0xfffffff006b9fe7c`); the hardware gets
+  `+0xa0/+0xa8/+0xb0` -> `0x14440/0x14600/0x145f8`. A heap in M1's format
+  (block list, block control, counter; 1 MiB at `0x16_0000_0000`) did not
+  make TA finish yet.
+
+Open: why the TA never signals done (PB format / which of the three PB
+addresses is which, `0x14820`/`0x14c98`, the 0x88-byte block, op 35), then
+the 3D pass with a background program that writes memory.

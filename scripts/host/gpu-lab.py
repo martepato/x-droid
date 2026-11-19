@@ -88,6 +88,8 @@ GPU_SPARE = 0x11c000     # zeroed page behind every other GPU page we map
 # 0x17_0001_0400); the firmware's power-up path writes the 0x17 into
 # GPU+0x11874. The layout maps STATE_BASE to the output page.
 STATE_BASE = 0x1700000000
+TA_HEAP_VA, TA_HEAP, TA_HEAP_SIZE = 0x1600000000, 0x200000, 0x100000   # TVB heap (heap 0x200000..)
+GPU_L1D, GPU_L2D = 0x148000, 0x10cc00
 GPU_L1C, GPU_L2C = 0x120000, 0x10c800
 
 
@@ -584,14 +586,146 @@ def fill_l2(heap_pa, l2, used, leaf):
             for i in range(128) if i not in used]
 
 
+def vdm_base(addr):
+    """XD_VDM_FMT=swap (default): word 0 = address bits 39:32, word 1 = bits
+    31:0, the split G10's stream tokens use; plain: a normal u64."""
+    fmt = os.environ.get("XD_VDM_FMT", "swap")
+    return addr if fmt == "plain" else (addr & 0xffffffff) << 32 | addr >> 32
+
+
+def job_ta(heap_pa):
+    """A tiler (TA) command, type 0 (0x5b0 bytes), on work ring 0 (data
+    master 0, handler 0xc206). The firmware's TA handler takes the context
+    state at +0x14, the microsequence at +0x464/+0x468 (first op must be
+    0x22, TA start), the context-chain value at +0x560 and two completion
+    pointers at +0x584/+0x588 (compute: +0x14, +0x1e8/+0x1ec, +0x284,
+    +0x294/+0x298). XD_TA=stub runs op 34 with everything zero except what
+    its handler dereferences; the shape grows from the firmware's crashes."""
+    ring = 0
+    ent = HEAP_PAGES + 0x3000 + 0x1000 * ring
+    idxb = HEAP_PAGES + 0x2000 + 0x40 * ring
+    q, status, qstate, cmdring, cmd = (HEAP_SCRATCH + 0x1000 * i for i in range(5))
+    ctx = HEAP_SCRATCH + 0x8000
+    useq = HEAP_SCRATCH + 0xc000
+    stamp = HEAP_SCRATCH + 0xd000
+    misc = HEAP_SCRATCH + 0x10000      # counter u64 = 1, zero words, records
+    pb = HEAP_SCRATCH + 0x12000        # parameter-buffer description (op 34 +0x10)
+    blka, blkb = cmd + 0x3b4, cmd + 0x30
+    op34 = [0x22, fw_va(blka), fw_va(blkb),
+            fw_va(misc + 0x10),        # +0x0c: -> word (into the launch record)
+            fw_va(pb),                 # +0x10: parameter buffer (+0xa0.. addresses, +0xb8 = 0)
+            fw_va(misc + 0x100),       # +0x14: launch records, 0x14 bytes per channel
+            0x5a5a,                    # +0x18: record value
+            0, 0, 0,                   # +0x1c ctx << 8, +0x20, +0x24 ctx index
+            0, 0,                      # +0x28, +0x2c (must be 0)
+            0, 0, 0,                   # +0x30.. +0x38
+            fw_va(misc + 0x10),        # +0x3c: -> word, must be 0
+            fw_va(misc + 0x10),        # +0x40
+            0, 0, 0,                   # +0x44, +0x48, +0x4c
+            0, 0,                      # +0x50: u64 sequence
+            fw_va(misc),               # +0x58: -> u64 counter (1)
+            0]                         # +0x5c
+    assert len(op34) * 4 == 0x60
+    prog = ([0x2000000e, fw_va(stamp + 0xc), 0x11111111] if os.environ.get("XD_TA_PRESTAMP") else []) \
+        + op34 + ([0x801] if os.environ.get("XD_TA_WAIT", "1") != "0" else []) \
+        + [0x2000000e, fw_va(stamp), 0x44444444] \
+        + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
+    # --- register blocks (names from Asahi's M1 driver, queue/render.rs;
+    # G10 keeps the 0x101xx registers, its tiling engine sits at G14 - 0x7400)
+    W, H, TILE = 64, 64, 32
+    tx, ty = -(-W // TILE), -(-H // TILE)
+    tpm_x = -(-(-(-tx // 4)) // 4) * 4
+    tpm_y = -(-(-(-ty // 4)) // 4) * 4
+    tpm = tpm_x * tpm_y
+    rgn_size = -(-(5 * tpm) // 4) * 4 // 4
+    tpc_stride = 8 * tpm // 4
+    va = lambda page: GPU_DATA_VA + GPU_PAGE * page
+    TA_PAGES = {"stream": (0, GPU_STREAM), "tilemap": (2, 0x124000), "tpc": (3, 0x128000),
+                "heapmeta": (4, 0x12c000), "preempt1": (5, 0x130000), "preempt2": (6, 0x134000),
+                "pbheap": (7, 0x138000), "x14c98": (8, 0x13c000), "x14c20": (9, 0x140000),
+                "cluster": (10, 0x144000)}
+    blk_a = [rgn_size,                                  # 0x14c88 TE_PSG (rgn_size)
+             0x88,                                      # 0x10130 unk_4
+             int(os.environ.get("XD_PPP_CTRL", "0"), 0),  # 0x10120 PPP_CTRL
+             (W - 1) | (H - 1) << 16,                   # 0x10128 PPP_SCREEN
+             (ty - 1) << 12 | (tx - 1),                 # 0x14c78 TE_SCREEN
+             3 * tpm_x | 2 * tpm_x << 9 | tpm_x << 18,  # 0x14c68 TE_MTILE1
+             3 * tpm_y | 2 * tpm_y << 9 | tpm_y << 18,  # 0x14c70 TE_MTILE2
+             tpm]                                       # 0x14c80 TE_MTILE
+    utile_config = 0x2000 | 0x8000 | 1                  # 32x32 utiles, 1 sample (iOS's code)
+    blk_b = [0x200,                                     # 0x10140 unk_0
+             va(9),                                     # 0x14820 ? (not the VDM base; own page)
+             va(8),                                     # 0x14c98 ? (own page: a fault names it)
+             va(3),                                     # 0x14ca0 TE_TPC_ADDR
+             utile_config,                              # 0x10148 utile_config
+             0,                                         # 0x10138 PPP_MULTISAMPLECTL
+             va(5), va(6),                              # 0x10110/0x10118 preempt buffers
+             va(2),                                     # 0x14c38 tvb_tilemap
+             va(4) | 1 << 63,                           # 0x14c30 tvb_heapmeta (| bit 63, Asahi)
+             va(0),                                     # 0x14c20 VDM_CTRL_STREAM_BASE (found: a
+                                                        # terminate token there ends the faults)
+             va(10)]                                    # cluster 0 -> 0x11850 (own page)
+    vdm = struct.pack("<I", 0xc0000000) + b"\0" * 28   # VDM stream: terminate (type 6)
+    # Parameter buffer: G10's PB Info matches M1's buffer manager Info
+    # (Asahi fw/buffer.rs: cur_id = -1 at +0xc ...); the three addresses the
+    # hardware gets (+0xa0/+0xa8/+0xb0 -> 0x14440/0x14600/0x145f8) taken as
+    # block list, block control {total, wptr, unk}, counter (XD_PB_ORDER
+    # permutes them). Heap: TA_HEAP_SIZE at TA_HEAP_VA, M1 format: 32 KiB
+    # pages, 4 per block, block_list[2i] = page number (VA >> 15).
+    blocks = TA_HEAP_SIZE // 0x20000
+    blist = struct.pack("<%dI" % (2 * blocks), *[x for i in range(blocks)
+                                                 for x in ((TA_HEAP_VA + 0x20000 * i) >> 15, 0)])
+    bl_va, bc_va, ct_va = va(7), va(7) + 0x1000, va(7) + 0x2000
+    w_pb = poke_blob(0x138000, blist) + poke_blob(0x138000 + 0x1000, struct.pack("<3I", blocks, blocks, 0))
+    order = os.environ.get("XD_PB_ORDER", "lcn")       # l = list, c = control, n = counter
+    pbs = [{"l": bl_va, "c": bc_va, "n": ct_va}[ch] for ch in order]
+    w = poke_blob(blka, struct.pack("<8I", *blk_a)) + poke_blob(blkb, struct.pack("<12Q", *blk_b)) \
+        + poke_blob(pb + 0xa0, struct.pack("<3Q", *pbs)) + poke_blob(GPU_STREAM, vdm) + w_pb
+    for name in os.environ.get("XD_TERM_IN", "").split(","):    # terminate token in other pages
+        if name:
+            w += poke_blob(TA_PAGES[name][1], vdm)
+    leaf = int(os.environ.get("XD_PTE", "1"), 0)
+    for name, (page, off) in TA_PAGES.items():
+        w += gpu_map(heap_pa, va(page), off, GPU_L1B, GPU_L2B, leaf)
+    for i in range(TA_HEAP_SIZE // GPU_PAGE):            # the TVB heap
+        w += gpu_map(heap_pa, TA_HEAP_VA + GPU_PAGE * i, TA_HEAP + GPU_PAGE * i, GPU_L1D, GPU_L2D, leaf)
+    w += [
+        "heap %#x 0x0 %#x 0x1 0x0" % (ent, fw_va(q)),      # entry: data master 0, queue, index 1
+        "heap %#x %#x %#x" % (q, fw_va(qstate), fw_va(cmdring)),
+        "heap %#x %#x" % (q + 0x08, fw_va(HEAP_SCRATCH + 0x9000)),   # context chain
+        "heap %#x %#x" % (q + 0x0c, fw_va(HEAP_SCRATCH + 0x6000)),   # scheduling entries
+        "heap %#x 0x0" % (q + 0x20),                       # data master 0
+        "heap %#x 0x1" % (q + 0x30),
+        "heap %#x 0x1" % (q + 0x38),
+        "heap %#x 0x1" % (q + 0x44),
+        "heap %#x %#x" % (q + 0x84, fw_va(status)),
+        "heap %#x 0x100" % (qstate + 0x50),
+        "heap %#x %#x" % (cmdring, fw_va(cmd)),
+        "heap %#x 0x0" % cmd,                              # type 0: TA
+        "heap %#x %#x" % (cmd + 0x14, fw_va(ctx)),         # context state
+        "heap %#x %#x" % (cmd + 0x20, fw_va(misc + 0x400)), # 0x88-byte block; +8 <- cmd+0x18
+        "heap %#x %#x" % (cmd + 0x24, fw_va(pb)),          # parameter buffer (TA ready callback 0xc622)
+        "heap %#x %#x" % (ctx, fw_va(HEAP_SCRATCH + 0xe000)),
+        "heap %#x %#x" % (HEAP_SCRATCH + 0x9004, fw_va(HEAP_SCRATCH + 0xa000)),
+        "heap %#x %#x" % (HEAP_SCRATCH + 0x9008, fw_va(HEAP_SCRATCH + 0xf000)),
+        "heap %#x %#x" % (HEAP_SCRATCH + 0xa004, fw_va(HEAP_SCRATCH + 0xb000)),
+        "heap %#x %#x %#x" % (cmd + 0x464, fw_va(useq), 4 * len(prog)),
+        "heap %#x %#x %#x" % (cmd + 0x584, fw_va(misc + 0x200), fw_va(misc + 0x240)),
+        "heap %#x 0x1 0x0" % misc,
+        "heap %#x 0x1" % (idxb + 0x20),                    # ring 0 producer index
+    ] + poke_blob(useq, struct.pack("<%dI" % len(prog), *prog))
+    return w + ["heap %#x %s" % (HEAP_SCRATCH, "0x0")][:0]
+
+
 # what to show after a job (region, offset, length)
-JOB_DUMPS = {"dispatch": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x20),
+JOB_DUMPS = {"ta": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", HEAP_SCRATCH + 0x10000, 0x300)],
+             "dispatch": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x20),
                           ("heap", HEAP_PAGES + 0x2000 + 0x40 * 14, 0xc0),
                           ("heap", HEAP_FWRINGS, 0x80), ("heap", HEAP_FWRINGS + 0x1000, 0x80),
                           ("heap", HEAP_FWRINGS + 0x2000, 0x80), ("heap", HEAP_EVENTS, 0x40)]}
 
 JOBS = {"wait0": job_wait0, "compute0": job_compute0, "compute2": job_compute2,
-        "dispatch": job_dispatch}
+        "dispatch": job_dispatch, "ta": job_ta}
 JOBS.update({"compute-ring%d" % k: (lambda k=k: job_compute_on(k)) for k in range(13)})
 
 
