@@ -56,6 +56,7 @@ HEAP_SEQ = 0x21000   # empty sequence program (init+0x08)
 HEAP_PAGES = 0x30000  # from here: zeroed pages handed out by layout_g10p
 HEAP_SCRATCH = 0x80000   # 0x80000-0xe0000: zeroed, mapped, free for experiments
 HEAP_EVENTS = 0xd0000    # firmware -> host event ring entries (X+0x6c)
+HEAP_FWRINGS = 0xd8000   # entries of the rings at X+0x74/+0x7c/+0x84 (3 pages)
 HEAP_IO_RAM = 0x300000   # RAM behind I/O entries we do not know yet
 HEAP_GPU_ROOT = 0x100000  # context 0 GPU page-table root (GPU reads it by PA)
 
@@ -81,6 +82,7 @@ GPU_L2A, GPU_L2B = 0x10c000, 0x10c400   # and two L2 tables (1 KiB)
 GPU_SHADER = 0x110000    # heap page mapped at USC_BASE
 GPU_STREAM = 0x114000    # heap page mapped at GPU_DATA_VA: the CDM control stream
 GPU_BUFFER = 0x118000    # heap page mapped at GPU_DATA_VA + 0x4000: the shader's output
+GPU_SPARE = 0x11c000     # zeroed page behind every other GPU page we map
 
 
 def gart_config_g10():
@@ -202,6 +204,12 @@ def layout_g10p(win_pa, heap_pa):
     # (0x6b36). The A10 had its event ring at X+0xdc/+0xe0.
     m.w32("heap", HEAP_X + 0x68, fw_va(idx_page + 0x40 * 13))
     m.w32("heap", HEAP_X + 0x6c, fw_va(HEAP_EVENTS))
+    # X+0x70..+0x84: three more firmware -> host rings iOS sets up (index
+    # block, entries); X+0x80/+0x84 carries the GPU fault report of 0x4794
+    # (posted through 0xbf06, which crashed on a null ring in session 12)
+    for k, off in enumerate((0x70, 0x78, 0x80)):
+        m.w32("heap", HEAP_X + off, fw_va(idx_page + 0x40 * (14 + k)))
+        m.w32("heap", HEAP_X + off + 4, fw_va(HEAP_FWRINGS + 0x1000 * k))
     # X+0xec: a large firmware state object (0x23f38 uses +0x10, +0x54 and
     # +0x40b8; the A10's power-state struct is >= 0x4314 bytes): 5 pages
     big = [next(pages) for _ in range(5)]
@@ -424,7 +432,12 @@ def job_dispatch(heap_pa):
     stream = cdm_stream(shader_off, regs)
     stream_va, out_va = GPU_DATA_VA, GPU_DATA_VA + GPU_PAGE
     code = shader_store(out_va, DISPATCH_MAGIC)
-    op41 = [0x29, fw_va(cmd + 0x18), fw_va(cmd + 0x68), 0, 0,
+    # block +8 (GPU+0x14000): with the stream end there the CDM read from
+    # +0x28 on until it faulted; XD_CDM8=end restores that
+    cdm8 = stream_va + len(stream) if os.environ.get("XD_CDM8") == "end" else stream_va
+    op41 = [0x29, fw_va(cmd + 0x18), fw_va(cmd + 0x68),
+            fw_va(misc + 0x100),     # +0x0c: launch records, 0x18 bytes per channel;
+            0x5a5a,                  #        after the start entry[ch] = {0, 1, +0x10}
             0,                       # +0x14: GPU+0x10200 bits 8+ (cmd+0x10)
             0, 0,                    # +0x1c: GPU+0x10200 bits 0-5 (context)
             0, 0, 0,
@@ -448,17 +461,31 @@ def job_dispatch(heap_pa):
         # start), +8 -> GPU+0x14000 (here the stream end), +0x10.. one u64
         # per cluster -> GPU+0x118d0
         "heap %#x %#x %#x" % (cmd + 0x68, stream_va & 0xffffffff, stream_va >> 32),
-        "heap %#x %#x %#x" % (cmd + 0x70, (stream_va + len(stream)) & 0xffffffff,
-                              (stream_va + len(stream)) >> 32),
+        "heap %#x %#x %#x" % (cmd + 0x70, cdm8 & 0xffffffff, cdm8 >> 32),
         "heap %#x %s" % (GPU_STREAM, words_of(stream)),
         "heap %#x %s" % (GPU_SHADER + shader_off, words_of(code)),
     ] + gpu_map(heap_pa, USC_BASE, GPU_SHADER, GPU_L1A, GPU_L2A, leaf) \
       + gpu_map(heap_pa, stream_va, GPU_STREAM, GPU_L1B, GPU_L2B, leaf) \
-      + gpu_map(heap_pa, out_va, GPU_BUFFER, GPU_L1B, GPU_L2B, leaf)
+      + gpu_map(heap_pa, out_va, GPU_BUFFER, GPU_L1B, GPU_L2B, leaf) \
+      + fill_l2(heap_pa, GPU_L2A, {0}, leaf) + fill_l2(heap_pa, GPU_L2B, {0, 1}, leaf)
+
+
+def fill_l2(heap_pa, l2, used, leaf):
+    """Map the rest of an L2 table's 2 MiB to a zeroed spare page: the
+    first dispatch faulted at 0x15_0000_8000 (GPU+0x17044 = VA >> 8),
+    past the stream, so the CDM reads ahead."""
+    if os.environ.get("XD_FILL", "1") == "0":
+        return []
+    e = (heap_pa + GPU_SPARE) | leaf
+    return ["heap %#x %s" % (l2 + 8 * i, "%#x %#x" % (e & 0xffffffff, e >> 32))
+            for i in range(128) if i not in used]
 
 
 # what to show after a job (region, offset, length)
-JOB_DUMPS = {"dispatch": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x20)]}
+JOB_DUMPS = {"dispatch": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x20),
+                          ("heap", HEAP_PAGES + 0x2000 + 0x40 * 14, 0xc0),
+                          ("heap", HEAP_FWRINGS, 0x80), ("heap", HEAP_FWRINGS + 0x1000, 0x80),
+                          ("heap", HEAP_FWRINGS + 0x2000, 0x80), ("heap", HEAP_EVENTS, 0x40)]}
 
 JOBS = {"wait0": job_wait0, "compute0": job_compute0, "compute2": job_compute2,
         "dispatch": job_dispatch}

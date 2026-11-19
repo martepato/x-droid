@@ -1,6 +1,6 @@
 # GPU (phase 4)
 
-**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); **a compute command runs its full life cycle: scheduled, microsequence executed, retired, completion stamp written, event posted to the host** (session 11, `XD_Q20=2 XD_Q38=1 gpu-lab.py try --job compute2`); the GPU core has not run a shader yet. The GPU core itself has not run anything yet.** This is a
+**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); **a compute command runs its full life cycle: scheduled, microsequence executed, retired, completion stamp written, event posted to the host** (session 11, `XD_Q20=2 XD_Q38=1 gpu-lab.py try --job compute2`); **and the GPU core runs a shader: a compute dispatch through our page tables and CDM stream stores a word to GPU memory and completes** (session 12, `gpu-lab.py try --job dispatch`).** This is a
 long project: no Linux driver for the A11 GPU exists anywhere, and the
 furthest anyone has got is the step this plan starts with.
 
@@ -1078,7 +1078,7 @@ What is in hand for the first dispatch:
 | shader machine code | Apple's compiler, on the Mac (`g10-compile.py`) |
 | state load (ESL) | builder located (`ProgramVariantESLState`), not decoded |
 | CDM control stream | builder located (`performEnqueueKernel`), partly read |
-| GPU page tables | decoded (session 12, below): three levels, 16 KiB pages |
+| GPU page tables | decoded and working (session 12): three levels, 16 KiB pages |
 
 ### The state load is a preamble shader
 
@@ -1207,3 +1207,46 @@ output word reads `c0de600d`. Knobs: `XD_PTE` (leaf low bits, default 1;
 3 sets the permission bit), `XD_REGS` (register chunks), `XD_PTCFG=0` /
 `XD_IOSINIT=0` (leave the init config / the P and T words zero, as in
 sessions 1-11).
+
+### Session 12 on the phone: the GPU core runs a shader (2026-11-19)
+
+`gpu-lab.py try --job dispatch` prints `GPU output word: c0de600d -> SHADER
+RAN`, reproducibly: the hand-assembled store shader ran on the GPU core,
+through our GPU page tables, from our CDM stream, and the command finished
+its whole microsequence (stamps `0x11111111` start, `0x44444444` after op 1
+saw "compute done", `0x22222222` finalize, `0x33000033` completion record).
+
+What it took after the static work above:
+
+- **op 41 `+0x0c`**: a pointer to per-channel launch records (0x18 bytes,
+  `{0, 1, op+0x10}` written after the start, `0xef4a`); null crashed.
+- **X `+0x70..+0x84`**: three more firmware -> host rings (index block,
+  entries); the power governor `0x4794` posts type-7 power reports on
+  X `+0x80`/`+0x84` through `0xbf06`, which crashed on a null ring.
+- **CDM block `+8` (`GPU+0x14000`) is the stream read pointer**, not its
+  end: with the end there, the CDM read from `+0x28` on through every
+  mapped page and faulted on the first unmapped one. Block `+0`
+  (`GPU+0x14020`) also holds the start (its exact role is open). With both
+  at the start, the stream {launch, `0xc0000160`, `0x80000000`} runs and
+  ends: `0x80000000` terminates. The layout also maps the rest of each 2 MiB
+  window to a zeroed spare page (`XD_FILL=0` to drop it).
+- Leaf PTEs `PA | 1` are readable, writable and executable for the GPU.
+- The preamble (launch word 1) can be any program: ours stores and stops,
+  without the ESL state-load or the jump to a main shader.
+
+**Reading GPU registers from Linux**: the test ramdisk has `/dev/mem` but
+no `devmem`; `tools/peek/` is a 2 KiB static arm64 reader/writer built on
+the Mac (`tools/peek/build.sh`, clang + ld.lld, no libc), copied over the
+console with `scripts/host/push-file.py tools/peek/peek /tmp/peek`
+(`/tmp/peek ADDR [COUNT] [VALUE]`). Registers seen after a dispatch:
+
+| register | value | meaning |
+| --- | --- | --- |
+| `GPU+0x10000/04` | `0x11_0000_0000` | shader base, from P `+0x18` |
+| `GPU+0x14020/24`, `+0x14000/04` | stream address | CDM stream (`+0x14000` = read pointer) |
+| `GPU+0x17038` | root >> 12 | context 0 page-table root |
+| `GPU+0x17018`, `+0x17028`, `+0x17040/44` | `1`, `0x80001`, `0x07800311`/`0x15000080` | **MMU fault**: pending, status, info and VA >> 8 (all clear after a clean run: `0`, `1`, `0`/`0`) |
+
+Next: real compiled kernels (the preamble's uniform load and the jump to
+the main shader, `38 00` + `40 c0 ...`), threadgroups larger than one
+thread, then the TA/3D data masters for rendering.
