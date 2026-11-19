@@ -1079,3 +1079,27 @@ What is in hand for the first dispatch:
 | state load (ESL) | builder located (`ProgramVariantESLState`), not decoded |
 | CDM control stream | builder located (`performEnqueueKernel`), partly read |
 | GPU page tables | GART with two levels (`AGXGartPageDirEntry`/`PageTabEntry`), parameters copied from a config structure, not decoded |
+
+### The state load is a preamble shader
+
+`ESLStateLoadEncoderGen1` (constructor `0x209e9ae00`, `finish`
+`0x209e9b544`, `addIndirectUniformDMA` `0x209e9b35c`) appends variable-length
+instructions (2/4/6/8 bytes, through `0x209e29a08`) **in the same
+instruction set as the kernels**:
+
+- `finish()`: an optional 8-byte word, an optional 4-byte `0x58 | n << 8`,
+  then either `08 01` (stop, the same encoding every compiled kernel ends
+  with) when no main shader is set, or `38 00` followed by a 6-byte
+  `40 c0 ...` carrying the main shader's address >> 1: a jump into the
+  kernel.
+- `addIndirectUniformDMA()` per chunk of up to 32 uniforms: a 6-byte
+  `d2 02 ...` (opcode `0x52`, the immediate load also seen in compiled
+  kernels), an 8-byte `0e 02 ... | 0x8015_0000_0000` (opcode `0x0e`, an
+  ALU op also in the marker kernel), and an 8-byte load (`0x38`/`0x18` |
+  3, destination uniform index at bit 9, count at bit 21).
+
+So a dispatch runs a driver-written preamble that loads the kernel's
+uniforms (buffer addresses and so on) from memory into uniform registers
+and then jumps to the compiled kernel, which reads its buffer address from
+those uniforms (the store `45 01 00 09 00 c0`). This is the scheme Asahi
+calls the preamble on M1.
