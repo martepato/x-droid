@@ -1103,3 +1103,33 @@ uniforms (buffer addresses and so on) from memory into uniform registers
 and then jumps to the compiled kernel, which reads its buffer address from
 those uniforms (the store `45 01 00 09 00 c0`). This is the scheme Asahi
 calls the preamble on M1.
+
+### The CDM control stream
+
+Tokens carry a block type in bits 31-29 of their first word (the layout of
+Asahi's documented M1 CDM stream; the type numbers differ):
+
+- **Stream link** (`agxaReserveCDMTokenSpace`, when a buffer fills):
+  64-bit `{0x40000000 | addr[39:32], addr[31:0]}` (type 2).
+- `0xc0000160` (type 6) after every dispatch, probably a barrier.
+- **Launch** (`emitComputeProgramVariantAndArguments` `0x209e5c2d0`, direct
+  dispatch, 0x20 bytes):
+
+| word | content |
+| --- | --- |
+| 0 | header from the pipeline (`variant+0x788`) |
+| 1 | address of the preamble (state-load program) just written, low 6 bits = `variant+0x78c` |
+| 2-4 | total threads x/y/z (threadgroups x threadgroup size) |
+| 5-7 | threadgroup size x/y/z (11 bits each) |
+
+  Indirect (0x1c bytes) and a third form (0x20 bytes) use the same header.
+  The header (`ComputeProgramVariant` constructor `0x209eb4930`) packs
+  counts from the parsed shader info (`variant+0x278`): word 0 bits 3:0 a
+  size in 32-unit steps (`max(info+0x54, metadata field 6)`), bits 8:4
+  `(info+0x58 * 2 + 14) & 0x1f0`, bits 11:9 `((info+0x0 + 3) / 4) << 9`;
+  word 1 bits 5:2 the register count `max(info+0x50, info+0x24)` in chunks
+  (`encodeTmpRegSize`), bits 1:0 from `info+0x10 - info+0x08`.
+
+So the whole dispatch is: CDM stream = [launch -> preamble] [0xc0000160]
+[terminate]; the preamble loads uniforms and jumps to the kernel; the
+firmware's op 41 points the CDM at the stream (`GPU+0x14020`).
