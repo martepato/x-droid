@@ -1303,3 +1303,57 @@ device store, `12 00` wait, `08 01` stop.
 Next: the uniform layout iOS gives a compiled kernel beyond buffer 0 (the
 argument table, from the compiler's metadata), threadgroup memory (launch
 header bits 3:0), then the render data masters.
+
+### Session 13, rendering: the data masters and their registers (2026-11-19)
+
+The firmware's SKU op table (`0xda62`, index = op - 1) and
+`tools/re/regtrace.py` (a symbolic sweep listing every GPU register an op
+handler writes and where the value comes from) give the three data masters:
+
+| ops | data master | kick | context register | per-cluster registers | done (op 1) |
+| --- | --- | --- | --- | --- | --- |
+| 34 start (`0xe10e`), 35 end (`0xe468`) | **TA** (tiler, VDM) | `GPU+0x10100` = 1 | `0x10208` | `0x11850` | `0x801` |
+| 36 start (`0xe756`), 37-39 (`0xeabe`, `0xebba`, `0xec62`) | **3D** (ISP/PDM) | `GPU+0x10040` = 1 | `0x10210` | `0x11890` | `0x201` |
+| 41 start (`0xed3a`), 42 end (`0xee48`) | CDM (compute) | `GPU+0x10180` = 1 | `0x10200` | `0x118d0` | `0x101` |
+
+The kernel's encoders point the start ops into the firmware commands:
+
+- **TA start** (op `0x22`, 0x60 bytes, kernel `0xfffffff006b95560`): `+4` ->
+  TA command `+0x3b4` (block A, 8 words -> `GPU+0x14c88, 0x10130, 0x10120,
+  0x10128, 0x14c78, 0x14c68, 0x14c70, 0x14c80`), `+8` -> TA command `+0x30`
+  (block B, 11 u64 -> `0x10140, 0x14820, 0x14c98, 0x14ca0, 0x10148, 0x10138,
+  0x10110, 0x10118, 0x14c38, 0x14c30, 0x14c20`, then one u64 per cluster ->
+  `0x11850`), `+0x10` -> a third block whose `+0xa0..+0xb7` (16-byte aligned
+  addresses) go to `0x14440`, `0x14600`, `0x145f8`; `+0x3c`/`+0x40` -> TA
+  command `+0x474` / `+0x56c`.
+- **3D start** (op `0x24`, 0x74 bytes, kernel `0xfffffff006b914f0`): `+4` ->
+  3D command `+0x3b0` (block A, 0x3c bytes -> `0x15378, 0x15380,
+  0x15120..0x15148, 0x16038, 0x11f70, 0x15300, 0x15308, 0x15358, 0x14658,
+  0x14610`), `+8` -> 3D command `+0x68` (block B, 0x98 bytes of u64 ->
+  `0x10008, 0x15368, 0x15370, 0x10018, 0x15108, 0x15100, 0x15110, 0x15020,
+  0x15048, 0x15320, 0x15310, 0x15318, 0x15328..0x15340, 0x16040, 0x16048,
+  0x10038`, then per cluster -> `0x11890`), `+0x48` -> `+0x748`/`+0x8c0`.
+
+**Stream formats**: G10's control streams follow the M1 (G13) formats
+Asahi documented in Mesa (`src/asahi/genxml/cmdbuf.xml`, a copy in
+`.cache/mesa/`): the CDM block types match, and iOS's blit path ends its
+VDM stream with `0x300 | addr_hi, addr_lo`, G13's *PPP State* token (3
+words). The USC control words of G13 are the descendants of G10's
+state-load program (G13 *Preshader* `0x38 .. c080 addr` = G10 `38 00 40 c0
+addr`, G13 *No preshader* `0x88` = G10 `08 01`).
+
+**Who builds the commands**: iOS's user-space driver fills an
+`AGXRenderCommandRec` (`BlitDispatchContext::startTAHardwareCommand` /
+`endTAHardwareCommand` for its "fast 2D" blits, a minimal one-quad render;
+`RenderContext::endRenderPassCommon` for Metal render passes); the kernel's
+`AGXTAChannelG10` / `AGX3DChannelG10` and `AGXTA/3DCommandDescriptor`
+turn it into the firmware commands, and `AGXParameterManagement::
+prepareAndRetain(AGXTACommandDescriptor *)` allocates the tiler's
+parameter buffer (the firmware manages its pages per PBID).
+
+Plan to a first rendered frame: (1) map `AGXRenderCommandRec` -> TA/3D
+command fields through those kernel classes, (2) name the registers from
+the user-space builders (tile size, TVB/tilemap, framebuffer, background
+and end-of-tile programs), (3) a 3D-only clear (background program fills
+each tile, end-of-tile program stores it through a PBE descriptor), then
+(4) a triangle through VDM + PPP.
