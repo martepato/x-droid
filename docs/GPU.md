@@ -1357,3 +1357,17 @@ the user-space builders (tile size, TVB/tilemap, framebuffer, background
 and end-of-tile programs), (3) a 3D-only clear (background program fills
 each tile, end-of-tile program stores it through a PBE descriptor), then
 (4) a triangle through VDM + PPP.
+
+**Record -> kernel descriptor** (`AGX3DChannelG10` vtable slot `0x88`,
+`0xfffffff006b5106c`; `tools/re/kcls.py` finds IOKit vtables by class
+name): the kernel copies `AGXRenderCommandRec` (x20) into its
+`AGX3DCommandDescriptor` (x21): record `+0x458..+0x558` -> descriptor
+`+0x4d0..+0x5d0` (a straight +0x78 shift, u64 by u64), `+0x560..+0x5cf` ->
+`+0x5d8..` (16-byte copies), then single fields (`+0x5e0` -> `+0x648`,
+`+0x640` -> `+0x650`, `+0x678` -> `+0x658`, `+0x620` -> `+0x6a8`, `+0x670`,
+`+0x5f8` -> `+0x678`, `+0x650` -> `+0x680`, `+0x6a0` -> `+0x688`, `+0x638`
+-> `+0x6b0`, `+0x600` (16) -> `+0x690`, `+0x698` -> `+0x6a0`, `+0x6c0`,
+`+0x6d0`, `+0x6f8`, `+0x700` -> `+0x6f0`, `+0x70c`, `+0x710` -> `+0x720`,
+`+0x418` -> `+0x728`, `+0x6b8`, `+0x458` -> `+0x4d0`, `+0x718` -> `+0x730`).
+Still open: descriptor -> firmware 3D command (block A at `+0x3b0`, block B
+at `+0x68`), and the same for TA.
