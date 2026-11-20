@@ -1622,3 +1622,41 @@ command descriptor, but several are constants or fixed encodings:
 
 Status: the TA finishes, op 36 runs, no MMU fault, but "3D done" (`0x201`)
 does not arrive yet and the background program does not run.
+
+**Where the 3D pass stops** (2026-11-20, later):
+
+- It starts and reads the tilemap: with `0x16040` pointed at an unmapped
+  page the IPP (unit 4) faults exactly there. Then it stalls with no fault.
+- It never fetches the background or end-of-tile program: pointing either
+  program word at an unmapped USC offset gives no fault. The USC's
+  `AGX_CR_USC_{VDM,PDM,CDM}_{SERV,DEBUG_STATUS}` (`0x11218/28/38`,
+  `0x11240/50/60`, the names from the firmware's hang dump at `0x20cce`)
+  stay 0: no pixel work reaches the shader cores.
+- The same stall happens with a zeroed tilemap and with the 3D pass alone
+  (`try --job 3d`, no TA first), so neither the tiler output nor the shared
+  PM slot causes it.
+- Status words that move: `GPU+0x16068` idles at `0x8000000f` and reads
+  `0x5` after the stall; `GPU+0x147a0` goes `0xff` -> `0xbd`. Neither the
+  firmware nor the kernel reads them. `0x15030` reads `0x800001ff` at idle
+  too (iOS polls it for that value after 3D done).
+- Power-up values of the 3D registers (what they hold before a 3D pass):
+  `0x15120/0x15128` = `0x378930a3` (float ~1.6e-5), `0x15130/0x15138` =
+  `0x38ddb3d7` (tan 60 / 16384: the merge floats, Mesa: tan 60 / size),
+  `0x15140/0x15148` = `0x48800000` (262144.0), zls_ctrl `0x15318` =
+  `0x20000000_00022000`, bgobjvals `0x100`. The lab now uses these instead
+  of zeros (no change to the stall).
+- Ruled out by experiment: isp_ctl 0 / `0xc000`, bgobjvals `0x100` /
+  `0x300`, program header words `0`, `3`, `0x8003`, `0xffff0003`,
+  tile_config with and without "process empty tiles", op 36 `+0x54`
+  (per-cluster `0x15028` = 3 or 6).
+- Op 36 handler (`0xe756`): `0x10210` = op `+0x28` << 8 | op `+0x30` & 0x3f,
+  `0x177b4(0, op+0x34)` (a 3D pass on its TA's slot takes the shared path:
+  `0x14620`/`0x14628`, `0x1700e`), `0x15fa4(op+0x0c, 1)` programs the PB
+  registers from op `+0x0c` (so it is the PB Info), per cluster `0x15000` =
+  cluster, `0x1502c` = 0, `0x15028` = 3 or 6, then kick `0x10040`.
+
+Next: the real fragment program words. Compile a Metal fragment/blit
+program with Apple's compiler (`scripts/host/g10-compile.py` handles
+compute today) and read the reply fields iOS copies into the background
+program words (`+0x780/+0x788/+0x798`); and the Metal driver's blit
+render-pass values for the remaining 3D descriptor fields.

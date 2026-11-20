@@ -415,6 +415,11 @@ def job_compute2():
     ]
 
 
+def fbits(x):
+    """IEEE single-precision bits of x."""
+    return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
 def shader_store(addr, value):
     """A G10 program that stores one 32-bit word, built from Apple's compiler
     output (scripts/host/g10-compile.py on 'out[tid] = 0x12345678'):
@@ -890,22 +895,30 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     bg = shader_store(out_va, MARK_3D)
     eot = G10_STOP
     hdr = int(os.environ.get("XD_3D_HDR", "3"), 0)
-    blk_a = [hdr, prog_word(eot_off),                   # 0x15378/0x15380 end-of-tile program
-             0, 0, W, H, 0, 0,                          # 0x15120..0x15148 (0x15130/38 merge x/y)
+    blk_a = [hdr, int(os.environ.get("XD_3D_EOT_WORD", "0"), 0) or prog_word(eot_off),  # 0x15378/0x15380 EOT
+             *[int(os.environ.get("XD_3D_15120", "0x378930a3"), 0)] * 2,  # 0x15120/0x15128: the
+                                                        # GPU's power-up value (a float, ~1.6e-5)
+             fbits(1.732051 / W), fbits(1.732051 / H),  # 0x15130/0x15138 isp_merge_upper_x/y (floats,
+                                                        # Mesa: tan(60) / width, height)
+             *[int(os.environ.get("XD_3D_15140", "0x48800000"), 0)] * 2,  # 0x15140/0x15148:
+                                                        # power-up value 262144.0
              4 | 4 << 16,                               # 0x16038 (isp_mtile_size?)
              0,                                         # 0x11f70 fragment helper cfg
              0,                                         # 0x15300 ISP_BGOBJDEPTH
-             0x300,                                     # 0x15308 ISP_BGOBJVALS (Mesa)
+             int(os.environ.get("XD_3D_BGVALS", "0x300"), 0),  # 0x15308 ISP_BGOBJVALS (Mesa;
+                                                        # power-up 0x100)
              0x1f, 0, 0]                                # 0x15358 = 0x1f, 0x14658, 0x14610 (iOS constants)
     blk_b = [int(os.environ.get("XD_3D_UTILE", "0xa000"), 0),  # 0x10008 utile_config: iOS =
                                                         # 32x32 (0x2000|0x8000) | log2(samples)
-             hdr, prog_word(bg_off),                    # 0x15368/0x15370 background program
+             hdr, int(os.environ.get("XD_3D_BG_WORD", "0"), 0) or prog_word(bg_off),  # 0x15368/0x15370 bg
              0,                                         # 0x10018 PPP_MULTISAMPLECTL
              va(11), va(12),                            # 0x15108 scissor base, 0x15100 dbias base
              0,                                         # 0x15110
-             0xc000,                                    # 0x15020 isp_ctl (Asahi)
+             int(os.environ.get("XD_3D_ISPCTL", "0xc000"), 0),  # 0x15020 isp_ctl (Asahi; power-up 0)
              int(os.environ.get("XD_3D_15048", "0x100000"), 0),  # 0x15048 (Asahi constant)
-             0, 0, 0,                                   # 0x15320 zls pixels, 0x15310, 0x15318 zls_ctrl
+             0, 0,                                      # 0x15320 zls pixels, 0x15310
+             int(os.environ.get("XD_3D_ZLS", "0x2000000000022000"), 0),  # 0x15318 zls_ctrl:
+                                                        # power-up value
              0, 0, 0, 0,                                # 0x15328..0x15340 depth/stencil bases
              int(os.environ.get("XD_3D_16040", "0"), 0) or va(8),   # 0x16040 (tilemap? TA's headers)
              int(os.environ.get("XD_3D_16048", str(rgn3d << 24)), 0),  # 0x16048 = iOS desc+0x7b8 >> 2
@@ -928,7 +941,9 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
                                                         # current value (0xffffffff) skips it
             0, 0, 0, 0,                                 # +0x38 .. +0x44
             fw_va(cmd + 0x748), fw_va(cmd + 0x8c0),     # +0x48/+0x4c -> command +0x748/+0x8c0 (iOS)
-            0, 0, 0, 0, 0, 0,                           # +0x50 .. +0x64
+            0, int(os.environ.get("XD_3D_54", "0"), 0),  # +0x50, +0x54 (desc +0x791: nonzero ->
+                                                        # per-cluster 0x15028 = 3, else 6)
+            0, 0, 0, 0,                                 # +0x58 .. +0x64
             0, 0,                                       # +0x68 u64 sequence
             fw_va(misc)]                                # +0x70 -> u64 counter (1)
     assert len(op36) * 4 == 0x74
@@ -994,7 +1009,7 @@ JOBS.update({"compute-ring%d" % k: (lambda k=k: job_compute_on(k)) for k in rang
 
 def job_lines(name, heap_pa):
     fn = JOBS[name]
-    return fn(heap_pa) if fn.__code__.co_varnames[:fn.__code__.co_argcount] == ("heap_pa",) else fn()
+    return fn(heap_pa) if fn.__code__.co_varnames[:1] == ("heap_pa",) and fn.__code__.co_argcount else fn()
 
 
 def say(msg):
