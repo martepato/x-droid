@@ -1413,3 +1413,27 @@ stream and consumes the terminate token, but never raises "TA done".
 Open: why the TA never signals done (PB format / which of the three PB
 addresses is which, `0x14820`/`0x14c98`, the 0x88-byte block, op 35), then
 the 3D pass with a background program that writes memory.
+
+**Tiler, 2026-11-20** (`try --job ta`, defaults now `XD_PPP_CTRL` per run,
+Mesa uses `0x202`):
+
+- TA command fields mirror M1's `RunVertex` (kernel builder
+  `0xfffffff006baefdc`): `+0x4` u64 sequence, `+0xc` buffer slot (PBID),
+  `+0x14` context state, `+0x18`/`+0x1c` from the descriptor (`+0xda8`,
+  `+0xde0`), `+0x20` 0x88-byte block, `+0x24` buffer Info, `+0x28` scene,
+  `+0x474..+0x4b8`, `+0x500..+0x544`, `+0x560..+0x568`, `+0x584`.
+- `0x14c98` must point to memory: the tiler writes **5-byte region
+  headers** there (M1's rgn_entry_size); with 0 it faults before reading
+  the stream (status `0x0b001741`, event bit 16 = error). `0x14820` does
+  not matter. The page behind PB `+0xa8` (`0x14600`) receives **8-byte
+  tail pointers** into the region-header page, so the three PB addresses
+  are not (block list, control, counter) as on M1.
+- Op 35 (TA end, handler `0xe468`): `+4` PB Info, `+0xc` op 34's launch
+  records, `+0x28` writable word; polls `GPU+0x14c60` bit 0 (reads `0x11`),
+  writes TE_PSG `0x14cb0` = `0x40000000`. iOS emits it right after op 34,
+  before the `0x801` wait. With stamps around them, op 34 and op 35 both
+  complete; the `0x801` wait never returns and `GPU+0x10a08` stays 0.
+- The event mask (fw `0x327e8`, from `0x1c17a`) is `0x181ec` (= `GPU+0x10a00`)
+  and includes bit 5, so "TA done" is really not raised by the hardware.
+- The lab now prints status lines on the phone's screen (`/dev/tty0`,
+  `XD_SCREEN=0` to turn off).

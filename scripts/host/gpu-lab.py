@@ -626,8 +626,21 @@ def job_ta(heap_pa):
             fw_va(misc),               # +0x58: -> u64 counter (1)
             0]                         # +0x5c
     assert len(op34) * 4 == 0x60
+    # op 35 (TA end, 0x34 bytes, handler 0xe468): +4 PB Info, +0xc op 34's
+    # launch records, +0x28 a writable word; it polls GPU+0x14c60 bit 0 and
+    # writes TE_PSG (0x14cb0) = 0x40000000. iOS's encoder emits op 0x23
+    # right after op 0x22, before the 0x801 wait (XD_TA_ORDER=wait-first: after).
+    op35 = [0x23, fw_va(pb), fw_va(misc + 0x10), fw_va(misc + 0x100), 0, 0, 0, 0, 0, 0,
+            fw_va(misc + 0x700), 0, 0]
+    assert len(op35) * 4 == 0x34
+    wait = [0x801] if os.environ.get("XD_TA_WAIT", "1") != "0" else []
+    order = os.environ.get("XD_TA_ORDER", "end-first")
+    st = lambda off, v: [0x2000000e, fw_va(stamp + off), v]     # progress stamps
+    body = op34 + st(0x10, 0x34343434) + (op35 + st(0x14, 0x35353535) + wait if order == "end-first"
+                                          else wait + st(0x18, 0x01010101) + op35 if order == "wait-first"
+                                          else wait)
     prog = ([0x2000000e, fw_va(stamp + 0xc), 0x11111111] if os.environ.get("XD_TA_PRESTAMP") else []) \
-        + op34 + ([0x801] if os.environ.get("XD_TA_WAIT", "1") != "0" else []) \
+        + body \
         + [0x2000000e, fw_va(stamp), 0x44444444] \
         + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
     # --- register blocks (names from Asahi's M1 driver, queue/render.rs;
@@ -654,8 +667,8 @@ def job_ta(heap_pa):
              tpm]                                       # 0x14c80 TE_MTILE
     utile_config = 0x2000 | 0x8000 | 1                  # 32x32 utiles, 1 sample (iOS's code)
     blk_b = [0x200,                                     # 0x10140 unk_0
-             va(9),                                     # 0x14820 ? (not the VDM base; own page)
-             va(8),                                     # 0x14c98 ? (own page: a fault names it)
+             int(os.environ.get("XD_TA_14820", "0"), 0) if "XD_TA_14820" in os.environ else va(9),  # 0x14820 ?
+             int(os.environ.get("XD_TA_14C98", "0"), 0) if "XD_TA_14C98" in os.environ else va(8),  # 0x14c98 ?
              va(3),                                     # 0x14ca0 TE_TPC_ADDR
              utile_config,                              # 0x10148 utile_config
              0,                                         # 0x10138 PPP_MULTISAMPLECTL
@@ -705,6 +718,7 @@ def job_ta(heap_pa):
         "heap %#x %#x" % (cmd + 0x14, fw_va(ctx)),         # context state
         "heap %#x %#x" % (cmd + 0x20, fw_va(misc + 0x400)), # 0x88-byte block; +8 <- cmd+0x18
         "heap %#x %#x" % (cmd + 0x24, fw_va(pb)),          # parameter buffer (TA ready callback 0xc622)
+        "heap %#x %#x" % (cmd + 0x28, fw_va(misc + 0x600)), # scene (M1 RunVertex: buffer, scene)
         "heap %#x %#x" % (ctx, fw_va(HEAP_SCRATCH + 0xe000)),
         "heap %#x %#x" % (HEAP_SCRATCH + 0x9004, fw_va(HEAP_SCRATCH + 0xa000)),
         "heap %#x %#x" % (HEAP_SCRATCH + 0x9008, fw_va(HEAP_SCRATCH + 0xf000)),
@@ -732,6 +746,16 @@ JOBS.update({"compute-ring%d" % k: (lambda k=k: job_compute_on(k)) for k in rang
 def job_lines(name, heap_pa):
     fn = JOBS[name]
     return fn(heap_pa) if fn.__code__.co_varnames[:fn.__code__.co_argcount] == ("heap_pa",) else fn()
+
+
+def say(msg):
+    """One status line on the phone's screen (the framebuffer console,
+    /dev/tty0), so a person watching the phone sees what the lab is doing.
+    XD_SCREEN=0 turns it off."""
+    if os.environ.get("XD_SCREEN", "1") == "0":
+        return
+    msg = re.sub(r"[^ -~]", "?", msg).replace("'", "")[:76]
+    console.run("echo '[gpu-lab] %s' > /dev/tty0" % msg, 10, quiet=True)
 
 
 def run(cmd, timeout=60, quiet=False):
@@ -783,6 +807,12 @@ def info():
 
 def show_log(n):
     run("dmesg | grep -E 'gfx-kf|RTKit' | tail -n %d" % n)
+
+
+def dump_lines(heap_off, length=0x20):
+    _, out = run("dd if=%s/heap bs=4096 skip=%d count=1 2>/dev/null | head -c %d | od -An -tx1"
+                 % (DBG, heap_off // 4096, (heap_off % 4096) + length), quiet=True)
+    return out.split("\n")
 
 
 def dump(region, off, length):
@@ -1006,6 +1036,7 @@ def main():
         with open(args.file, "wb") as f:
             f.write(fetch(args.region, args.off, args.length))
     elif args.what == "try":
+        say("try %s: resetting the GPU coprocessor" % (args.job or "(layout only)"))
         rebind()
         _, vals = info()
         if int(vals.get("fender", "0"), 0) & 0x1f != 1:   # probe already powered it
@@ -1014,7 +1045,9 @@ def main():
                 print("(GPU core power-up failed: Fender %s; going on without it)" % vals.get("fender"))
         if args.job:
             args.poke = job_lines(args.job, int(vals["heap"], 0)) + args.poke
+        say("writing init data and %d job words" % len(args.poke))
         win_pa, heap_pa = write_layout(args.poke)
+        say("booting firmware with our init data, running the job")
         mark = "gpu-lab-try-%08x" % int.from_bytes(os.urandom(4), "little")
         run("echo %s > /dev/kmsg" % mark, quiet=True)
         lab("send 0x20 %#x" % (MSG_INIT | (win_pa + WIN_INIT)))
@@ -1031,6 +1064,8 @@ def main():
         if "firmware crashed" in out:
             print("firmware crashed:")
             print(crash_summary(out))
+            pc = crash_pc(out)
+            say("firmware crashed (pc %s)" % ("%#x" % pc if pc is not None else "?"))
         else:
             print("no crash; messages:")
             for line in out.splitlines():
@@ -1046,9 +1081,17 @@ def main():
                          % (DBG, GPU_BUFFER // 4096, (n + 3) // 4), timeout=300, quiet=True)
             got = [int(w, 16) for w in out.split()][:n]
             bad = [i for i, w in enumerate(got) if w != (0x600dc0de + i) & 0xffffffff]
+            verdict = "ALL CORRECT" if not bad and len(got) == n else "first bad: %s" % bad[:8]
             print("compiled kernel: %d threads, %d correct, %s" % (
-                n, n - len(bad) - (n - len(got)),
-                "ALL CORRECT" if not bad and len(got) == n else "first bad: %s" % bad[:8]))
+                n, n - len(bad) - (n - len(got)), verdict))
+            say("GPU kernel, %d threads: %s" % (n, verdict))
+        if args.job == "ta":
+            _, out = run("[ -x /tmp/peek ] && { /tmp/peek 0x204017018; /tmp/peek 0x204017040 2; "
+                         "/tmp/peek 0x204010a08; /tmp/peek 0x204014c28 2; }", quiet=True)
+            print("MMU fault (pending, info, VA>>8), events 0x10a08, VDM read pointer:")
+            print(out)
+            done = "44 44 44 44" in "".join(dump_lines(HEAP_SCRATCH + 0xd000))
+            say("tiler: %s" % ("TA DONE" if done else "no TA-done event yet"))
         if args.job == "dispatch":
             _, out = run("[ -x /tmp/peek ] && { /tmp/peek 0x204017018; /tmp/peek 0x204017028; "
                          "/tmp/peek 0x204017040 2; } || echo 'no /tmp/peek (push-file.py "
