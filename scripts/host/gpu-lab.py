@@ -593,6 +593,25 @@ def vdm_base(addr):
     return addr if fmt == "plain" else (addr & 0xffffffff) << 32 | addr >> 32
 
 
+TA_SLOT = int(os.environ.get("XD_TA_SLOT", "1"), 0)
+
+
+def pm_slot_block(heap_va, pages, pl_va):
+    """The 0x88-byte parameter-buffer slot block (TA command +0x20, put in
+    fw table 0x8dd30[cmd+0x18] by the TA handler; 0x170d2 loads it into the
+    parameter manager when a data master switches to the slot: +0x1c/+0x20
+    -> 0x144a8/ac (TA) or 0x144d8/dc (3D), +0x28, +0x44, +0x58/+0x5c).
+    Guessed from iOS's kernel init (0xfffffff006b9fe7c) and M1's buffer
+    Info shifted by 4: page list at +0x1c, size +0x24, counts +0x28/+0x44,
+    heap base +0x58; cur_id = -1 at +0xc."""
+    b = bytearray(0x88)
+    struct.pack_into("<i", b, 0xc, -1)
+    struct.pack_into("<QII", b, 0x1c, pl_va, 4 * pages, pages)
+    struct.pack_into("<I", b, 0x44, int(os.environ.get("XD_PM_44", str(pages)), 0))
+    struct.pack_into("<Q", b, 0x58, int(os.environ.get("XD_PM_58", "0"), 0) or heap_va)
+    return bytes(b)
+
+
 def job_ta(heap_pa):
     """A tiler (TA) command, type 0 (0x5b0 bytes), on work ring 0 (data
     master 0, handler 0xc206). The firmware's TA handler takes the context
@@ -617,7 +636,7 @@ def job_ta(heap_pa):
             fw_va(misc + 0x100),       # +0x14: launch records, 0x14 bytes per channel
             0x5a5a,                    # +0x18: record value
             0, 0, 0,                   # +0x1c ctx << 8, +0x20, +0x24 ctx index
-            0, 0,                      # +0x28, +0x2c (must be 0)
+            TA_SLOT, 0,                # +0x28 slot for 0x177b4(1, x) (loads cmd+0x20), +0x2c (0)
             0, 0, 0,                   # +0x30.. +0x38
             fw_va(misc + 0x10),        # +0x3c: -> word, must be 0
             fw_va(misc + 0x10),        # +0x40
@@ -677,7 +696,7 @@ def job_ta(heap_pa):
              va(4) | 1 << 63,                           # 0x14c30 tvb_heapmeta (| bit 63, Asahi)
              va(0),                                     # 0x14c20 VDM_CTRL_STREAM_BASE (found: a
                                                         # terminate token there ends the faults)
-             va(10)]                                    # cluster 0 -> 0x11850 (own page)
+             int(os.environ.get("XD_TA_CLUSTER", "0"), 0)]  # cluster 0 -> 0x11850 (helper: 0 = none)
     vdm = struct.pack("<I", 0xc0000000) + b"\0" * 28   # VDM stream: terminate (type 6)
     # Parameter buffer: G10's PB Info matches M1's buffer manager Info
     # (Asahi fw/buffer.rs: cur_id = -1 at +0xc ...); the three addresses the
@@ -692,8 +711,18 @@ def job_ta(heap_pa):
     w_pb = poke_blob(0x138000, blist) + poke_blob(0x138000 + 0x1000, struct.pack("<3I", blocks, blocks, 0))
     order = os.environ.get("XD_PB_ORDER", "lcn")       # l = list, c = control, n = counter
     pbs = [{"l": bl_va, "c": bc_va, "n": ct_va}[ch] for ch in order]
-    w = poke_blob(blka, struct.pack("<8I", *blk_a)) + poke_blob(blkb, struct.pack("<12Q", *blk_b)) \
-        + poke_blob(pb + 0xa0, struct.pack("<3Q", *pbs)) + poke_blob(GPU_STREAM, vdm) + w_pb
+    pl_va = va(7) + 0x3000                              # page list (u32 page numbers, 32 KiB pages)
+    pshift = int(os.environ.get("XD_PL_SHIFT", "12"), 0)  # page-list entry = VA >> 12 (15 and 14
+                                                          # fault at 0x3f00 once +0x44 is set)
+    plist = struct.pack("<%dI" % (TA_HEAP_SIZE // 0x8000),
+                        *[((TA_HEAP_VA + 0x8000 * i) >> pshift) & 0xffffffff
+                          for i in range(TA_HEAP_SIZE // 0x8000)])
+    w = poke_blob(0x138000 + 0x3000, plist) \
+        + poke_blob(misc + 0x400, pm_slot_block(TA_HEAP_VA, TA_HEAP_SIZE // 0x8000, pl_va)) \
+        + poke_blob(blka, struct.pack("<8I", *blk_a)) + poke_blob(blkb, struct.pack("<12Q", *blk_b)) \
+        + poke_blob(pb + 0xa0, struct.pack("<3Q", *pbs)) + poke_blob(GPU_STREAM, vdm) + w_pb \
+        + (["heap %#x 0xffffffff" % (pb + 0xc)] if os.environ.get("XD_PB_CURID", "1") != "0" else [])
+    # PB Info +0xc = cur_id = -1 as iOS (0xfffffff006b9feac) and M1 initialise it
     for name in os.environ.get("XD_TERM_IN", "").split(","):    # terminate token in other pages
         if name:
             w += poke_blob(TA_PAGES[name][1], vdm)
@@ -716,7 +745,8 @@ def job_ta(heap_pa):
         "heap %#x %#x" % (cmdring, fw_va(cmd)),
         "heap %#x 0x0" % cmd,                              # type 0: TA
         "heap %#x %#x" % (cmd + 0x14, fw_va(ctx)),         # context state
-        "heap %#x %#x" % (cmd + 0x20, fw_va(misc + 0x400)), # 0x88-byte block; +8 <- cmd+0x18
+        "heap %#x %#x" % (cmd + 0x18, TA_SLOT),            # PM slot index (fw table 0x8dd30)
+        "heap %#x %#x" % (cmd + 0x20, fw_va(misc + 0x400)), # 0x88-byte PM slot block; +8 <- cmd+0x18
         "heap %#x %#x" % (cmd + 0x24, fw_va(pb)),          # parameter buffer (TA ready callback 0xc622)
         "heap %#x %#x" % (cmd + 0x28, fw_va(misc + 0x600)), # scene (M1 RunVertex: buffer, scene)
         "heap %#x %#x" % (ctx, fw_va(HEAP_SCRATCH + 0xe000)),
@@ -731,15 +761,120 @@ def job_ta(heap_pa):
     return w + ["heap %#x %s" % (HEAP_SCRATCH, "0x0")][:0]
 
 
+MARK_3D = 0x3d3d3d3d
+
+
+def job_3d(heap_pa):
+    """A 3D (fragment) command, type 1 (0x900 bytes), on work ring 1 (data
+    master 1, handler 0x28fc, case 1 at 0x2960): microsequence +0x14/+0x18
+    (first op 0x24, 3D start), context state +0x1c, context-chain value
+    +0x8b4, completion pointers +0x8d8/+0x8dc. Program: op 36, op 1 0x201 (3D
+    done), stamps, op 43. Register names from Asahi (queue/render.rs).
+    The background program (0x15368/70) is a state program that stores
+    MARK_3D at GPU_BUFFER; the end-of-tile program (0x15378/80) only stops.
+    Shape grows from the firmware's crashes, like job_ta."""
+    ring = 1
+    ent = HEAP_PAGES + 0x3000 + 0x1000 * ring
+    idxb = HEAP_PAGES + 0x2000 + 0x40 * ring
+    q, status, qstate, cmdring, cmd = (HEAP_SCRATCH + 0x1000 * i for i in range(5))
+    ctx = HEAP_SCRATCH + 0x8000
+    useq = HEAP_SCRATCH + 0xc000
+    stamp = HEAP_SCRATCH + 0xd000
+    misc = HEAP_SCRATCH + 0x10000
+    pb = HEAP_SCRATCH + 0x12000
+    blka, blkb = cmd + 0x3b0, cmd + 0x68
+    W, H, TILE = 64, 64, 32
+    tx, ty = -(-W // TILE), -(-H // TILE)
+    va = lambda page: GPU_DATA_VA + GPU_PAGE * page
+    out_va = GPU_DATA_VA + GPU_PAGE          # page 1 = GPU_BUFFER
+    bg_off, eot_off = 0x100, 0x300
+    regs = int(os.environ.get("XD_REGS", "2"), 0)
+    prog_word = lambda off: off | (regs & 0xf) << 2
+    bg = shader_store(out_va, MARK_3D)
+    eot = G10_STOP
+    hdr = int(os.environ.get("XD_3D_HDR", "3"), 0)
+    blk_a = [hdr, prog_word(eot_off),                   # 0x15378/0x15380 end-of-tile program
+             0, 0, W, H, 0, 0,                          # 0x15120..0x15148 (0x15130/38 merge x/y)
+             4 | 4 << 16,                               # 0x16038 (isp_mtile_size?)
+             0,                                         # 0x11f70 fragment helper cfg
+             0,                                         # 0x15300 ISP_BGOBJDEPTH
+             0x300,                                     # 0x15308 ISP_BGOBJVALS (Mesa)
+             0, 0, 0]                                   # 0x15358, 0x14658, 0x14610
+    blk_b = [0x2000 | 0x8000 | 1,                       # 0x10008 utile_config
+             hdr, prog_word(bg_off),                    # 0x15368/0x15370 background program
+             0,                                         # 0x10018 PPP_MULTISAMPLECTL
+             va(11), va(12),                            # 0x15108 scissor base, 0x15100 dbias base
+             0,                                         # 0x15110
+             0xc000,                                    # 0x15020 isp_ctl (Asahi)
+             0x100000,                                  # 0x15048 (Asahi constant)
+             0, 0, 0,                                   # 0x15320 zls pixels, 0x15310, 0x15318 zls_ctrl
+             0, 0, 0, 0,                                # 0x15328..0x15340 depth/stencil bases
+             int(os.environ.get("XD_3D_16040", "0"), 0) or va(8),   # 0x16040 (tilemap? TA's headers)
+             int(os.environ.get("XD_3D_16048", "0"), 0),            # 0x16048
+             0x280 | 0x10000,                           # 0x10038 tile_config (process empty tiles)
+             int(os.environ.get("XD_3D_CLUSTER", "0"), 0)]  # cluster 0 -> 0x11890 (M1 keeps a
+                                                        # helper program address there: 0 = none)
+    op36 = [0x24, fw_va(blka), fw_va(blkb),
+            fw_va(pb),                                  # +0x0c PB Info (+0xb8 must be 0)
+            fw_va(misc + 0x100),                        # +0x10 launch records
+            fw_va(misc + 0x10), fw_va(misc + 0x10),     # +0x14/+0x18 -> words that must be 0
+            fw_va(misc + 0x10),                         # +0x1c -> skip flag, 0
+            0x5a5a, 0, 0, 0, 0,                         # +0x20 record value, +0x24, +0x28 ctx, +0x2c, +0x30
+            int(os.environ.get("XD_3D_SLOT", "0xffffffff"), 0),  # +0x34: 0x177b4(0, x) switches the
+                                                        # data master to fw table 0x8dd30[x]; the
+                                                        # current value (0xffffffff) skips it
+            0, 0, 0, 0,                                 # +0x38 .. +0x44
+            fw_va(misc + 0x10), 0,                      # +0x48 -> word that must be 0, +0x4c
+            0, 0, 0, 0, 0, 0,                           # +0x50 .. +0x64
+            0, 0,                                       # +0x68 u64 sequence
+            fw_va(misc)]                                # +0x70 -> u64 counter (1)
+    assert len(op36) * 4 == 0x74
+    st = lambda off, v: [0x2000000e, fw_va(stamp + off), v]
+    prog = op36 + st(0x10, 0x36363636) + [0x201] + st(0, 0x44444444) \
+        + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
+    w = poke_blob(blka, struct.pack("<15I", *blk_a)) + poke_blob(blkb, struct.pack("<20Q", *blk_b)) \
+        + poke_blob(GPU_SHADER + bg_off, bg) + poke_blob(GPU_SHADER + eot_off, eot)
+    leaf = int(os.environ.get("XD_PTE", "1"), 0)
+    w += gpu_map(heap_pa, USC_BASE, GPU_SHADER, GPU_L1A, GPU_L2A, leaf)
+    for page, off in ((1, GPU_BUFFER), (8, 0x13c000), (10, 0x144000), (11, 0x124000), (12, 0x128000)):
+        w += gpu_map(heap_pa, va(page), off, GPU_L1B, GPU_L2B, leaf)
+    w += [
+        "heap %#x 0x1 %#x 0x1 0x0" % (ent, fw_va(q)),      # entry: data master 1, queue, index 1
+        "heap %#x %#x %#x" % (q, fw_va(qstate), fw_va(cmdring)),
+        "heap %#x %#x" % (q + 0x08, fw_va(HEAP_SCRATCH + 0x9000)),
+        "heap %#x %#x" % (q + 0x0c, fw_va(HEAP_SCRATCH + 0x6000)),
+        "heap %#x 0x1" % (q + 0x20),                       # data master 1
+        "heap %#x 0x1" % (q + 0x30),
+        "heap %#x 0x1" % (q + 0x38),
+        "heap %#x 0x1" % (q + 0x44),
+        "heap %#x %#x" % (q + 0x84, fw_va(status)),
+        "heap %#x 0x100" % (qstate + 0x50),
+        "heap %#x %#x" % (cmdring, fw_va(cmd)),
+        "heap %#x 0x1" % cmd,                              # type 1: 3D (handler 0x28fc case 1)
+        "heap %#x %#x" % (cmd + 0x1c, fw_va(ctx)),         # context state (0x74 bytes)
+        "heap %#x %#x" % (ctx, fw_va(HEAP_SCRATCH + 0xe000)),
+        "heap %#x %#x" % (HEAP_SCRATCH + 0x9004, fw_va(HEAP_SCRATCH + 0xa000)),
+        "heap %#x %#x" % (HEAP_SCRATCH + 0x9008, fw_va(HEAP_SCRATCH + 0xf000)),
+        "heap %#x %#x" % (HEAP_SCRATCH + 0xa004, fw_va(HEAP_SCRATCH + 0xb000)),
+        "heap %#x %#x %#x" % (cmd + 0x14, fw_va(useq), 4 * len(prog)),  # microsequence
+        "heap %#x %#x %#x" % (cmd + 0x8d8, fw_va(misc + 0x200), fw_va(misc + 0x240)),
+        "heap %#x 0x1 0x0" % misc,
+        "heap %#x 0x1" % (idxb + 0x20),                    # ring 1 producer index
+    ] + poke_blob(useq, struct.pack("<%dI" % len(prog), *prog))
+    return w
+
+
 # what to show after a job (region, offset, length)
-JOB_DUMPS = {"ta": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", HEAP_SCRATCH + 0x10000, 0x300)],
+JOB_DUMPS = {"3d": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x20),
+                    ("heap", HEAP_SCRATCH + 0x10000, 0x300)],
+             "ta": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", HEAP_SCRATCH + 0x10000, 0x300)],
              "dispatch": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x20),
                           ("heap", HEAP_PAGES + 0x2000 + 0x40 * 14, 0xc0),
                           ("heap", HEAP_FWRINGS, 0x80), ("heap", HEAP_FWRINGS + 0x1000, 0x80),
                           ("heap", HEAP_FWRINGS + 0x2000, 0x80), ("heap", HEAP_EVENTS, 0x40)]}
 
 JOBS = {"wait0": job_wait0, "compute0": job_compute0, "compute2": job_compute2,
-        "dispatch": job_dispatch, "ta": job_ta}
+        "dispatch": job_dispatch, "ta": job_ta, "3d": job_3d}
 JOBS.update({"compute-ring%d" % k: (lambda k=k: job_compute_on(k)) for k in range(13)})
 
 
@@ -1085,6 +1220,15 @@ def main():
             print("compiled kernel: %d threads, %d correct, %s" % (
                 n, n - len(bad) - (n - len(got)), verdict))
             say("GPU kernel, %d threads: %s" % (n, verdict))
+        if args.job == "3d":
+            _, out = run("[ -x /tmp/peek ] && { /tmp/peek 0x204017018; /tmp/peek 0x204017040 2; "
+                         "/tmp/peek 0x204010a08; }", quiet=True)
+            print("MMU fault (pending, info, VA>>8), events 0x10a08:")
+            print(out)
+            mark = "".join(dump_lines(GPU_BUFFER, 4)).split()[:4]
+            ran = mark == ["3d"] * 4
+            say("3D pass: %s" % ("BACKGROUND PROGRAM RAN" if ran else "no background-program store"))
+            print("background program marker: %s" % ("WRITTEN" if ran else "not written (%s)" % " ".join(mark)))
         if args.job == "ta":
             _, out = run("[ -x /tmp/peek ] && { /tmp/peek 0x204017018; /tmp/peek 0x204017040 2; "
                          "/tmp/peek 0x204010a08; /tmp/peek 0x204014c28 2; }", quiet=True)

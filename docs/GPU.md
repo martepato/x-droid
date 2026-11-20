@@ -1437,3 +1437,19 @@ Mesa uses `0x202`):
   and includes bit 5, so "TA done" is really not raised by the hardware.
 - The lab now prints status lines on the phone's screen (`/dev/tty0`,
   `XD_SCREEN=0` to turn off).
+- **Parameter-manager slots**: the TA handler sets fw table
+  `0x8dd30[cmd+0x18] = cmd+0x20`; op 34 calls `0x177b4(1, op+0x28)`, which
+  on a slot change loads the 0x88-byte block through `0x170d2` into the
+  parameter manager: block `+0x1c/+0x20` -> `GPU+0x144a8` (TA) / `0x144d8`
+  (3D), `+0x28` -> `0x144b0`, `+0x44` -> `0x144b4`, `+0x58/+0x5c` ->
+  `0x144c0`, trigger `0x144a0`/`0x144d0`. With slot 0 (already current) it
+  was never loaded. With slot 1 and a block {page list at `+0x1c`, 32 pages
+  at `+0x28`/`+0x44`, heap base `+0x58`}, the manager runs: page-list
+  entries must be `VA >> 12` (with `>> 15`/`>> 14` it faults at `0x3f00`),
+  and `0x144b8`/`0x144c8` count during the run. TA-done still not raised.
+- **3D pass** (`try --job 3d`): type 1 is handler `0x28fc` case 1
+  (`0x2960`): microsequence `+0x14/+0x18`, context state `+0x1c`, value
+  `+0x8b4`, completion `+0x8d8/+0x8dc`. Op 36 (`+0x34` = data-master slot
+  for `0x177b4(0, x)`; `0xffffffff` = keep current) completes and kicks
+  `0x10040`; "3D done" (`0x201`) not raised yet, background program not
+  run.
