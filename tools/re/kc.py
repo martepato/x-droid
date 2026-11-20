@@ -9,7 +9,10 @@ import struct
 import capstone
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-KC = os.path.join(REPO, ".cache", "ios", "kernelcache.macho")
+# XD_KC selects another kernelcache (e.g. .cache/ios1611/kernelcache.macho,
+# the phone's own iOS 16.1.1); default: the pinned 16.7.16 one.
+KC = os.environ.get("XD_KC") or os.path.join(REPO, ".cache", "ios", "kernelcache.macho")
+TAG = "" if "XD_KC" not in os.environ else "-" + os.path.basename(os.path.dirname(os.path.abspath(KC)))
 data = open(KC, "rb").read()
 
 
@@ -102,7 +105,7 @@ def dis(va, n=40):
 
 def kext_insns(bundle):
     """[(addr, mnemonic, op_str)] of a kext's __text, cached in .cache/re/."""
-    cache = os.path.join(REPO, ".cache", "re", "kext-%s.pkl" % bundle)
+    cache = os.path.join(REPO, ".cache", "re", "kext-%s%s.pkl" % (bundle, TAG))
     if os.path.exists(cache):
         return pickle.load(open(cache, "rb"))
     a, sz = kext_sect(bundle, "__TEXT_EXEC", "__text")

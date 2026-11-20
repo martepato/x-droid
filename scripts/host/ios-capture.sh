@@ -29,7 +29,7 @@ SSH=(ssh -p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
 export SSH_ASKPASS="$ASK" SSH_ASKPASS_REQUIRE=force DISPLAY=:0
 
 "${SSH[@]}" 'cat > /var/root/xd-capture && chmod 755 /var/root/xd-capture' < tools/ios-capture/capture
-"${SSH[@]}" "rm -rf /var/root/xd-cap && /var/root/xd-capture /var/root/xd-cap $* && cd /var/root && tar cf - xd-cap" \
+"${SSH[@]}" "rm -rf /var/root/xd-cap && /var/root/xd-capture /var/root/xd-cap $* 1>&2 && cd /var/root && tar cf - xd-cap" \
   | tar xf - -C "$OUT" --strip-components 1
 echo "capture in $OUT:"
 ls "$OUT" | head

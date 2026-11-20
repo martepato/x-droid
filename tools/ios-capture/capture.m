@@ -17,6 +17,9 @@
 #import <Metal/Metal.h>
 #include <mach/mach.h>
 #include <stdio.h>
+#include <IOKit/IOKitLib.h>
+#include <mach/task_policy.h>
+#include <sys/resource.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -49,8 +52,8 @@ static int dump_regions(const char *dir, FILE *index) {
         fprintf(index, "%016llx %10llx tag %3u prot %d/%d share %d\n", (unsigned long long)addr,
                 (unsigned long long)size, tag, info.protection, info.max_protection,
                 info.share_mode);
-        // IOKit (21), IOAccelerator (85), IOSurface (86) mappings, readable, < 64 MiB
-        if ((tag == 21 || tag == 85 || tag == 86) && (info.protection & VM_PROT_READ) &&
+        // IOKit (21), IOAccelerator (85), IOSurface (86), IOGPU (100) mappings, readable, < 64 MiB
+        if ((tag == 21 || tag == 85 || tag == 86 || tag == 100) && (info.protection & VM_PROT_READ) &&
             size <= (64ull << 20)) {
             char path[512];
             snprintf(path, sizeof path, "%s/region-%016llx-tag%u.bin", dir,
@@ -79,9 +82,39 @@ int main(int argc, char **argv) {
         BOOL draw = argc > 4 && !strcmp(argv[4], "--draw");
         mkdir(dir, 0755);
 
+        // A process started by a daemon (SSH) runs with a background task
+        // role, and IOGPU refuses GPU connections to GPU-denied tasks
+        // (kIOReturnNotPermitted): ask for a foreground role first.
+        {
+            task_category_policy_data_t cur = {0};
+            mach_msg_type_number_t cnt = TASK_CATEGORY_POLICY_COUNT;
+            boolean_t def = 0;
+            task_policy_get(mach_task_self(), TASK_CATEGORY_POLICY, (task_policy_t)&cur, &cnt, &def);
+            printf("task role before: %d (default %d)\n", cur.role, def);
+            setpriority(PRIO_DARWIN_PROCESS, 0, 0);
+            task_category_policy_data_t fg = {TASK_FOREGROUND_APPLICATION};
+            kern_return_t kr = task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY,
+                                               (task_policy_t)&fg, TASK_CATEGORY_POLICY_COUNT);
+            printf("task_policy_set(foreground) = %#x\n", kr);
+        }
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
             fprintf(stderr, "no Metal device\n");
+            const char *names[] = {"IOGPU", "IOAccelerator", "AGXAccelerator", "AGXAcceleratorG10P"};
+            for (int i = 0; i < 4; i++) {
+                io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(names[i]));
+                fprintf(stderr, "  %s: service %#x", names[i], svc);
+                if (svc) {
+                    for (uint32_t t = 0; t < 4; t++) {
+                        io_connect_t c = 0;
+                        kern_return_t kr = IOServiceOpen(svc, mach_task_self(), t, &c);
+                        fprintf(stderr, " open(type %u) = %#x", t, kr);
+                        if (c)
+                            IOServiceClose(c);
+                    }
+                }
+                fprintf(stderr, "\n");
+            }
             return 1;
         }
         printf("device: %s\n", dev.name.UTF8String);
@@ -126,6 +159,18 @@ int main(int argc, char **argv) {
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
         [enc endEncoding];
+        {   // the encoded command buffer, before the driver submits it
+            char pre[512], path[512];
+            snprintf(pre, sizeof pre, "%s/pre", dir);
+            mkdir(pre, 0755);
+            snprintf(path, sizeof path, "%s/regions.txt", pre);
+            FILE *index = fopen(path, "w");
+            if (index) {
+                fprintf(index, "W %lu H %lu draw %d\n", (unsigned long)w, (unsigned long)h, draw);
+                printf("pre-commit: dumped %d regions\n", dump_regions(pre, index));
+                fclose(index);
+            }
+        }
         [cb commit];
         [cb waitUntilCompleted];
         printf("command buffer status %ld, error %s\n", (long)cb.status,

@@ -1690,3 +1690,46 @@ Also ruled out: PPP_MULTISAMPLECTL `0x10018` = 0x88. Op 37 (`0xeabe`)
 reads `GPU+0x16058` bit 0 as "3D finished"; no register tables in the
 kext or firmware (the power-up values come from code or reset).
 
+### Capturing iOS's own render pass (2026-11-20)
+
+The phone still has iOS 16.1.1; `.cache/bin/palera1n -l` boots it
+jailbroken (rootless), palera1n's SSH server listens on port 44 (root,
+password `alpine`). `scripts/host/usbmux-forward.py` reaches it over USB
+through macOS's usbmuxd (no libimobiledevice needed), `scripts/host/
+ios-ssh.sh` runs commands, `scripts/host/ios-capture.sh NAME [W H] [--draw]`
+builds and runs `tools/ios-capture/capture` (a Metal program: clear a W x H
+BGRA8 texture, optionally draw a triangle) and pulls its dumps into
+`.cache/ios-capture/NAME` (git-ignored: process memory).
+
+- **Metal from an SSH shell** needs the entitlement
+  `com.apple.security.iokit-user-client-class` listing
+  `AGXDeviceUserClient`, `IOGPUDeviceUserClient`, ... (without it
+  `IOServiceOpen(type 1)` fails with `kIOReturnNotPermitted` from the
+  sandbox's IOKit check). With it the clear works: pixels `ff4080bf`.
+- **Do not touch the kernel task port**: `task_for_pid(0)` returns a port
+  on palera1n, but using it (`mach_vm_region`) panics iOS 16.
+- The driver's GPU memory is VM tag 100 in the process. GPU addresses are
+  `0x15_xxxx_xxxx`; in that run CPU = GPU - `0x15_0000_0000` + `0x100d7c000`
+  (the clear-colour state block points at itself).
+- **The render record** (dumped right after `endEncoding`, before commit):
+  a 0x4000-byte region with only 33 nonzero words. Record base = region
+  `+0x18` (region `+0` = `{0x10000, 0x800, 4}`). Background program pair at
+  record `+0x508` = `{0x22, 0x74084}` (word 0 = counts 0x22, word 1 = USC
+  offset `0x74080` | 1 register chunk << 2); the same pair at record
+  `+0x2a0`; render size 64/64 at `+0x658/+0x65c`, tile size 32/32 at
+  `+0x6a8/+0x6ac`; GPU buffer addresses at `+0x20`, `+0x80`, `+0x88`,
+  `+0x1b0`, `+0x2b0`, `+0x2b8`. Fields that go straight to 3D registers
+  (16.7.16 copier `0xfffffff006b5106c`: descriptor -> the struct the 3D
+  builder reads, `[descriptor+0x408]`): isp_ctl `0x15020` = 0, `0x15048` =
+  0, zls_ctrl `0x15318` = 0, `0x15320` = 0, `0x11f70` = 0, per-cluster
+  `0x11890` = 0. The other 3D sources (`+0x7b0..+0x7f0`, `+0x800..+0x838`,
+  tile size, scissor/dbias) come from separate setters, not mapped yet.
+- Other pieces in the dump: a VDM control stream (`4800c040 00000002
+  00068004 ...`), two copies of a ~0x260-byte fragment-state block holding
+  the clear colour as floats, and a state program `0x000000f0_0001003f` +
+  `08 01` (launch: 3 register chunks, main shader at USC `+0xc0`), the
+  same shape as the lab's state programs.
+- `tools/re/copymap.py` tracks straight-line struct copies; `XD_KC` makes
+  the RE helpers read another kernelcache (the phone's 16.1.1 one is pulled
+  to `.cache/ios1611/` with `ios-ssh.sh`).
+
