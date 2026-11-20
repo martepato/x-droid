@@ -1712,7 +1712,9 @@ BGRA8 texture, optionally draw a triangle) and pulls its dumps into
   abort" (the first probe read `0xfffffff000000000`, the start of the
   reserved kernel-image entry). `mach_vm_region` on the kernel task is
   harmless, but scanning every kernel-map region whose pages are all
-  resident (`tools/ios-capture/kscan.m`) panicked too. The slide is not
+  resident (`tools/ios-capture/kscan.m`) panicked too, differently:
+  "vm_map_clip: Attempting to clip an atomic VM map entry" (a kernel-task
+  read of part of an atomic kernel-map entry). The slide is not
   available from `kas_info` (blocked), libkrw `kbase` (ENOTSUP),
   `TASK_DYLD_INFO` (0) or stackshots (unslid placeholder); panic reports
   (`/private/var/mobile/Library/Logs/CrashReporter/panic-full-*.ips`,
@@ -1742,4 +1744,37 @@ BGRA8 texture, optionally draw a triangle) and pulls its dumps into
 - `tools/re/copymap.py` tracks straight-line struct copies; `XD_KC` makes
   the RE helpers read another kernelcache (the phone's 16.1.1 one is pulled
   to `.cache/ios1611/` with `ios-ssh.sh`).
+
+**Variant captures** (`scripts/host/ios-capture-set.sh`: 64x64 clear,
+128x96 clear, 64x64 + one triangle, load instead of clear, store
+don't-care; `scripts/host/ios-capture-diff.py` lines the records up):
+
+- Record `+0x658/+0x65c` = render width/height. A draw does not change the
+  render record at all (geometry lives elsewhere). The triangle rendered
+  (centre pixel `ff00ff00`).
+- Record `+0x508/+0x510` (background program) and `+0x2a0/+0x2a8` (the
+  other program pair) point at 64-byte USC slots `0x74040/0x74080/0x740c0`
+  (clear: both `0x74084`; load: both `0x74044`; don't-care: `+0x2a8` =
+  `0x740c4`). The slots are state programs made of 8-byte USC control
+  words with 0x15... data addresses (`scripts/host/ios-capture-gpu.py`
+  maps GPU addresses through the clear-colour block, which points at
+  itself):
+  - clear's background program: `17 00 00 c1 44 09 00 15` (load uniforms,
+    the clear colour, from `0x15000944c0`), `03 00 60 40 46 09 00 15` (more
+    state), `2f 01 09 00 71 0e 00 00` = **fragment launch word**
+    `0x00000e71_0009012f` (2 register chunks, main shader at USC `0xe40`;
+    the compute launch word plus bits 8, 19 and 32, mode 3), `08 01`.
+  - two more programs (`+0x00`, `+0x40` of the page): uniform load, `13`
+    (texture/PBE state from the colour block `+0xc0`), `03`, launch
+    (3 chunks, main `0x140c0`), `38 00` wait, `40 c0 40 40 01 00` branch.
+- The clear's pixel shader: `42 00 04 00 42 02 06 00 42 04 08 00 42 06 0a
+  00` (the four colour components from uniforms to the outputs), `09 02 00
+  00 00 00 f2 ff` (pixel end; Apple's compiler emits it too), `08 01`.
+  Shader-heap programs are 64-byte aligned with a header word (`0x80`,
+  `0xc0`) in the slot before. A larger shader ends in a store
+  (`21 01 00 41 0f c8 00 80 ...`): the end-of-tile store.
+- The lab now builds its background program the iOS way (XD_3D_BG=ios,
+  default): state program = fragment launch word (`g10_frag_launch`) +
+  stop, pixel shader at USC `0x400` = the marker store + pixel end; header
+  word `0x22`.
 

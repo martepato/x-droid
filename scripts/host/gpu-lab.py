@@ -480,6 +480,16 @@ def g10_launch_main(off, chunks=1, mode=0):
 
 
 G10_WAIT = bytes.fromhex("3800")      # what finish() emits before the jump
+G10_PIXEL_END = bytes.fromhex("090200000000f0ff")   # ends every fragment shader (Apple's compiler)
+
+
+def g10_frag_launch(off, chunks=2):
+    """Fragment launch word of a background/end-of-tile state program, as
+    captured from iOS (e.g. 0x00000e71_0009012f): the compute launch word
+    plus bits 8, 19 and 32; mode 3; main shader offset >> 6 << 38."""
+    assert off % 64 == 0
+    return struct.pack("<Q", 0xf | (chunks & 0xf) << 4 | 1 << 8 | 1 << 16 | 1 << 19 | 1 << 32
+                       | 3 << 36 | (off >> 6) << 38)
 G10_STOP = bytes.fromhex("0801")
 
 
@@ -892,9 +902,19 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     rgn3d = -(-(5 * tpm3d) // 4) * 4 // 4                # same rgn_size as the TA
     regs = int(os.environ.get("XD_REGS", "2"), 0)
     prog_word = lambda off: off | (regs & 0xf) << 2
-    bg = shader_store(out_va, MARK_3D)
+    # Background program as iOS's Metal driver builds it (captured on the
+    # phone, docs/GPU.md "Capturing iOS's own render pass"): a state program
+    # whose fragment launch word starts a per-pixel main shader, then stops;
+    # the pixel shader ends with the pixel-end instruction 09 02 .. f0 ff.
+    # XD_3D_BG=direct restores the earlier state program that stores itself.
+    bg_main = 0x400
+    if os.environ.get("XD_3D_BG", "ios") == "ios":
+        bg = g10_frag_launch(bg_main, 2) + G10_STOP
+        bg_pixel = shader_store(out_va, MARK_3D)[:-2] + G10_PIXEL_END + G10_STOP
+    else:
+        bg, bg_pixel = shader_store(out_va, MARK_3D), b""
     eot = G10_STOP
-    hdr = int(os.environ.get("XD_3D_HDR", "3"), 0)
+    hdr = int(os.environ.get("XD_3D_HDR", "0x22" if os.environ.get("XD_3D_BG", "ios") == "ios" else "3"), 0)
     eot_hdr = int(os.environ.get("XD_3D_EOT_HDR", str(hdr)), 0)
     blk_a = [eot_hdr, int(os.environ.get("XD_3D_EOT_WORD", "0"), 0) or prog_word(eot_off),  # 0x15378/0x15380 EOT
              *[int(os.environ.get("XD_3D_15120", "0x378930a3"), 0)] * 2,  # 0x15120/0x15128: the
@@ -953,7 +973,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     prog = op36 + st(0x10, 0x36363636) + [0x201] + st(0, 0x44444444) \
         + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
     w = poke_blob(blka, struct.pack("<15I", *blk_a)) + poke_blob(blkb, struct.pack("<20Q", *blk_b)) \
-        + poke_blob(GPU_SHADER + bg_off, bg) + poke_blob(GPU_SHADER + eot_off, eot)
+        + poke_blob(GPU_SHADER + bg_off, bg) + poke_blob(GPU_SHADER + eot_off, eot) \
+        + (poke_blob(GPU_SHADER + bg_main, bg_pixel) if bg_pixel else [])
     leaf = int(os.environ.get("XD_PTE", "1"), 0)
     w += gpu_map(heap_pa, USC_BASE, GPU_SHADER, GPU_L1A, GPU_L2A, leaf)
     for page, off in ((1, GPU_BUFFER), (8, 0x13c000), (10, 0x144000), (11, 0x124000), (12, 0x128000)):
