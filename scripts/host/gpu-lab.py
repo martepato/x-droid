@@ -911,7 +911,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
              int(os.environ.get("XD_3D_16048", str(rgn3d << 24)), 0),  # 0x16048 = iOS desc+0x7b8 >> 2
                                                         # = M1's ISP_RGN (4 * rgn_size) << 24, >> 2
                                                         # (plain rgn_size: IPP faults at 0x200040)
-             0x280 | 0x10000,                           # 0x10038 tile_config (process empty tiles)
+             int(os.environ.get("XD_3D_TILECFG", "0x10280"), 0),  # 0x10038 tile_config: iOS =
+                                                        # 0x200 | 0x80 | desc+0x78d << 16
              int(os.environ.get("XD_3D_CLUSTER", "0"), 0)]  # cluster 0 -> 0x11890 (M1 keeps a
                                                         # helper program address there: 0 = none)
     op36 = [0x24, fw_va(blka), fw_va(blkb),
@@ -1337,7 +1338,7 @@ def main():
             say("GPU kernel, %d threads: %s" % (n, verdict))
         if args.job in ("3d", "ta3d"):
             _, out = run("[ -x /tmp/peek ] && { /tmp/peek 0x204017018; /tmp/peek 0x204017040 2; "
-                         "/tmp/peek 0x204010a08; }", quiet=True)
+                         "/tmp/peek 0x204010a08; /tmp/peek 0x204015030; }", quiet=True)
             print("MMU fault (pending, info, VA>>8), events 0x10a08:")
             print(out)
             mark = "".join(dump_lines(GPU_BUFFER, 4)).split()[:4]
