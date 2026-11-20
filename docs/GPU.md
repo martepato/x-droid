@@ -1778,3 +1778,29 @@ don't-care; `scripts/host/ios-capture-diff.py` lines the records up):
   stop, pixel shader at USC `0x400` = the marker store + pixel end; header
   word `0x22`.
 
+**How the kernel fills the 3D descriptor** (offline, 2026-11-20). The 3D
+builder (16.7.16 `0xfffffff006b919bc`, AGX3DChannelG10 slot `0x160`) is
+called from the firmware-command builder (`0xfffffff006b5106c`, x1 = the
+firmware 3D command `[descriptor+0x408]`, x2 = the kernel descriptor), so
+every 3D register source is a descriptor field. The descriptor is filled
+by AGX3DCommandDescriptor virtual methods, each copying one substructure
+of the user command record:
+
+| slot | 16.7.16 | 16.1.1 | copies (descriptor <- argument) |
+| --- | --- | --- | --- |
+| `0xd8` | `0xb52274` | `0xb64244` | `+0x76c`, `+0x768`, `+0x770`, tile-config bytes `+0x78d` <- `+0x10`, `+0x850/0x851` <- `+0x11`, `+0x840`, `+0x848`, `+0x878..` |
+| `0xe0` / `0xe8` | `0xb522d0` / `0xb522e8` | `0xb642a0` / `0xb642b8` | tile size `+0x418..+0x420` <- `+0x4c..` / `+0x54..` |
+| `0xf0` | `0xb52300` | `0xb64300` | S = AGX3DCommandCommonRec: `+0x460..+0x4d8` <- S`+0..+0x78`, `+0x560/+0x570` <- S`+0x80/+0x90`, **background `+0x580` <- S`+0xa0`**, end-of-tile `+0x6d8` <- S`+0xc0`, scissor/dbias `+0x428/+0x430` <- S`+0xd8/+0xd0`, zls `+0x5c0..` <- S`+0xe8..`, depth/stencil `+0x5e0..+0x6a8`, isp_ctl `+0x6c0` <- S`+0x1b0`, `+0x6d0` <- S`+0x1c0`, `0x11f70` source `+0x6b8` <- S`+0x1a8`, `+0x710` (bgobjdepth/vals) <- S`+0x2c8`, cluster `+0x720..` from the second argument, tile-config bytes `+0x788..+0x796`, `+0x852` <- S`+0x2d0..0x2dd` |
+| `0xf8` | `0xb52508` | (same) | calls slot `0xf0` with the same argument, then `+0x438` (oclqry) <- `+0x2f0`, `+0x590..+0x5bf`, `+0x4e0..` |
+
+16.1.1's render path (`0xb64640`, also `0xbbf100`) calls them with the user
+record R: slot `0xe0` (R`+0x638`), `0xd8` (R`+0x5d8`), `0xf8` (R`+0x1c0`, so
+S = R`+0x1c0`, background at R`+0x260`). The record layouts differ between
+16.1.1 and 16.7.16, so the phone's captures must be read with the 16.1.1
+code. These offsets do not line up with the page dumped after
+`endEncoding` (background pair at its `+0x520` but tile size 32/32 at
+`+0x6c0`): that page is most likely the Metal driver's encoder state, and
+the record the kernel reads is written at commit. Next: find the record in
+the post-commit dump (search for R's layout: background pair, then tile
+size at background `+0x424`) or in the submit call's buffer.
+
