@@ -249,14 +249,21 @@ def layout_g10p(win_pa, heap_pa):
     # >> 12 to +0x17038. Context 0: an empty (zeroed) 16 KiB root, PA only.
     roots = next(pages)
     m.w32("heap", HEAP_T + 0x914c, fw_va(roots))
-    m.w64("heap", roots, heap_pa + HEAP_GPU_ROOT)
-    m.w32("heap", HEAP_T + 0x9150, 1)
+    # Every context gets the same tables (XD_CONTEXTS, default 32): a unit
+    # on the parameter-manager side walks MMU context 2 (iOS's fault decoder,
+    # 0xfffffff006b92e48: bits 16-20 of GPU+0x17040 = context), and with only
+    # context 0 set up it walked from physical address 0 -> random AF faults.
+    nctx = int(os.environ.get("XD_CONTEXTS", "32"), 0)
+    for c in range(nctx):
+        m.w64("heap", roots + 8 * c, heap_pa + HEAP_GPU_ROOT)
+    m.w32("heap", HEAP_T + 0x9150, (1 << nctx) - 1 if nctx < 32 else 0xffffffff)
     # MMU generations (scheduler 0x19cd4): T+0x9148 per-context generation,
     # X+0x100 the firmware's acknowledged generations. A10: T+0x7dc and
     # X+0x188, generation 0x400000 to force a full invalidation.
     gens, acked = next(pages), next(pages)
     m.w32("heap", HEAP_T + 0x9148, fw_va(gens))
-    m.w32("heap", gens, 0x400000)
+    for c in range(nctx):
+        m.w32("heap", gens + 4 * c, 0x400000)
     m.w32("heap", HEAP_X + 0x100, fw_va(acked))
     # T+0xb1bc: host request to (re)initialise the scheduler; the power-up
     # path (0x1c40a) then installs the engine handlers (0xc206, 0x28fc,
@@ -769,10 +776,16 @@ def job_ta(heap_pa):
     # addresses: a physical list pointer faulted at exactly that address
     # (requestor 0x01). So: GPU VA >> 12 per 16 KiB page, all unique.
     # XD_PL_MODE=alias restores the session-13 guess (32 KiB steps, aliased).
-    if os.environ.get("XD_PL_MODE", "ios") == "ios":
+    # Entries are PHYSICAL page numbers (the block memory's segment call
+    # returns physical addresses), the list pointer a GPU VA: with that the
+    # tiler completes every run; GPU VAs in the entries made a PM client
+    # (MMU context 2) take random AF faults at PM offset 0x3f80.
+    mode = os.environ.get("XD_PL_MODE", "pa-entries")
+    if mode in ("va-entries", "pa-entries"):
         npages = TA_HEAP_SIZE // 0x4000
+        base = heap_pa + TA_HEAP if mode == "pa-entries" else TA_HEAP_VA
         plist = struct.pack("<%dI" % npages,
-                            *[(TA_HEAP_VA + 0x4000 * i) >> 12 for i in range(npages)])
+                            *[((base + 0x4000 * i) >> 12) & 0xffffffff for i in range(npages)])
         pl_addr = va(13)
     else:
         npages = int(os.environ.get("XD_PM_PAGES", "1024"), 0)
@@ -796,10 +809,15 @@ def job_ta(heap_pa):
     for i in range(8):                                  # preempt buffers: 2 x 128 KiB
         w += gpu_map(heap_pa, va(PREEMPT1 + i), 0x160000 + GPU_PAGE * i, GPU_L1B, GPU_L2B, leaf)
         w += gpu_map(heap_pa, va(PREEMPT2 + i), 0x180000 + GPU_PAGE * i, GPU_L1B, GPU_L2B, leaf)
-    if os.environ.get("XD_MAP_ZERO", "1") != "0":       # GPU VA 0 -> zeroed page 0x158000: the
-        w += gpu_map(heap_pa, 0, 0x158000, 0x15c000, 0x10d000, leaf)  # intermittent fault is at 0x3f00
+    # PTE bit 62 = parameter-manager page (iOS sets it on its kernel regions,
+    # protection 0x10): PM clients take an "AF fault" on pages without it,
+    # other units (TE0) a "PM protected" fault on pages with it. So: the PM
+    # heap and the probe page at VA 0 get it, nothing else.
+    pm_leaf = leaf | 1 << 62 if os.environ.get("XD_PM_BIT62", "1") != "0" else leaf
+    if os.environ.get("XD_MAP_ZERO", "1") != "0":       # GPU VA 0 -> zeroed page 0x158000 (a PM
+        w += gpu_map(heap_pa, 0, 0x158000, 0x15c000, 0x10d000, pm_leaf)  # client touched 0x3f80)
     for i in range(TA_HEAP_SIZE // GPU_PAGE):            # the TVB heap
-        w += gpu_map(heap_pa, TA_HEAP_VA + GPU_PAGE * i, TA_HEAP + GPU_PAGE * i, GPU_L1D, GPU_L2D, leaf)
+        w += gpu_map(heap_pa, TA_HEAP_VA + GPU_PAGE * i, TA_HEAP + GPU_PAGE * i, GPU_L1D, GPU_L2D, pm_leaf)
     w += [
         "heap %#x 0x0 %#x 0x1 0x0" % (ent, fw_va(q)),      # entry: data master 0, queue, index 1
         "heap %#x %#x %#x" % (q, fw_va(qstate), fw_va(cmdring)),

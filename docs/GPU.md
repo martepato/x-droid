@@ -1556,3 +1556,30 @@ the slot block and the region sizes before more phone runs.
   `+0x180..+0x1b0` (each offset aligned up, then the next size added) and
   stores the results at `+0x1c8..+0x248`. Next: who sets those inputs (they
   depend on the render target's tile counts) for a 64x64 target.
+
+### The tiler is reliable (2026-11-20)
+
+`try --job ta` completes every run (8 of 8). The random failures were
+decoded with **iOS's own GPU fault decoder** (`0xfffffff006b92e48`): the
+fault word `GPU+0x17040` (64-bit with `+0x17044`) has bit 0 = valid, bits
+1-3 = type (table at `0xfffffff006fd2d00`: Page Invalid, AF fault,
+Read-Only, PM protected, PM read out of range, PM write out of range, PM
+client access out of range, PM context mapping not loaded), bits 4-6 =
+flags, bits 8-15 = unit (names every 16 bytes at `0xfffffff006fd2910`:
+PM, VDM_XT, CDM, IPP, FC, ..., TL1C0, UL1C0, PBE0, VCE0, TE0, VDM0, PPP0,
+IPF0, VF0, ISP0, then the same for cluster 1 and 2), bits 16-20 = MMU
+context, bits 24 and up = address (low 6 bits clear); `GPU+0x17048` bits
+0-27 << 12 = a second address. Our `0x3f_87c2ff63` = **AF fault, context
+2, address `0x3f80`**: a parameter-manager client working in PM space.
+
+- **Page-list entries are physical page numbers** (`PA >> 12` per 16 KiB
+  page); the list pointer (slot block `+0x1c`) is a GPU VA. With GPU VAs
+  in the entries the PM client faulted at random.
+- **PTE bit 62 = parameter-manager page**: PM clients need it ("AF
+  fault" without), other units must not touch such pages ("PM protected",
+  e.g. unit `0x17` = TE0). The lab sets it on the PM heap only. (With
+  physical entries the heap is reached physically; bit 62 is kept as iOS
+  marks its PM regions.)
+- All 32 MMU contexts get the same page tables (harmless; context 2 is
+  the PM's).
+- iOS's TA program order: op 34, wait `0x801`, op 35.
