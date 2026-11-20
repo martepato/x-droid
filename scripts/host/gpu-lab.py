@@ -916,11 +916,11 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
                                                         # = 1 sample at the pixel centre)
              va(11), va(12),                            # 0x15108 scissor base, 0x15100 dbias base
              0,                                         # 0x15110
-             int(os.environ.get("XD_3D_ISPCTL", "0xc000"), 0),  # 0x15020 isp_ctl (Asahi; power-up 0)
-             int(os.environ.get("XD_3D_15048", "0x100000"), 0),  # 0x15048 (Asahi constant)
+             int(os.environ.get("XD_3D_ISPCTL", "0"), 0),  # 0x15020 isp_ctl: 0 in iOS's clear (Asahi 0xc000)
+             int(os.environ.get("XD_3D_15048", "0"), 0),  # 0x15048: 0 in iOS's clear (Asahi: 0x100000)
              0, 0,                                      # 0x15320 zls pixels, 0x15310
-             int(os.environ.get("XD_3D_ZLS", "0x2000000000022000"), 0),  # 0x15318 zls_ctrl:
-                                                        # power-up value
+             int(os.environ.get("XD_3D_ZLS", "0"), 0),  # 0x15318 zls_ctrl: 0 in iOS's clear
+                                                        # (power-up 0x2000000000022000)
              0, 0, 0, 0,                                # 0x15328..0x15340 depth/stencil bases
              int(os.environ.get("XD_3D_16040", "0"), 0) or va(8),   # 0x16040 (tilemap? TA's headers)
              int(os.environ.get("XD_3D_16048", str(rgn3d << 24)), 0),  # 0x16048 = iOS desc+0x7b8 >> 2
