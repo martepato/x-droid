@@ -594,6 +594,7 @@ def vdm_base(addr):
 
 
 TA_SLOT = int(os.environ.get("XD_TA_SLOT", "1"), 0)
+PREEMPT1, PREEMPT2 = 20, 28        # data-window page indices of the two preempt buffers
 
 
 def pm_slot_block(heap_va, pages, pl_va):
@@ -659,7 +660,9 @@ def job_ta(heap_pa):
     # op 1 waits for any event bit in (word >> 6); iOS uses 0x801 (bit 5) for
     # the TA, but a probe at 0x23432 showed the GPU raising bit 7 (0x80)
     wait = [int(os.environ.get("XD_TA_WAITWORD", "0x801"), 0)] if os.environ.get("XD_TA_WAIT", "1") != "0" else []
-    order = os.environ.get("XD_TA_ORDER", "end-first")
+    # iOS (encoder 0xfffffff006b953c8): op 0x22, timestamp, slot 0x170 = wait
+    # 0x801, timestamp, op 0x23: TA end comes after "TA done"
+    order = os.environ.get("XD_TA_ORDER", "wait-first")
     st = lambda off, v: [0x2000000e, fw_va(stamp + off), v]     # progress stamps
     # SKU op 6: 64-bit register write, word = 6 | 2 << 8 (immediate) | reg << 12.
     # The PPP fetches scissors/depth biases from ISP_SCISSOR_BASE 0x15108 /
@@ -721,7 +724,7 @@ def job_ta(heap_pa):
              va(3),                                     # 0x14ca0 TE_TPC_ADDR
              utile_config,                              # 0x10148 utile_config
              0,                                         # 0x10138 PPP_MULTISAMPLECTL
-             va(5), va(6),                              # 0x10110/0x10118 preempt buffers
+             va(PREEMPT1), va(PREEMPT2),                # 0x10110/0x10118 preempt buffers (128 KiB each)
              va(2),                                     # 0x14c38 tvb_tilemap
              va(4) | 1 << 63,                           # 0x14c30 tvb_heapmeta (| bit 63, Asahi)
              va(0),                                     # 0x14c20 VDM_CTRL_STREAM_BASE (found: a
@@ -790,6 +793,9 @@ def job_ta(heap_pa):
     leaf = int(os.environ.get("XD_PTE", "1"), 0)
     for name, (page, off) in TA_PAGES.items():
         w += gpu_map(heap_pa, va(page), off, GPU_L1B, GPU_L2B, leaf)
+    for i in range(8):                                  # preempt buffers: 2 x 128 KiB
+        w += gpu_map(heap_pa, va(PREEMPT1 + i), 0x160000 + GPU_PAGE * i, GPU_L1B, GPU_L2B, leaf)
+        w += gpu_map(heap_pa, va(PREEMPT2 + i), 0x180000 + GPU_PAGE * i, GPU_L1B, GPU_L2B, leaf)
     if os.environ.get("XD_MAP_ZERO", "1") != "0":       # GPU VA 0 -> zeroed page 0x158000: the
         w += gpu_map(heap_pa, 0, 0x158000, 0x15c000, 0x10d000, leaf)  # intermittent fault is at 0x3f00
     for i in range(TA_HEAP_SIZE // GPU_PAGE):            # the TVB heap
