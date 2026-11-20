@@ -1660,3 +1660,15 @@ program with Apple's compiler (`scripts/host/g10-compile.py` handles
 compute today) and read the reply fields iOS copies into the background
 program words (`+0x780/+0x788/+0x798`); and the Metal driver's blit
 render-pass values for the remaining 3D descriptor fields.
+
+**Fragment programs from Apple's compiler**: `scripts/host/g10-compile.py
+shaders.metal FRAGMENT --vertex VERTEX` builds a render pipeline (script
+`*.mtlp-json` with `render_pipelines`, one BGRA8 attachment) and writes the
+vertex and fragment GPU objects. A constant-red fragment shader compiles to
+30 bytes: `52 00 00 3c 00 00` / `52 02 00 00 00 3c` (two movs: half 1.0 into
+r0/r1 high halves), `48 00 c2 00 48 0c 00 00` (the colour output),
+`09 02 00 00 00 00 f0 ff`, `08 01` (stop). The per-stage `__GPU_METADATA`
+flatbuffers hold what the Metal driver's program-variant constructors
+(`ObjectProgramVariant<G10>` ctor at `0x209eb00e4` etc.) copy into the
+program object (`+0x780/+0x788/+0x798` -> background/EOT program words).
+
