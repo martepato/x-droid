@@ -1827,7 +1827,7 @@ class and path the submit call picks for this command type (record header
 fbpattern -o .cache/frag/fbpattern.g10p`) with one thread per pixel over the
 whole display (1125 x 2346 = 2.6 million threads, groups of 375, 3 register
 chunks) and writes straight into the simpledrm framebuffer: physical
-`0x8b1687d80`, **XRGB2101010** (red bits 20-29, green 10-19, blue 0-9: the console's grey reads `0x2aaaaaaa`), stride 4500 bytes, mapped at GPU `0x18_0000_0000`
+`0x8b1687d80`, **XRGB2101010** (red bits 20-29, green 10-19, blue 0-9: the console's grey reads `0x2aaaaaaa`), **stride 4544 bytes = 1136 pixels** (the reserved range is 4544 x 2346 bytes; simpledrm's 4500 shears every row by 11 pixels, which a photo of a calibration image showed as diagonal stripes), mapped at GPU `0x18_0000_0000`
 through its own L1 (heap `0x15c000`) and six 1 KiB L2 tables (heap
 `0x10d000..`), 646 pages. The microsequence completes (stamps `0x11111111`,
 `0x44444444`, `0x22222222`), no MMU fault, and the physical framebuffer holds

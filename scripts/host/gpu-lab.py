@@ -579,10 +579,11 @@ def sections_of(d):
         off += size
     return out
 
-# The phone's framebuffer (simpledrm, /proc/iomem): XRGB8888, 1125 x 2346,
-# stride 4500 bytes (= 1125 pixels, no padding).
+# The phone's framebuffer (/proc/iomem): XRGB2101010, 1125 x 2346 visible,
+# stride 4544 bytes = 1136 pixels (the reserved range is 4544 * 2346 bytes;
+# simpledrm's 4500 is wrong and shears every row by 11 pixels).
 FB_PA = 0x8b1687d80
-FB_W, FB_H = 1125, 2346
+FB_W, FB_H = 1136, 2346               # FB_W = stride in pixels: one thread each
 FB_VA = 0x1800000000
 FB_L1 = 0x15c000                      # heap offsets of its page tables (free in
 FB_L2 = 0x10d000                      # compute jobs): one L1, 1 KiB L2s from here
