@@ -1500,3 +1500,28 @@ fault. What it took, on top of session 13:
   flags}` like compute's `+0x26c`): the completion path `0x65f6` writes the
   stamp through it.
 - PPP_CTRL `0x202` (Mesa).
+
+**Tiler reliability (2026-11-20)**: the TA completes in roughly 1 run in 4
+(more often 1 in 6-10); the other runs stop with fault word `GPU+0x17040` =
+`0x87c2ff63` (or `0x07c2ff63`, `0x0e82ff63`) and `0x17044` = `0x3f`. The
+firmware's fault decoder (`0x4cc8` in `0x4794`, string "Unexpected page
+fault requestor") reads bit 0 = valid, bits 8-15 = requestor (table at fw
+`0x2fb10`, valid up to `0x3e`), bits 16-20 = context. Requestor `0xff` is
+outside the table, and mapping GPU VA 0 changes nothing, so this is not a
+page fault but an error from a unit outside the table, most likely the
+parameter manager or tiling engine. (Requestors seen otherwise: `0x01` PM
+page-list read, `0x02` VDM, `0x03` CDM stream, `0x11` USC load/store.)
+Ruled out: op 35 order, scissor/dbias per cluster (the registers are
+global), page-list placement, PB page fill and order, render-target size,
+TE_TPC (`0x14ca8`, set by op 5 now), allocation-counter base, page
+aliasing (32 unique pages fail the same way after 7 pops). In successful
+runs the PB `+0xa8` page receives 8-byte tail pointers into the region
+headers at `0x14c98` (so `+0xa8` = tail-pointer cache, `0x14c98` =
+tilemap) and the manager pops about 5 pages; failing runs pop more and
+leave that page alone. `scripts/host/ta3d-retry.sh` reruns TA + 3D until
+the tiler succeeds: after a successful TA, op 36 starts the 3D pass, which
+does not complete yet (background program not run).
+
+Next: the parameter manager's block/page format from iOS's kernel
+(`AGXParameterBufferBlockPhysical` and `growImmediately`, which fill the
+slot block's page list at run time), then the 3D pass.

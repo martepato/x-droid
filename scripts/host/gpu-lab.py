@@ -674,6 +674,15 @@ def job_ta(heap_pa):
     pre = []
     if os.environ.get("XD_TA_SCISSOR", "1") != "0":
         pre += wr64(0x15108, pg(11)) + wr64(0x15100, pg(12))   # (same in every cluster)
+    # TE_TPC (0x14ca8, G14 0x1c0a9): tail-pointer stride per macrotile in
+    # words (Asahi: 8 * utiles_per_tile * tiles_per_mtile / 4); op 34 does
+    # not set it and it reads its default 8
+    tpc_regs = int(os.environ.get("XD_TE_TPC", "-1"), 0)
+    if tpc_regs != 0:
+        size = int(os.environ.get("XD_SIZE", "64"), 0)
+        t = -(-size // 32)
+        tpm_ = (-(-(-(-t // 4)) // 4) * 4) ** 2
+        pre += wr32(0x14ca8, tpc_regs if tpc_regs > 0 else 8 * tpm_ // 4)
     body = pre + op34 + st(0x10, 0x34343434) + (op35 + st(0x14, 0x35353535) + wait if order == "end-first"
                                           else wait + st(0x18, 0x01010101) + op35 if order == "wait-first"
                                           else wait)
