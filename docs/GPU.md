@@ -1672,3 +1672,21 @@ flatbuffers hold what the Metal driver's program-variant constructors
 (`ObjectProgramVariant<G10>` ctor at `0x209eb00e4` etc.) copy into the
 program object (`+0x780/+0x788/+0x798` -> background/EOT program words).
 
+**Background/EOT program words from the Metal driver** (2026-11-20):
+`BackgroundObjectProgramVariant<G10>` ctor (`0x209eb81cc..0x209eb8268`) and
+`BlitFragmentProgramVariant<G10>` ctor (`0x209ebabb4..0x209ebac7c`) fill the
+program object from the compiler info (`[obj+0x270]`): `+0x780` = resource
+counts: bits 1-3 = ceil(uniform registers / 32) (at least 1; 8 -> 0), bits
+4-8 = ceil(texture states / 8), bits 9-11 = ceil(samplers / 4); the blit's
+`+0x798` is the same word | `0xffff8000` (fragment: Mesa's "unknown 0xffff"
+in the high half); `+0x788` = (code size >> 6) & 3 when the code is under
+256 bytes | register chunks << 2. setupBlitCommand: word 0 = `+0x780 |
++0x798 << 15` (32 bits), word 1 = USC offset & ~0x3f | `+0x788` & 0x3f. A
+program without uniforms, textures or samplers: word 0 = `0xc0010002`.
+With that (and EOT 2 or `0xc0010002`) the 3D pass still stalls the same
+way, so the stall is before the program words matter.
+
+Also ruled out: PPP_MULTISAMPLECTL `0x10018` = 0x88. Op 37 (`0xeabe`)
+reads `GPU+0x16058` bit 0 as "3D finished"; no register tables in the
+kext or firmware (the power-up values come from code or reset).
+

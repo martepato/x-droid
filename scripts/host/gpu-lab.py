@@ -895,7 +895,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     bg = shader_store(out_va, MARK_3D)
     eot = G10_STOP
     hdr = int(os.environ.get("XD_3D_HDR", "3"), 0)
-    blk_a = [hdr, int(os.environ.get("XD_3D_EOT_WORD", "0"), 0) or prog_word(eot_off),  # 0x15378/0x15380 EOT
+    eot_hdr = int(os.environ.get("XD_3D_EOT_HDR", str(hdr)), 0)
+    blk_a = [eot_hdr, int(os.environ.get("XD_3D_EOT_WORD", "0"), 0) or prog_word(eot_off),  # 0x15378/0x15380 EOT
              *[int(os.environ.get("XD_3D_15120", "0x378930a3"), 0)] * 2,  # 0x15120/0x15128: the
                                                         # GPU's power-up value (a float, ~1.6e-5)
              fbits(1.732051 / W), fbits(1.732051 / H),  # 0x15130/0x15138 isp_merge_upper_x/y (floats,
@@ -911,7 +912,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     blk_b = [int(os.environ.get("XD_3D_UTILE", "0xa000"), 0),  # 0x10008 utile_config: iOS =
                                                         # 32x32 (0x2000|0x8000) | log2(samples)
              hdr, int(os.environ.get("XD_3D_BG_WORD", "0"), 0) or prog_word(bg_off),  # 0x15368/0x15370 bg
-             0,                                         # 0x10018 PPP_MULTISAMPLECTL
+             int(os.environ.get("XD_3D_MSCTL", "0x88"), 0),  # 0x10018 PPP_MULTISAMPLECTL (Mesa: 0x88
+                                                        # = 1 sample at the pixel centre)
              va(11), va(12),                            # 0x15108 scissor base, 0x15100 dbias base
              0,                                         # 0x15110
              int(os.environ.get("XD_3D_ISPCTL", "0xc000"), 0),  # 0x15020 isp_ctl (Asahi; power-up 0)
