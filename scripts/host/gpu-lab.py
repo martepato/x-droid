@@ -607,8 +607,12 @@ def pm_slot_block(heap_va, pages, pl_va):
     b = bytearray(0x88)
     struct.pack_into("<i", b, 0xc, -1)
     struct.pack_into("<QII", b, 0x1c, pl_va, 4 * pages, pages)
-    struct.pack_into("<I", b, 0x44, int(os.environ.get("XD_PM_44", str(pages)), 0))
-    struct.pack_into("<Q", b, 0x58, int(os.environ.get("XD_PM_58", "0"), 0) or heap_va)
+    # iOS (0xfffffff006b9fe7c): +0x44 = 0xffffffff, +0x58 = 0, +0x28 = pages added
+    # +0x44 = index of the last valid page-list entry (the manager pops from
+    # it; iOS starts at -1 = empty and raises it as pages are added: with -1
+    # it read entry 0x3fffff, with `pages` it read one past the end)
+    struct.pack_into("<I", b, 0x44, int(os.environ.get("XD_PM_44", str(pages - 1)), 0))
+    struct.pack_into("<Q", b, 0x58, int(os.environ.get("XD_PM_58", "0"), 0))
     return bytes(b)
 
 
@@ -652,7 +656,9 @@ def job_ta(heap_pa):
     op35 = [0x23, fw_va(pb), fw_va(misc + 0x10), fw_va(misc + 0x100), 0, 0, 0, 0, 0, 0,
             fw_va(misc + 0x700), 0, 0]
     assert len(op35) * 4 == 0x34
-    wait = [0x801] if os.environ.get("XD_TA_WAIT", "1") != "0" else []
+    # op 1 waits for any event bit in (word >> 6); iOS uses 0x801 (bit 5) for
+    # the TA, but a probe at 0x23432 showed the GPU raising bit 7 (0x80)
+    wait = [int(os.environ.get("XD_TA_WAITWORD", "0x801"), 0)] if os.environ.get("XD_TA_WAIT", "1") != "0" else []
     order = os.environ.get("XD_TA_ORDER", "end-first")
     st = lambda off, v: [0x2000000e, fw_va(stamp + off), v]     # progress stamps
     body = op34 + st(0x10, 0x34343434) + (op35 + st(0x14, 0x35353535) + wait if order == "end-first"
@@ -714,11 +720,15 @@ def job_ta(heap_pa):
     pl_va = va(7) + 0x3000                              # page list (u32 page numbers, 32 KiB pages)
     pshift = int(os.environ.get("XD_PL_SHIFT", "12"), 0)  # page-list entry = VA >> 12 (15 and 14
                                                           # fault at 0x3f00 once +0x44 is set)
-    plist = struct.pack("<%dI" % (TA_HEAP_SIZE // 0x8000),
-                        *[((TA_HEAP_VA + 0x8000 * i) >> pshift) & 0xffffffff
-                          for i in range(TA_HEAP_SIZE // 0x8000)])
+    # XD_PM_PAGES entries cycling over the 32 real 32 KiB pages: the tiler
+    # ran out of parameter memory with 32 (event bit 7, firmware 0x3a80)
+    npages = int(os.environ.get("XD_PM_PAGES", "1024"), 0)
+    real = TA_HEAP_SIZE // 0x8000
+    plist = struct.pack("<%dI" % npages,
+                        *[((TA_HEAP_VA + 0x8000 * (i % real)) >> pshift) & 0xffffffff
+                          for i in range(npages)])
     w = poke_blob(0x138000 + 0x3000, plist) \
-        + poke_blob(misc + 0x400, pm_slot_block(TA_HEAP_VA, TA_HEAP_SIZE // 0x8000, pl_va)) \
+        + poke_blob(misc + 0x400, pm_slot_block(TA_HEAP_VA, npages, pl_va)) \
         + poke_blob(blka, struct.pack("<8I", *blk_a)) + poke_blob(blkb, struct.pack("<12Q", *blk_b)) \
         + poke_blob(pb + 0xa0, struct.pack("<3Q", *pbs)) + poke_blob(GPU_STREAM, vdm) + w_pb \
         + (["heap %#x 0xffffffff" % (pb + 0xc)] if os.environ.get("XD_PB_CURID", "1") != "0" else [])
@@ -764,7 +774,7 @@ def job_ta(heap_pa):
 MARK_3D = 0x3d3d3d3d
 
 
-def job_3d(heap_pa):
+def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     """A 3D (fragment) command, type 1 (0x900 bytes), on work ring 1 (data
     master 1, handler 0x28fc, case 1 at 0x2960): microsequence +0x14/+0x18
     (first op 0x24, 3D start), context state +0x1c, context-chain value
@@ -774,14 +784,15 @@ def job_3d(heap_pa):
     MARK_3D at GPU_BUFFER; the end-of-tile program (0x15378/80) only stops.
     Shape grows from the firmware's crashes, like job_ta."""
     ring = 1
+    S = HEAP_SCRATCH + base                  # scratch area (job_ta3d: TA at 0, 3D at +0x30000)
     ent = HEAP_PAGES + 0x3000 + 0x1000 * ring
     idxb = HEAP_PAGES + 0x2000 + 0x40 * ring
-    q, status, qstate, cmdring, cmd = (HEAP_SCRATCH + 0x1000 * i for i in range(5))
-    ctx = HEAP_SCRATCH + 0x8000
-    useq = HEAP_SCRATCH + 0xc000
-    stamp = HEAP_SCRATCH + 0xd000
-    misc = HEAP_SCRATCH + 0x10000
-    pb = HEAP_SCRATCH + 0x12000
+    q, status, qstate, cmdring, cmd = (S + 0x1000 * i for i in range(5))
+    ctx = S + 0x8000
+    useq = S + 0xc000
+    stamp = S + 0xd000
+    misc = S + 0x10000
+    pb = pb_off if pb_off is not None else S + 0x12000
     blka, blkb = cmd + 0x3b0, cmd + 0x68
     W, H, TILE = 64, 64, 32
     tx, ty = -(-W // TILE), -(-H // TILE)
@@ -820,7 +831,7 @@ def job_3d(heap_pa):
             fw_va(misc + 0x10), fw_va(misc + 0x10),     # +0x14/+0x18 -> words that must be 0
             fw_va(misc + 0x10),                         # +0x1c -> skip flag, 0
             0x5a5a, 0, 0, 0, 0,                         # +0x20 record value, +0x24, +0x28 ctx, +0x2c, +0x30
-            int(os.environ.get("XD_3D_SLOT", "0xffffffff"), 0),  # +0x34: 0x177b4(0, x) switches the
+            slot if slot is not None else int(os.environ.get("XD_3D_SLOT", "0xffffffff"), 0),  # +0x34: 0x177b4(0, x) switches the
                                                         # data master to fw table 0x8dd30[x]; the
                                                         # current value (0xffffffff) skips it
             0, 0, 0, 0,                                 # +0x38 .. +0x44
@@ -841,8 +852,8 @@ def job_3d(heap_pa):
     w += [
         "heap %#x 0x1 %#x 0x1 0x0" % (ent, fw_va(q)),      # entry: data master 1, queue, index 1
         "heap %#x %#x %#x" % (q, fw_va(qstate), fw_va(cmdring)),
-        "heap %#x %#x" % (q + 0x08, fw_va(HEAP_SCRATCH + 0x9000)),
-        "heap %#x %#x" % (q + 0x0c, fw_va(HEAP_SCRATCH + 0x6000)),
+        "heap %#x %#x" % (q + 0x08, fw_va(S + 0x9000)),
+        "heap %#x %#x" % (q + 0x0c, fw_va(S + 0x6000)),
         "heap %#x 0x1" % (q + 0x20),                       # data master 1
         "heap %#x 0x1" % (q + 0x30),
         "heap %#x 0x1" % (q + 0x38),
@@ -852,10 +863,10 @@ def job_3d(heap_pa):
         "heap %#x %#x" % (cmdring, fw_va(cmd)),
         "heap %#x 0x1" % cmd,                              # type 1: 3D (handler 0x28fc case 1)
         "heap %#x %#x" % (cmd + 0x1c, fw_va(ctx)),         # context state (0x74 bytes)
-        "heap %#x %#x" % (ctx, fw_va(HEAP_SCRATCH + 0xe000)),
-        "heap %#x %#x" % (HEAP_SCRATCH + 0x9004, fw_va(HEAP_SCRATCH + 0xa000)),
-        "heap %#x %#x" % (HEAP_SCRATCH + 0x9008, fw_va(HEAP_SCRATCH + 0xf000)),
-        "heap %#x %#x" % (HEAP_SCRATCH + 0xa004, fw_va(HEAP_SCRATCH + 0xb000)),
+        "heap %#x %#x" % (ctx, fw_va(S + 0xe000)),
+        "heap %#x %#x" % (S + 0x9004, fw_va(S + 0xa000)),
+        "heap %#x %#x" % (S + 0x9008, fw_va(S + 0xf000)),
+        "heap %#x %#x" % (S + 0xa004, fw_va(S + 0xb000)),
         "heap %#x %#x %#x" % (cmd + 0x14, fw_va(useq), 4 * len(prog)),  # microsequence
         "heap %#x %#x %#x" % (cmd + 0x8d8, fw_va(misc + 0x200), fw_va(misc + 0x240)),
         "heap %#x 0x1 0x0" % misc,
@@ -864,8 +875,17 @@ def job_3d(heap_pa):
     return w
 
 
+def job_ta3d(heap_pa):
+    """job_ta on ring 0 (it registers PM slot TA_SLOT and writes its region
+    headers) plus job_3d on ring 1 using that slot and parameter buffer,
+    the way iOS's 3D pass borrows its TA's slot (op 36 +0x34)."""
+    return job_ta(heap_pa) + job_3d(heap_pa, base=0x30000, pb_off=HEAP_SCRATCH + 0x12000, slot=TA_SLOT)
+
+
 # what to show after a job (region, offset, length)
-JOB_DUMPS = {"3d": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x20),
+JOB_DUMPS = {"ta3d": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", HEAP_SCRATCH + 0x3d000, 0x20),
+                      ("heap", GPU_BUFFER, 0x20)],
+             "3d": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x20),
                     ("heap", HEAP_SCRATCH + 0x10000, 0x300)],
              "ta": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", HEAP_SCRATCH + 0x10000, 0x300)],
              "dispatch": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x20),
@@ -874,7 +894,7 @@ JOB_DUMPS = {"3d": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 
                           ("heap", HEAP_FWRINGS + 0x2000, 0x80), ("heap", HEAP_EVENTS, 0x40)]}
 
 JOBS = {"wait0": job_wait0, "compute0": job_compute0, "compute2": job_compute2,
-        "dispatch": job_dispatch, "ta": job_ta, "3d": job_3d}
+        "dispatch": job_dispatch, "ta": job_ta, "3d": job_3d, "ta3d": job_ta3d}
 JOBS.update({"compute-ring%d" % k: (lambda k=k: job_compute_on(k)) for k in range(13)})
 
 
@@ -1220,7 +1240,7 @@ def main():
             print("compiled kernel: %d threads, %d correct, %s" % (
                 n, n - len(bad) - (n - len(got)), verdict))
             say("GPU kernel, %d threads: %s" % (n, verdict))
-        if args.job == "3d":
+        if args.job in ("3d", "ta3d"):
             _, out = run("[ -x /tmp/peek ] && { /tmp/peek 0x204017018; /tmp/peek 0x204017040 2; "
                          "/tmp/peek 0x204010a08; }", quiet=True)
             print("MMU fault (pending, info, VA>>8), events 0x10a08:")

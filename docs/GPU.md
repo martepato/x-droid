@@ -1453,3 +1453,26 @@ Mesa uses `0x202`):
   for `0x177b4(0, x)`; `0xffffffff` = keep current) completes and kicks
   `0x10040`; "3D done" (`0x201`) not raised yet, background program not
   run.
+- **PM slot block, decoded further**: iOS initialises it with `+0x1c` = page
+  list GPU address, `+0x24` = list size, `+0x28` = page count (0 at first),
+  **`+0x44` = `0xffffffff`**, `+0x58` = 0, `+0xc` = -1 (kernel
+  `0xfffffff006b9fe7c`). `+0x44` -> `0x144b4` is the index of the last
+  valid page-list entry: the manager pops pages from it (with -1 it read
+  entry `0x3fffff`, faulting at list + `0xfffffc`; with a count instead of
+  count - 1 it read one past the end, which gave the `0x3f00` faults).
+  `+0x58` -> `0x144c0` is the base of an allocation counter (`0x144c8` =
+  base + 32: the manager preallocates 32 pages). Page-list entries are
+  `VA >> 12`. With 1024 entries the manager pops about 45 pages without
+  faults, but the tiler still never raises "TA done".
+- **Event bit 7** (`0x80`, seen by a probe at `0x23432`) is the tiler's
+  out-of-parameter-memory event (32 pages): the IRQ path does not run the
+  microsequence interpreter for it (only for `0x12c`); `0x3a80` handles it
+  (acks the PM with `GPU+0x146b8` = 1, marks the busy block, signals a
+  partial render). With enough pages it no longer occurs.
+- **Slots are shared**: only the TA handler registers slot blocks
+  (`0x8dd30[cmd+0x18] = cmd+0x20`); the 3D pass switches to its TA's slot
+  through op 36 `+0x34`. `try --job ta3d` queues both; both kick (stamps
+  after op 34, op 35 and op 36), neither completes.
+- **USC service** registers (per cluster via `0x11000`; firmware dump
+  `0x20cce`): VDM/PDM/CDM_SERV `0x11218/28/38`, debug status
+  `0x11240/50/60`, all 0 after TA + 3D: no shader work requested.
