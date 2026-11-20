@@ -1706,8 +1706,18 @@ BGRA8 texture, optionally draw a triangle) and pulls its dumps into
   `AGXDeviceUserClient`, `IOGPUDeviceUserClient`, ... (without it
   `IOServiceOpen(type 1)` fails with `kIOReturnNotPermitted` from the
   sandbox's IOKit check). With it the clear works: pixels `ff4080bf`.
-- **Do not touch the kernel task port**: `task_for_pid(0)` returns a port
-  on palera1n, but using it (`mach_vm_region`) panics iOS 16.
+- **Kernel memory reads panic easily**: `task_for_pid(0)` returns a
+  working kernel task port on palera1n (also libkrw's tfp0 plugin), but a
+  read of an address without memory behind it is a fatal "Kernel data
+  abort" (the first probe read `0xfffffff000000000`, the start of the
+  reserved kernel-image entry). `mach_vm_region` on the kernel task is
+  harmless, but scanning every kernel-map region whose pages are all
+  resident (`tools/ios-capture/kscan.m`) panicked too. The slide is not
+  available from `kas_info` (blocked), libkrw `kbase` (ENOTSUP),
+  `TASK_DYLD_INFO` (0) or stackshots (unslid placeholder); panic reports
+  (`/private/var/mobile/Library/Logs/CrashReporter/panic-full-*.ips`,
+  device identifiers: read, never commit) give the slide of the boot that
+  panicked. Only read kernel addresses that are known to be valid.
 - The driver's GPU memory is VM tag 100 in the process. GPU addresses are
   `0x15_xxxx_xxxx`; in that run CPU = GPU - `0x15_0000_0000` + `0x100d7c000`
   (the clear-colour state block points at itself).

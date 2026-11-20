@@ -73,13 +73,25 @@ static int dump_regions(const char *dir, FILE *index) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) {
-            fprintf(stderr, "usage: %s OUTDIR [W H] [--draw]\n", argv[0]);
+            fprintf(stderr, "usage: %s OUTDIR [W H] [--draw] [--load] [--dontcare]\n", argv[0]);
             return 2;
         }
         const char *dir = argv[1];
-        NSUInteger w = argc > 3 ? (NSUInteger)atoi(argv[2]) : 64;
-        NSUInteger h = argc > 3 ? (NSUInteger)atoi(argv[3]) : 64;
-        BOOL draw = argc > 4 && !strcmp(argv[4], "--draw");
+        NSUInteger w = 64, h = 64;
+        BOOL draw = NO, load = NO, dontcare = NO;
+        int pos = 0;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--draw"))
+                draw = YES;
+            else if (!strcmp(argv[i], "--load"))       // loadAction Load instead of Clear
+                load = YES;
+            else if (!strcmp(argv[i], "--dontcare"))   // storeAction DontCare instead of Store
+                dontcare = YES;
+            else if (pos++ == 0)
+                w = (NSUInteger)atoi(argv[i]);
+            else
+                h = (NSUInteger)atoi(argv[i]);
+        }
         mkdir(dir, 0755);
 
         // A process started by a daemon (SSH) runs with a background task
@@ -150,8 +162,8 @@ int main(int argc, char **argv) {
         id<MTLCommandBuffer> cb = [q commandBuffer];
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = tex;
-        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[0].loadAction = load ? MTLLoadActionLoad : MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = dontcare ? MTLStoreActionDontCare : MTLStoreActionStore;
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (draw) {
