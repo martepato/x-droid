@@ -1844,3 +1844,11 @@ stripes; with 10-bit channels the centre column runs from red `0x33e/0x3ff`
 at the top to equal green and blue at the base. This is shading in compute, not the TA/3D
 pipeline, which still stalls (see above).
 
+**Display geometry** (m1n1's boot log): the panel scans out 1125 x 2436,
+30-bit, stride 1136 pixels, from `0x8b1624000` ("fb init: 1125x2436 (30)
+[s=1136] @0x8b1624000"); m1n1 hides the notch by giving Linux the area from
+row 90 on ("Hiding notch, 1125x2436 -> 1125x2346 (+90, 16:34)"), i.e.
+`0x8b1624000 + 90 * 4544 = 0x8b1687d80`. A photo of the calibration image
+(four quadrants, cross, frame) confirms colours and geometry with stride
+1136; the frame's edges disappear under the notch and the rounded corners.
+
