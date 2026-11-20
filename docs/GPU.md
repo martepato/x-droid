@@ -1804,3 +1804,19 @@ the record the kernel reads is written at commit. Next: find the record in
 the post-commit dump (search for R's layout: background pair, then tile
 size at background `+0x424`) or in the submit call's buffer.
 
+**Full-memory capture** (`capture OUTDIR 200 136 --all`: every read/write
+region too, 193 MB): the background pair occurs only in the encoder page
+(both before and after commit), so the kernel reads that page itself (it
+copies the pair as one 16-byte block). The page holds two S-shaped blocks
+(program pair at `+0xa0`) at page `+0x218` and `+0x480`; the first has
+`0x15000a0000` / `0x1500184000` at S`+0xb0/+0xb8` (descriptor `+0x6f8/+0x700`).
+The 16.1.1 S copier (`0xfffffff006b642d0`) matches 16.7.16's (end-of-tile
+`+0x6d8` <- S`+0xc0`, bgobj `+0x710` <- S`+0x2b8`, tile-config bytes from
+S`+0x2c0..0x2cd`), and 16.1.1 has two record paths: `0xb64640` (tile
+R`+0x638`, tile config R`+0x5d8`, S = R`+0x1c0`) and `0xb646c4` (tile
+R`+0x348`, tile config R`+0x2e8`, S = R). Neither puts non-zero data in the
+end-of-tile, scissor or tile-config fields of this page, and the render size
+(page `+0x670`) is at an offset no copier reads. Open: which descriptor
+class and path the submit call picks for this command type (record header
+`{0x10000, 0x800, 4}`), i.e. IOGPU's command-type dispatch.
+

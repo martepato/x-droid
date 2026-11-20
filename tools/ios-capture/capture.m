@@ -32,6 +32,8 @@ static const char *kShader =
     "  V o; o.pos = float4(p[vid], 0.0, 1.0); return o; }\n"
     "fragment half4 fmain(V in [[stage_in]]) { return half4(0.0h, 1.0h, 0.0h, 1.0h); }\n";
 
+static int g_all = 0;   // --all: also every other readable+writable region
+
 static int dump_regions(const char *dir, FILE *index) {
     vm_address_t addr = 0;
     int n = 0;
@@ -53,7 +55,9 @@ static int dump_regions(const char *dir, FILE *index) {
                 (unsigned long long)size, tag, info.protection, info.max_protection,
                 info.share_mode);
         // IOKit (21), IOAccelerator (85), IOSurface (86), IOGPU (100) mappings, readable, < 64 MiB
-        if ((tag == 21 || tag == 85 || tag == 86 || tag == 100) && (info.protection & VM_PROT_READ) &&
+        int gpu = tag == 21 || tag == 85 || tag == 86 || tag == 100;
+        int rw = (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
+        if ((gpu || (g_all && rw)) && (info.protection & VM_PROT_READ) &&
             size <= (64ull << 20)) {
             char path[512];
             snprintf(path, sizeof path, "%s/region-%016llx-tag%u.bin", dir,
@@ -85,6 +89,8 @@ int main(int argc, char **argv) {
                 draw = YES;
             else if (!strcmp(argv[i], "--load"))       // loadAction Load instead of Clear
                 load = YES;
+            else if (!strcmp(argv[i], "--all"))        // dump every read/write region too
+                g_all = 1;
             else if (!strcmp(argv[i], "--dontcare"))   // storeAction DontCare instead of Store
                 dontcare = YES;
             else if (pos++ == 0)
