@@ -586,18 +586,18 @@ FB_W, FB_H = 1125, 2346
 FB_VA = 0x1800000000
 FB_L1 = 0x15c000                      # heap offsets of its page tables (free in
 FB_L2 = 0x10d000                      # compute jobs): one L1, 1 KiB L2s from here
-FB_KERNEL = "scripts/host/kernels/fbpattern.metal"
 
 
 def job_fb(heap_pa):
-    """The first GPU-drawn image: a compiled compute kernel (FB_KERNEL, built
+    """The first GPU-drawn image: a compiled compute kernel (XD_FB_KERNEL: scripts/host/kernels/<name>.metal, built
     with g10-compile.py) runs one thread per pixel and writes the colour
     straight into the framebuffer, mapped at FB_VA. job_dispatch does the
     rest (state program, CDM stream, microsequence)."""
-    obj = os.path.join(REPO, ".cache", "frag", "fbpattern.g10p.obj")
+    name = os.environ.get("XD_FB_KERNEL", "fbpattern")   # fbpattern, fbtriangle
+    obj = os.path.join(REPO, ".cache", "frag", "%s.g10p.obj" % name)
     if not os.path.exists(obj):
-        sys.exit("ERROR: compile it first: scripts/host/g10-compile.py %s fbpattern -o "
-                 ".cache/frag/fbpattern.g10p" % FB_KERNEL)
+        sys.exit("ERROR: compile it first: scripts/host/g10-compile.py "
+                 "scripts/host/kernels/%s.metal %s -o .cache/frag/%s.g10p" % (name, name, name))
     code = sections_of(open(obj, "rb").read())[("__TEXT", "__text")]
     pa0 = FB_PA & ~(GPU_PAGE - 1)
     rows = int(os.environ.get("XD_FB_ROWS", str(FB_H)), 0)

@@ -1836,3 +1836,11 @@ screen shows it. `/dev/fb0` reads simpledrm's shadow copy, not the scanout
 memory; `dmesg -n 1` keeps kernel messages from scrolling the console over
 the picture (`XD_SCREEN=0` turns the lab's own status lines off).
 
+**A triangle**: `XD_FB_KERNEL=fbtriangle XD_MAIN_CHUNKS=4 gpu-lab.py try --job fb`
+(`scripts/host/kernels/fbtriangle.metal`) rasterizes one triangle on the GPU
+in compute: per pixel, edge functions decide coverage and barycentric
+weights blend red, green and blue corners over a dark background. Sampled
+pixels match (centre column: red `0xcf` near the top vertex fading to equal
+green and blue at the base). This is shading in compute, not the TA/3D
+pipeline, which still stalls (see above).
+
