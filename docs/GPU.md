@@ -1525,3 +1525,28 @@ does not complete yet (background program not run).
 Next: the parameter manager's block/page format from iOS's kernel
 (`AGXParameterBufferBlockPhysical` and `growImmediately`, which fill the
 slot block's page list at run time), then the 3D pass.
+
+**From iOS, not guessed (2026-11-20)**:
+
+- **Page list** (`AGXParameterManagementPhysical` vtable slot `0xf0`,
+  `0xfffffff006ba17d4`): one `u32` per 16 KiB page = (GPU VA of the page)
+  `>> 12`, eight entries (32 bytes) per block; the slot block's `+0x1c` is
+  the list's GPU VA (slot `0xc8`). A physical list pointer faulted at
+  exactly that address (requestor `0x01`), which confirms GPU VAs. The lab
+  now builds the list this way (64 unique pages for the 1 MiB heap).
+- **Parameter-buffer structure** (TA command `+0x24`; descriptor `+0xdb8`
+  = `PM+0xc0[PM+0x2c]`; filled at `0xfffffff006ba13bc`): iOS allocates one
+  GPU buffer of `N * sizeA + N * sizeB + sizeC` (`N` = `PM+0x58`, sizes
+  `PM+0x1f8/0x200/0x208`, computed at `0xfffffff006ba6640`) and for each
+  instance `i` sets `+0xa8` = base + `sizeA * i` (the tail-pointer cache:
+  the tiler writes 8-byte tail pointers there), `+0xa0` = base + `N *
+  sizeA + sizeB * i`, `+0xb0` = base + `N * (sizeA + sizeB)` (shared),
+  `+0xbc` = a firmware pointer; `+0x00..+0x60` and `+0x90` zero.
+- **Slot block** (`0xfffffff006b9fe7c`): also `+0x54` = `PM+0x68`, `+0x60`
+  = firmware VA of `PM+0xb0`, `+0x74` = 1, `+0x78`/`+0x7c` = `PM+0x16c` /
+  `PM+0x164` `<< 5`, `+0x80` = a virtual call's result; not set by the lab
+  yet.
+
+The tiler still finishes only some runs (fault word `0x87c2ff63`,
+requestor `0xff`). Next: mirror every field iOS writes for the TA command,
+the slot block and the region sizes before more phone runs.

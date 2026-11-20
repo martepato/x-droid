@@ -758,20 +758,28 @@ def job_ta(heap_pa):
     w_pb = ((poke_blob(0x138000, blist) if fill in ("1", "list") else [])
             + (poke_blob(0x138000 + 0x1000, struct.pack("<3I", blocks, blocks, 0)) if fill == "1" else []))
     pbs = [pages[ch] for ch in order]
-    pl_va = va(13)                                      # page list, own page: the tiler's tail
-                                                        # pointers (PB +0xa8 page) overran it when
-                                                        # it sat at va(7) + 0x3000
-    pshift = int(os.environ.get("XD_PL_SHIFT", "12"), 0)  # page-list entry = VA >> 12 (15 and 14
-                                                          # fault at 0x3f00 once +0x44 is set)
-    # XD_PM_PAGES entries cycling over the 32 real 32 KiB pages: the tiler
-    # ran out of parameter memory with 32 (event bit 7, firmware 0x3a80)
-    npages = int(os.environ.get("XD_PM_PAGES", "1024"), 0)  # (1024 = known good)
-    real = TA_HEAP_SIZE // 0x8000
-    plist = struct.pack("<%dI" % npages,
-                        *[((TA_HEAP_VA + 0x8000 * (i % real)) >> pshift) & 0xffffffff
-                          for i in range(npages)])
+    # Parameter-manager page list, as iOS builds it
+    # (AGXParameterManagementPhysical vtable slot 0xf0, 0xfffffff006ba17d4):
+    # one u32 per 16 KiB page = address >> 12 (the memory object's vt+0x98
+    # segment address), 8 entries (32 bytes) per block; slot 0xc8 fills the
+    # slot block's +0x1c through the same call. Those are GPU virtual
+    # addresses: a physical list pointer faulted at exactly that address
+    # (requestor 0x01). So: GPU VA >> 12 per 16 KiB page, all unique.
+    # XD_PL_MODE=alias restores the session-13 guess (32 KiB steps, aliased).
+    if os.environ.get("XD_PL_MODE", "ios") == "ios":
+        npages = TA_HEAP_SIZE // 0x4000
+        plist = struct.pack("<%dI" % npages,
+                            *[(TA_HEAP_VA + 0x4000 * i) >> 12 for i in range(npages)])
+        pl_addr = va(13)
+    else:
+        npages = int(os.environ.get("XD_PM_PAGES", "1024"), 0)
+        real = TA_HEAP_SIZE // 0x8000
+        plist = struct.pack("<%dI" % npages,
+                            *[((TA_HEAP_VA + 0x8000 * (i % real)) >> 12) & 0xffffffff
+                              for i in range(npages)])
+        pl_addr = va(13)
     w = poke_blob(TA_PAGES["plist"][1], plist) \
-        + poke_blob(misc + 0x400, pm_slot_block(TA_HEAP_VA, npages, pl_va)) \
+        + poke_blob(misc + 0x400, pm_slot_block(TA_HEAP_VA, npages, pl_addr)) \
         + poke_blob(blka, struct.pack("<8I", *blk_a)) + poke_blob(blkb, struct.pack("<12Q", *blk_b)) \
         + poke_blob(pb + 0xa0, struct.pack("<3Q", *pbs)) + poke_blob(GPU_STREAM, vdm) + w_pb \
         + (["heap %#x 0xffffffff" % (pb + 0xc)] if os.environ.get("XD_PB_CURID", "1") != "0" else [])
