@@ -1476,3 +1476,27 @@ Mesa uses `0x202`):
 - **USC service** registers (per cluster via `0x11000`; firmware dump
   `0x20cce`): VDM/PDM/CDM_SERV `0x11218/28/38`, debug status
   `0x11240/50/60`, all 0 after TA + 3D: no shader work requested.
+
+### Session 14 (2026-11-20): the tiler completes a pass
+
+`gpu-lab.py try --job ta` now ends with every stamp written: `0x34343434`
+(op 34), `0x35353535` (op 35), **`0x44444444` after the `0x801` "TA done"
+wait**, `0x22222222` (finalize), `0x33000033` (completion record); no MMU
+fault. What it took, on top of session 13:
+
+- **Stream**: Mesa's batch init before the terminate: VDM barrier
+  `0x20000008` (USC cache invalidate) and a PPP state update (`0x600 |
+  addr_hi, addr_lo` -> 6 words: header `0x16010000` = W clamp, occlusion
+  query 2, output unknown, varying word 2; W clamp `1e-10`; zeros). The
+  VDM then consumes 16 bytes (`0x14c28` = base + `0x10`).
+- **PPP needs ISP_SCISSOR_BASE `0x15108` and ISP_DBIAS_BASE `0x15100`**
+  (with them 0 it faulted at `0x3f00`, a scissor index * 16). Only op 36
+  sets them, so the TA program writes them first with SKU op 6 (64-bit
+  register write: `6 | 2 << 8 | reg << 12`, value lo, hi); the TA handler
+  accepts a program that does not start with op `0x22`.
+- **Parameter manager**: slot 1, block with page list (`VA >> 12`
+  entries), count, last index = count - 1, counter base 0; 1024 entries.
+- **Completion record** at TA command `+0x548` (`{address, -, value,
+  flags}` like compute's `+0x26c`): the completion path `0x65f6` writes the
+  stamp through it.
+- PPP_CTRL `0x202` (Mesa).

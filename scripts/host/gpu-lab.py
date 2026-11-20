@@ -661,7 +661,14 @@ def job_ta(heap_pa):
     wait = [int(os.environ.get("XD_TA_WAITWORD", "0x801"), 0)] if os.environ.get("XD_TA_WAIT", "1") != "0" else []
     order = os.environ.get("XD_TA_ORDER", "end-first")
     st = lambda off, v: [0x2000000e, fw_va(stamp + off), v]     # progress stamps
-    body = op34 + st(0x10, 0x34343434) + (op35 + st(0x14, 0x35353535) + wait if order == "end-first"
+    # SKU op 6: 64-bit register write, word = 6 | 2 << 8 (immediate) | reg << 12.
+    # The PPP fetches scissors/depth biases from ISP_SCISSOR_BASE 0x15108 /
+    # ISP_DBIAS_BASE 0x15100, which only op 36 sets: with them 0 the tiler
+    # faulted at 0x3f00 once the stream had a PPP state.
+    wr64 = lambda reg, v: [6 | 2 << 8 | reg << 12, v & 0xffffffff, v >> 32]
+    pg = lambda n: GPU_DATA_VA + GPU_PAGE * n
+    pre = (wr64(0x15108, pg(11)) + wr64(0x15100, pg(12))) if os.environ.get("XD_TA_SCISSOR", "1") != "0" else []
+    body = pre + op34 + st(0x10, 0x34343434) + (op35 + st(0x14, 0x35353535) + wait if order == "end-first"
                                           else wait + st(0x18, 0x01010101) + op35 if order == "wait-first"
                                           else wait)
     prog = ([0x2000000e, fw_va(stamp + 0xc), 0x11111111] if os.environ.get("XD_TA_PRESTAMP") else []) \
@@ -681,10 +688,10 @@ def job_ta(heap_pa):
     TA_PAGES = {"stream": (0, GPU_STREAM), "tilemap": (2, 0x124000), "tpc": (3, 0x128000),
                 "heapmeta": (4, 0x12c000), "preempt1": (5, 0x130000), "preempt2": (6, 0x134000),
                 "pbheap": (7, 0x138000), "x14c98": (8, 0x13c000), "x14c20": (9, 0x140000),
-                "cluster": (10, 0x144000)}
+                "cluster": (10, 0x144000), "scissor": (11, 0x14c000), "dbias": (12, 0x150000)}
     blk_a = [rgn_size,                                  # 0x14c88 TE_PSG (rgn_size)
              0x88,                                      # 0x10130 unk_4
-             int(os.environ.get("XD_PPP_CTRL", "0"), 0),  # 0x10120 PPP_CTRL
+             int(os.environ.get("XD_PPP_CTRL", "0x202"), 0),  # 0x10120 PPP_CTRL (Mesa: 0x202)
              (W - 1) | (H - 1) << 16,                   # 0x10128 PPP_SCREEN
              (ty - 1) << 12 | (tx - 1),                 # 0x14c78 TE_SCREEN
              3 * tpm_x | 2 * tpm_x << 9 | tpm_x << 18,  # 0x14c68 TE_MTILE1
@@ -704,6 +711,17 @@ def job_ta(heap_pa):
                                                         # terminate token there ends the faults)
              int(os.environ.get("XD_TA_CLUSTER", "0"), 0)]  # cluster 0 -> 0x11850 (helper: 0 = none)
     vdm = struct.pack("<I", 0xc0000000) + b"\0" * 28   # VDM stream: terminate (type 6)
+    if os.environ.get("XD_VDM_INIT", "1") != "0":
+        # Mesa's batch init (agx_batch_init_state): VDM barrier with USC cache
+        # invalidate, PPP state update {header: W clamp, occlusion query 2,
+        # output unknown, varying word 2; W clamp 1e-10, 0, 0, varying 2 (8 B)},
+        # then the terminate. The PPP block sits at stream +0x100.
+        ppp_off = int(os.environ.get("XD_PPP_OFF", "0x200"), 0)
+        ppp_va = va(0) + ppp_off
+        ppp = struct.pack("<IfIIII", 0x16010000, 1e-10, 0, 0, 0, 0)
+        vdm = struct.pack("<IIII", 0x20000008, (len(ppp) // 4) << 8 | ppp_va >> 32,
+                          ppp_va & 0xffffffff, 0xc0000000) + b"\0" * 64
+        vdm = vdm + b"\0" * (ppp_off - len(vdm)) + ppp
     # Parameter buffer: G10's PB Info matches M1's buffer manager Info
     # (Asahi fw/buffer.rs: cur_id = -1 at +0xc ...); the three addresses the
     # hardware gets (+0xa0/+0xa8/+0xb0 -> 0x14440/0x14600/0x145f8) taken as
@@ -722,7 +740,7 @@ def job_ta(heap_pa):
                                                           # fault at 0x3f00 once +0x44 is set)
     # XD_PM_PAGES entries cycling over the 32 real 32 KiB pages: the tiler
     # ran out of parameter memory with 32 (event bit 7, firmware 0x3a80)
-    npages = int(os.environ.get("XD_PM_PAGES", "1024"), 0)
+    npages = int(os.environ.get("XD_PM_PAGES", "1024"), 0)  # (1024 = known good)
     real = TA_HEAP_SIZE // 0x8000
     plist = struct.pack("<%dI" % npages,
                         *[((TA_HEAP_VA + 0x8000 * (i % real)) >> pshift) & 0xffffffff
@@ -765,6 +783,11 @@ def job_ta(heap_pa):
         "heap %#x %#x" % (HEAP_SCRATCH + 0xa004, fw_va(HEAP_SCRATCH + 0xb000)),
         "heap %#x %#x %#x" % (cmd + 0x464, fw_va(useq), 4 * len(prog)),
         "heap %#x %#x %#x" % (cmd + 0x584, fw_va(misc + 0x200), fw_va(misc + 0x240)),
+        # completion record (0x18 bytes, kernel builder stores it at +0x548;
+        # compute's is +0x26c): address, -, value, flags. The completion
+        # path 0x65f6 crashed writing through its null address once the
+        # tiler finished.
+        "heap %#x %#x 0x0 0x33000033 0x0" % (cmd + 0x548, fw_va(stamp + 8)),
         "heap %#x 0x1 0x0" % misc,
         "heap %#x 0x1" % (idxb + 0x20),                    # ring 0 producer index
     ] + poke_blob(useq, struct.pack("<%dI" % len(prog), *prog))
