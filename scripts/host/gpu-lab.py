@@ -515,6 +515,8 @@ def job_dispatch(heap_pa):
     stamp = HEAP_SCRATCH + 0xd000
     misc = HEAP_SCRATCH + 0x10000       # op 41's counter (u64 = 1) and zero words
     stream_va, out_va = GPU_DATA_VA, GPU_DATA_VA + GPU_PAGE
+    if "XD_OUT_VA" in os.environ:                       # kernel output elsewhere (job_fb)
+        out_va = int(os.environ["XD_OUT_VA"], 0)
     code, data, threads, group = program(os.environ.get("XD_SHADER", "store"), shader_off, out_va)
     stream = cdm_stream(shader_off, regs, threads, group)
     # block +8 (GPU+0x14000): with the stream end there the CDM read from
@@ -551,12 +553,70 @@ def job_dispatch(heap_pa):
     ] + poke_blob(GPU_SHADER + shader_off, code) \
       + [x for off, blob in data for x in poke_blob(GPU_BUFFER + off, blob)] + gpu_map(heap_pa, USC_BASE, GPU_SHADER, GPU_L1A, GPU_L2A, leaf) \
       + gpu_map(heap_pa, stream_va, GPU_STREAM, GPU_L1B, GPU_L2B, leaf) \
-      + gpu_map(heap_pa, out_va, GPU_BUFFER, GPU_L1B, GPU_L2B, leaf) \
+      + gpu_map(heap_pa, GPU_DATA_VA + GPU_PAGE, GPU_BUFFER, GPU_L1B, GPU_L2B, leaf) \
       + gpu_map(heap_pa, STATE_BASE, GPU_BUFFER, GPU_L1C, GPU_L2C, leaf) \
       + fill_l2(heap_pa, GPU_L2A, {0}, leaf) + fill_l2(heap_pa, GPU_L2B, {0, 1}, leaf)
 
 
 UBLOCK = 0x3f00     # output-page offset of the uniform block the preamble loads
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def sections_of(d):
+    """{(segname, sectname): bytes} of a Mach-O (a GPU object from g10-compile.py)."""
+    ncmds = struct.unpack_from("<I", d, 16)[0]
+    off, out = 32, {}
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", d, off)
+        if cmd == 0x19:
+            for j in range(struct.unpack_from("<I", d, off + 64)[0]):
+                so = off + 72 + 80 * j
+                sect = d[so:so + 16].rstrip(b"\0").decode()
+                seg = d[so + 16:so + 32].rstrip(b"\0").decode()
+                _, sz, fo = struct.unpack_from("<QQI", d, so + 32)
+                out[(seg, sect)] = d[fo:fo + sz]
+        off += size
+    return out
+
+# The phone's framebuffer (simpledrm, /proc/iomem): XRGB8888, 1125 x 2346,
+# stride 4500 bytes (= 1125 pixels, no padding).
+FB_PA = 0x8b1687d80
+FB_W, FB_H = 1125, 2346
+FB_VA = 0x1800000000
+FB_L1 = 0x15c000                      # heap offsets of its page tables (free in
+FB_L2 = 0x10d000                      # compute jobs): one L1, 1 KiB L2s from here
+FB_KERNEL = "scripts/host/kernels/fbpattern.metal"
+
+
+def job_fb(heap_pa):
+    """The first GPU-drawn image: a compiled compute kernel (FB_KERNEL, built
+    with g10-compile.py) runs one thread per pixel and writes the colour
+    straight into the framebuffer, mapped at FB_VA. job_dispatch does the
+    rest (state program, CDM stream, microsequence)."""
+    obj = os.path.join(REPO, ".cache", "frag", "fbpattern.g10p.obj")
+    if not os.path.exists(obj):
+        sys.exit("ERROR: compile it first: scripts/host/g10-compile.py %s fbpattern -o "
+                 ".cache/frag/fbpattern.g10p" % FB_KERNEL)
+    code = sections_of(open(obj, "rb").read())[("__TEXT", "__text")]
+    pa0 = FB_PA & ~(GPU_PAGE - 1)
+    rows = int(os.environ.get("XD_FB_ROWS", str(FB_H)), 0)
+    npages = (FB_PA - pa0 + FB_W * 4 * rows + GPU_PAGE - 1) // GPU_PAGE
+    os.environ.update({"XD_SHADER": "kernel", "XD_KERNEL": code.hex(),
+                       "XD_THREADS": str(FB_W * rows), "XD_GROUP": os.environ.get("XD_GROUP", "375"),
+                       "XD_MAIN_CHUNKS": os.environ.get("XD_MAIN_CHUNKS", "3"),
+                       "XD_OUT_VA": hex(FB_VA + (FB_PA - pa0))})
+    w = job_dispatch(heap_pa)
+    leaf = int(os.environ.get("XD_PTE", "1"), 0)
+    i0 = (FB_VA >> 30) & 0x3ff
+    w.append("heap %#x %#x" % (HEAP_GPU_ROOT + 4 * i0, (((heap_pa + FB_L1) >> 12) << 4) | 1))
+    for t in range((npages + 127) // 128):
+        l2 = FB_L2 + 0x400 * t
+        l1e = (heap_pa + l2) | 3
+        w.append("heap %#x %#x %#x" % (FB_L1 + 8 * (((FB_VA >> 21) & 0x1ff) + t), l1e & 0xffffffff, l1e >> 32))
+        ents = [(pa0 + GPU_PAGE * (128 * t + k)) | leaf for k in range(min(128, npages - 128 * t))]
+        w += poke_blob(l2, struct.pack("<%dQ" % len(ents), *ents))
+    return w
 
 
 def program(name, off, out_va):
@@ -916,14 +976,16 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     eot = G10_STOP
     hdr = int(os.environ.get("XD_3D_HDR", "0x22" if os.environ.get("XD_3D_BG", "ios") == "ios" else "3"), 0)
     eot_hdr = int(os.environ.get("XD_3D_EOT_HDR", str(hdr)), 0)
+    # XD_3D_RT=ios: the render-target words of iOS's 64x64 clear (captured
+    # record, slot-0x110 setter: descriptor +0x7b0..+0x7e4 <- x1 +0x70..+0x94):
+    # 0x10018 = width | height << 32, 0x16038 = 8, 0x15120 = 8, 0x15128..0x15148 = 0.
+    ios_rt = os.environ.get("XD_3D_RT", "") == "ios"
     blk_a = [eot_hdr, int(os.environ.get("XD_3D_EOT_WORD", "0"), 0) or prog_word(eot_off),  # 0x15378/0x15380 EOT
-             *[int(os.environ.get("XD_3D_15120", "0x378930a3"), 0)] * 2,  # 0x15120/0x15128: the
-                                                        # GPU's power-up value (a float, ~1.6e-5)
-             fbits(1.732051 / W), fbits(1.732051 / H),  # 0x15130/0x15138 isp_merge_upper_x/y (floats,
-                                                        # Mesa: tan(60) / width, height)
-             *[int(os.environ.get("XD_3D_15140", "0x48800000"), 0)] * 2,  # 0x15140/0x15148:
-                                                        # power-up value 262144.0
-             4 | 4 << 16,                               # 0x16038 (isp_mtile_size?)
+             *([8, 0, 0, 0, 0, 0] if ios_rt else
+               [int(os.environ.get("XD_3D_15120", "0x378930a3"), 0)] * 2   # 0x15120/0x15128 (power-up)
+               + [fbits(1.732051 / W), fbits(1.732051 / H)]                # 0x15130/0x15138 merge floats
+               + [int(os.environ.get("XD_3D_15140", "0x48800000"), 0)] * 2),  # 0x15140/0x15148 (power-up)
+             8 if ios_rt else 4 | 4 << 16,              # 0x16038
              0,                                         # 0x11f70 fragment helper cfg
              0,                                         # 0x15300 ISP_BGOBJDEPTH
              int(os.environ.get("XD_3D_BGVALS", "0x300"), 0),  # 0x15308 ISP_BGOBJVALS (Mesa;
@@ -932,7 +994,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     blk_b = [int(os.environ.get("XD_3D_UTILE", "0xa000"), 0),  # 0x10008 utile_config: iOS =
                                                         # 32x32 (0x2000|0x8000) | log2(samples)
              hdr, int(os.environ.get("XD_3D_BG_WORD", "0"), 0) or prog_word(bg_off),  # 0x15368/0x15370 bg
-             int(os.environ.get("XD_3D_MSCTL", "0x88"), 0),  # 0x10018 PPP_MULTISAMPLECTL (Mesa: 0x88
+             (W | H << 32) if ios_rt else int(os.environ.get("XD_3D_MSCTL", "0x88"), 0),  # 0x10018 (iOS:
+                                                        # width | height << 32; M1: PPP_MULTISAMPLECTL 0x88
                                                         # = 1 sample at the pixel centre)
              va(11), va(12),                            # 0x15108 scissor base, 0x15100 dbias base
              0,                                         # 0x15110
@@ -972,9 +1035,20 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     st = lambda off, v: [0x2000000e, fw_va(stamp + off), v]
     prog = op36 + st(0x10, 0x36363636) + [0x201] + st(0, 0x44444444) \
         + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
-    w = poke_blob(blka, struct.pack("<15I", *blk_a)) + poke_blob(blkb, struct.pack("<20Q", *blk_b)) \
+    # further clusters (the firmware reads one u64 per cluster after cluster 0):
+    # XD_3D_CLUSTERS="v1,v2"
+    blk_b += [int(v, 0) for v in os.environ.get("XD_3D_CLUSTERS", "").split(",") if v]
+    w = poke_blob(blka, struct.pack("<15I", *blk_a)) \
+        + poke_blob(blkb, struct.pack("<%dQ" % len(blk_b), *blk_b)) \
         + poke_blob(GPU_SHADER + bg_off, bg) + poke_blob(GPU_SHADER + eot_off, eot) \
         + (poke_blob(GPU_SHADER + bg_main, bg_pixel) if bg_pixel else [])
+    # XD_3D_FAKE_TILES=0x60 (or another flag byte): fill the tilemap page with
+    # 5-byte region headers {0, 0, 0, 0, flags} before the 3D pass (a 3D-only
+    # run; with ta3d the tiler overwrites them), to see whether the 3D pass
+    # stalls on reading tile contents.
+    fake = os.environ.get("XD_3D_FAKE_TILES")
+    if fake:
+        w += poke_blob(0x13c000, (b"\0\0\0\0" + bytes([int(fake, 0)])) * (0x800 // 5))
     leaf = int(os.environ.get("XD_PTE", "1"), 0)
     w += gpu_map(heap_pa, USC_BASE, GPU_SHADER, GPU_L1A, GPU_L2A, leaf)
     for page, off in ((1, GPU_BUFFER), (8, 0x13c000), (10, 0x144000), (11, 0x124000), (12, 0x128000)):
@@ -1025,7 +1099,7 @@ JOB_DUMPS = {"ta3d": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", HEAP_SCRAT
                           ("heap", HEAP_FWRINGS, 0x80), ("heap", HEAP_FWRINGS + 0x1000, 0x80),
                           ("heap", HEAP_FWRINGS + 0x2000, 0x80), ("heap", HEAP_EVENTS, 0x40)]}
 
-JOBS = {"wait0": job_wait0, "compute0": job_compute0, "compute2": job_compute2,
+JOBS = {"fb": job_fb, "wait0": job_wait0, "compute0": job_compute0, "compute2": job_compute2,
         "dispatch": job_dispatch, "ta": job_ta, "3d": job_3d, "ta3d": job_ta3d}
 JOBS.update({"compute-ring%d" % k: (lambda k=k: job_compute_on(k)) for k in range(13)})
 

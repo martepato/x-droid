@@ -1820,3 +1820,19 @@ end-of-tile, scissor or tile-config fields of this page, and the render size
 class and path the submit call picks for this command type (record header
 `{0x10000, 0x800, 4}`), i.e. IOGPU's command-type dispatch.
 
+### First GPU-drawn image on the screen (2026-11-21)
+
+`gpu-lab.py try --job fb` runs a compiled Metal compute kernel
+(`scripts/host/kernels/fbpattern.metal`, built with `g10-compile.py ...
+fbpattern -o .cache/frag/fbpattern.g10p`) with one thread per pixel over the
+whole display (1125 x 2346 = 2.6 million threads, groups of 375, 3 register
+chunks) and writes straight into the simpledrm framebuffer: physical
+`0x8b1687d80`, XRGB8888, stride 4500 bytes, mapped at GPU `0x18_0000_0000`
+through its own L1 (heap `0x15c000`) and six 1 KiB L2 tables (heap
+`0x10d000..`), 646 pages. The microsequence completes (stamps `0x11111111`,
+`0x44444444`, `0x22222222`), no MMU fault, and the physical framebuffer holds
+the expected gradient + checkerboard in every sampled row; the phone's
+screen shows it. `/dev/fb0` reads simpledrm's shadow copy, not the scanout
+memory; `dmesg -n 1` keeps kernel messages from scrolling the console over
+the picture (`XD_SCREEN=0` turns the lab's own status lines off).
+
