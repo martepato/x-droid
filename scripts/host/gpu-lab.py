@@ -667,7 +667,13 @@ def job_ta(heap_pa):
     # faulted at 0x3f00 once the stream had a PPP state.
     wr64 = lambda reg, v: [6 | 2 << 8 | reg << 12, v & 0xffffffff, v >> 32]
     pg = lambda n: GPU_DATA_VA + GPU_PAGE * n
-    pre = (wr64(0x15108, pg(11)) + wr64(0x15100, pg(12))) if os.environ.get("XD_TA_SCISSOR", "1") != "0" else []
+    # per cluster (the faults that remained came from varying clusters:
+    # the fault info's upper bits changed): select with GPU+0x11000 = i
+    # (op 5, 32-bit write), then write both bases
+    wr32 = lambda reg, v: [5 | 2 << 8 | reg << 12, v]
+    pre = []
+    if os.environ.get("XD_TA_SCISSOR", "1") != "0":
+        pre += wr64(0x15108, pg(11)) + wr64(0x15100, pg(12))   # (same in every cluster)
     body = pre + op34 + st(0x10, 0x34343434) + (op35 + st(0x14, 0x35353535) + wait if order == "end-first"
                                           else wait + st(0x18, 0x01010101) + op35 if order == "wait-first"
                                           else wait)
@@ -677,7 +683,8 @@ def job_ta(heap_pa):
         + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
     # --- register blocks (names from Asahi's M1 driver, queue/render.rs;
     # G10 keeps the 0x101xx registers, its tiling engine sits at G14 - 0x7400)
-    W, H, TILE = 64, 64, 32
+    W = H = int(os.environ.get("XD_SIZE", "64"), 0)
+    TILE = 32
     tx, ty = -(-W // TILE), -(-H // TILE)
     tpm_x = -(-(-(-tx // 4)) // 4) * 4
     tpm_y = -(-(-(-ty // 4)) // 4) * 4
@@ -688,7 +695,8 @@ def job_ta(heap_pa):
     TA_PAGES = {"stream": (0, GPU_STREAM), "tilemap": (2, 0x124000), "tpc": (3, 0x128000),
                 "heapmeta": (4, 0x12c000), "preempt1": (5, 0x130000), "preempt2": (6, 0x134000),
                 "pbheap": (7, 0x138000), "x14c98": (8, 0x13c000), "x14c20": (9, 0x140000),
-                "cluster": (10, 0x144000), "scissor": (11, 0x14c000), "dbias": (12, 0x150000)}
+                "cluster": (10, 0x144000), "scissor": (11, 0x14c000), "dbias": (12, 0x150000),
+                "plist": (13, 0x154000)}
     blk_a = [rgn_size,                                  # 0x14c88 TE_PSG (rgn_size)
              0x88,                                      # 0x10130 unk_4
              int(os.environ.get("XD_PPP_CTRL", "0x202"), 0),  # 0x10120 PPP_CTRL (Mesa: 0x202)
@@ -732,10 +740,18 @@ def job_ta(heap_pa):
     blist = struct.pack("<%dI" % (2 * blocks), *[x for i in range(blocks)
                                                  for x in ((TA_HEAP_VA + 0x20000 * i) >> 15, 0)])
     bl_va, bc_va, ct_va = va(7), va(7) + 0x1000, va(7) + 0x2000
-    w_pb = poke_blob(0x138000, blist) + poke_blob(0x138000 + 0x1000, struct.pack("<3I", blocks, blocks, 0))
+    # the PB +0xa8 page receives the tiler's 8-byte tail pointers (TPC), so
+    # it must start zeroed: with {8, 8, 0} there the tiler faulted at 0x3f00
+    # about 3 runs in 4. XD_PB_FILL=1 restores the M1-style guesses.
+    fill = os.environ.get("XD_PB_FILL", "1")
     order = os.environ.get("XD_PB_ORDER", "lcn")       # l = list, c = control, n = counter
-    pbs = [{"l": bl_va, "c": bc_va, "n": ct_va}[ch] for ch in order]
-    pl_va = va(7) + 0x3000                              # page list (u32 page numbers, 32 KiB pages)
+    pages = {"l": bl_va, "c": bc_va, "n": ct_va}
+    w_pb = ((poke_blob(0x138000, blist) if fill in ("1", "list") else [])
+            + (poke_blob(0x138000 + 0x1000, struct.pack("<3I", blocks, blocks, 0)) if fill == "1" else []))
+    pbs = [pages[ch] for ch in order]
+    pl_va = va(13)                                      # page list, own page: the tiler's tail
+                                                        # pointers (PB +0xa8 page) overran it when
+                                                        # it sat at va(7) + 0x3000
     pshift = int(os.environ.get("XD_PL_SHIFT", "12"), 0)  # page-list entry = VA >> 12 (15 and 14
                                                           # fault at 0x3f00 once +0x44 is set)
     # XD_PM_PAGES entries cycling over the 32 real 32 KiB pages: the tiler
@@ -745,7 +761,7 @@ def job_ta(heap_pa):
     plist = struct.pack("<%dI" % npages,
                         *[((TA_HEAP_VA + 0x8000 * (i % real)) >> pshift) & 0xffffffff
                           for i in range(npages)])
-    w = poke_blob(0x138000 + 0x3000, plist) \
+    w = poke_blob(TA_PAGES["plist"][1], plist) \
         + poke_blob(misc + 0x400, pm_slot_block(TA_HEAP_VA, npages, pl_va)) \
         + poke_blob(blka, struct.pack("<8I", *blk_a)) + poke_blob(blkb, struct.pack("<12Q", *blk_b)) \
         + poke_blob(pb + 0xa0, struct.pack("<3Q", *pbs)) + poke_blob(GPU_STREAM, vdm) + w_pb \
@@ -757,6 +773,8 @@ def job_ta(heap_pa):
     leaf = int(os.environ.get("XD_PTE", "1"), 0)
     for name, (page, off) in TA_PAGES.items():
         w += gpu_map(heap_pa, va(page), off, GPU_L1B, GPU_L2B, leaf)
+    if os.environ.get("XD_MAP_ZERO", "1") != "0":       # GPU VA 0 -> zeroed page 0x158000: the
+        w += gpu_map(heap_pa, 0, 0x158000, 0x15c000, 0x10d000, leaf)  # intermittent fault is at 0x3f00
     for i in range(TA_HEAP_SIZE // GPU_PAGE):            # the TVB heap
         w += gpu_map(heap_pa, TA_HEAP_VA + GPU_PAGE * i, TA_HEAP + GPU_PAGE * i, GPU_L1D, GPU_L2D, leaf)
     w += [
@@ -892,6 +910,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         "heap %#x %#x" % (S + 0xa004, fw_va(S + 0xb000)),
         "heap %#x %#x %#x" % (cmd + 0x14, fw_va(useq), 4 * len(prog)),  # microsequence
         "heap %#x %#x %#x" % (cmd + 0x8d8, fw_va(misc + 0x200), fw_va(misc + 0x240)),
+        # completion record, 0x18 bytes before the chain value (TA: +0x548 / +0x560)
+        "heap %#x %#x 0x0 0x33000033 0x0" % (cmd + 0x89c, fw_va(stamp + 8)),
         "heap %#x 0x1 0x0" % misc,
         "heap %#x 0x1" % (idxb + 0x20),                    # ring 1 producer index
     ] + poke_blob(useq, struct.pack("<%dI" % len(prog), *prog))
