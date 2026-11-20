@@ -1550,3 +1550,9 @@ slot block's page list at run time), then the 3D pass.
 The tiler still finishes only some runs (fault word `0x87c2ff63`,
 requestor `0xff`). Next: mirror every field iOS writes for the TA command,
 the slot block and the region sizes before more phone runs.
+- **Region sizes**: `PM+0x1f8/0x200/0x208` are written by a layout routine
+  (`0xfffffff006ba65b0`, continued at `0xfffffff006ba6640`) that packs
+  sub-buffers with sizes at `+0x138..+0x170` and alignments at
+  `+0x180..+0x1b0` (each offset aligned up, then the next size added) and
+  stores the results at `+0x1c8..+0x248`. Next: who sets those inputs (they
+  depend on the render target's tile counts) for a 64x64 target.
