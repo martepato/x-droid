@@ -1565,8 +1565,8 @@ fault word `GPU+0x17040` (64-bit with `+0x17044`) has bit 0 = valid, bits
 1-3 = type (table at `0xfffffff006fd2d00`: Page Invalid, AF fault,
 Read-Only, PM protected, PM read out of range, PM write out of range, PM
 client access out of range, PM context mapping not loaded), bits 4-6 =
-flags, bits 8-15 = unit (names every 16 bytes at `0xfffffff006fd2910`:
-PM, VDM_XT, CDM, IPP, FC, ..., TL1C0, UL1C0, PBE0, VCE0, TE0, VDM0, PPP0,
+flags, bits 8-15 = unit (names every 16 bytes at `0xfffffff006fd2910`,
+from 0: INVALID0, PM, VDM_XT, CDM, IPP (`0x04`), FC, ..., TL1C0, UL1C0, PBE0, VCE0, TE0, VDM0, PPP0,
 IPF0, VF0, ISP0, then the same for cluster 1 and 2), bits 16-20 = MMU
 context, bits 24 and up = address (low 6 bits clear); `GPU+0x17048` bits
 0-27 << 12 = a second address. Our `0x3f_87c2ff63` = **AF fault, context
@@ -1583,3 +1583,42 @@ context, bits 24 and up = address (low 6 bits clear); `GPU+0x17048` bits
 - All 32 MMU contexts get the same page tables (harmless; context 2 is
   the PM's).
 - iOS's TA program order: op 34, wait `0x801`, op 35.
+
+### 3D pass: register values from iOS (2026-11-20)
+
+iOS's command builders take most TA/3D register values straight from the
+command descriptor, but several are constants or fixed encodings:
+
+- **TA builder** (`0xfffffff006b95704`, x2 = TA descriptor): `0x10140` =
+  0x200 (0x100 / 0 by desc `+0x850`), `0x14820` = constant
+  `0x1e3ce508_1e3ce508`, `0x14c98` = desc `+0xcf0`, `0x14ca0` = desc
+  `+0xce0`, `0x10148/0x10138` = desc `+0xd80`, `0x10110/0x10118` = desc
+  `+0xc48`, **`0x14c38` = 1**, `0x14c30` = desc `+0xc08`, `0x14c20` = desc
+  `+0xba8 & ~3`; block A: **`0x14c88` = 0x20000, `0x10130` = 0x88**
+  (constants at `0xfffffff00554c270`; M1 has rgn_size in its TE_PSG),
+  `0x10120` = desc `+0xcd2 << 3 | +0xcd8 | 2` (| 0x800), `0x10128..0x14c70`
+  = desc `+0xd90`, `0x14c80` = desc `+0xda0`. The lab uses these; the TA
+  still completes every run.
+- **3D builder** (`0xfffffff006b919bc`, x2 = 3D descriptor): `0x10008` =
+  32x32 utiles `0xa000` | log2(samples) (the lab had 0xa001 = 2 samples),
+  bg program `0x15368/70` = desc `+0x580`, `0x15108/0x15100` = desc
+  `+0x430/+0x428 & ~3`, `0x15110` = 0, `0x16040` (tilemap) = desc `+0x810`,
+  **`0x16048` = desc `+0x7b8 >> 2`** = M1's ISP_RGN `(4 * rgn_size) << 24`
+  shifted, i.e. `rgn_size << 24`. With plain `rgn_size` there the IPP
+  (unit 4) faulted at VA `0x200040`; with `rgn_size << 24` no fault.
+  Block A tail: `0x15358` = 0x1f, `0x14658` = 0, `0x14610` = 0.
+- **Background/end-of-tile program words** (Metal driver
+  `BlitUSCStateLoader<G10>::setupBlitCommand`, `0x209e25e14`): first word
+  = program `+0x780 | +0x798 << 15`, second word = (USC offset of the
+  state-load program, 32 bits) `& ~0x3f | program +0x788 & 0x3f`: the
+  same shape as the compute launch's header and program word.
+- **op 36** (`0xfffffff006b91308`): `+0x04/+0x08` -> command `+0x3b0`/`+0x68`,
+  `+0x0c` = desc `+0x808`, `+0x14/+0x18` -> command `+0x860`/`+0x864`,
+  `+0x1c` -> command `+0x890`, `+0x24` -> the command itself, `+0x28` =
+  command `+0xc`, `+0x34` = desc `+0x7f8` (PM slot), `+0x48/+0x4c` ->
+  command `+0x748`/`+0x8c0`, `+0x64` = command `+0x8b4` (chain value),
+  `+0x68` = command `+4` (u64), `+0x70` -> a firmware object `+0x6c`.
+  (Offsets from the table at `0xfffffff00554c1d0`.)
+
+Status: the TA finishes, op 36 runs, no MMU fault, but "3D done" (`0x201`)
+does not arrive yet and the background program does not run.

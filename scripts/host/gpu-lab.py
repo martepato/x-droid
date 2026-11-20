@@ -716,7 +716,8 @@ def job_ta(heap_pa):
                 "pbheap": (7, 0x138000), "x14c98": (8, 0x13c000), "x14c20": (9, 0x140000),
                 "cluster": (10, 0x144000), "scissor": (11, 0x14c000), "dbias": (12, 0x150000),
                 "plist": (13, 0x154000)}
-    blk_a = [rgn_size,                                  # 0x14c88 TE_PSG (rgn_size)
+    blk_a = [int(os.environ.get("XD_TA_14C88", "0x20000"), 0),  # 0x14c88: iOS constant
+                                                        # (0xfffffff00554c270; M1 puts rgn_size here)
              0x88,                                      # 0x10130 unk_4
              int(os.environ.get("XD_PPP_CTRL", "0x202"), 0),  # 0x10120 PPP_CTRL (Mesa: 0x202)
              (W - 1) | (H - 1) << 16,                   # 0x10128 PPP_SCREEN
@@ -726,13 +727,14 @@ def job_ta(heap_pa):
              tpm]                                       # 0x14c80 TE_MTILE
     utile_config = 0x2000 | 0x8000 | 1                  # 32x32 utiles, 1 sample (iOS's code)
     blk_b = [0x200,                                     # 0x10140 unk_0
-             int(os.environ.get("XD_TA_14820", "0"), 0) if "XD_TA_14820" in os.environ else va(9),  # 0x14820 ?
+             int(os.environ.get("XD_TA_14820", "0x1e3ce5081e3ce508"), 0),  # 0x14820: iOS constant
              int(os.environ.get("XD_TA_14C98", "0"), 0) if "XD_TA_14C98" in os.environ else va(8),  # 0x14c98 ?
              va(3),                                     # 0x14ca0 TE_TPC_ADDR
              utile_config,                              # 0x10148 utile_config
              0,                                         # 0x10138 PPP_MULTISAMPLECTL
              va(PREEMPT1), va(PREEMPT2),                # 0x10110/0x10118 preempt buffers (128 KiB each)
-             va(2),                                     # 0x14c38 tvb_tilemap
+             int(os.environ.get("XD_TA_14C38", "1"), 0),  # 0x14c38: iOS writes 1 (TA builder
+                                                        # 0xfffffff006b95758)
              va(4) | 1 << 63,                           # 0x14c30 tvb_heapmeta (| bit 63, Asahi)
              va(0),                                     # 0x14c20 VDM_CTRL_STREAM_BASE (found: a
                                                         # terminate token there ends the faults)
@@ -881,6 +883,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     va = lambda page: GPU_DATA_VA + GPU_PAGE * page
     out_va = GPU_DATA_VA + GPU_PAGE          # page 1 = GPU_BUFFER
     bg_off, eot_off = 0x100, 0x300
+    tpm3d = (-(-(-(-tx // 4)) // 4) * 4) * (-(-(-(-ty // 4)) // 4) * 4)
+    rgn3d = -(-(5 * tpm3d) // 4) * 4 // 4                # same rgn_size as the TA
     regs = int(os.environ.get("XD_REGS", "2"), 0)
     prog_word = lambda off: off | (regs & 0xf) << 2
     bg = shader_store(out_va, MARK_3D)
@@ -892,32 +896,37 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
              0,                                         # 0x11f70 fragment helper cfg
              0,                                         # 0x15300 ISP_BGOBJDEPTH
              0x300,                                     # 0x15308 ISP_BGOBJVALS (Mesa)
-             0, 0, 0]                                   # 0x15358, 0x14658, 0x14610
-    blk_b = [0x2000 | 0x8000 | 1,                       # 0x10008 utile_config
+             0x1f, 0, 0]                                # 0x15358 = 0x1f, 0x14658, 0x14610 (iOS constants)
+    blk_b = [int(os.environ.get("XD_3D_UTILE", "0xa000"), 0),  # 0x10008 utile_config: iOS =
+                                                        # 32x32 (0x2000|0x8000) | log2(samples)
              hdr, prog_word(bg_off),                    # 0x15368/0x15370 background program
              0,                                         # 0x10018 PPP_MULTISAMPLECTL
              va(11), va(12),                            # 0x15108 scissor base, 0x15100 dbias base
              0,                                         # 0x15110
              0xc000,                                    # 0x15020 isp_ctl (Asahi)
-             0x100000,                                  # 0x15048 (Asahi constant)
+             int(os.environ.get("XD_3D_15048", "0x100000"), 0),  # 0x15048 (Asahi constant)
              0, 0, 0,                                   # 0x15320 zls pixels, 0x15310, 0x15318 zls_ctrl
              0, 0, 0, 0,                                # 0x15328..0x15340 depth/stencil bases
              int(os.environ.get("XD_3D_16040", "0"), 0) or va(8),   # 0x16040 (tilemap? TA's headers)
-             int(os.environ.get("XD_3D_16048", "0"), 0),            # 0x16048
+             int(os.environ.get("XD_3D_16048", str(rgn3d << 24)), 0),  # 0x16048 = iOS desc+0x7b8 >> 2
+                                                        # = M1's ISP_RGN (4 * rgn_size) << 24, >> 2
+                                                        # (plain rgn_size: IPP faults at 0x200040)
              0x280 | 0x10000,                           # 0x10038 tile_config (process empty tiles)
              int(os.environ.get("XD_3D_CLUSTER", "0"), 0)]  # cluster 0 -> 0x11890 (M1 keeps a
                                                         # helper program address there: 0 = none)
     op36 = [0x24, fw_va(blka), fw_va(blkb),
             fw_va(pb),                                  # +0x0c PB Info (+0xb8 must be 0)
             fw_va(misc + 0x100),                        # +0x10 launch records
-            fw_va(misc + 0x10), fw_va(misc + 0x10),     # +0x14/+0x18 -> words that must be 0
-            fw_va(misc + 0x10),                         # +0x1c -> skip flag, 0
-            0x5a5a, 0, 0, 0, 0,                         # +0x20 record value, +0x24, +0x28 ctx, +0x2c, +0x30
+            fw_va(cmd + 0x860), fw_va(cmd + 0x864),     # +0x14/+0x18 -> command words (iOS op36
+            fw_va(cmd + 0x890),                         # builder 0xfffffff006b91308: offsets from
+                                                        # the table at 0xfffffff00554c1d0)
+            0x5a5a, fw_va(cmd), 0, 0, 0,                # +0x20 record value, +0x24 the command,
+                                                        # +0x28 ctx, +0x2c, +0x30
             slot if slot is not None else int(os.environ.get("XD_3D_SLOT", "0xffffffff"), 0),  # +0x34: 0x177b4(0, x) switches the
                                                         # data master to fw table 0x8dd30[x]; the
                                                         # current value (0xffffffff) skips it
             0, 0, 0, 0,                                 # +0x38 .. +0x44
-            fw_va(misc + 0x10), 0,                      # +0x48 -> word that must be 0, +0x4c
+            fw_va(cmd + 0x748), fw_va(cmd + 0x8c0),     # +0x48/+0x4c -> command +0x748/+0x8c0 (iOS)
             0, 0, 0, 0, 0, 0,                           # +0x50 .. +0x64
             0, 0,                                       # +0x68 u64 sequence
             fw_va(misc)]                                # +0x70 -> u64 counter (1)
@@ -1310,7 +1319,9 @@ def main():
             for line in out.splitlines():
                 if "crashlog" not in line and "send endpoint" not in line:
                     print("  " + line.split("] ", 1)[-1])
-        for region, off, length in JOB_DUMPS.get(args.job, []):
+        extra = [("heap", int(o, 0), int(n, 0)) for o, n in
+                 (d.split(":") for d in os.environ.get("XD_DUMP", "").split(",") if d)]
+        for region, off, length in JOB_DUMPS.get(args.job, []) + extra:
             print("%s %#x:" % (region, off))
             dump(region, off, length)
         if args.job == "dispatch" and os.environ.get("XD_SHADER") == "kernel" \
