@@ -1,5 +1,5 @@
 // One triangle rasterized by the GPU (compute, one thread per pixel) into the
-// phone's framebuffer (1125 x 2346, XRGB8888, 1125 pixels per row): edge
+// phone's framebuffer (1125 x 2346, XRGB2101010, 1125 pixels per row): edge
 // functions decide coverage, barycentric weights blend red, green and blue
 // corners; outside it a dark background.
 #include <metal_stdlib>
@@ -17,10 +17,10 @@ kernel void fbtriangle(device uint *out [[buffer(0)]], uint tid [[thread_positio
     float wc = 1.0f - wa - wb;
     uint colour;
     if (wa >= 0.0f && wb >= 0.0f && wc >= 0.0f) {
-        uint r = uint(wa * 255.0f), g = uint(wb * 255.0f), bl = uint(wc * 255.0f);
-        colour = 0xff000000u | (r << 16) | (g << 8) | bl;
+        uint r = uint(wa * 1023.0f), g = uint(wb * 1023.0f), bl = uint(wc * 1023.0f);
+        colour = (r << 20) | (g << 10) | bl;
     } else {
-        colour = 0xff101018u;
+        colour = (0x40u << 20) | (0x40u << 10) | 0x60u;
     }
     out[tid] = colour;
 }

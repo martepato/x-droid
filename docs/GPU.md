@@ -1827,7 +1827,7 @@ class and path the submit call picks for this command type (record header
 fbpattern -o .cache/frag/fbpattern.g10p`) with one thread per pixel over the
 whole display (1125 x 2346 = 2.6 million threads, groups of 375, 3 register
 chunks) and writes straight into the simpledrm framebuffer: physical
-`0x8b1687d80`, XRGB8888, stride 4500 bytes, mapped at GPU `0x18_0000_0000`
+`0x8b1687d80`, **XRGB2101010** (red bits 20-29, green 10-19, blue 0-9: the console's grey reads `0x2aaaaaaa`), stride 4500 bytes, mapped at GPU `0x18_0000_0000`
 through its own L1 (heap `0x15c000`) and six 1 KiB L2 tables (heap
 `0x10d000..`), 646 pages. The microsequence completes (stamps `0x11111111`,
 `0x44444444`, `0x22222222`), no MMU fault, and the physical framebuffer holds
@@ -1839,8 +1839,8 @@ the picture (`XD_SCREEN=0` turns the lab's own status lines off).
 **A triangle**: `XD_FB_KERNEL=fbtriangle XD_MAIN_CHUNKS=4 gpu-lab.py try --job fb`
 (`scripts/host/kernels/fbtriangle.metal`) rasterizes one triangle on the GPU
 in compute: per pixel, edge functions decide coverage and barycentric
-weights blend red, green and blue corners over a dark background. Sampled
-pixels match (centre column: red `0xcf` near the top vertex fading to equal
-green and blue at the base). This is shading in compute, not the TA/3D
+weights blend red, green and blue corners over a dark background. The first version packed 8-bit XRGB and showed a red background with
+stripes; with 10-bit channels the centre column runs from red `0x33e/0x3ff`
+at the top to equal green and blue at the base. This is shading in compute, not the TA/3D
 pipeline, which still stalls (see above).
 
