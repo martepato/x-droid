@@ -30,7 +30,8 @@ static const char *kShader =
     "vertex V vmain(uint vid [[vertex_id]]) {\n"
     "  float2 p[3] = { float2(-0.5, -0.5), float2(0.5, -0.5), float2(0.0, 0.5) };\n"
     "  V o; o.pos = float4(p[vid], 0.0, 1.0); return o; }\n"
-    "fragment half4 fmain(V in [[stage_in]]) { return half4(0.0h, 1.0h, 0.0h, 1.0h); }\n";
+    "fragment half4 fmain(V in [[stage_in]]) { return half4(FCOLOR); }\n";
+static char g_fcolor[128] = "0.0h, 1.0h, 0.0h, 1.0h";   // --fcolor r,g,b,a
 
 static int g_all = 0;   // --all: also every other readable+writable region
 
@@ -98,6 +99,10 @@ int main(int argc, char **argv) {
                 else if (!strcmp(f, "rg16f")) fmt = MTLPixelFormatRG16Float;
                 else if (!strcmp(f, "r32f")) fmt = MTLPixelFormatR32Float;
                 else { fprintf(stderr, "unknown format %s\n", f); return 1; }
+            } else if (!strcmp(argv[i], "--fcolor") && i + 1 < argc) {
+                float c[4] = {0};
+                sscanf(argv[++i], "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]);
+                snprintf(g_fcolor, sizeof g_fcolor, "%.6fh, %.6fh, %.6fh, %.6fh", c[0], c[1], c[2], c[3]);
             } else if (!strcmp(argv[i], "--draw"))
                 draw = YES;
             else if (!strcmp(argv[i], "--load"))       // loadAction Load instead of Clear
@@ -161,7 +166,9 @@ int main(int argc, char **argv) {
         id<MTLRenderPipelineState> pso = nil;
         if (draw) {
             NSError *err = nil;
-            id<MTLLibrary> lib = [dev newLibraryWithSource:@(kShader) options:nil error:&err];
+            NSString *src = [@(kShader) stringByReplacingOccurrencesOfString:@"FCOLOR"
+                                                                   withString:@(g_fcolor)];
+            id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
             if (!lib) {
                 fprintf(stderr, "compile: %s\n", err.description.UTF8String);
                 return 1;
