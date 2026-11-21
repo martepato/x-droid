@@ -496,10 +496,10 @@ G10_STOP = bytes.fromhex("0801")
 # (the clear: four colour outputs, pixel end) and agc.eot (the PBE store).
 AGC_CLEAR = bytes.fromhex("42000400 42020600 42040800 42060a00 090200000000f2ff 0801".replace(" ", ""))
 AGC_EOT = bytes.fromhex("02000400 710100410074 0801".replace(" ", ""))
-EOT_PAGE, EOT_HEAP = 16, 0x164000      # GPU data page / heap page of the end-of-tile data block
-PBE_PAGE, PBE_HEAP = 17, 0x168000      # and of the 64x64 render target the end-of-tile program stores
-RGN_PAGE, RGN_HEAP = 18, 0x170000      # a hand-made macro-tile array + region headers (XD_3D_RGN_FILL)
-FB3D_L1 = 0x16c000                     # L1 table for the framebuffer in 3D jobs (0x15c000 maps VA 0 there)
+EOT_PAGE, EOT_HEAP = 16, 0x1b0000      # GPU data page / heap page of the end-of-tile data block
+PBE_PAGE, PBE_HEAP = 17, 0x1b4000      # and of the 64x64 render target the end-of-tile program stores
+RGN_PAGE, RGN_HEAP = 18, 0x1bc000      # a hand-made macro-tile array + region headers (XD_3D_RGN_FILL)
+FB3D_L1 = 0x1b8000                     # L1 table for the framebuffer in 3D jobs (0x15c000 maps VA 0 there; 0x160000-0x1a0000 are the preempt buffers)
 
 
 def g10_jump(off):
@@ -720,6 +720,66 @@ def pm_slot_block(heap_va, pages, pl_va):
     return bytes(b)
 
 
+# iOS's one-triangle draw (capture v-draw64all: Metal vmain/fmain, 64x64),
+# a Rogue VDM control stream (Mesa csbgen/rogue/vdm.xml) whose PPP_STATE
+# blocks point at plain Rogue PPP state words (ppp.xml), as on the A10:
+DRAW_VS_PROG, DRAW_FS_PROG, DRAW_VMAIN, DRAW_FMAIN = 0x600, 0x640, 0x700, 0x800
+# vmain: positions (-0.5,-0.5) (0.5,-0.5) (0,0.5) from the vertex index
+AGC_VMAIN = bytes.fromhex(
+    "9200003c1e0f8a022000c000d2000038" "00b81e0bca012080810052060000000016" "0a83000000c2001602c30000c0c1008a09"
+    "c2000020 8a01c0000020 520400008 03f0119428001114380010940808101418008 01".replace(" ", ""))
+
+
+def ta_draw_stream(W, H, tx, ty):
+    """The VDM stream of one draw, word for word as iOS's (only addresses
+    and USC offsets are ours): 0x20000160; VDM_STATE0 0x48004000
+    (vs_data_addr_present) + {2, vertex state-program word, 4}; seven
+    PPP_STATE0/1 pointers: varying words {0, 0}, PDS-state pointers 0/1 =
+    the fragment program pair {0xffff8002, word} + 0 0, OUTPUT_SEL
+    0x04010000, ISP words, region clip + viewport, W clamp + PPP_CTRL
+    0x4a0, ISP depth bias/scissor 0; INDEX_LIST0 0x6e440600 (no index
+    buffer, topology 6) {count 3, 0, 0, split 0xaa}; then a PPP terminate
+    (02000000, clip right/bottom in tiles) and STREAM_TERMINATE."""
+    va0 = GPU_DATA_VA                                   # stream page (GPU_STREAM)
+    f = fbits
+    chunks = [
+        [0x000c0000, 0, 0],
+        [0x000000c0, 0xffff8002, DRAW_FS_PROG | 1 << 2, 0, 0],
+        [0x00020000, 0x04010000],
+        [0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000],
+        [0x00000c00, 0x80000000 | (tx - 1), ty - 1, f(W / 2), f(W / 2), f(H / 2), f(-H / 2), 0, f(1.0)],
+        [0x00210000, 0x1e3ce508, 0x000004a0],
+        [0x00000020, 0],
+    ]
+    term = [0x02000000, (tx - 1) << 18 | (ty - 1), 0]
+    data = b""
+    ptrs = []
+    base = 0x400
+    for c in chunks + [term]:
+        ptrs.append((len(c), va0 + base + len(data)))
+        data += struct.pack("<%dI" % len(c), *c)
+    pp = lambda n, a: [n << 8 | (a >> 32), a & 0xffffffff]
+    words = [0x20000160, 0x48004000, 2, DRAW_VS_PROG | 1 << 2, 4]
+    for n, a in ptrs[:-1]:
+        words += pp(n, a)
+    words += [0x6e440600, 3, 0, 0, 0xaa] + pp(*ptrs[-1]) + [0xc0000000]
+    s = struct.pack("<%dI" % len(words), *words)
+    return s + b"\0" * (base - len(s)) + data
+
+
+def draw_programs():
+    """USC pieces of the draw: vertex state program (launch vmain, 1
+    register chunk, mode 1, as iOS's `1f 00 01 00 d0 00 00 00`), fragment
+    state program (iOS's `1f 05 09 00 41 00 00 00`, `58 f3 02 00`, stop) and
+    the fragment main (XD_DRAW_FS: default r0 = halves (1.0, 0), r1 = 0,
+    tile store f16, stop)."""
+    vs = struct.pack("<Q", 0x1001f | 1 << 36 | (DRAW_VMAIN >> 6) << 38) + G10_STOP
+    fs = struct.pack("<Q", 0x9051f | 1 << 32 | (DRAW_FMAIN >> 6) << 38) + bytes.fromhex("58f30200") + G10_STOP
+    fmain = bytes.fromhex(os.environ.get("XD_DRAW_FS", (g10_mov(0, 0x3c00) + g10_mov(1, 0)).hex()
+                                         + "090200000000f0ff0801"))
+    return [(DRAW_VS_PROG, vs), (DRAW_FS_PROG, fs), (DRAW_VMAIN, AGC_VMAIN), (DRAW_FMAIN, fmain)]
+
+
 def job_ta(heap_pa):
     """A tiler (TA) command, type 0 (0x5b0 bytes), on work ring 0 (data
     master 0, handler 0xc206). The firmware's TA handler takes the context
@@ -847,6 +907,8 @@ def job_ta(heap_pa):
         vdm = struct.pack("<IIII", 0x20000008, (len(ppp) // 4) << 8 | ppp_va >> 32,
                           ppp_va & 0xffffffff, 0xc0000000) + b"\0" * 64
         vdm = vdm + b"\0" * (ppp_off - len(vdm)) + ppp
+    if os.environ.get("XD_TA_DRAW", "0") == "1":
+        vdm = ta_draw_stream(W, H, tx, ty)
     # Parameter buffer: G10's PB Info matches M1's buffer manager Info
     # (Asahi fw/buffer.rs: cur_id = -1 at +0xc ...); the three addresses the
     # hardware gets (+0xa0/+0xa8/+0xb0 -> 0x14440/0x14600/0x145f8) taken as
@@ -892,7 +954,9 @@ def job_ta(heap_pa):
                             *[((TA_HEAP_VA + 0x8000 * (i % real)) >> 12) & 0xffffffff
                               for i in range(npages)])
         pl_addr = va(13)
-    w = poke_blob(TA_PAGES["plist"][1], plist) \
+    w = ([x for off, blob in draw_programs() for x in poke_blob(GPU_SHADER + off, blob)]
+         if os.environ.get("XD_TA_DRAW", "0") == "1" else []) \
+        + poke_blob(TA_PAGES["plist"][1], plist) \
         + poke_blob(misc + 0x400, pm_slot_block(TA_HEAP_VA, npages, pl_addr)) \
         + ["heap %#x %#x" % (misc + 0x460, fw_va(misc + 0x500))] \
         + poke_blob(blka, struct.pack("<8I", *blk_a)) + poke_blob(blkb, struct.pack("<12Q", *blk_b)) \

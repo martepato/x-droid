@@ -1977,3 +1977,36 @@ The background program's marker is not written yet.
   tile_config `0x10038` already has `0x10000`. iOS stores every tile of a
   clear with isp_ctl 0, so its switch is elsewhere (to find in the kernel's
   3D builder, offline).
+
+**iOS's triangle, fully captured** (2026-11-21, `v-draw64all`,
+`v-draw128all`, `v-c64all`: `ios-capture.sh NAME W H --draw --all`):
+
+- The VDM stream is **Rogue's** (Mesa `csbgen/rogue/vdm.xml`) and the PPP
+  state **plain Rogue PPP** (`ppp.xml`), as Orchard found on the A10. The
+  draw's stream: `20000160`; VDM_STATE0 `48004000` (vs_data_addr_present) +
+  `2`, vertex state-program word (USC `0x68040` | 1 chunk << 2), `4`; seven
+  PPP_STATE0/1 pointers {word count | address bits 32-39, address}:
+  varying words `000c0000 0 0`; PDS-state pointers 0/1 `000000c0 ffff8002
+  000740c4 0 0` (the fragment program pair, same form as the end-of-tile
+  pair); OUTPUT_SEL `00020000 04010000`; ISP `0000001f 00040000 002e0f00
+  0e000000 002e0f00 0e000000`; region clip + viewport `00000c00 80000001
+  00000001 32.0 32.0 32.0 -32.0 0 1.0`; W clamp + PPP_CTRL `00210000
+  1e3ce508 000004a0`; ISP depth bias/scissor `00000020 0`; INDEX_LIST0
+  `6e440600` (no index buffer, topology 6) `3 0 0 0xaa`. A PPP terminate
+  `02000000 <clip right << 18 | bottom> 0` ends the stream (128x128:
+  `000c0003`).
+- The heap is mapped in 32 KiB chunks with different CPU offsets: locate
+  blocks by content (the viewport floats, the ISP words), then the chunk's
+  GPU base from a pointer to it.
+- USC programs: vertex state program (USC page `0x68000` + `0x40`) `1f 00 01
+  00 d0 00 00 00` `08 01` = launch of vmain (USC `0xc0`), 1 chunk, mode 1;
+  fragment state program (page `0x74000` + `0xc0`) `1f 05 09 00 41 00 00 00`
+  `58 f3 02 00` `08 01` = launch of fmain (USC `0x40`). fmain: `d2 00 00 00
+  00 3c` (half 1.0) ... `09 02 00 00 00 00 f0 ff` `08 01`.
+- iOS's clear executes no draw (post-commit the kernel links the stream head
+  past the template blocks to one PPP terminate and STREAM_TERMINATE), yet
+  stores every tile: the G10 does have an empty-tile switch, not yet found.
+- `gpu-lab.py XD_TA_DRAW=1` builds this stream (`ta_draw_stream`,
+  `draw_programs`; iOS's vmain byte for byte, our fragment main writing half
+  0 = 1.0). Lab pages moved to heap `0x1b0000+` (the preempt buffers cover
+  `0x160000-0x1a0000`).
