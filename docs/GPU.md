@@ -2010,3 +2010,13 @@ The background program's marker is not written yet.
   `draw_programs`; iOS's vmain byte for byte, our fragment main writing half
   0 = 1.0). Lab pages moved to heap `0x1b0000+` (the preempt buffers cover
   `0x160000-0x1a0000`).
+- **First triangle through the tiler and the 3D pipeline** (2026-11-21):
+  `XD_TA_DRAW=1 XD_3D_PBE_FB=500,1100 XD_3D_PBE_W0=0xfb15050a
+  XD_3D_PBE_SEL=0,1 XD_3D_BG=clear XD_3D_BG_PX=<r0..r3 = 0, tile store>
+  gpu-lab.py try --job ta3d`: the TA runs iOS's vertex shader on 3 vertices,
+  bins the triangle, the 3D pass runs our fragment main on its pixels and
+  the PBE stores the render into the framebuffer. Read back (64x64 at
+  (500, 1100)): rows y 0-15 black, then red spans growing one pixel per
+  side per row (8 px at y = 24 from x = 28, 16 at y = 31, 24 at y = 40
+  from x = 20), black again from y = 48: exactly (-0.5,-0.5) (0.5,-0.5)
+  (0,0.5) through the viewport, across all four tiles.
