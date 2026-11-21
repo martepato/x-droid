@@ -9,7 +9,7 @@
 // ios-capture-scan.py finds the render record by its markers (tan(60)/W,
 // the clear colour, the texture's GPU address).
 //
-//   capture OUTDIR [W H] [--draw]
+//   capture OUTDIR [W H] [--draw] [--load] [--dontcare] [--all] [--fmt rgba8|rgba16f|bgr10a2|r8|...]
 //
 // No Apple code or data; build with tools/ios-capture/build.sh.
 
@@ -83,9 +83,22 @@ int main(int argc, char **argv) {
         const char *dir = argv[1];
         NSUInteger w = 64, h = 64;
         BOOL draw = NO, load = NO, dontcare = NO;
+        MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;   // --fmt NAME: the render target's format
+        NSUInteger bpp = 4;
         int pos = 0;
         for (int i = 2; i < argc; i++) {
-            if (!strcmp(argv[i], "--draw"))
+            if (!strcmp(argv[i], "--fmt") && i + 1 < argc) {
+                const char *f = argv[++i];
+                if (!strcmp(f, "rgba8")) fmt = MTLPixelFormatRGBA8Unorm;
+                else if (!strcmp(f, "bgra8")) fmt = MTLPixelFormatBGRA8Unorm;
+                else if (!strcmp(f, "rgba16f")) { fmt = MTLPixelFormatRGBA16Float; bpp = 8; }
+                else if (!strcmp(f, "bgr10a2")) fmt = MTLPixelFormatBGR10A2Unorm;
+                else if (!strcmp(f, "rgb10a2")) fmt = MTLPixelFormatRGB10A2Unorm;
+                else if (!strcmp(f, "r8")) { fmt = MTLPixelFormatR8Unorm; bpp = 1; }
+                else if (!strcmp(f, "rg16f")) fmt = MTLPixelFormatRG16Float;
+                else if (!strcmp(f, "r32f")) fmt = MTLPixelFormatR32Float;
+                else { fprintf(stderr, "unknown format %s\n", f); return 1; }
+            } else if (!strcmp(argv[i], "--draw"))
                 draw = YES;
             else if (!strcmp(argv[i], "--load"))       // loadAction Load instead of Clear
                 load = YES;
@@ -137,7 +150,7 @@ int main(int argc, char **argv) {
         }
         printf("device: %s\n", dev.name.UTF8String);
         MTLTextureDescriptor *td =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
                                                                width:w height:h mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget;
         td.storageMode = MTLStorageModeShared;
@@ -156,7 +169,7 @@ int main(int argc, char **argv) {
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
             pd.vertexFunction = [lib newFunctionWithName:@"vmain"];
             pd.fragmentFunction = [lib newFunctionWithName:@"fmain"];
-            pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            pd.colorAttachments[0].pixelFormat = fmt;
             pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
             if (!pso) {
                 fprintf(stderr, "pipeline: %s\n", err.description.UTF8String);
@@ -195,13 +208,13 @@ int main(int argc, char **argv) {
                cb.error ? cb.error.description.UTF8String : "none");
 
         uint32_t px[4] = {0};
-        [tex getBytes:px bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, 4, 1) mipmapLevel:0];
+        [tex getBytes:px bytesPerRow:w * bpp fromRegion:MTLRegionMake2D(0, 0, 16 / bpp, 1) mipmapLevel:0];
         printf("pixel[0..3] = %08x %08x %08x %08x\n", px[0], px[1], px[2], px[3]);
         if (draw) {
-            uint32_t c;
-            [tex getBytes:&c bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(w / 2, h / 2, 1, 1)
+            uint32_t c[2] = {0};
+            [tex getBytes:c bytesPerRow:w * bpp fromRegion:MTLRegionMake2D(w / 2, h / 2, 1, 1)
                 mipmapLevel:0];
-            printf("pixel[centre] = %08x\n", c);
+            printf("pixel[centre] = %08x %08x\n", c[0], c[1]);
         }
 
         char path[512];
