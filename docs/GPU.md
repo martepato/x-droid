@@ -1938,3 +1938,18 @@ The background program's marker is not written yet.
   is open.
 - iOS's clear colour lives only in the end-of-tile block, and the clear
   shader's uniforms (8 dwords at `+0x4c0`) hold a descriptor, not the colour.
+- **On screen** (2026-11-21): `XD_3D_PBE_FB=x,y` points the descriptor at
+  the framebuffer (mapped at FB_VA through L1 `0x16c000`), linear layout
+  `0x02`, **row pitch = (bytes / 16) − 1 at w3 bit 12** (with 70 << 15
+  the rows landed 8976 = 561 * 16 bytes apart), dword 5 `0xc0000000`.
+  The background shader `52 00 00003c00` (r0 = halves 1.0, 0), `52 02 0`,
+  tile store `09 02 00 00 00 00 f0 ff`; PBE selector 0, format `0x05`,
+  swizzle `0x15` (bytes 0-2 from source 1 = 0, byte 3 from source 0 =
+  1.0) gives `0xff000000` per pixel, red in XRGB2101010: a 32x32 red square
+  at (500, 1100), verified by reading the framebuffer back. Only the first
+  tile of the 64x64 render is stored: tiles without geometry are skipped
+  (as Orchard saw on the A10), so the next step is geometry through the
+  tiler.
+- Format byte scan (low nibble only matters: `15`, `45` = `05`): `04`
+  16-bit-looking values, `07` zeros, `0c` 8-byte pixels of zeros, `0d`
+  8-byte pixels `20 50 20 ff`.

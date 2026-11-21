@@ -498,6 +498,7 @@ AGC_CLEAR = bytes.fromhex("42000400 42020600 42040800 42060a00 090200000000f2ff 
 AGC_EOT = bytes.fromhex("02000400 710100410074 0801".replace(" ", ""))
 EOT_PAGE, EOT_HEAP = 16, 0x164000      # GPU data page / heap page of the end-of-tile data block
 PBE_PAGE, PBE_HEAP = 17, 0x168000      # and of the 64x64 render target the end-of-tile program stores
+FB3D_L1 = 0x16c000                     # L1 table for the framebuffer in 3D jobs (0x15c000 maps VA 0 there)
 
 
 def g10_jump(off):
@@ -609,19 +610,26 @@ def job_fb(heap_pa):
     code = sections_of(open(obj, "rb").read())[("__TEXT", "__text")]
     pa0 = FB_PA & ~(GPU_PAGE - 1)
     rows = int(os.environ.get("XD_FB_ROWS", str(FB_H)), 0)
-    npages = (FB_PA - pa0 + FB_W * 4 * rows + GPU_PAGE - 1) // GPU_PAGE
     os.environ.update({"XD_SHADER": "kernel", "XD_KERNEL": code.hex(),
                        "XD_THREADS": str(FB_W * rows), "XD_GROUP": os.environ.get("XD_GROUP", "375"),
                        "XD_MAIN_CHUNKS": os.environ.get("XD_MAIN_CHUNKS", "3"),
                        "XD_OUT_VA": hex(FB_VA + (FB_PA - pa0))})
-    w = job_dispatch(heap_pa)
+    return job_dispatch(heap_pa) + fb_map(heap_pa, FB_L1, rows)
+
+
+def fb_map(heap_pa, l1, rows=FB_H):
+    """Map the framebuffer (rows from the top) at FB_VA through the L1 table
+    at heap offset l1 and 1 KiB L2 tables from FB_L2. The PA's offset in its
+    16 KiB page is kept: the first pixel is at FB_VA + (FB_PA & 0x3fff)."""
+    pa0 = FB_PA & ~(GPU_PAGE - 1)
+    npages = (FB_PA - pa0 + FB_W * 4 * rows + GPU_PAGE - 1) // GPU_PAGE
     leaf = int(os.environ.get("XD_PTE", "1"), 0)
     i0 = (FB_VA >> 30) & 0x3ff
-    w.append("heap %#x %#x" % (HEAP_GPU_ROOT + 4 * i0, (((heap_pa + FB_L1) >> 12) << 4) | 1))
+    w = ["heap %#x %#x" % (HEAP_GPU_ROOT + 4 * i0, (((heap_pa + l1) >> 12) << 4) | 1)]
     for t in range((npages + 127) // 128):
         l2 = FB_L2 + 0x400 * t
         l1e = (heap_pa + l2) | 3
-        w.append("heap %#x %#x %#x" % (FB_L1 + 8 * (((FB_VA >> 21) & 0x1ff) + t), l1e & 0xffffffff, l1e >> 32))
+        w.append("heap %#x %#x %#x" % (l1 + 8 * (((FB_VA >> 21) & 0x1ff) + t), l1e & 0xffffffff, l1e >> 32))
         ents = [(pa0 + GPU_PAGE * (128 * t + k)) | leaf for k in range(min(128, npages - 128 * t))]
         w += poke_blob(l2, struct.pack("<%dQ" % len(ents), *ents))
     return w
@@ -1027,12 +1035,24 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         # PBE2 page fault at 0x50_0020_0000). Target: data page PBE_PAGE,
         # pre-filled with XD_3D_PBE_FILL so any store shows.
         pbe_va = GPU_DATA_VA + GPU_PAGE * PBE_PAGE
+        pbe_w0, pbe_w5 = int(os.environ.get("XD_3D_PBE_W0", "0xfb05050a"), 0), 0
+        pbe_fb = os.environ.get("XD_3D_PBE_FB")       # "x,y": store into the framebuffer there
+        pbe_pitch = 0
+        if pbe_fb:
+            # Linear layout 0x02 (as the A10); the row pitch is (bytes / 16) − 1
+            # at w3 bit 12 (A10: 64-byte units at bit 111): with 70 << 15
+            # the rows landed 8976 = 561 * 16 bytes apart. Dword 5 = 0xc0000000
+            # as on the A10.
+            fx, fy = (int(v, 0) for v in pbe_fb.split(","))
+            pbe_va = FB_VA + (FB_PA & (GPU_PAGE - 1)) + fy * FB_W * 4 + fx * 4
+            pbe_w0 = (pbe_w0 & ~0xff) | int(os.environ.get("XD_3D_PBE_LAYOUT", "0x02"), 0)
+            pbe_pitch = (FB_W * 4 // 16 - 1) << int(os.environ.get("XD_3D_PBE_PITCH_BIT", "12"), 0)
+            pbe_w5 = int(os.environ.get("XD_3D_PBE_W5", "0xc0000000"), 0)
         aw2, aw3 = (int(v, 0) for v in os.environ.get(
-            "XD_3D_PBE_ADDR", "%#x,%#x" % ((pbe_va >> 4) & 0xffffffff, pbe_va >> 36)).split(","))
+            "XD_3D_PBE_ADDR", "%#x,%#x" % ((pbe_va >> 4) & 0xffffffff, (pbe_va >> 36) | pbe_pitch)).split(","))
         rgba = [float(v) for v in os.environ.get("XD_3D_CLEAR", "0.25,0.5,0.75,1.0").split(",")]
         blk = bytearray(0x700)
-        struct.pack_into("<4I", blk, 0x00, int(os.environ.get("XD_3D_PBE_W0", "0xfb05050a"), 0),
-                         0x00007e01, aw2, aw3)                                   # 64x64 image descriptor
+        struct.pack_into("<6I", blk, 0x00, pbe_w0, 0x00007e01, aw2, aw3, 0, pbe_w5)  # 64x64 image descriptor
         struct.pack_into("<IIQ", blk, 0xc0, 0x000e0000, 0x340, D + 0xd0)
         sel = [int(v, 0) for v in os.environ.get("XD_3D_PBE_SEL", "2,1").split(",")]
         struct.pack_into("<II4f", blk, 0xd0, sel[0], sel[1], *rgba)
@@ -1159,6 +1179,7 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         + (poke_blob(EOT_HEAP, bytes(blk)) + gpu_map(heap_pa, GPU_DATA_VA + GPU_PAGE * EOT_PAGE, EOT_HEAP,
                                                      GPU_L1B, GPU_L2B, int(os.environ.get("XD_PTE", "1"), 0))
            if eot_mode == "ios" else []) \
+        + (fb_map(heap_pa, FB3D_L1) if eot_mode == "ios" and os.environ.get("XD_3D_PBE_FB") else []) \
         + (poke_blob(PBE_HEAP, bytes([int(os.environ.get("XD_3D_PBE_FILL", "0xa5"), 0)]) * GPU_PAGE)
            + gpu_map(heap_pa, GPU_DATA_VA + GPU_PAGE * PBE_PAGE, PBE_HEAP, GPU_L1B, GPU_L2B,
                      int(os.environ.get("XD_PTE", "1"), 0))
