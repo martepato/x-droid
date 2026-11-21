@@ -979,8 +979,20 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     # the pixel shader ends with the pixel-end instruction 09 02 .. f0 ff.
     # XD_3D_BG=direct restores the earlier state program that stores itself.
     bg_main = 0x400
-    if os.environ.get("XD_3D_BG", "ios") == "ios":
-        bg = g10_frag_launch(bg_main, 2) + G10_STOP
+    bg_data = []
+    if os.environ.get("XD_3D_BG", "ios") == "fstore":
+        # Apple's compiled fragment shader (.cache/frag/fstore.metal: out[0] =
+        # 0x3d3d3d3d via `45 11 00 09 00 c0`, address in u0:u1): the state
+        # program loads u0:u1 = out_va from STATE_BASE + UBLOCK (as the compute
+        # kernels do), then launches the fragment main.
+        obj = os.path.join(REPO, ".cache", "frag", "fstore.g10p.fragment.obj")
+        code = sections_of(open(obj, "rb").read())[("__TEXT", "__text")]
+        bg_pixel = code[0x40:]
+        bg = (g10_mov(0, UBLOCK // 4) + g10_mov(1, 0) + g10_uload(0, 2, 0, 0) + G10_WAIT
+              + g10_frag_launch(int(os.environ.get("XD_3D_BG_MAIN", hex(bg_main)), 0), 2) + G10_STOP)
+        bg_data = [(UBLOCK, struct.pack("<QQ", int(os.environ.get("XD_3D_STORE_VA", hex(out_va)), 0), 0))]
+    elif os.environ.get("XD_3D_BG", "ios") == "ios":
+        bg = g10_frag_launch(int(os.environ.get("XD_3D_BG_MAIN", hex(bg_main)), 0), 2) + G10_STOP
         bg_pixel = shader_store(out_va, MARK_3D)[:-2] + G10_PIXEL_END + G10_STOP
     else:
         bg, bg_pixel = shader_store(out_va, MARK_3D), b""
@@ -998,7 +1010,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
                + [int(os.environ.get("XD_3D_15140", "0x48800000"), 0)] * 2),  # 0x15140/0x15148 (power-up)
              8 if ios_rt else 4 | 4 << 16,              # 0x16038
              0,                                         # 0x11f70 fragment helper cfg
-             0,                                         # 0x15300 ISP_BGOBJDEPTH
+             int(os.environ.get("XD_3D_BGDEPTH", "0x3f800000"), 0),  # 0x15300 ISP_BGOBJDEPTH: 1.0f
+                                                        # (Orchard's A10: 1.0f with BGOBJVALS 0x300)
              int(os.environ.get("XD_3D_BGVALS", "0x300"), 0),  # 0x15308 ISP_BGOBJVALS (Mesa;
                                                         # power-up 0x100)
              0x1f, 0, 0]                                # 0x15358 = 0x1f, 0x14658, 0x14610 (iOS constants)
@@ -1078,7 +1091,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     w = poke_blob(blka, struct.pack("<15I", *blk_a)) \
         + poke_blob(blkb, struct.pack("<%dQ" % len(blk_b), *blk_b)) \
         + poke_blob(GPU_SHADER + bg_off, bg) + poke_blob(GPU_SHADER + eot_off, eot) \
-        + (poke_blob(GPU_SHADER + bg_main, bg_pixel) if bg_pixel else [])
+        + (poke_blob(GPU_SHADER + bg_main, bg_pixel) if bg_pixel else []) \
+        + [x for off, blob in bg_data for x in poke_blob(GPU_BUFFER + off, blob)]
     # XD_3D_FAKE_TILES=0x60 (or another flag byte): fill the tilemap page with
     # 5-byte region headers {0, 0, 0, 0, flags} before the 3D pass (a 3D-only
     # run; with ta3d the tiler overwrites them), to see whether the 3D pass
@@ -1107,6 +1121,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         r = (((heap_pa + 0x15c000) >> 12) << 4) | 1
         w.append("heap %#x %#x" % (HEAP_GPU_ROOT, r))
     w += gpu_map(heap_pa, USC_BASE, GPU_SHADER, GPU_L1A, GPU_L2A, leaf)
+    if bg_data:                                  # uniform block seen through STATE_BASE
+        w += gpu_map(heap_pa, STATE_BASE, GPU_BUFFER, GPU_L1C, GPU_L2C, leaf)
     for page, off in ((1, GPU_BUFFER), (8, 0x13c000), (10, 0x144000), (11, 0x124000), (12, 0x128000)):
         w += gpu_map(heap_pa, va(page), off, GPU_L1B, GPU_L2B, leaf)
     w += [

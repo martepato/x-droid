@@ -1882,3 +1882,23 @@ conversion matrices), op 38 (iOS's type-2 3D command, block A with
 `0x16030`/`0x14648`, also implemented: `XD_3D_V2=1`), the tilemap contents.
 The background program's marker is not written yet.
 
+**After the 3D pass completes** (2026-11-21, later):
+
+- The 3D pass now fetches its programs: tripwires (unmapped USC offsets)
+  fault in unit `0x31` (UL1C2) for the background word, the end-of-tile
+  word and the background program's fragment launch target.
+- But no store from a background pixel shader lands, and a store aimed at
+  unmapped memory does not fault: no pixel lane executes it. Tried: my
+  marker shader with the pixel-end instruction, Apple's compiled fragment
+  store (`XD_3D_BG=fstore`: `45 11 00 09 00 c0` through u0:u1, loaded by
+  the state program from STATE_BASE as for compute), ISP_BGOBJDEPTH 1.0
+  (Orchard's A10 value, now the default), BGOBJVALS 0x100/0x300/0x400/0x700,
+  tile_config load-action bits 0x080/0x100/0x140/0x180 (with 0x10000).
+- Next: pixels the way iOS clears: the background pixel shader writes the
+  tile buffer (iOS's clear shader: four `42` moves from uniforms, pixel end)
+  and the end-of-tile program stores tiles through the PBE with an image
+  descriptor (iOS's end-of-tile state program: uniform load, `13` image state
+  from the colour block `+0xc0`, launch of the store shader `... 21 01 00 41
+  0f c8 00 80 ...`, wait, branch). The descriptor format is the A10's
+  (`fb05050a 00007e01 <address> ...`, Orchard RENDER.md).
+
