@@ -2088,3 +2088,42 @@ The background program's marker is not written yet.
   kernel fills on iOS (not visible in user captures). Not it: 0x11f70 = 4,
   isp_ctl 0x4000, 0x15048 0x100000 (the record words at +0x388/+0x390/
   +0x3a0), utile_config `0x5000`/`0xa001`/`0xa010`/`0xa100`.
+
+**iOS's 3D registers, derived from the 16.1.1 kernel** (2026-11-21, late):
+
+- 16.1.1 3D builder: `0xfffffff006ba0384..0xfffffff006ba05fc` (16.7.16
+  `0xfffffff006b919bc`), same descriptor offsets. `tools/re/kemu.py` runs
+  kernel functions under Unicorn (outside the sandbox: Unicorn's JIT needs
+  executable memory) with buffers as arguments; with the captured record
+  (`R` = record `+0x20`, `S` = `R + 0x1c0`) the 16.1.1 S copier
+  (`0xfffffff006b642d0`) gives the descriptor fields.
+- **The program registers are the other way round from M1's names**:
+  `0x15368/70` (block B `+0x08`) = desc `+0x580` = the end-of-tile pair
+  `{0xffff8212, 0x74044}`; `0x15378/80` (block A `+0`) = desc `+0x6d8`
+  narrowed to 32 bits = the background pair `{0x22, 0x74084}`. With M1's
+  assignment (what the lab had) our "end of tile" ran at the start of each
+  tile and stored the previous tile's buffer, which made uniform colours
+  look right. Fixed (`XD_3D_PROG_SWAP=1`, default): tiles 1-3 of a drawn
+  render are stored, and the triangle's own pixels read back exactly
+  (`ff000000` = orange's R/B through the two-channel readout).
+- Builder formulas: `0x10008` = 32x32 utiles `0xa000` | samples code
+  (desc `+0x41c/+0x420/+0x7c0`); `0x10018` = desc `+0x7b0`; `0x15108/00` =
+  desc `+0x428` pair & ~3; `0x15020` (isp_ctl) = desc `+0x6c0` = `0x4000`
+  on iOS; `0x15048` = desc `+0x6d0` = `0x100000`; `0x11f70` = desc `+0x6b8`
+  = 4; `0x15300/08` = desc `+0x710` (1.0, `0x300`); `0x15310` = desc
+  `+0x438` & ~0xf; `0x15318`/`0x15320` = desc `+0x5c0`/`+0x5d8` (0); `0x16040`
+  = desc `+0x810`; `0x16038` = desc `+0x7c8`; `0x15120..` = desc `+0x7d0`,
+  `+0x7e0`; `0x16048` = (desc `+0x7b8` >> 2) & 0x3fffffff; **`0x10038`** =
+  (desc `+0x850` == 2 ? 0 : == 3 ? 0x100 : 0x200) | (desc `+0x851` == 2 ? 0 :
+  == 3 ? 0x40 : 0x80) | **desc `+0x78d` << 16**, and desc `+0x78d` comes from
+  record `+0x608` (1 for clear and draw, 0 for load and don't care): bit
+  16 is process-empty-tiles, already set by the lab (`0x10280`). Cluster
+  words (`+0x100..`) = desc `+0x720` + i * desc `+0x72c` | desc `+0x730` <<
+  1 | 1 when desc `+0x72c` != 0.
+- Still open: with the programs in their real slots the background pixel
+  shader runs (a tripwire launch target faults in UL1C2) but writes no
+  tile data (no lanes pass the background object), and format `05` still
+  reads two channels. iOS's own background shader reads descriptor words
+  as its "colour", so on iOS the clear colour most likely comes from the
+  PBE state block (`2, 1, r, g, b, a`) for pixels nothing wrote. isp_ctl
+  `0x4000` with `0x15048` `0x100000` stores whole one-byte tiles but stale.

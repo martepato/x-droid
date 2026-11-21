@@ -1192,7 +1192,7 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         if os.environ.get("XD_3D_BGU"):                 # the clear shader's u2..u5 (8 dwords loaded)
             u = [float(v) for v in os.environ["XD_3D_BGU"].split(",")]
             struct.pack_into("<%df" % len(u), blk, 0x4c8 if len(u) == 4 else 0x4c0, *u)
-        struct.pack_into("<QII", blk, 0x640, D + 0x648, 0, pf[4])
+        struct.pack_into("<QII", blk, 0x640, D + 0x648, 0, int(os.environ.get("XD_3D_BGSTATE", hex(pf[4])), 0))
         struct.pack_into("<II", blk, 0x694, 1, 0x00400081)
         struct.pack_into("<I", blk, 0x6dc, 0xffffffff)
         eot_px = bytes.fromhex(os.environ.get("XD_3D_EOT_PX", AGC_EOT.hex()))
@@ -1205,7 +1205,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         if len(eot_px) > 0x80:
             eot = eot[:-6] + g10_jump(0x600)
         if os.environ.get("XD_3D_BG", "ios") == "clear":
-            bg = ld(0x1000017, D + 0x4c0) + ld(0x600003, D + 0x640) + g10_frag_launch(bg_main, 2) + G10_STOP
+            bg = (ld(0x1000017, D + 0x4c0) + ld(0x600003, D + 0x640)
+                  + g10_frag_launch(int(os.environ.get("XD_3D_BG_MAIN", hex(bg_main)), 0), 2) + G10_STOP)
             bg_pixel = bytes.fromhex(os.environ.get("XD_3D_BG_PX", "")) or clear_pixel_shader(rgba)
         eot_hdr = int(os.environ.get("XD_3D_EOT_HDR", "0xffff8212"), 0)
         prog_word = lambda off: off | 1 << 2
@@ -1213,7 +1214,15 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     # record, slot-0x110 setter: descriptor +0x7b0..+0x7e4 <- x1 +0x70..+0x94):
     # 0x10018 = width | height << 32, 0x16038 = 8, 0x15120 = 8, 0x15128..0x15148 = 0.
     ios_rt = os.environ.get("XD_3D_RT", "") == "ios"
-    blk_a = [eot_hdr, int(os.environ.get("XD_3D_EOT_WORD", "0"), 0) or prog_word(eot_off),  # 0x15378/0x15380 EOT
+    # G10 swaps M1's names (iOS 16.1.1, record emulated through the kernel's
+    # S copier and 3D builder): 0x15368/70 (block B) take the end-of-tile
+    # pair {0xffff8212, ...}, 0x15378/80 (block A) the background pair {0x22,
+    # ...}. XD_3D_PROG_SWAP=0 restores the M1 assignment.
+    swap = os.environ.get("XD_3D_PROG_SWAP", "1") != "0"
+    eot_pair = (eot_hdr, int(os.environ.get("XD_3D_EOT_WORD", "0"), 0) or prog_word(eot_off))
+    bg_pair = (hdr, int(os.environ.get("XD_3D_BG_WORD", "0"), 0) or prog_word(bg_off))
+    a_pair, b_pair = (bg_pair, eot_pair) if swap else (eot_pair, bg_pair)
+    blk_a = [a_pair[0], a_pair[1],                     # 0x15378/0x15380 (G10: background)
              *([8, 0, 0, 0, 0, 0] if ios_rt else
                [int(os.environ.get("XD_3D_15120", "0x378930a3"), 0)] * 2   # 0x15120/0x15128 (power-up)
                + [fbits(1.732051 / W), fbits(1.732051 / H)]                # 0x15130/0x15138 merge floats
@@ -1228,7 +1237,7 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
              0x1f, 0, 0]                                # 0x15358 = 0x1f, 0x14658, 0x14610 (iOS constants)
     blk_b = [int(os.environ.get("XD_3D_UTILE", "0xa000"), 0),  # 0x10008 utile_config: iOS =
                                                         # 32x32 (0x2000|0x8000) | log2(samples)
-             hdr, int(os.environ.get("XD_3D_BG_WORD", "0"), 0) or prog_word(bg_off),  # 0x15368/0x15370 bg
+             b_pair[0], b_pair[1],                      # 0x15368/0x15370 (G10: end of tile)
              (W | H << 32) if ios_rt else int(os.environ.get("XD_3D_MSCTL", "0x88"), 0),  # 0x10018 (iOS:
                                                         # width | height << 32; M1: PPP_MULTISAMPLECTL 0x88
                                                         # = 1 sample at the pixel centre)
