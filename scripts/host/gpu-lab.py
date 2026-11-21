@@ -506,6 +506,7 @@ PBE_FMT = {
     "bgra8":   (0xfb05050a, "090200000000f0ff", "090200000000f2ff", 0x83, 0x10020300, 0x1fe3050a),
     "rgba8":   (0xfb44050a, "090200000000f0ff", "090200000000f2ff", 0x83, 0x10020300, 0x1ff2050a),
     "bgr10a2": (0xfb0504ca, "090000000000f1ff", "090000000000f3ff", 0x93, 0x10021300, 0x1fe304ca),
+    "rgba16f": (0xfb44464a, "890000000000f0ff", "090200000000f2ff", 0x8c, 0x10020c00, 0x1ff2464a),
 }
 G10_PACK_F16 = bytes.fromhex("4800c200480c0000")    # Apple's compiler, before the 8/10-bit tile store
 

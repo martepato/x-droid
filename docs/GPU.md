@@ -2127,3 +2127,25 @@ The background program's marker is not written yet.
   as its "colour", so on iOS the clear colour most likely comes from the
   PBE state block (`2, 1, r, g, b, a`) for pixels nothing wrote. isp_ctl
   `0x4000` with `0x15048` `0x100000` stores whole one-byte tiles but stale.
+- **Tile buffer and PBE readout** (programs in their real slots, triangle
+  pixels as the probe): RGBA16F output (`fb44464a`, iOS's f16 store `89 00
+  ... f0 ff`) copies tile data raw: the tile pixel holds R, G, B, A as f16 at
+  byte offsets 0, 2, 4, 6 (8 bytes). **The PBE selector (first PBE word)
+  counts bytes** (sel 1 shifts the output by one byte), and the PBE reads
+  channel f at byte offset sel + 4 * f, i.e. it expects 32-bit channel
+  slots: sel 0 gives (R, B, next pixel's R, B), sel 2 gives (G, A, ...).
+  Every store variant gives the same tile (f16 pack + `09 02 f0`, no pack,
+  `89 00`, f32 `09 02 f2` / `09 00 f2`). The `0x01000000` flag of iOS's
+  second PBE block, iOS's isp_ctl / 0x15048 / 0x11f70 trio and 0x11f70
+  alone do not change this.
+- The remaining render-target registers come from a kernel object (16.1.1
+  setter `0xfffffff006b64790`: desc `+0x798..+0x7a8` = buffer addresses,
+  `+0x7b0` <- obj `+0xb0` (0x10018), `+0x7b8` <- obj `+0x20` (0x16048 << 2),
+  `+0x7c0/+0x7c8` <- obj `+0xb8/+0xbc` (0x16038), `+0x7d0..+0x7e4` <- obj
+  `+0xc0..+0xd4` (0x15120..0x15148)); a second setter
+  `0xfffffff006b64740` copies the same fields from a struct at `+0x70..`.
+  The object's fields are not in the user captures and their writer is not
+  found yet. Zeroing 0x15120..0x15148 (M1 has 0 in the matching job
+  fields) changes how the PBE walks the tile (one 16-byte pattern repeated
+  over the page), so this group is the prime suspect for the channel
+  stride.
