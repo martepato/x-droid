@@ -1043,7 +1043,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     # (0x26, handler 0xebba -> 0xf436). Block A at +0x360, block B at +0x18.
     v2 = os.environ.get("XD_3D_V2", "0") == "1"
     blka, blkb = (cmd + 0x360, cmd + 0x18) if v2 else (cmd + 0x3b0, cmd + 0x68)
-    W, H, TILE = 64, 64, 32
+    W = H = int(os.environ.get("XD_SIZE", "64"), 0)     # same render size as job_ta
+    TILE = 32
     tx, ty = -(-W // TILE), -(-H // TILE)
     va = lambda page: GPU_DATA_VA + GPU_PAGE * page
     out_va = GPU_DATA_VA + GPU_PAGE          # page 1 = GPU_BUFFER
@@ -1123,7 +1124,9 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
             "XD_3D_PBE_ADDR", "%#x,%#x" % ((pbe_va >> 4) & 0xffffffff, (pbe_va >> 36) | pbe_pitch)).split(","))
         rgba = [float(v) for v in os.environ.get("XD_3D_CLEAR", "0.25,0.5,0.75,1.0").split(",")]
         blk = bytearray(0x700)
-        struct.pack_into("<6I", blk, 0x00, pbe_w0, 0x00007e01, aw2, aw3, 0, pbe_w5)  # 64x64 image descriptor
+        # image descriptor: w0 bits 27-31 = (w - 1) & 0x1f, w1 = (w - 1) >> 5 | (h - 1) << 9
+        pbe_w0 = (pbe_w0 & 0x07ffffff) | ((W - 1) & 0x1f) << 27
+        struct.pack_into("<6I", blk, 0x00, pbe_w0, (W - 1) >> 5 | (H - 1) << 9, aw2, aw3, 0, pbe_w5)
         struct.pack_into("<IIQ", blk, 0xc0, 0x000e0000, 0x340, D + 0xd0)
         sel = [int(v, 0) for v in os.environ.get("XD_3D_PBE_SEL", "2,1").split(",")]
         struct.pack_into("<II4f", blk, 0xd0, sel[0], sel[1], *rgba)

@@ -2020,3 +2020,9 @@ The background program's marker is not written yet.
   side per row (8 px at y = 24 from x = 28, 16 at y = 31, 24 at y = 40
   from x = 20), black again from y = 48: exactly (-0.5,-0.5) (0.5,-0.5)
   (0,0.5) through the viewport, across all four tiles.
+- Render size follows `XD_SIZE` in the 3D job and the image descriptor too
+  (w0 bits 27-31 = (w − 1) & 0x1f, w1 = (w − 1) >> 5 | (h − 1) << 9): the
+  same triangle at 256x256 (rows 64-191, 128 px base) and 512x512 (rows
+  128-383, 256 px base, at (300, 800)) reads back exact. Above 512 pixels
+  the macrotiles grow (Orchard: ISP_RGN must follow; the lab still forces
+  `0x16048` = 20).
