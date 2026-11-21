@@ -440,7 +440,8 @@ def cdm_stream(shader_off, regs=2, threads=1, group=1):
     no shared memory, no uniforms, no textures."""
     assert shader_off % 64 == 0
     hdr = int(os.environ.get("XD_HDR", "3"), 0)    # 0x13: uniforms (bits 8:4)
-    launch = [hdr, shader_off | (regs & 0xf) << 2, threads, 1, 1, group, 1, 1]
+    prog = int(os.environ.get("XD_CDM_PROG", "0"), 0) or shader_off   # tripwire tests
+    launch = [hdr, prog | (regs & 0xf) << 2, threads, 1, 1, group, 1, 1]
     return struct.pack("<10I", *launch, 0xc0000160, 0x80000000)
 
 
@@ -697,6 +698,10 @@ def pm_slot_block(heap_va, pages, pl_va):
     # it read entry 0x3fffff, with `pages` it read one past the end)
     struct.pack_into("<I", b, 0x44, int(os.environ.get("XD_PM_44", str(pages - 1)), 0))
     struct.pack_into("<Q", b, 0x58, int(os.environ.get("XD_PM_58", "0"), 0))
+    # iOS also sets +0x60 = the firmware address of another buffer (fragment
+    # retirement 0x3422 compares [[+0x60]] with +0: filled in by the caller,
+    # see job_ta), +0x74 = 1, +0x78/+0x7c = two block counts << 5
+    struct.pack_into("<III", b, 0x74, 1, pages << 5, pages << 5)
     return bytes(b)
 
 
@@ -874,6 +879,7 @@ def job_ta(heap_pa):
         pl_addr = va(13)
     w = poke_blob(TA_PAGES["plist"][1], plist) \
         + poke_blob(misc + 0x400, pm_slot_block(TA_HEAP_VA, npages, pl_addr)) \
+        + ["heap %#x %#x" % (misc + 0x460, fw_va(misc + 0x500))] \
         + poke_blob(blka, struct.pack("<8I", *blk_a)) + poke_blob(blkb, struct.pack("<12Q", *blk_b)) \
         + poke_blob(pb + 0xa0, struct.pack("<3Q", *pbs)) + poke_blob(GPU_STREAM, vdm) + w_pb \
         + (["heap %#x 0xffffffff" % (pb + 0xc)] if os.environ.get("XD_PB_CURID", "1") != "0" else [])
@@ -953,7 +959,11 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     stamp = S + 0xd000
     misc = S + 0x10000
     pb = pb_off if pb_off is not None else S + 0x12000
-    blka, blkb = cmd + 0x3b0, cmd + 0x68
+    # XD_3D_V2=1: iOS's other 3D path (descriptor +0x750 set): a type-2
+    # command (0x630 bytes, handler 0x28fc case 2 at 0x29fe) started by op 38
+    # (0x26, handler 0xebba -> 0xf436). Block A at +0x360, block B at +0x18.
+    v2 = os.environ.get("XD_3D_V2", "0") == "1"
+    blka, blkb = (cmd + 0x360, cmd + 0x18) if v2 else (cmd + 0x3b0, cmd + 0x68)
     W, H, TILE = 64, 64, 32
     tx, ty = -(-W // TILE), -(-H // TILE)
     va = lambda page: GPU_DATA_VA + GPU_PAGE * page
@@ -998,7 +1008,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
              (W | H << 32) if ios_rt else int(os.environ.get("XD_3D_MSCTL", "0x88"), 0),  # 0x10018 (iOS:
                                                         # width | height << 32; M1: PPP_MULTISAMPLECTL 0x88
                                                         # = 1 sample at the pixel centre)
-             va(11), va(12),                            # 0x15108 scissor base, 0x15100 dbias base
+             int(os.environ.get("XD_3D_SCISSOR", "0"), 0) or va(11),   # 0x15108 scissor base
+             int(os.environ.get("XD_3D_DBIAS", "0"), 0) or va(12),     # 0x15100 dbias base
              0,                                         # 0x15110
              int(os.environ.get("XD_3D_ISPCTL", "0"), 0),  # 0x15020 isp_ctl: 0 in iOS's clear (Asahi 0xc000)
              int(os.environ.get("XD_3D_15048", "0"), 0),  # 0x15048: 0 in iOS's clear (Asahi: 0x100000)
@@ -1036,6 +1047,31 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     st = lambda off, v: [0x2000000e, fw_va(stamp + off), v]
     prog = op36 + st(0x10, 0x36363636) + [0x201] + st(0, 0x44444444) \
         + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
+    if v2:
+        # op 38's block A: 0x15378, 0x15380, 0x15120..0x15148, 0x16038, 0x16030,
+        # 0x11f70, 0x15300, 0x15308, 0x15358, 0x14648 (15 words)
+        blk_a = blk_a[:9] + [blk_a[8]] + blk_a[9:13] + [int(os.environ.get("XD_3D_14648", "0"), 0)]
+        # block B: 0x10008, 0x15368, 0x15370, 0x10018, 0x15108, 0x15100, 0x15110,
+        # 0x15020, 0x15320, 0x15310, 0x15318, 0x15328..0x15340, 0x16040, 0x10038,
+        # then per cluster 0x11890 (no 0x15048, no 0x16048)
+        blk_b = blk_b[:8] + blk_b[9:17] + [blk_b[18], blk_b[19]]
+        rgn_word = int(os.environ.get("XD_3D_16048", str(rgn3d << 24)), 0)
+        op38 = [0x26, fw_va(blka), fw_va(blkb),
+                0,                                      # +0x0c
+                fw_va(misc + 0x100),                    # +0x10 launch records
+                0x5a5a,                                 # +0x14 value for the record
+                0, 0, 0,                                # +0x18 ctx << 8, +0x1c, +0x20 ctx index
+                0, 0, 0,                                # +0x24 skip flag, +0x28, +0x2c
+                fw_va(cmd + 0x4a0),                     # +0x30 -> word that must be 0
+                fw_va(cmd + 0x5dc),                     # +0x34
+                0,                                      # +0x38
+                0, 0,                                   # +0x3c u64 sequence
+                fw_va(misc)]                            # +0x44 -> u64 counter (1)
+        assert len(op38) * 4 == 0x48
+        pre = [6 | 2 << 8 | 0x16048 << 12, rgn_word & 0xffffffff, rgn_word >> 32] \
+            if os.environ.get("XD_3D_V2_RGN", "1") != "0" else []
+        prog = pre + op38 + st(0x10, 0x38383838) + [0x201] + st(0, 0x44444444) \
+            + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
     # further clusters (the firmware reads one u64 per cluster after cluster 0):
     # XD_3D_CLUSTERS="v1,v2"
     blk_b += [int(v, 0) for v in os.environ.get("XD_3D_CLUSTERS", "").split(",") if v]
@@ -1051,6 +1087,25 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     if fake:
         w += poke_blob(0x13c000, (b"\0\0\0\0" + bytes([int(fake, 0)])) * (0x800 // 5))
     leaf = int(os.environ.get("XD_PTE", "1"), 0)
+    # XD_3D_MAP200=N: map N zeroed pages at GPU VA 0x200000 (the IPP reads
+    # there with the iOS region stride 0x16048 = rgn_size; Orchard's A10
+    # fragment job likewise needed a page at a low VA).
+    for i in range(int(os.environ.get("XD_3D_MAP200", "0"), 0)):
+        w += gpu_map(heap_pa, 0x200000 + GPU_PAGE * i, GPU_SPARE, 0x15c000, 0x10d400, leaf)
+    # XD_3D_LOWMAP=N: map GPU VA 2 MiB .. N MiB (2 MiB steps) to the zeroed
+    # spare page through L2 tables at heap 0x1a0000 (L1 0x15c000, shared with
+    # the TA's VA-0 page).
+    lowmap = int(os.environ.get("XD_3D_LOWMAP", "0"), 0)
+    for t in range(1, lowmap // 2):
+        l2 = 0x1a0000 + 0x400 * t
+        l1e = (heap_pa + l2) | 3
+        w.append("heap %#x %#x %#x" % (0x15c000 + 8 * t, l1e & 0xffffffff, l1e >> 32))
+        e = (heap_pa + GPU_SPARE) | leaf
+        n = int(os.environ.get("XD_3D_LOWMAP_PAGES", "2"), 0)   # first pages of each 2 MiB
+        w += poke_blob(l2, struct.pack("<%dQ" % n, *([e] * n)))
+    if lowmap:
+        r = (((heap_pa + 0x15c000) >> 12) << 4) | 1
+        w.append("heap %#x %#x" % (HEAP_GPU_ROOT, r))
     w += gpu_map(heap_pa, USC_BASE, GPU_SHADER, GPU_L1A, GPU_L2A, leaf)
     for page, off in ((1, GPU_BUFFER), (8, 0x13c000), (10, 0x144000), (11, 0x124000), (12, 0x128000)):
         w += gpu_map(heap_pa, va(page), off, GPU_L1B, GPU_L2B, leaf)
@@ -1066,16 +1121,18 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         "heap %#x %#x" % (q + 0x84, fw_va(status)),
         "heap %#x 0x100" % (qstate + 0x50),
         "heap %#x %#x" % (cmdring, fw_va(cmd)),
-        "heap %#x 0x1" % cmd,                              # type 1: 3D (handler 0x28fc case 1)
-        "heap %#x %#x" % (cmd + 0x1c, fw_va(ctx)),         # context state (0x74 bytes)
+        "heap %#x %#x" % (cmd, 2 if v2 else 1),            # type 1 (op 36) or 2 (op 38)
+        "heap %#x %#x" % (cmd + (0x10 if v2 else 0x1c), fw_va(ctx)),   # context state (0x74 bytes)
         "heap %#x %#x" % (ctx, fw_va(S + 0xe000)),
         "heap %#x %#x" % (S + 0x9004, fw_va(S + 0xa000)),
         "heap %#x %#x" % (S + 0x9008, fw_va(S + 0xf000)),
         "heap %#x %#x" % (S + 0xa004, fw_va(S + 0xb000)),
-        "heap %#x %#x %#x" % (cmd + 0x14, fw_va(useq), 4 * len(prog)),  # microsequence
-        "heap %#x %#x %#x" % (cmd + 0x8d8, fw_va(misc + 0x200), fw_va(misc + 0x240)),
-        # completion record, 0x18 bytes before the chain value (TA: +0x548 / +0x560)
-        "heap %#x %#x 0x0 0x33000033 0x0" % (cmd + 0x89c, fw_va(stamp + 8)),
+        # microsequence, completion pointers, completion record (0x18 bytes
+        # before the chain value): type 1 +0x14, +0x8d8, +0x89c; type 2 +0x498,
+        # +0x608, +0x5b8
+        "heap %#x %#x %#x" % (cmd + (0x498 if v2 else 0x14), fw_va(useq), 4 * len(prog)),
+        "heap %#x %#x %#x" % (cmd + (0x608 if v2 else 0x8d8), fw_va(misc + 0x200), fw_va(misc + 0x240)),
+        "heap %#x %#x 0x0 0x33000033 0x0" % (cmd + (0x5b8 if v2 else 0x89c), fw_va(stamp + 8)),
         "heap %#x 0x1 0x0" % misc,
         "heap %#x 0x1" % (idxb + 0x20),                    # ring 1 producer index
     ] + poke_blob(useq, struct.pack("<%dI" % len(prog), *prog))
@@ -1085,8 +1142,23 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
 def job_ta3d(heap_pa):
     """job_ta on ring 0 (it registers PM slot TA_SLOT and writes its region
     headers) plus job_3d on ring 1 using that slot and parameter buffer,
-    the way iOS's 3D pass borrows its TA's slot (op 36 +0x34)."""
-    return job_ta(heap_pa) + job_3d(heap_pa, base=0x30000, pb_off=HEAP_SCRATCH + 0x12000, slot=TA_SLOT)
+    the way iOS's 3D pass borrows its TA's slot (op 36 +0x34).
+
+    What makes the 3D pass complete (2026-11-21): 0x16040 = the parameter
+    manager's macro-tile array (PB +0xa8, which the tiler fills), 0x16048 =
+    rgn_size (iOS: descriptor +0x7b8 >> 2), PB pages start zeroed. The 3D
+    command's +0x20/+0x24 (PM slot block, PB Info) are read when it retires
+    (as on the A10, Orchard's notes), and PB +0xbc must point to a block."""
+    pb = HEAP_SCRATCH + 0x12000
+    mtile = GPU_DATA_VA + GPU_PAGE * 7 + 0x1000      # PB +0xa8 page (bc_va in job_ta)
+    os.environ.setdefault("XD_PB_FILL", "0")
+    os.environ.setdefault("XD_3D_16040", hex(mtile))
+    os.environ.setdefault("XD_3D_16048", "20")
+    cmd3d = HEAP_SCRATCH + 0x30000 + 0x4000
+    return job_ta(heap_pa) + job_3d(heap_pa, base=0x30000, pb_off=pb, slot=TA_SLOT) + [
+        "heap %#x %#x %#x" % (cmd3d + 0x20, fw_va(HEAP_SCRATCH + 0x10400), fw_va(pb)),
+        "heap %#x %#x" % (pb + 0xbc, fw_va(pb + 0x800)),
+    ]
 
 
 # what to show after a job (region, offset, length)

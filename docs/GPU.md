@@ -1852,3 +1852,33 @@ row 90 on ("Hiding notch, 1125x2436 -> 1125x2346 (+90, 16:34)"), i.e.
 (four quadrants, cross, frame) confirms colours and geometry with stride
 1136; the frame's edges disappear under the notch and the rounded corners.
 
+### The 3D pass completes (2026-11-21)
+
+`gpu-lab.py try --job ta3d`: tiler and 3D pass both finish, no MMU fault,
+no firmware crash: 3D-done wait passes (`0x44444444`), finalize
+(`0x22222222`), completion record (`0x33000033`). What it took, found by
+comparing with Orchard's working A10 driver (github.com/OrchardLinux/gpu,
+`a10/RENDER.md`):
+
+- **0x16048 = rgn_size (20)**, iOS's descriptor `+0x7b8 >> 2` = Orchard's
+  A10 `ISP_RGN` 0x14 ("RTM+0x18 >> 2"). The earlier `rgn_size << 24` only
+  hid the IPP's real accesses and left the 3D unit stalled.
+- **0x16040 = the parameter manager's macro-tile array** (PB Info `+0xa8`,
+  which the tiler fills with 8-byte entries: high word = region-header
+  address >> 8, low word = offset | index << 24, 0x80 in the last), not the
+  region headers. Pointed at the headers, the IPP read them as macro-tile
+  entries (header bytes `b0 00 00 00 | 00 60 ..` -> address 0x600040).
+  The PB pages are MLIST (`+0xa0`: physical page numbers of the pages the
+  tiler used), macro-tile array (`+0xa8`) and VHEAP table (`+0xb0`), as on
+  the A10. They must start zeroed (`XD_PB_FILL=0`).
+- **The 3D command's `+0x20`/`+0x24`** (PM slot block, PB Info) are read at
+  retirement (fw `0x3422`/`0x3522`); PB Info `+0xbc` must point to a block,
+  slot block `+0x60` to a buffer (iOS `0xfffffff006b9fed0`), `+0x74` = 1,
+  `+0x78/+0x7c` = counts << 5.
+
+Ruled out on the way: the framebuffer-style YUV<->RGB tables the power-up
+path loads into `0x12100..`/`0x13100..` (P `+0x38..`/`+0x338..`, colour
+conversion matrices), op 38 (iOS's type-2 3D command, block A with
+`0x16030`/`0x14648`, also implemented: `XD_3D_V2=1`), the tilemap contents.
+The background program's marker is not written yet.
+
