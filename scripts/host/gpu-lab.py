@@ -694,6 +694,7 @@ def vdm_base(addr):
 
 TA_SLOT = int(os.environ.get("XD_TA_SLOT", "1"), 0)
 PREEMPT1, PREEMPT2 = 20, 28        # data-window page indices of the two preempt buffers
+MTILE_PAGE, VHEAP_PAGE, MTILE_HEAP = 36, 38, 0x1c0000   # PB macro-tile array (32 KiB) + VHEAP
 
 
 def pm_slot_block(heap_va, pages, pl_va):
@@ -918,7 +919,11 @@ def job_ta(heap_pa):
     blocks = TA_HEAP_SIZE // 0x20000
     blist = struct.pack("<%dI" % (2 * blocks), *[x for i in range(blocks)
                                                  for x in ((TA_HEAP_VA + 0x20000 * i) >> 15, 0)])
-    bl_va, bc_va, ct_va = va(7), va(7) + 0x1000, va(7) + 0x2000
+    # PB pages: block list in page 7; the macro-tile array (8 bytes per tile
+    # entry: it overflowed its 4 KiB at 768 px) gets 32 KiB of its own
+    # (MTILE_PAGE, 2 pages) and the VHEAP a page (VHEAP_PAGE); both start
+    # zeroed.
+    bl_va, bc_va, ct_va = va(7), va(MTILE_PAGE), va(VHEAP_PAGE)
     # the PB +0xa8 page receives the tiler's 8-byte tail pointers (TPC), so
     # it must start zeroed: with {8, 8, 0} there the tiler faulted at 0x3f00
     # about 3 runs in 4. XD_PB_FILL=1 restores the M1-style guesses.
@@ -928,6 +933,7 @@ def job_ta(heap_pa):
     w_pb = ((poke_blob(0x138000, blist) if fill in ("1", "list") else [])
             + (poke_blob(0x138000 + 0x1000, struct.pack("<3I", blocks, blocks, 0)) if fill == "1" else []))
     pbs = [pages[ch] for ch in order]
+    w_pb += poke_blob(MTILE_HEAP, bytes(3 * GPU_PAGE))
     # Parameter-manager page list, as iOS builds it
     # (AGXParameterManagementPhysical vtable slot 0xf0, 0xfffffff006ba17d4):
     # one u32 per 16 KiB page = address >> 12 (the memory object's vt+0x98
@@ -969,6 +975,8 @@ def job_ta(heap_pa):
     leaf = int(os.environ.get("XD_PTE", "1"), 0)
     for name, (page, off) in TA_PAGES.items():
         w += gpu_map(heap_pa, va(page), off, GPU_L1B, GPU_L2B, leaf)
+    for i in range(3):                                  # macro-tile array (2 pages) + VHEAP
+        w += gpu_map(heap_pa, va(MTILE_PAGE + i), MTILE_HEAP + GPU_PAGE * i, GPU_L1B, GPU_L2B, leaf)
     for i in range(8):                                  # preempt buffers: 2 x 128 KiB
         w += gpu_map(heap_pa, va(PREEMPT1 + i), 0x160000 + GPU_PAGE * i, GPU_L1B, GPU_L2B, leaf)
         w += gpu_map(heap_pa, va(PREEMPT2 + i), 0x180000 + GPU_PAGE * i, GPU_L1B, GPU_L2B, leaf)
@@ -1049,7 +1057,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     va = lambda page: GPU_DATA_VA + GPU_PAGE * page
     out_va = GPU_DATA_VA + GPU_PAGE          # page 1 = GPU_BUFFER
     bg_off, eot_off = 0x100, 0x300
-    tpm3d = (-(-(-(-tx // 4)) // 4) * 4) * (-(-(-(-ty // 4)) // 4) * 4)
+    mt_x, mt_y = (-(-(-(-tx // 4)) // 4) * 4), (-(-(-(-ty // 4)) // 4) * 4)
+    tpm3d = mt_x * mt_y
     rgn3d = -(-(5 * tpm3d) // 4) * 4 // 4                # same rgn_size as the TA
     regs = int(os.environ.get("XD_REGS", "2"), 0)
     prog_word = lambda off: off | (regs & 0xf) << 2
@@ -1165,7 +1174,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
                [int(os.environ.get("XD_3D_15120", "0x378930a3"), 0)] * 2   # 0x15120/0x15128 (power-up)
                + [fbits(1.732051 / W), fbits(1.732051 / H)]                # 0x15130/0x15138 merge floats
                + [int(os.environ.get("XD_3D_15140", "0x48800000"), 0)] * 2),  # 0x15140/0x15148 (power-up)
-             8 if ios_rt else 4 | 4 << 16,              # 0x16038
+             8 if ios_rt else int(os.environ.get("XD_3D_16038", "0"), 0) or (mt_x | mt_y << 16),  # 0x16038
+                                                        # (tiles per macrotile side, x | y << 16)
              0,                                         # 0x11f70 fragment helper cfg
              int(os.environ.get("XD_3D_BGDEPTH", "0x3f800000"), 0),  # 0x15300 ISP_BGOBJDEPTH: 1.0f
                                                         # (Orchard's A10: 1.0f with BGOBJVALS 0x300)
@@ -1352,10 +1362,15 @@ def job_ta3d(heap_pa):
     command's +0x20/+0x24 (PM slot block, PB Info) are read when it retires
     (as on the A10, Orchard's notes), and PB +0xbc must point to a block."""
     pb = HEAP_SCRATCH + 0x12000
-    mtile = GPU_DATA_VA + GPU_PAGE * 7 + 0x1000      # PB +0xa8 page (bc_va in job_ta)
+    mtile = GPU_DATA_VA + GPU_PAGE * MTILE_PAGE      # PB +0xa8 page (bc_va in job_ta)
     os.environ.setdefault("XD_PB_FILL", "0")
     os.environ.setdefault("XD_3D_16040", hex(mtile))
-    os.environ.setdefault("XD_3D_16048", "20")
+    # 0x16048 = rgn_size: 5-byte region headers of one macrotile, in words
+    # (20 up to 16 tiles a side, then the macrotiles grow, Orchard)
+    _w = int(os.environ.get("XD_SIZE", "64"), 0)
+    _t = -(-_w // 32)
+    _m = -(-(-(-_t // 4)) // 4) * 4
+    os.environ.setdefault("XD_3D_16048", str(-(-(5 * _m * _m) // 4) * 4 // 4))
     cmd3d = HEAP_SCRATCH + 0x30000 + 0x4000
     return job_ta(heap_pa) + job_3d(heap_pa, base=0x30000, pb_off=pb, slot=TA_SLOT) + [
         "heap %#x %#x %#x" % (cmd3d + 0x20, fw_va(HEAP_SCRATCH + 0x10400), fw_va(pb)),

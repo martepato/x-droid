@@ -2026,3 +2026,34 @@ The background program's marker is not written yet.
   128-383, 256 px base, at (300, 800)) reads back exact. Above 512 pixels
   the macrotiles grow (Orchard: ISP_RGN must follow; the lab still forces
   `0x16048` = 20).
+
+**Open items, worked on** (2026-11-21, later):
+
+- **Full colour.** Mesa's `pbestate.xml` (Rogue PBE: pack modes, source
+  format f16/8-bit per channel, source position, per-channel swizzles,
+  `emptytile`) explains the vocabulary but not the A10/G10 image-state
+  codes. Format byte (low nibble only): `00` one byte per pixel (U8 of half
+  `sel`), `04` 16-bit, `05` two 16-bit channels (h[sel], h[sel + 2]), `08`
+  8-byte pixels, `0c`/`0d` 8-byte pixels, `03`/`0b`/`0f` overrun the page
+  (PBE fault: larger pixels), `01 02 06 07 09 0a 0e` zeros. iOS's own
+  fragment main with iOS's PBE settings does not give green here either,
+  so the BGRA8 path needs an iOS capture per target format (RGBA8, RGBA16F,
+  BGR10A2) to diff.
+- **Empty tiles.** iOS records differ between clear / load / don't-care at
+  record `+0x5c8` (1 1 0 1 for clear, load, don't care ... 0 only for load)
+  and `+0x608` (1 for clear and draw, 0 for load and don't care: exactly
+  Orchard's `process_empty_tiles` policy). Which register they reach is not
+  mapped (the 16.1.1 record-to-descriptor layout is still open). Ruled out
+  as the switch: op 36 `+0x54`, tile_config `0x30280`, `0x50280`,
+  `0x90280`, `0x10380`, `0x10a80`; ISP_CTL bit 17 (A10) in 0x15020/0x15048.
+- **Above 512 pixels.** `0x16048` (rgn_size) and `0x16038` (tiles per
+  macrotile side, x | y << 16) now follow the size (macrotiles grow to 8x8
+  tiles from 768 px). 768 and 1024 renders draw the triangle exactly
+  (1024: 256 px at y = 512, 512 px at y = 767) but the firmware then panics
+  "OoO SKU completions where it should not be" (fw `0x13aac`, from the
+  completion handler `0x13814` via the message handler at `0x109a6`): a
+  completion arrives out of order. Without a draw, 1024 completes. Not the
+  cause: the macro-tile array space (now 32 KiB of its own, MTILE_PAGE;
+  the tiler writes 16 entries, 4x4 macrotiles, 0x120 bytes apart at 768),
+  op 36 `+0x54`, a second cluster entry. Next: an iOS draw at 1024 to see
+  what iOS sets differently.
