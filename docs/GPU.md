@@ -2192,3 +2192,13 @@ The background program's marker is not written yet.
   and `EndOfTileEmitter::emitEndOfTileArguments{Early,Late}` (the end-of-tile
   block = image-state qwords, then 32-bit uniforms from the
   EndOfTileDriverArgumentTable).
+- **Background clear works with M1's program assignment** (0x15368/70 =
+  background, 0x15378/80 = end of tile; `XD_3D_PROG_SWAP=0`, default
+  again). The "swap" read from the emulated record was wrong. With the
+  channel-select fix: a 512x512 neon pink triangle (R 1.0, G 0.06, B 0.75)
+  on a black clear at (306, 1000) reads back exact (72 px at y = 200 from
+  x = 218, 172 at y = 300, 256 at y = 383, everything else `00000000`), and
+  a 64x64 test with a dark-blue clear reads `86633600` (R 0x066, G 0x0cd,
+  B 0x200) around a green triangle `000ffd33`. Alpha in the 10-bit output
+  is not exact yet (the screen ignores it). The background's lanes do run
+  in either slot (a load from an unmapped address in its shader faults).

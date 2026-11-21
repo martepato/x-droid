@@ -816,6 +816,8 @@ def ta_draw_stream(W, H, tx, ty):
         words += pp(n, a)
     words += [0x6e440600, 3, 0, 0, 0xaa] + pp(*ptrs[-1]) + [0xc0000000]
     s = struct.pack("<%dI" % len(words), *words)
+    unif = [float(v) for v in os.environ.get("XD_DRAW_FS_UNIF", "").split(",") if v]
+    s = s + b"\0" * (0x3c0 - len(s)) + struct.pack("<%df" % len(unif), *unif)
     s = s + b"\0" * (0x3f8 - len(s)) + struct.pack("<Q", int(os.environ.get("XD_DRAW_FS_U01", "0"), 0))
     return s + b"\0" * (base - len(s)) + data
 
@@ -836,6 +838,12 @@ def draw_programs():
     if os.environ.get("XD_DRAW_FS_U01"):
         ua = GPU_DATA_VA + 0x3f8
         fs = struct.pack("<Q", (0x400017 & ((1 << 26) - 1)) | (ua >> 2) << 26) + fs
+    # XD_DRAW_FS_UNIF="f0,f1,...": the fragment state program first loads
+    # u0.. = those floats (from stream page +0x3c0, at most 14 words)
+    if os.environ.get("XD_DRAW_FS_UNIF"):
+        n = len(os.environ["XD_DRAW_FS_UNIF"].split(","))
+        ua = GPU_DATA_VA + 0x3c0
+        fs = struct.pack("<Q", (0x17 | (n & 0x1f) << 21) | (ua >> 2) << 26) + fs
     fmain = bytes.fromhex(os.environ.get("XD_DRAW_FS", "")) or colour_pixel_shader(
         [float(v) for v in os.environ.get("XD_DRAW_COLOR", "1,0,0,1").split(",")])
     return [(DRAW_VS_PROG, vs), (DRAW_FS_PROG, fs), (DRAW_VMAIN, AGC_VMAIN), (DRAW_FMAIN, fmain)]
@@ -1235,11 +1243,13 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     # record, slot-0x110 setter: descriptor +0x7b0..+0x7e4 <- x1 +0x70..+0x94):
     # 0x10018 = width | height << 32, 0x16038 = 8, 0x15120 = 8, 0x15128..0x15148 = 0.
     ios_rt = os.environ.get("XD_3D_RT", "") == "ios"
-    # G10 swaps M1's names (iOS 16.1.1, record emulated through the kernel's
-    # S copier and 3D builder): 0x15368/70 (block B) take the end-of-tile
-    # pair {0xffff8212, ...}, 0x15378/80 (block A) the background pair {0x22,
-    # ...}. XD_3D_PROG_SWAP=0 restores the M1 assignment.
-    swap = os.environ.get("XD_3D_PROG_SWAP", "1") != "0"
+    # Program registers: M1's assignment (0x15368/70 background, 0x15378/80
+    # end of tile) is the one that works: with it the background clear fills
+    # every pixel the geometry leaves and the triangle reads back exact.
+    # XD_3D_PROG_SWAP=1 swaps them as the emulated iOS record suggested
+    # (S = record + 0x1e0); that leaves the background stale, so that S
+    # alignment is not what the kernel uses for these fields.
+    swap = os.environ.get("XD_3D_PROG_SWAP", "0") != "0"
     eot_pair = (eot_hdr, int(os.environ.get("XD_3D_EOT_WORD", "0"), 0) or prog_word(eot_off))
     bg_pair = (hdr, int(os.environ.get("XD_3D_BG_WORD", "0"), 0) or prog_word(bg_off))
     a_pair, b_pair = (bg_pair, eot_pair) if swap else (eot_pair, bg_pair)
