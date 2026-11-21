@@ -492,6 +492,11 @@ def g10_frag_launch(off, chunks=2):
     return struct.pack("<Q", 0xf | (chunks & 0xf) << 4 | 1 << 8 | 1 << 16 | 1 << 19 | 1 << 32
                        | 3 << 36 | (off >> 6) << 38)
 G10_STOP = bytes.fromhex("0801")
+# iOS's driver objects (captured, .cache/ios-capture/all200): agc.background
+# (the clear: four colour outputs, pixel end) and agc.eot (the PBE store).
+AGC_CLEAR = bytes.fromhex("42000400 42020600 42040800 42060a00 090200000000f2ff 0801".replace(" ", ""))
+AGC_EOT = bytes.fromhex("02000400 710100410074 0801".replace(" ", ""))
+EOT_PAGE, EOT_HEAP = 16, 0x164000      # GPU data page / heap page of the end-of-tile data block
 
 
 def g10_jump(off):
@@ -997,8 +1002,47 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     else:
         bg, bg_pixel = shader_store(out_va, MARK_3D), b""
     eot = G10_STOP
-    hdr = int(os.environ.get("XD_3D_HDR", "0x22" if os.environ.get("XD_3D_BG", "ios") == "ios" else "3"), 0)
+    hdr = int(os.environ.get("XD_3D_HDR", "0x22" if os.environ.get("XD_3D_BG", "ios") in ("ios", "clear") else "3"), 0)
     eot_hdr = int(os.environ.get("XD_3D_EOT_HDR", str(hdr)), 0)
+    # iOS's clear, end to end (v-c64 capture, post-commit record +0x4f0/+0x4f8
+    # = end of tile {0xffff8212, 0x74004}, +0x508/+0x510 = background {0x22,
+    # 0x74084}; state programs at USC page 0x74000, data block 0x1500094000).
+    # The state programs' data loads are 8-byte words: opcode | dest << 9 |
+    # count << 21 | (address >> 2) << 26 (0x17 uniforms, 0x13 and 0x03 the
+    # PBE state). The clear colour sits only in the end-of-tile block (+0xd0:
+    # 2, 1, r, g, b, a). The end-of-tile program loads the image descriptor
+    # (+0x00) and that state, starts agc.eot per pixel (`02 00 04 00`, `71 01
+    # 00 41 00 74` = emit the tile through the PBE), waits and jumps to a
+    # program that only stops. XD_3D_EOT=ios (default) / stop.
+    eot_data = []
+    eot_mode = os.environ.get("XD_3D_EOT", "ios")
+    if eot_mode == "ios":
+        D = GPU_DATA_VA + GPU_PAGE * EOT_PAGE           # the data block (heap EOT_HEAP)
+        ld = lambda opc, addr: struct.pack("<Q", (opc & ((1 << 26) - 1)) | (addr >> 2) << 26)
+        eot_shader, eot_end = 0x500, 0x580
+        eot = (ld(0x800017, D) + ld(0x100013, D + 0xc0) + ld(0x800003, D + 0xc8)
+               + g10_frag_launch(eot_shader, 3) + G10_WAIT + g10_jump(eot_end))
+        aw2, aw3 = (int(v, 0) for v in os.environ.get("XD_3D_PBE_ADDR", "0x20000,5").split(","))
+        rgba = [float(v) for v in os.environ.get("XD_3D_CLEAR", "0.25,0.5,0.75,1.0").split(",")]
+        blk = bytearray(0x700)
+        struct.pack_into("<4I", blk, 0x00, 0xfb05050a, 0x00007e01, aw2, aw3)   # 64x64 image descriptor
+        struct.pack_into("<IIQ", blk, 0xc0, 0x000e0000, 0x340, D + 0xd0)
+        struct.pack_into("<II4f", blk, 0xd0, 2, 1, *rgba)
+        struct.pack_into("<f", blk, 0x158, 1.0)
+        struct.pack_into("<f", blk, 0x164, 1.0)
+        struct.pack_into("<I", blk, 0x238, 0x83)
+        struct.pack_into("<I", blk, 0x258, 0x81101)
+        # background block (post-commit): +0x4c0 a second descriptor, +0x640
+        struct.pack_into("<4I", blk, 0x4c0, 0x1fe3050a, 0x000007e0, 0x50000000, 0x00000201)
+        struct.pack_into("<QII", blk, 0x640, D + 0x648, 0, 0x10020300)
+        struct.pack_into("<II", blk, 0x694, 1, 0x00400081)
+        struct.pack_into("<I", blk, 0x6dc, 0xffffffff)
+        eot_data = [(0x500, AGC_EOT), (0x580, G10_STOP)]
+        if os.environ.get("XD_3D_BG", "ios") == "clear":
+            bg = ld(0x1000017, D + 0x4c0) + ld(0x600003, D + 0x640) + g10_frag_launch(bg_main, 2) + G10_STOP
+            bg_pixel = AGC_CLEAR
+        eot_hdr = int(os.environ.get("XD_3D_EOT_HDR", "0xffff8212"), 0)
+        prog_word = lambda off: off | 1 << 2
     # XD_3D_RT=ios: the render-target words of iOS's 64x64 clear (captured
     # record, slot-0x110 setter: descriptor +0x7b0..+0x7e4 <- x1 +0x70..+0x94):
     # 0x10018 = width | height << 32, 0x16038 = 8, 0x15120 = 8, 0x15128..0x15148 = 0.
@@ -1092,6 +1136,10 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         + poke_blob(blkb, struct.pack("<%dQ" % len(blk_b), *blk_b)) \
         + poke_blob(GPU_SHADER + bg_off, bg) + poke_blob(GPU_SHADER + eot_off, eot) \
         + (poke_blob(GPU_SHADER + bg_main, bg_pixel) if bg_pixel else []) \
+        + [x for off, blob in eot_data for x in poke_blob(GPU_SHADER + off, blob)] \
+        + (poke_blob(EOT_HEAP, bytes(blk)) + gpu_map(heap_pa, GPU_DATA_VA + GPU_PAGE * EOT_PAGE, EOT_HEAP,
+                                                     GPU_L1B, GPU_L2B, int(os.environ.get("XD_PTE", "1"), 0))
+           if eot_mode == "ios" else []) \
         + [x for off, blob in bg_data for x in poke_blob(GPU_BUFFER + off, blob)]
     # XD_3D_FAKE_TILES=0x60 (or another flag byte): fill the tilemap page with
     # 5-byte region headers {0, 0, 0, 0, flags} before the 3D pass (a 3D-only
