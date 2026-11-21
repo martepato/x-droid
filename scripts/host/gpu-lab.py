@@ -1049,6 +1049,12 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
             pbe_w0 = (pbe_w0 & ~0xff) | int(os.environ.get("XD_3D_PBE_LAYOUT", "0x02"), 0)
             pbe_pitch = (FB_W * 4 // 16 - 1) << int(os.environ.get("XD_3D_PBE_PITCH_BIT", "12"), 0)
             pbe_w5 = int(os.environ.get("XD_3D_PBE_W5", "0xc0000000"), 0)
+        if os.environ.get("XD_3D_PBE_LIN"):          # "va,pitch": a linear target anywhere
+            lva, lp = (int(v, 0) for v in os.environ["XD_3D_PBE_LIN"].split(","))
+            pbe_va = lva
+            pbe_w0 = (pbe_w0 & ~0xff) | 0x02
+            pbe_pitch = (lp // 16 - 1) << 12
+            pbe_w5 = 0xc0000000
         aw2, aw3 = (int(v, 0) for v in os.environ.get(
             "XD_3D_PBE_ADDR", "%#x,%#x" % ((pbe_va >> 4) & 0xffffffff, (pbe_va >> 36) | pbe_pitch)).split(","))
         rgba = [float(v) for v in os.environ.get("XD_3D_CLEAR", "0.25,0.5,0.75,1.0").split(",")]
@@ -1182,9 +1188,10 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         for k in range(16):
             a = 40 * k
             ents.append(((a & 0xff) | k << 24 | (0x80 << 24 if k == 15 else 0)) | ((hdrs + (a & ~0xff)) >> 8) << 32)
-        fill = int(os.environ["XD_3D_RGN_FILL"], 0)
+        fills = [int(v, 0) for v in os.environ["XD_3D_RGN_FILL"].split(",")]   # first headers, then the last repeats
+        hb = b"".join(bytes([fills[min(i, len(fills) - 1)]]) + b"\0" * 4 for i in range(16 * 8))
         rgn_fake = poke_blob(RGN_HEAP, struct.pack("<16Q", *ents)) \
-            + poke_blob(RGN_HEAP + 0x1000, (bytes([fill]) + b"\0" * 4) * (16 * 8)) \
+            + poke_blob(RGN_HEAP + 0x1000, hb) \
             + gpu_map(heap_pa, rva, RGN_HEAP, GPU_L1B, GPU_L2B, int(os.environ.get("XD_PTE", "1"), 0))
         blk_b[blk_b.index(int(os.environ.get("XD_3D_16040", "0"), 0) or va(8))] = rva
     # further clusters (the firmware reads one u64 per cluster after cluster 0):

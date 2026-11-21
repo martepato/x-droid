@@ -1969,3 +1969,11 @@ The background program's marker is not written yet.
   (count | address bits 32-39 << 8, address low) pairs naming state blocks
   (`0x15_0016_c000` ...) that the capture did not dump (outside the tags
   it saves): a `--draw --all` capture is needed for them.
+- Empty tiles (Orchard A10: ISP_CTL bit 17 `process_empty_tiles`; a render
+  without draws stores one tile). On the G10 the same: a linear 64x64
+  target (`XD_3D_PBE_LIN=va,pitch`) gets only tile 0; tiles 1-3 are not
+  stored anywhere (no PBE fault for tiles placed over an unmapped page).
+  Not the switch: 0x15020 / 0x15048 = `0x20000`, `0x100000`, `0x23000f`;
+  tile_config `0x10038` already has `0x10000`. iOS stores every tile of a
+  clear with isp_ctl 0, so its switch is elsewhere (to find in the kernel's
+  3D builder, offline).
