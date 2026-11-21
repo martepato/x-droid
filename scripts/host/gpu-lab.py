@@ -505,15 +505,16 @@ G10_STOP = bytes.fromhex("0801")
 # Descriptor word 0 (AGXMetalA11 PBEStateEncoderGen4::StateFields): bits
 # 0-3 layout/flags, 5-11 format code (40 BGRA8, 50 RGBA16F, 38 BGR10A2),
 # 12-14, then three 2-bit channel selects at bits 15-16, 17-18, 19-20 (0 R,
-# 1 G, 2 B, 3 constant) for output channels 0-2 (alpha: a separate field),
-# width - 1 at bit 23, height - 1 at bit 37. iOS's captured words select
+# 1 G, 2 B, 3 A / constant) for output channels 0-2,
+# alpha select at bits 21-22 (same code, the driver's table at 0x209f70af0:
+# A -> 3), width - 1 at bit 23, height - 1 at bit 37. iOS's captured words select
 # (2, 2, 0); with our tile (channels in order R, G, B, A from byte 0, PBE
 # selector 0) the right selects are (2, 1, 0) for BGRA / BGR10A2 and (0, 1,
 # 2) for RGBA.
 PBE_FMT = {
-    "bgra8":   (0xfb03050a, "090200000000f0ff", "090200000000f2ff", 0x83, 0x10020300, 0x1fe3050a),
-    "rgba8":   (0xfb12050a, "090200000000f0ff", "090200000000f2ff", 0x83, 0x10020300, 0x1ff2050a),
-    "bgr10a2": (0xfb0304ca, "090000000000f1ff", "090000000000f3ff", 0x93, 0x10021300, 0x1fe304ca),
+    "bgra8":   (0xfb63050a, "090200000000f0ff", "090200000000f2ff", 0x83, 0x10020300, 0x1fe3050a),
+    "rgba8":   (0xfb72050a, "090200000000f0ff", "090200000000f2ff", 0x83, 0x10020300, 0x1ff2050a),
+    "bgr10a2": (0xfb6304ca, "090000000000f1ff", "090000000000f3ff", 0x93, 0x10021300, 0x1fe304ca),
     "rgba16f": (0xfb44464a, "890000000000f0ff", "090200000000f2ff", 0x8c, 0x10020c00, 0x1ff2464a),
 }
 G10_PACK_F16 = bytes.fromhex("4800c200480c0000")    # Apple's compiler, before the 8/10-bit tile store

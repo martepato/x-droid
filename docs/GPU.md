@@ -2202,3 +2202,12 @@ The background program's marker is not written yet.
   B 0x200) around a green triangle `000ffd33`. Alpha in the 10-bit output
   is not exact yet (the screen ignores it). The background's lanes do run
   in either slot (a load from an unmapped address in its shader faults).
+- **Alpha**: descriptor word 0 bits 21-22 select the alpha source, decoded
+  from the driver's table (`0x209f70af0`, indexed by swizzle component ^ 4,
+  then masked to bits 0-22): R -> 0, G -> 1, B -> 2, A (and the constants)
+  -> 3. The lab's descriptors had 0 there (alpha copied red). With 3
+  (BGRA8 `fb63050a`, RGBA8 `fb72050a`, BGR10A2 `fb6304ca`, now the
+  defaults) alpha reads back exact: 10-bit triangle (0, 1, 0.3, 0.7) ->
+  `800ffd33`, clear (0.1, 0.2, 0.5, 0.4) -> `46633600`; BGRA8 clear
+  `661a3380`, triangle `b300ff4d` (the hardware rounds the f16 0.69995 and
+  0.30005 up).
