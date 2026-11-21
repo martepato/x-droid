@@ -492,6 +492,48 @@ def g10_frag_launch(off, chunks=2):
     return struct.pack("<Q", 0xf | (chunks & 0xf) << 4 | 1 << 8 | 1 << 16 | 1 << 19 | 1 << 32
                        | 3 << 36 | (off >> 6) << 38)
 G10_STOP = bytes.fromhex("0801")
+# Render-target formats, from iOS captures (f-*: the same draw into each
+# format): image descriptor word 0 (byte 0 = layout 0x0a twiddled / 0x02
+# linear | format bits 6-7, byte 1 = format, byte 2 = channel order), the
+# tile store a fragment shader ends with (after `48 00 c2 00 48 0c 00 00`
+# packs f16 r0 = (R, G), r1 = (B, A)) and the one the clear shader uses
+# (f32 r0..r3). Tile store byte 6 low nibble: bit 0 = 10-bit target, bit 1 =
+# f32 source. BGR10A2 = the framebuffer's XRGB2101010 (B bits 0-9).
+# Also per format in iOS's end-of-tile/background data block: the PBE state
+# word at +0x238/+0x498, the background state word at +0x64c and the
+# background's descriptor word 0 at +0x4c0.
+PBE_FMT = {
+    "bgra8":   (0xfb05050a, "090200000000f0ff", "090200000000f2ff", 0x83, 0x10020300, 0x1fe3050a),
+    "rgba8":   (0xfb44050a, "090200000000f0ff", "090200000000f2ff", 0x83, 0x10020300, 0x1ff2050a),
+    "bgr10a2": (0xfb0504ca, "090000000000f1ff", "090000000000f3ff", 0x93, 0x10021300, 0x1fe304ca),
+}
+G10_PACK_F16 = bytes.fromhex("4800c200480c0000")    # Apple's compiler, before the 8/10-bit tile store
+
+
+def fmt3d():
+    return os.environ.get("XD_3D_FMT", "bgra8")
+
+
+def f16(x):
+    return struct.unpack("<H", struct.pack("<e", x))[0]
+
+
+def colour_pixel_shader(rgba):
+    """A fragment main returning a constant colour, as Apple's compiler emits
+    it (capture fc-a: half4(0.25, 0.5, 0.75, 1) -> 52 00 3800_3400, 52 02
+    3c00_3a00, 48 00 c2 00 48 0c 00 00, tile store, stop)."""
+    r, g, b, a = (f16(v) for v in rgba)
+    return (g10_mov(0, r | g << 16) + g10_mov(1, b | a << 16) + G10_PACK_F16
+            + bytes.fromhex(PBE_FMT[fmt3d()][1]) + G10_STOP)
+
+
+def clear_pixel_shader(rgba):
+    """The background (clear) pixel shader: r0..r3 = the colour as f32 (iOS
+    moves them from uniforms with 42 xx), f32 tile store, stop."""
+    return (b"".join(g10_mov(i, fbits(v)) for i, v in enumerate(rgba))
+            + bytes.fromhex(PBE_FMT[fmt3d()][2]) + G10_STOP)
+
+
 # iOS's driver objects (captured, .cache/ios-capture/all200): agc.background
 # (the clear: four colour outputs, pixel end) and agc.eot (the PBE store).
 AGC_CLEAR = bytes.fromhex("42000400 42020600 42040800 42060a00 090200000000f2ff 0801".replace(" ", ""))
@@ -776,8 +818,8 @@ def draw_programs():
     tile store f16, stop)."""
     vs = struct.pack("<Q", 0x1001f | 1 << 36 | (DRAW_VMAIN >> 6) << 38) + G10_STOP
     fs = struct.pack("<Q", 0x9051f | 1 << 32 | (DRAW_FMAIN >> 6) << 38) + bytes.fromhex("58f30200") + G10_STOP
-    fmain = bytes.fromhex(os.environ.get("XD_DRAW_FS", (g10_mov(0, 0x3c00) + g10_mov(1, 0)).hex()
-                                         + "090200000000f0ff0801"))
+    fmain = bytes.fromhex(os.environ.get("XD_DRAW_FS", "")) or colour_pixel_shader(
+        [float(v) for v in os.environ.get("XD_DRAW_COLOR", "1,0,0,1").split(",")])
     return [(DRAW_VS_PROG, vs), (DRAW_FS_PROG, fs), (DRAW_VMAIN, AGC_VMAIN), (DRAW_FMAIN, fmain)]
 
 
@@ -1110,7 +1152,7 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         # PBE2 page fault at 0x50_0020_0000). Target: data page PBE_PAGE,
         # pre-filled with XD_3D_PBE_FILL so any store shows.
         pbe_va = GPU_DATA_VA + GPU_PAGE * PBE_PAGE
-        pbe_w0, pbe_w5 = int(os.environ.get("XD_3D_PBE_W0", "0xfb05050a"), 0), 0
+        pbe_w0, pbe_w5 = int(os.environ.get("XD_3D_PBE_W0", hex(PBE_FMT[fmt3d()][0])), 0), 0
         pbe_fb = os.environ.get("XD_3D_PBE_FB")       # "x,y": store into the framebuffer there
         pbe_pitch = 0
         if pbe_fb:
@@ -1120,13 +1162,13 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
             # as on the A10.
             fx, fy = (int(v, 0) for v in pbe_fb.split(","))
             pbe_va = FB_VA + (FB_PA & (GPU_PAGE - 1)) + fy * FB_W * 4 + fx * 4
-            pbe_w0 = (pbe_w0 & ~0xff) | int(os.environ.get("XD_3D_PBE_LAYOUT", "0x02"), 0)
+            pbe_w0 = (pbe_w0 & ~0x3f) | int(os.environ.get("XD_3D_PBE_LAYOUT", "0x02"), 0)
             pbe_pitch = (FB_W * 4 // 16 - 1) << int(os.environ.get("XD_3D_PBE_PITCH_BIT", "12"), 0)
             pbe_w5 = int(os.environ.get("XD_3D_PBE_W5", "0xc0000000"), 0)
         if os.environ.get("XD_3D_PBE_LIN"):          # "va,pitch": a linear target anywhere
             lva, lp = (int(v, 0) for v in os.environ["XD_3D_PBE_LIN"].split(","))
             pbe_va = lva
-            pbe_w0 = (pbe_w0 & ~0xff) | 0x02
+            pbe_w0 = (pbe_w0 & ~0x3f) | 0x02
             pbe_pitch = (lp // 16 - 1) << 12
             pbe_w5 = 0xc0000000
         aw2, aw3 = (int(v, 0) for v in os.environ.get(
@@ -1141,14 +1183,16 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         struct.pack_into("<II4f", blk, 0xd0, sel[0], sel[1], *rgba)
         struct.pack_into("<f", blk, 0x158, 1.0)
         struct.pack_into("<f", blk, 0x164, 1.0)
-        struct.pack_into("<I", blk, 0x238, 0x83)
+        pf = PBE_FMT[fmt3d()]
+        struct.pack_into("<I", blk, 0x238, pf[3])
+        struct.pack_into("<I", blk, 0x498, pf[3])
         struct.pack_into("<I", blk, 0x258, 0x81101)
         # background block (post-commit): +0x4c0 a second descriptor, +0x640
-        struct.pack_into("<4I", blk, 0x4c0, 0x1fe3050a, 0x000007e0, 0x50000000, 0x00000201)
+        struct.pack_into("<4I", blk, 0x4c0, pf[5], 0x000007e0, 0x50000000, 0x00000201)
         if os.environ.get("XD_3D_BGU"):                 # the clear shader's u2..u5 (8 dwords loaded)
             u = [float(v) for v in os.environ["XD_3D_BGU"].split(",")]
             struct.pack_into("<%df" % len(u), blk, 0x4c8 if len(u) == 4 else 0x4c0, *u)
-        struct.pack_into("<QII", blk, 0x640, D + 0x648, 0, 0x10020300)
+        struct.pack_into("<QII", blk, 0x640, D + 0x648, 0, pf[4])
         struct.pack_into("<II", blk, 0x694, 1, 0x00400081)
         struct.pack_into("<I", blk, 0x6dc, 0xffffffff)
         eot_px = bytes.fromhex(os.environ.get("XD_3D_EOT_PX", AGC_EOT.hex()))
@@ -1162,7 +1206,7 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
             eot = eot[:-6] + g10_jump(0x600)
         if os.environ.get("XD_3D_BG", "ios") == "clear":
             bg = ld(0x1000017, D + 0x4c0) + ld(0x600003, D + 0x640) + g10_frag_launch(bg_main, 2) + G10_STOP
-            bg_pixel = bytes.fromhex(os.environ.get("XD_3D_BG_PX", AGC_CLEAR.hex()))
+            bg_pixel = bytes.fromhex(os.environ.get("XD_3D_BG_PX", "")) or clear_pixel_shader(rgba)
         eot_hdr = int(os.environ.get("XD_3D_EOT_HDR", "0xffff8212"), 0)
         prog_word = lambda off: off | 1 << 2
     # XD_3D_RT=ios: the render-target words of iOS's 64x64 clear (captured
@@ -1176,7 +1220,7 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
                + [int(os.environ.get("XD_3D_15140", "0x48800000"), 0)] * 2),  # 0x15140/0x15148 (power-up)
              8 if ios_rt else int(os.environ.get("XD_3D_16038", "0"), 0) or (mt_x | mt_y << 16),  # 0x16038
                                                         # (tiles per macrotile side, x | y << 16)
-             0,                                         # 0x11f70 fragment helper cfg
+             int(os.environ.get("XD_3D_11F70", "0"), 0),  # 0x11f70 (iOS record +0x388 = 4)
              int(os.environ.get("XD_3D_BGDEPTH", "0x3f800000"), 0),  # 0x15300 ISP_BGOBJDEPTH: 1.0f
                                                         # (Orchard's A10: 1.0f with BGOBJVALS 0x300)
              int(os.environ.get("XD_3D_BGVALS", "0x300"), 0),  # 0x15308 ISP_BGOBJVALS (Mesa;

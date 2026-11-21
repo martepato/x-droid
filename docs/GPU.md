@@ -2057,3 +2057,34 @@ The background program's marker is not written yet.
   the tiler writes 16 entries, 4x4 macrotiles, 0x120 bytes apart at 768),
   op 36 `+0x54`, a second cluster entry. Next: an iOS draw at 1024 to see
   what iOS sets differently.
+
+**Capture set 2** (2026-11-21, `scripts/host/ios-capture-set2.sh`, plus
+`fc-*` with `capture --fcolor`):
+
+- Image descriptor word 0 per target format (the PBE state block is the same
+  for all): BGRA8 `fb05050a`, RGBA8 `fb44050a`, RGBA16F `fb44464a`, BGR10A2
+  `fb0504ca`, R8 `fcb4000a` (1024x1024 BGRA8: `fb05050a 0007fe1f`). Byte 0 =
+  layout | format bits 6-7, byte 1 format, byte 2 channel order.
+- Other per-format words in the end-of-tile/background block: `+0x238` /
+  `+0x498` (`83` 8-bit, `8c` f16, `93` 10-bit, `23` R8), the background
+  state word `+0x64c` (`10020300`, `10020c00`, `10021300`, `04020300`) and
+  the background's descriptor `+0x4c0` (`1fe3050a`, `1ff2050a`, `1ff2464a`,
+  `1fe304ca`, `1f80000a`). The render record does not change with format.
+- **Fragment output** (Apple's compiler, `fc-a`: half4(0.25, 0.5, 0.75, 1)):
+  `52 00 <G:R as f16>`, `52 02 <A:B>`, `48 00 c2 00 48 0c 00 00` (pack),
+  tile store, `08 01`. Tile store per format: 8-bit `09 02 00 00 00 00 f0
+  ff`, RGBA16F `89 00 ... f0 ff`, BGR10A2 `09 00 ... f1 ff`, R8 `09 02 ...
+  10 ff`; the clear shader (f32 r0..r3) stores `09 02 ... f2 ff` (8-bit) /
+  `09 00 ... f3 ff` (10-bit): byte 6 = channel mask << 4 | 10-bit (bit 0) |
+  f32 source (bit 1). BGR10A2 = the framebuffer's XRGB2101010 (iOS clear
+  `d00802ff`: B bits 0-9, G 10-19, R 20-29).
+- In the lab (`XD_3D_FMT`, `XD_DRAW_COLOR`, `XD_3D_CLEAR`; `PBE_FMT`,
+  `colour_pixel_shader`, `clear_pixel_shader`) the stores land as iOS's
+  would: with the one-byte format (`00`) the PBE selector picks tile channel
+  `sel` (0.1, 0.2, 0.3, 0.4 read back as 1a 33 4d 66 at sel 0-3, stale from
+  4). But format `05` still reads two channels (sel, sel + 2) widened to
+  16 bits each, with iOS's exact descriptor and data block, and BGR10A2
+  gives the top bits only. The difference must be in 3D registers the
+  kernel fills on iOS (not visible in user captures). Not it: 0x11f70 = 4,
+  isp_ctl 0x4000, 0x15048 0x100000 (the record words at +0x388/+0x390/
+  +0x3a0), utile_config `0x5000`/`0xa001`/`0xa010`/`0xa100`.
