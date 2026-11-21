@@ -1902,3 +1902,39 @@ The background program's marker is not written yet.
   0f c8 00 80 ...`, wait, branch). The descriptor format is the A10's
   (`fb05050a 00007e01 <address> ...`, Orchard RENDER.md).
 
+
+**Pixels out of the 3D pipeline: the end-of-tile PBE store** (2026-11-21):
+
+- iOS's end-of-tile pair is in the post-commit render record at `+0x4f0`
+  (header `0xffff8212`, program `0x74004`); the partial-render pair is at
+  `+0x288`. The background pair `{0x22, 0x74084}` follows each.
+- State-program data loads are 8-byte words `opcode | dest << 9 | count <<
+  21 | (address >> 2) << 26` with a full 40-bit address (`0x17` uniforms,
+  `0x13` and `0x03` PBE state). iOS's end-of-tile program: `0x17` 4 dwords
+  of image descriptor, `0x13` from block `+0xc0` (`000e0000 00000340`),
+  `0x03` 4 dwords from `+0xc8` (pointer to `+0xd0` = `2, 1`, then the clear
+  colour as f32), fragment launch of agc.eot (3 chunks), `38 00`, jump to a
+  program that only stops. agc.eot = `02 00 04 00` + `71 01 00 41 00 74`
+  (emit the tile through the PBE) + `08 01`. It runs once per tile: one
+  lane. Without the `71` instruction nothing is stored.
+- **Image descriptor address = `{w3:w2} << 4`** (tripwire w2 `0x20000`, w3
+  5: PBE2, unit `0x32`, page fault at `0x50_0020_0000`). w0 = `0xfb` (width
+  − 1 low bits) | swizzle << 16 | format << 8 | layout `0x0a` (twiddled),
+  as on the A10; w1 = `(w−1) >> 5 | (h−1) << 9`.
+- `scripts/host/gpu-lab.py` (`XD_3D_EOT=ios`, default): the program and data
+  block at GPU data page 16, the 64x64 target at page 17 (pre-filled 0xa5).
+  The 3D pass completes and the PBE writes the first 32x32 tile (4 KiB).
+- **The background pixel shader runs on every pixel and writes the tile
+  buffer** with its pixel-end instruction `09 02 00 00 00 00 fX ff` (a tile
+  store, AGX `st_tile`-like): `f2` converts r0..r3 (f32) to four halves,
+  `f0` stores r0:r1 as four f16 halves. Device stores from fragment shaders
+  never land (neither form, background or end of tile).
+- **PBE reads**, with format byte `0x05` (iOS's BGRA8): source 0 = tile half
+  `sel`, source 1 = half `sel + 2` (sel = first word of the `+0xd0` block;
+  iOS 2), source 2 = source 0 again, source 3 = 1.0; f16 converted to unorm8.
+  Swizzle byte = 2-bit source index per output byte: `05` = (1,1,0,0), `44`
+  = (0,1,0,1), `e4` = (0,1,2,3). Format byte `46` (A10 RGBA16F) and `06`
+  store zeros. So far two colour channels plus alpha: the full RGBA8 layout
+  is open.
+- iOS's clear colour lives only in the end-of-tile block, and the clear
+  shader's uniforms (8 dwords at `+0x4c0`) hold a descriptor, not the colour.
