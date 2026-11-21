@@ -502,10 +502,18 @@ G10_STOP = bytes.fromhex("0801")
 # Also per format in iOS's end-of-tile/background data block: the PBE state
 # word at +0x238/+0x498, the background state word at +0x64c and the
 # background's descriptor word 0 at +0x4c0.
+# Descriptor word 0 (AGXMetalA11 PBEStateEncoderGen4::StateFields): bits
+# 0-3 layout/flags, 5-11 format code (40 BGRA8, 50 RGBA16F, 38 BGR10A2),
+# 12-14, then three 2-bit channel selects at bits 15-16, 17-18, 19-20 (0 R,
+# 1 G, 2 B, 3 constant) for output channels 0-2 (alpha: a separate field),
+# width - 1 at bit 23, height - 1 at bit 37. iOS's captured words select
+# (2, 2, 0); with our tile (channels in order R, G, B, A from byte 0, PBE
+# selector 0) the right selects are (2, 1, 0) for BGRA / BGR10A2 and (0, 1,
+# 2) for RGBA.
 PBE_FMT = {
-    "bgra8":   (0xfb05050a, "090200000000f0ff", "090200000000f2ff", 0x83, 0x10020300, 0x1fe3050a),
-    "rgba8":   (0xfb44050a, "090200000000f0ff", "090200000000f2ff", 0x83, 0x10020300, 0x1ff2050a),
-    "bgr10a2": (0xfb0504ca, "090000000000f1ff", "090000000000f3ff", 0x93, 0x10021300, 0x1fe304ca),
+    "bgra8":   (0xfb03050a, "090200000000f0ff", "090200000000f2ff", 0x83, 0x10020300, 0x1fe3050a),
+    "rgba8":   (0xfb12050a, "090200000000f0ff", "090200000000f2ff", 0x83, 0x10020300, 0x1ff2050a),
+    "bgr10a2": (0xfb0304ca, "090000000000f1ff", "090000000000f3ff", 0x93, 0x10021300, 0x1fe304ca),
     "rgba16f": (0xfb44464a, "890000000000f0ff", "090200000000f2ff", 0x8c, 0x10020c00, 0x1ff2464a),
 }
 G10_PACK_F16 = bytes.fromhex("4800c200480c0000")    # Apple's compiler, before the 8/10-bit tile store
@@ -934,7 +942,10 @@ def job_ta(heap_pa):
              3 * tpm_x | 2 * tpm_x << 9 | tpm_x << 18,  # 0x14c68 TE_MTILE1
              3 * tpm_y | 2 * tpm_y << 9 | tpm_y << 18,  # 0x14c70 TE_MTILE2
              tpm]                                       # 0x14c80 TE_MTILE
-    utile_config = 0x2000 | 0x8000 | 1                  # 32x32 utiles, 1 sample (iOS's code)
+    # 32x32 utiles | samples code (kernel 3D builder: 1 sample -> 0, 2 -> 1,
+    # 4 -> 2, 8 -> 3). The lab had | 1 here, i.e. 2 samples, which made the PBE
+    # read every channel at twice its stride (2 samples interleaved).
+    utile_config = 0x2000 | 0x8000 | int(os.environ.get("XD_TA_SAMPLES_CODE", "0"), 0)
     blk_b = [0x200,                                     # 0x10140 unk_0
              int(os.environ.get("XD_TA_14820", "0x1e3ce5081e3ce508"), 0),  # 0x14820: iOS constant
              int(os.environ.get("XD_TA_14C98", "0"), 0) if "XD_TA_14C98" in os.environ else va(8),  # 0x14c98 ?
@@ -1189,7 +1200,7 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         pbe_w0 = (pbe_w0 & 0x07ffffff) | ((W - 1) & 0x1f) << 27
         struct.pack_into("<6I", blk, 0x00, pbe_w0, (W - 1) >> 5 | (H - 1) << 9, aw2, aw3, 0, pbe_w5)
         struct.pack_into("<IIQ", blk, 0xc0, 0x000e0000, 0x340, D + 0xd0)
-        sel = [int(v, 0) for v in os.environ.get("XD_3D_PBE_SEL", "2,1").split(",")]
+        sel = [int(v, 0) for v in os.environ.get("XD_3D_PBE_SEL", "0,1").split(",")]   # byte offset in the tile pixel
         struct.pack_into("<II4f", blk, 0xd0, sel[0], sel[1], *rgba)
         struct.pack_into("<f", blk, 0x158, 1.0)
         struct.pack_into("<f", blk, 0x164, 1.0)

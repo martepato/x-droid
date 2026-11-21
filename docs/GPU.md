@@ -2158,3 +2158,37 @@ The background program's marker is not written yet.
   special registers `e2 04 10 04` / `e2 00 11 04`, store `45 19 00 01 00
   c0`, end `48 01 00 00 41 fe 10 23`) with u0:u1 = a framebuffer address
   loaded by the state program writes nothing.
+
+**Full colour from the 3D pipeline** (2026-11-21, late, from AGXMetalA11):
+
+- `AGX::PBEStateEncoderGen4<kAGXRevG10>::StateFields` (`0x209df5004` in the
+  16.7.16 dyld cache) builds the image descriptor. Word 0 (64-bit, w0 | w1
+  << 32): bits 0-2 layout (from the format's type and write type), bit 3,
+  bits 5-11 format code (BGRA8 40, RGBA16F 50, BGR10A2 38), 12-14, **three
+  2-bit channel selects at bits 15-16, 17-18, 19-20** (swizzle component R ->
+  0, G -> 1, B -> 2, zero/one -> 3), more from a table, width - 1 at bit 23
+  (14 bits), height - 1 at bit 37, bit 51 samples > 1, 52/53 flags, 54-55,
+  56-57. Word 1: address >> 4 (36 bits), bits 36-38, a 3-bit field at
+  39-41, bit 42, row pitch (bytes / 16 - 1, 16 bits) at 44, bit 60, bit 63
+  with a second address (>> 4, own pitch) in word 2.
+- The tile store's second byte picks the tile format: `09 02 ... f0 ff`
+  writes packed RGBA8 (bytes R, G, B, A), `89 00` f16 x4, `09 00` 10-bit.
+  The PBE selector counts bytes; the PBE reads the channels in order.
+  iOS's captured descriptors select (2, 2, 0); for the lab's tiles the
+  right selects are (2, 1, 0) (BGRA8 `fb03050a`, BGR10A2 `fb0304ca`) and
+  (0, 1, 2) (RGBA8 `fb12050a`), selector 0. Earlier "two channels at a
+  double stride" was these selects plus a misread of the format byte.
+- Result: `XD_3D_FMT=bgr10a2 XD_DRAW_COLOR=1.0,0.5,0.25,1.0 XD_TA_DRAW=1
+  XD_3D_PBE_FB=x,y` puts the triangle into the 10-bit framebuffer with
+  exact pixels (`fff80100`: R 0x3ff, G 0x200, B 0x100); BGRA8 reads
+  `ffff8040`. The tiler's utile_config samples code is now 0 (1 sample),
+  as the kernel builder computes it.
+- Open: the background clear (background pixels stay stale with our clear
+  shader and with iOS's exact one; iOS's isp_ctl 0x4000 / 0x15048
+  0x100000 / 0x11f70 4 do not change that). Next source: the driver's
+  `Framebuffer` constructor, `getBGOProgramVariant` and
+  `RenderUSCStateLoader::emitBackgroundObjectArguments` (`0x209f1ca58`,
+  calls `CommonUSCStateLoader::emitCommon<BackgroundObjectProgramVariant>`),
+  and `EndOfTileEmitter::emitEndOfTileArguments{Early,Late}` (the end-of-tile
+  block = image-state qwords, then 32-bit uniforms from the
+  EndOfTileDriverArgumentTable).
