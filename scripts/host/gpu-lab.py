@@ -808,6 +808,7 @@ def ta_draw_stream(W, H, tx, ty):
         words += pp(n, a)
     words += [0x6e440600, 3, 0, 0, 0xaa] + pp(*ptrs[-1]) + [0xc0000000]
     s = struct.pack("<%dI" % len(words), *words)
+    s = s + b"\0" * (0x3f8 - len(s)) + struct.pack("<Q", int(os.environ.get("XD_DRAW_FS_U01", "0"), 0))
     return s + b"\0" * (base - len(s)) + data
 
 
@@ -818,7 +819,15 @@ def draw_programs():
     the fragment main (XD_DRAW_FS: default r0 = halves (1.0, 0), r1 = 0,
     tile store f16, stop)."""
     vs = struct.pack("<Q", 0x1001f | 1 << 36 | (DRAW_VMAIN >> 6) << 38) + G10_STOP
-    fs = struct.pack("<Q", 0x9051f | 1 << 32 | (DRAW_FMAIN >> 6) << 38) + bytes.fromhex("58f30200") + G10_STOP
+    fs = (struct.pack("<Q", 0x9051f | 1 << 32 | (DRAW_FMAIN >> 6) << 38)
+          + bytes.fromhex(os.environ.get("XD_DRAW_FS58", "58f30200")) + G10_STOP)
+    # XD_DRAW_FS_U01=address: the fragment state program first loads u0:u1 =
+    # that 64-bit value (a buffer address for compiled shaders that write
+    # memory, as Apple's compiler expects buffer(0) there) from stream page
+    # +0x3f8 with the 0x17 uniform load (2 dwords).
+    if os.environ.get("XD_DRAW_FS_U01"):
+        ua = GPU_DATA_VA + 0x3f8
+        fs = struct.pack("<Q", (0x400017 & ((1 << 26) - 1)) | (ua >> 2) << 26) + fs
     fmain = bytes.fromhex(os.environ.get("XD_DRAW_FS", "")) or colour_pixel_shader(
         [float(v) for v in os.environ.get("XD_DRAW_COLOR", "1,0,0,1").split(",")])
     return [(DRAW_VS_PROG, vs), (DRAW_FS_PROG, fs), (DRAW_VMAIN, AGC_VMAIN), (DRAW_FMAIN, fmain)]

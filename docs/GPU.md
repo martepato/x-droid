@@ -2149,3 +2149,12 @@ The background program's marker is not written yet.
   fields) changes how the PBE walks the tile (one 16-byte pattern repeated
   over the page), so this group is the prime suspect for the channel
   stride.
+- Also ruled out for the channel stride (with per-run colours so stale
+  tile data cannot pass for a result): the fragment state program's `58 f3
+  02 00` (variants `58f30000`, `58f30400`, `58f00200`: writes land, layout
+  unchanged). Device stores from a fragment shader do not land even with
+  the programs in their real slots: Apple's compiled `fragment void
+  f(..., device uint *fb)` (`.cache/frag/fbwrite.metal`: position from
+  special registers `e2 04 10 04` / `e2 00 11 04`, store `45 19 00 01 00
+  c0`, end `48 01 00 00 41 fe 10 23`) with u0:u1 = a framebuffer address
+  loaded by the state program writes nothing.
