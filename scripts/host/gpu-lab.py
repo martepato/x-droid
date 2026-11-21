@@ -498,6 +498,7 @@ AGC_CLEAR = bytes.fromhex("42000400 42020600 42040800 42060a00 090200000000f2ff 
 AGC_EOT = bytes.fromhex("02000400 710100410074 0801".replace(" ", ""))
 EOT_PAGE, EOT_HEAP = 16, 0x164000      # GPU data page / heap page of the end-of-tile data block
 PBE_PAGE, PBE_HEAP = 17, 0x168000      # and of the 64x64 render target the end-of-tile program stores
+RGN_PAGE, RGN_HEAP = 18, 0x170000      # a hand-made macro-tile array + region headers (XD_3D_RGN_FILL)
 FB3D_L1 = 0x16c000                     # L1 table for the framebuffer in 3D jobs (0x15c000 maps VA 0 there)
 
 
@@ -1168,6 +1169,24 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
             if os.environ.get("XD_3D_V2_RGN", "1") != "0" else []
         prog = pre + op38 + st(0x10, 0x38383838) + [0x201] + st(0, 0x44444444) \
             + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
+    # XD_3D_RGN_FILL=0xb0: the 3D pass reads its own macro-tile array (heap
+    # RGN_HEAP, GPU data page RGN_PAGE): the tiler's 16 entries (40 bytes of
+    # 5-byte region headers each, offsets/indexes as it writes them) pointing
+    # at headers {fill, 0, 0, 0, 0} (the tiler marks tile 0 0xb0, empty ones
+    # 0x60/0x70).
+    rgn_fake = []
+    if os.environ.get("XD_3D_RGN_FILL"):
+        rva = GPU_DATA_VA + GPU_PAGE * RGN_PAGE
+        hdrs = rva + 0x1000
+        ents = []
+        for k in range(16):
+            a = 40 * k
+            ents.append(((a & 0xff) | k << 24 | (0x80 << 24 if k == 15 else 0)) | ((hdrs + (a & ~0xff)) >> 8) << 32)
+        fill = int(os.environ["XD_3D_RGN_FILL"], 0)
+        rgn_fake = poke_blob(RGN_HEAP, struct.pack("<16Q", *ents)) \
+            + poke_blob(RGN_HEAP + 0x1000, (bytes([fill]) + b"\0" * 4) * (16 * 8)) \
+            + gpu_map(heap_pa, rva, RGN_HEAP, GPU_L1B, GPU_L2B, int(os.environ.get("XD_PTE", "1"), 0))
+        blk_b[blk_b.index(int(os.environ.get("XD_3D_16040", "0"), 0) or va(8))] = rva
     # further clusters (the firmware reads one u64 per cluster after cluster 0):
     # XD_3D_CLUSTERS="v1,v2"
     blk_b += [int(v, 0) for v in os.environ.get("XD_3D_CLUSTERS", "").split(",") if v]
@@ -1180,6 +1199,7 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
                                                      GPU_L1B, GPU_L2B, int(os.environ.get("XD_PTE", "1"), 0))
            if eot_mode == "ios" else []) \
         + (fb_map(heap_pa, FB3D_L1) if eot_mode == "ios" and os.environ.get("XD_3D_PBE_FB") else []) \
+        + rgn_fake \
         + (poke_blob(PBE_HEAP, bytes([int(os.environ.get("XD_3D_PBE_FILL", "0xa5"), 0)]) * GPU_PAGE)
            + gpu_map(heap_pa, GPU_DATA_VA + GPU_PAGE * PBE_PAGE, PBE_HEAP, GPU_L1B, GPU_L2B,
                      int(os.environ.get("XD_PTE", "1"), 0))

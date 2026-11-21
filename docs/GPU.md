@@ -1953,3 +1953,19 @@ The background program's marker is not written yet.
 - Format byte scan (low nibble only matters: `15`, `45` = `05`): `04`
   16-bit-looking values, `07` zeros, `0c` 8-byte pixels of zeros, `0d`
   8-byte pixels `20 50 20 ff`.
+- Colour control: with tile halves (1.0, 0) the swizzle picks each output
+  byte: `0x15` red `ff000000`, `0x45` green `00ff0000`, `0x50` blue
+  `0000ffff`, `0x00` white; four 3D passes drew the four squares in a row
+  at y = 1150 (read back from the framebuffer).
+- Only tile 0 of the render is stored. The region headers are 5-byte
+  pointers, not flags: a hand-made macro-tile array (`XD_3D_RGN_FILL`) with
+  every header `b0` (the tiler's tile-0 value) still stores one tile, `60`
+  and `70` fault in IPF2 (unit `0x3a`, type 6), `f0` hangs the pass. The
+  tiler only writes a real stream for tile 0, so the other tiles need
+  geometry: a VDM draw.
+- iOS's draw (v-draw64) uses AGX-style VDM blocks (top 3 bits: 2 VDM state
+  `0x4800c040`/`0x48004000`/`0x5000c060`, 1 barrier `0x20000160`, 3 index
+  list `0x6e440600` with 3 vertices). VDM state words are followed by
+  (count | address bits 32-39 << 8, address low) pairs naming state blocks
+  (`0x15_0016_c000` ...) that the capture did not dump (outside the tags
+  it saves): a `--draw --all` capture is needed for them.
