@@ -26,8 +26,8 @@ Bring-up code for x-droid, not for upstream.
  drivers/gpu/drm/Makefile             |   1 +
  drivers/gpu/drm/h10p/Kconfig         |  14 +
  drivers/gpu/drm/h10p/Makefile        |   2 +
- drivers/gpu/drm/h10p/h10p_drv.c      | 971 +++++++++++++++++++++++++++
- 6 files changed, 1007 insertions(+)
+ drivers/gpu/drm/h10p/h10p_drv.c      | 980 +++++++++++++++++++++++++++
+ 6 files changed, 1016 insertions(+)
  create mode 100644 drivers/gpu/drm/h10p/Kconfig
  create mode 100644 drivers/gpu/drm/h10p/Makefile
  create mode 100644 drivers/gpu/drm/h10p/h10p_drv.c
@@ -115,10 +115,10 @@ index 000000000..b81b09b65
 +obj-$(CONFIG_DRM_APPLE_H10P) += h10p_drv.o
 diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
 new file mode 100644
-index 000000000..003a08a08
+index 000000000..cf4c51332
 --- /dev/null
 +++ b/drivers/gpu/drm/h10p/h10p_drv.c
-@@ -0,0 +1,971 @@
+@@ -0,0 +1,980 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * DRM/KMS driver for the Apple A11 (T8015) display pipe, disp0.
@@ -540,7 +540,9 @@ index 000000000..003a08a08
 +	/* Checked in atomic_check. */
 +	if (!h10p_pa_to_bus(h, drm_fb_dma_get_gem_addr(fb, new_state, 0), H10P_ALIGN, &bus))
 +		return;
-+	h->next_format = fb->format->format == DRM_FORMAT_XRGB2101010 ? h->boot_format :
++	/* the layer ignores the fourth channel (probe v4: alpha 0 showed) */
++	h->next_format = fb->format->format == DRM_FORMAT_XRGB2101010 ||
++			 fb->format->format == DRM_FORMAT_ARGB2101010 ? h->boot_format :
 +			 H10P_FMT_XRGB8888;
 +	h->next_base = bus;
 +	h->next_stride = fb->pitches[0];
@@ -561,9 +563,16 @@ index 000000000..003a08a08
 +	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
 +};
 +
++/*
++ * The A variants scan out exactly like the X ones: the only layer ignores
++ * the fourth channel (probe v4 showed a pattern with alpha 0 normally).
++ * Android's SurfaceFlinger composes in BGRA_8888, DRM's ARGB8888.
++ */
 +static const u32 h10p_formats[] = {
 +	DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_ARGB8888,
 +	DRM_FORMAT_XRGB2101010,
++	DRM_FORMAT_ARGB2101010,
 +};
 +
 +static const u64 h10p_modifiers[] = {

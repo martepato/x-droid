@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 18:02:24 +0100
+Subject: [PATCH] drm: x-droid: h10p: ARGB8888 and ARGB2101010
+
+Android's SurfaceFlinger composes in BGRA_8888, DRM's ARGB8888, and
+drm_hwcomposer only puts a buffer on a plane that lists its format. The
+A variants scan out exactly like the X ones with the same format words:
+the layer is the only one and ignores the fourth channel (display probe
+v4 showed a pattern whose alpha was 0 normally).
+
+Bring-up code for x-droid, not for upstream.
+---
+ drivers/gpu/drm/h10p/h10p_drv.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
+index 003a08a08..cf4c51332 100644
+--- a/drivers/gpu/drm/h10p/h10p_drv.c
++++ b/drivers/gpu/drm/h10p/h10p_drv.c
+@@ -419,7 +419,9 @@ static void h10p_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_
+ 	/* Checked in atomic_check. */
+ 	if (!h10p_pa_to_bus(h, drm_fb_dma_get_gem_addr(fb, new_state, 0), H10P_ALIGN, &bus))
+ 		return;
+-	h->next_format = fb->format->format == DRM_FORMAT_XRGB2101010 ? h->boot_format :
++	/* the layer ignores the fourth channel (probe v4: alpha 0 showed) */
++	h->next_format = fb->format->format == DRM_FORMAT_XRGB2101010 ||
++			 fb->format->format == DRM_FORMAT_ARGB2101010 ? h->boot_format :
+ 			 H10P_FMT_XRGB8888;
+ 	h->next_base = bus;
+ 	h->next_stride = fb->pitches[0];
+@@ -440,9 +442,16 @@ static const struct drm_plane_funcs h10p_plane_funcs = {
+ 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+ };
+ 
++/*
++ * The A variants scan out exactly like the X ones: the only layer ignores
++ * the fourth channel (probe v4 showed a pattern with alpha 0 normally).
++ * Android's SurfaceFlinger composes in BGRA_8888, DRM's ARGB8888.
++ */
+ static const u32 h10p_formats[] = {
+ 	DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_ARGB8888,
+ 	DRM_FORMAT_XRGB2101010,
++	DRM_FORMAT_ARGB2101010,
+ };
+ 
+ static const u64 h10p_modifiers[] = {

@@ -5,6 +5,7 @@
  *
  *   kms-flip [CARD] [FRAMES]     default /dev/dri/card1, 300 frames
  *   kms-flip grad [SECONDS]      10-bit gradient test, default 15 s
+ *   kms-flip argb [CARD] [FRAMES]  the flips with ARGB8888 buffers (alpha 0)
  *
  * Two XRGB8888 dumb buffers on a dark blue background; every frame draws a
  * white bar 64 rows further down into the buffer not being scanned out and
@@ -133,7 +134,15 @@ static void grad(u64 seconds)
 
 static void run(int argc, char **argv)
 {
-	const char *card = argc > 1 ? argv[1] : "/dev/dri/card1";
+	u32 fourcc = KMS_FMT_XRGB8888;
+	const char *card;
+
+	if (argc > 1 && seq(argv[1], "argb")) {
+		fourcc = 0x34325241;	/* 'AR24': the fourth byte, 0 here, is alpha */
+		argc--;
+		argv++;
+	}
+	card = argc > 1 ? argv[1] : "/dev/dri/card1";
 	u32 frames = 300, i, bar_y[2] = { 0, 0 }, y = 0;
 	u32 skipped = 0, prev_seq = 0;
 	struct kms k;
@@ -158,7 +167,7 @@ static void run(int argc, char **argv)
 	put_dec(" at ", k.mode.vrefresh);
 	out(1, " Hz\n");
 	for (i = 0; i < 2; i++) {
-		must("dumb buffer", kms_new_buf(&k, &b[i]));
+		must("dumb buffer", kms_new_buf_fmt(&k, &b[i], fourcc));
 		rows(&k, &b[i], 0, k.height, BG);
 	}
 	must("SETCRTC", kms_set(&k, &b[0]));
