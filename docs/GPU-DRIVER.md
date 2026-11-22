@@ -78,7 +78,7 @@ variant keeps the first part and replaces the second:
 | --- | --- | --- |
 | K2a | powervr probes the A11, boots the firmware, sends the init data; the gfx-kf self-tests (clear, endless cube) run from powervr (patches 0008-0009, `CONFIG_DRM_POWERVR_APPLE`) | **runs on the phone** (2026-11-22): probe, firmware init, endless cube, `renderD128` |
 | K2b | Jobs on powervr's page tables: the kernel VM context's root at `T+0x914c`, the self-test's memory mapped through powervr's MMU code instead of the heap's own tables (patches 0011-0012) | **runs on the phone** (2026-11-22) |
-| K2c | `CREATE_VM_CONTEXT`, `CREATE_CONTEXT` and `SUBMIT_JOBS` (geometry + fragment) translated into Apple TA/3D commands, completion through the firmware's events and `drm_sched` fences; steps below | VM switch probe written (patch 0013) |
+| K2c | `CREATE_VM_CONTEXT`, `CREATE_CONTEXT` and `SUBMIT_JOBS` (geometry + fragment) translated into Apple TA/3D commands, completion through the firmware's events and `drm_sched` fences; steps below | K2c-1 done: VM switching measured (patch 0013) |
 | K2d | A userspace test: allocate, map, submit a clear and the cube through the UAPI | |
 
 ### Compile check on the Mac
@@ -321,7 +321,7 @@ phone instead of guessing.
 
 | | Step | Status |
 | --- | --- | --- |
-| K2c-1 | VM switch probe (`powervr.apple_selftest=3`): which means make the GPU take a new root | written, compile-checked (2026-11-22) |
+| K2c-1 | VM switch probe (`powervr.apple_selftest=3`): which means make the GPU take a new root | **done** (2026-11-22): only the host's MMU register writes + TLB invalidation; model: one VM at a time |
 | K2c-2 | User VMs: `CREATE_VM_CONTEXT` without an Imagination memory context, the driver's reserved pages mapped into each, the VM model from K2c-1 | |
 | K2c-3 | Render contexts and `SUBMIT_JOBS`: geometry + fragment jobs turned into Apple TA/3D commands in the work rings (one command area per engine, rules 1-5) | |
 | K2c-4 | Completion: `drm_sched` fences signalled from the firmware's events (rule 5), timeouts | |
@@ -329,4 +329,31 @@ phone instead of guessing.
 **Running K2c-1:** as K2b, with `powervr.apple_selftest=3`. Expected: a
 `vm probe:` line per step until one says `ran on VM B`, then `back to VM
 A ... on VM A`, then the cube turning as before.
+
+**K2c-1 result (2026-11-22, phone, `powervr.apple_selftest=3`):**
+
+```
+vm probe: VM A (kernel) root 0x0000000801b1c000, VM B root 0x00000008014bc000, hw root 0x801b1c000, mapping 0
+vm probe: roots: frame 0, scratch 00000000 -> still VM A (hw root 0x801b1c000 before the frame, 0x801b1c000 after)
+vm probe: roots after 2 s idle: frame 0, scratch 00000000 -> still VM A (hw root 0x801b1c000 before the frame, 0x801b1c000 after)
+vm probe: roots + generations: frame 0, scratch 00000000 -> still VM A (hw root 0x801b1c000 before the frame, 0x801b1c000 after)
+vm probe: roots + generations + MMU registers: frame 0, scratch ffffffff -> ran on VM B (hw root 0x8014bc000 before the frame, 0x8014bc000 after)
+vm probe: back to VM A with "roots + generations + MMU registers": frame 0, scratch 00000000 -> on VM A (hw root 0x801b1c000)
+self-test: cube frame 3600, 60 frames/s (last: tiler 152 us, 3D 1092 us), 7201 completion messages, 0 in flight
+```
+
+- The GPU MMU never reloads a root by itself: neither a changed root array,
+  nor 2 s of idle (the firmware does not power the GPU down and up between
+  jobs, so its power-up path never reruns), nor bumped generations.
+- Writing the GPU MMU's root registers from the host (context -> `0x17030`,
+  root >> 12 -> `0x17038`, for every context) and invalidating its TLB
+  (`0x7ff` -> `0x18030`, bit 0 of `0x18038` acknowledged) switches at once,
+  in both directions; the next frames run normally. The host also keeps the
+  root array (`T+0x914c`, for the firmware's own walker and a later
+  power-up) and the generations in step.
+- **Model for K2c:** one GPU VM at a time in all 32 slots, switched from the
+  host while the GPU is idle (Orchard's rule 6), with exactly these writes.
+  One slot per client would need the field that selects a job's GPU
+  context, which is still unknown; it can come later without changing the
+  UAPI side.
 
