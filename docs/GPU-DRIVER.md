@@ -322,7 +322,7 @@ phone instead of guessing.
 | | Step | Status |
 | --- | --- | --- |
 | K2c-1 | VM switch probe (`powervr.apple_selftest=3`): which means make the GPU take a new root | **done** (2026-11-22): only the host's MMU register writes + TLB invalidation; model: one VM at a time |
-| K2c-2 | User VMs: `CREATE_VM_CONTEXT` without an Imagination memory context, A11 heaps, `pvr_apple_switch_vm()` (patch 0014); checked from userspace with `pvr-test` | written, compile-checked (2026-11-22) |
+| K2c-2 | User VMs: `CREATE_VM_CONTEXT` without an Imagination memory context, A11 heaps, `pvr_apple_switch_vm()` (patch 0014); checked from userspace with `pvr-test` | **passes on the phone** (2026-11-22) |
 | K2c-3 | Render contexts and `SUBMIT_JOBS`: geometry + fragment jobs turned into Apple TA/3D commands in the work rings (one command area per engine, rules 1-5) | |
 | K2c-4 | Completion: `drm_sched` fences signalled from the firmware's events (rule 5), timeouts | |
 
@@ -393,4 +393,33 @@ self-test: cube frame 3600, 60 frames/s (last: tiler 152 us, 3D 1092 us), 7201 c
 
 **Running K2c-2:** as K2b (`powervr.apple_selftest=2`), then on the phone
 `pvr-test`: every line `ok`, last line `pvr-test: all checks passed`.
+
+**K2c-2 on the phone (2026-11-22, patches 0001-0014, `powervr.apple_selftest=2`).**
+`pvr-test` passes every check while the cube turns; the cube's next status
+line still reads 60 frames/s, 0 in flight:
+
+```
+  ok    DEV_QUERY gpu info
+        gpu_id 0x00000000000700e1, phantoms 0x01
+        heap 0x0 general: base 0x2000000000 size 0x1000000000
+        heap 0x1 pds code/data: base 0x3600000000 size 0x0100000000
+        heap 0x2 usc code: base 0x1180000000 size 0x0080000000
+        heap 0x3 region headers: base 0x3100000000 size 0x0000000000
+        heap 0x4 vis test: base 0x3110000000 size 0x0000200000
+        heap 0x5 transfer frag: base 0x3200000000 size 0x0400000000
+  ok            none on Apple's firmware
+  ok    CREATE_VM_CONTEXT
+  ok    CREATE_BO 64 KiB / GET_BO_MMAP_OFFSET / mmap / written and read back
+  ok    VM_MAP at the general heap's base
+  ok    VM_MAP at the USC code heap's base
+  ok    VM_MAP at GPU VA 0x15_0000_0000 (kernel data pages, outside the heaps): error -0x16
+  ok    VM_MAP at GPU VA 0x11_0000_0000 (kernel shader page, outside the heaps): error -0x16
+  ok    VM_UNMAP general heap / USC code heap
+  ok    CREATE_CONTEXT (not translated yet): error -0x5f
+  ok    GEM_CLOSE / DESTROY_VM_CONTEXT
+pvr-test: all checks passed
+```
+
+The GPU ID packs the logged ID registers (0.0.7.225); one phantom from the
+three clusters (powervr's `ROGUE_REQ_NUM_PHANTOMS`).
 
