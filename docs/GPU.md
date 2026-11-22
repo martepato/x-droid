@@ -2439,3 +2439,43 @@ image left).
   tiler stream, not from a missing empty-tile switch.
 - `scripts/host/fb-read.py rows Y... | px X,Y...` reads the framebuffer back
   (full scanout buffer, decoded x2r10g10b10).
+
+**A rotating cube: 3D animation on the GPU** (2026-11-22):
+
+`scripts/host/gpu-cube-demo.sh [FRAMES [FPS]]` renders a cube with six
+coloured faces that turns once on the phone's screen (120 frames at 30 fps
+by default). Each frame the GPU transforms the 36 vertices by a new
+perspective/rotation matrix (vertex shader `scripts/host/kernels/vcube.metal`),
+culls the back faces, interpolates and fills the full 1125x2436 panel.
+
+- **Frame 0** is `try --job ta3d` with `XD_DRAW_CUBE=1 XD_PPP_CULL=1`.
+  Verified against the Mac's reference (`scripts/host/cube-ref.py T X,Y...`:
+  nearest triangle under each pixel): 10 of 10 sample pixels at t = 0.6.
+  Back-face culling: PPP_CTRL bits 0-1 = 1 keeps the near faces for
+  triangles counter-clockwise in NDC (Orchard: cull mode in those bits).
+- **Frames 1..N without a firmware restart** (`gpu-lab.py anim [--phone]
+  --frames N --t0 --dt --fps`): per frame the lab commands zero the stamps,
+  write the new matrix, restore frame 0's parameter-manager state (zeroed
+  macro-tile array, slot block, PB cur_id = -1), then submit the TA: token
+  scheduling entry k (bits 8-14), `cmdring[k]`, work-ring entry k with write
+  index k + 1, producer k + 1, doorbell `send 0x21 0x83000000000000`; after
+  its retirement stamp the same for the 3D pass (entry k + 1); the next frame
+  waits for the 3D retirement record (Orchard's watermark). Verified: after
+  100 frames the TA record holds entry 100 (`0x33006433`), the 3D record
+  entry 101 (`0x33006533`), and the image matches the reference for t = 6.6
+  (10 of 10 pixels).
+- **Speed**: unpaced, the phone's shell loop runs 100 frames in 0.31 s,
+  about 3 ms per frame (some 320 fps) including the shell's polling;
+  `--fps 30` paces with `usleep`.
+- **Limit: 120 frames per firmware boot.** The work rings have 256 entries
+  of 0x20 bytes (8 KiB), but the lab gives each ring one 4 KiB page, so
+  ring 0's entry 128 would land on ring 1; the queues' command rings have 256
+  entries too. Continuous animation needs 8 KiB rings and index wrap-around
+  (not tried yet).
+- The vertex launch's bit 36 (AGXMetalA11 start-word encoder
+  `0x209ec8264`: bits 36-37 = min(program field `+0x348` >> 6, 3), a size
+  in 64-byte units) does not change the result for these shaders (the star
+  reads back identical with it set); the cube uses all 16 register chunks
+  (field 0). The cube shader indexes its matrix with `vertex_id >> 30` so
+  Apple's compiler does not hoist the matrix load into a uniform preamble,
+  which the lab does not run yet.

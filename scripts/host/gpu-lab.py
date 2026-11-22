@@ -31,6 +31,7 @@ import math
 import os
 import re
 import struct
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1853,6 +1854,60 @@ def job_ta3d(heap_pa):
     ]
 
 
+# Animation: frames after the first without restarting the firmware
+# (`anim`, after `try --job ta3d` with XD_DRAW_CUBE=1). The submission
+# protocol (docs/GPU.md "Lab session 5" and Orchard's driver notes): a new
+# command for a queue = its pointer at cmdring[k], a work-ring entry k whose
+# +0x08 is the queue's new write index k + 1, the ring's producer index
+# k + 1, the doorbell. Per command the token's scheduling entry (bits 8-14)
+# advances by one (TA k, 3D k + 1: the 3D queue started at 1). The 3D pass
+# goes after the TA's retirement stamp, the next frame after the 3D pass's
+# retirement record (Orchard's watermark: the firmware still reads the
+# command until then). The parameter-manager state is reset to what frame 0
+# started from: zeroed macro-tile array, the slot block, PB cur_id = -1.
+ANIM_TA_DONE = HEAP_SCRATCH + 0xd004            # op 0x18 stores 0x22222222
+ANIM_3D_DONE = HEAP_SCRATCH + 0x30000 + 0xd008  # the 3D record's token
+
+
+def anim_token(base, entry):
+    return (base & ~0x7f00) | (entry % 128) << 8
+
+
+def anim_frame(k, t):
+    """(TA commands, TA wait, 3D commands, 3D wait) for frame k >= 1: lab
+    command lines and (heap offset, value) to wait for."""
+    misc, pb = HEAP_SCRATCH + 0x10000, HEAP_SCRATCH + 0x12000
+    ta = {"ent": HEAP_PAGES + 0x3000, "idx": HEAP_PAGES + 0x2000, "q": HEAP_SCRATCH,
+          "ring": HEAP_SCRATCH + 0x3000, "cmd": HEAP_SCRATCH + 0x4000}
+    S = HEAP_SCRATCH + 0x30000
+    d3 = {"ent": HEAP_PAGES + 0x4000, "idx": HEAP_PAGES + 0x2040, "q": S,
+          "ring": S + 0x3000, "cmd": S + 0x4000}
+    poke = lambda lines: ["poke " + l for l in lines]
+    m = cube_mvp(t)
+    mat = [m[r][c] for c in range(4) for r in range(4)]
+    npages = TA_HEAP_SIZE // 0x4000
+    tok_ta = anim_token(0x33000033, k)
+    tok_3d = anim_token(int(os.environ.get("XD_3D_TOKEN", "0x33000133"), 0), k + 1)
+    ta_cmds = (["zero heap %#x 0x20" % (HEAP_SCRATCH + 0xd000), "zero heap %#x 0x20" % (S + 0xd000),
+                "zero heap %#x %#x" % (MTILE_HEAP, 3 * GPU_PAGE)]
+               + poke(poke_blob(GPU_STREAM + VERTS_OFF, struct.pack("<16f", *mat)))
+               + poke(poke_blob(misc + 0x400, pm_slot_block(TA_HEAP_VA, npages, GPU_DATA_VA + GPU_PAGE * 13)))
+               + poke(["heap %#x %#x" % (misc + 0x460, fw_va(misc + 0x500)),
+                       "heap %#x 0xffffffff" % (pb + 0xc),
+                       "heap %#x %#x" % (ta["cmd"] + 0x550, tok_ta),
+                       "heap %#x %#x" % (ta["ring"] + 4 * k, fw_va(ta["cmd"])),
+                       "heap %#x 0x0 %#x %#x 0x0" % (ta["ent"] + 0x20 * k, fw_va(ta["q"]), k + 1),
+                       "heap %#x %#x" % (ta["idx"] + 0x20, k + 1)])
+               + [DOORBELL])
+    d3_cmds = (poke(["heap %#x %#x" % (d3["cmd"] + 0x8a4, tok_3d),
+                     "heap %#x %#x" % (d3["ring"] + 4 * k, fw_va(d3["cmd"])),
+                     "heap %#x 0x1 %#x %#x %#x" % (d3["ent"] + 0x20 * k, fw_va(d3["q"]), k + 1,
+                                                   int(os.environ.get("XD_3D_SCHED_SLOT", "0"), 0)),
+                     "heap %#x %#x" % (d3["idx"] + 0x20, k + 1)])
+               + [DOORBELL])
+    return ta_cmds, (ANIM_TA_DONE, 0x22222222), d3_cmds, (ANIM_3D_DONE, tok_3d)
+
+
 # what to show after a job (region, offset, length)
 JOB_DUMPS = {"ta3d": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", HEAP_SCRATCH + 0x3d000, 0x20),
                       ("heap", GPU_BUFFER, 0x20)],
@@ -2124,6 +2179,13 @@ def main():
     t.add_argument("--job", choices=sorted(JOBS), help="queue a known job (see job_*)")
     t.add_argument("--poke", action="append", default=[],
                    help="extra 'heap OFF VALUE' or 'win OFF VALUE' words before init")
+    an = sub.add_parser("anim", help="more cube frames without a firmware restart (after try --job ta3d)")
+    an.add_argument("--frames", type=int, default=2, help="frames after frame 0")
+    an.add_argument("--t0", type=float, default=0.6, help="frame 0's XD_CUBE_T")
+    an.add_argument("--dt", type=float, default=0.05, help="rotation per frame (radians)")
+    an.add_argument("--fps", type=float, default=0, help="--phone: pace to this rate (0: as fast as possible)")
+    an.add_argument("--phone", action="store_true",
+                    help="run the frames from a shell script on the phone instead of from here")
     lg = sub.add_parser("log")
     lg.add_argument("-n", type=int, default=30)
     c = sub.add_parser("cmd")
@@ -2161,6 +2223,41 @@ def main():
     elif args.what == "fetch":
         with open(args.file, "wb") as f:
             f.write(fetch(args.region, args.off, args.length))
+    elif args.what == "anim":
+        if args.frames > 120:
+            sys.exit("ERROR: at most 120 frames per firmware boot (one 4 KiB page of ring entries)")
+        frames = [anim_frame(k, args.t0 + args.dt * k) for k in range(1, args.frames + 1)]
+        if not args.phone:
+            for k, (ta_c, ta_w, d_c, d_w) in enumerate(frames, 1):
+                for cmds, (off, val), what in ((ta_c, ta_w, "TA"), (d_c, d_w, "3D")):
+                    lab_many(cmds)
+                    for _ in range(40):
+                        _, out = run("dd if=%s/heap bs=4 skip=%d count=1 2>/dev/null | od -An -tx4"
+                                     % (DBG, off // 4), quiet=True)
+                        if out.split() and int(out.split()[-1], 16) == val:
+                            break
+                    else:
+                        sys.exit("frame %d: %s did not finish (%#x != %#x)" % (k, what, off, val))
+                say("frame %d done" % k)
+        else:
+            # one shell script: per frame the lab commands, then busy-wait on the stamps
+            lines = ["#!/bin/sh", "D=%s; H=$D/heap" % DBG,
+                     "w() { while [ \"$(dd if=$H bs=4 skip=$1 count=1 2>/dev/null | od -An -tx4 | tr -d ' ')\" != $2 ]; do :; done; }",
+                     "t0=$(cut -d' ' -f1 /proc/uptime)"]
+            q = lambda c: "'%s'" % c
+            for ta_c, ta_w, d_c, d_w in frames:
+                lines.append("printf '%%s\\n' %s > $D/cmd" % " ".join(q(c) for c in ta_c))
+                lines.append("w %d %08x" % (ta_w[0] // 4, ta_w[1]))
+                lines.append("printf '%%s\\n' %s > $D/cmd" % " ".join(q(c) for c in d_c))
+                lines.append("w %d %08x" % (d_w[0] // 4, d_w[1]))
+                if args.fps:
+                    lines.append("usleep %d" % max(0, int(1e6 / args.fps) - 3000))   # the frame itself: ~3 ms
+            lines.append("echo frames %d from $t0 to $(cut -d' ' -f1 /proc/uptime)" % len(frames))
+            path = os.path.join(REPO, ".cache", "anim.sh")
+            open(path, "w").write("\n".join(lines) + "\n")
+            subprocess.run(["python3", os.path.join(REPO, "scripts", "host", "push-file.py"), path,
+                            "/tmp/anim.sh", "--mode", "755"], check=True)
+            run("/tmp/anim.sh", timeout=3600)
     elif args.what == "try":
         say("try %s: resetting the GPU coprocessor" % (args.job or "(layout only)"))
         rebind()
