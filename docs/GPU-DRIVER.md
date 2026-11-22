@@ -91,7 +91,8 @@ answered). Patch 0007 counts them instead.
 **K1 done: the kernel cube (2026-11-22, patches 0005-0007, x-droid m1n1).**
 Booted with `xdroid_gfx_kf.selftest=2`, the driver renders the cube on the
 whole panel (m1n1 passes `x-droid,hidden-rows` = 90) and keeps it turning
-from its kernel thread; the shell stays responsive:
+from its kernel thread (confirmed on the screen: white to every edge and
+beside the notch); the shell stays responsive:
 
 ```
 gfx-kf: selftest: cube on 1125x2436 at 0x8b1624000 (stride 1136 px)
