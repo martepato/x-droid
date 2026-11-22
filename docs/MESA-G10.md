@@ -4,9 +4,29 @@ Phase 4 of `docs/GPU.md`: OpenGL ES (and later Vulkan) for the A11, so that
 Android draws on the GPU instead of SwiftShader. This document says what
 carries over from Mesa's Asahi driver (Apple M1 and later, G13+), what
 changes, and in which order the work can be checked on the phone. Status:
-**a plan, nothing of it written yet.** The groundwork is `docs/G10-ISA.md`
+**a plan; the Mesa side is for a person to write (see Asahi's policy
+below).** The groundwork is `docs/G10-ISA.md`
 (the A11's instruction set) and the kernel driver of phase 3
 (`docs/GPU-DRIVER.md`).
+
+## Asahi's policy on AI-written code
+
+Mesa's source tree (`AGENTS.md`) asks AI tools not to change
+`src/asahi` and `src/gallium/drivers/asahi`, and points to the Asahi
+project's policy: <https://asahilinux.org/llm-policy/>. The compiler and
+driver changes below therefore have to be written by a person (or follow
+whatever that policy allows); an AI assistant in this project does not
+write them. What stays x-droid's own work and is not affected: the
+instruction set's specification and tools (`docs/G10-ISA.md`,
+`tools/re/g10*.py`, including the reference encoder the packer would
+follow) and our kernel driver.
+
+A Mesa build that compiles shaders with the unchanged Asahi compiler on the
+Mac exists in `.cache/mesa` (not in git): Homebrew's LLVM 23,
+spirv-llvm-translator, spirv-tools/-headers, libclc, meson, ninja and a
+Python 3.12 venv with mako. `src/asahi/meson.build` visits `genxml` twice
+when building `-Dtools=asahi` on macOS (the IOKit branch); the build there
+was configured with a one-line local workaround, since reverted.
 
 ## Why Asahi's driver, not a new one
 
