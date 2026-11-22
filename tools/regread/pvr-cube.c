@@ -3,7 +3,7 @@
  * pvr-cube: render the cube from userspace through powervr's UAPI on the A11
  * (x-droid GPU driver milestone K2c-3, docs/GPU-DRIVER.md).
  *
- *   pvr-cube [show | dump FILE] [W H]        default 256 x 256
+ *   pvr-cube [show | dump FILE] [at DEG] [W H]    default 75 degrees, 256 x 256
  *
  * Creates a VM and three buffers in it: the VDM stream with its PPP state
  * and vertices (general heap), the shaders (USC code heap) and the render
@@ -244,6 +244,7 @@ static void run(int argc, char **argv)
 	x_u64 target_size;
 	const char *dump_path = 0;
 	int do_show = 0, a = 1, pass, bad = 0;
+	u64 deg2 = 75;			/* the second render's angle */
 	u64 w, h;
 
 	if (argc > a && seq(argv[a], "show")) {
@@ -253,10 +254,15 @@ static void run(int argc, char **argv)
 		dump_path = argv[a + 1];
 		a += 2;
 	}
+	if (argc > a + 1 && seq(argv[a], "at")) {
+		if (!parse(argv[a + 1], &deg2) || deg2 >= 360)
+			fail("at DEG: 0..359");
+		a += 2;
+	}
 	if (argc > a + 1) {
 		if (!parse(argv[a], &w) || !parse(argv[a + 1], &h) || !w || !h ||
 		    w > 1152 || h > 2464)
-			fail("usage: pvr-cube [show | dump FILE] [W H], W <= 1152, H <= 2464");
+			fail("usage: pvr-cube [show | dump FILE] [at DEG] [W H], W <= 1152, H <= 2464");
 		t.width = w;
 		t.height = h;
 		t.stride_px = (w + 3) & ~3UL;
@@ -282,13 +288,13 @@ static void run(int argc, char **argv)
 
 		memset((void *)stream, 0, 0x4000);
 		memset((void *)usc, 0, 0x4000);
-		gfx_cube_mvp(pass ? 75 : 30, t.width, t.height, mvp);
+		gfx_cube_mvp(pass ? deg2 : 30, t.width, t.height, mvp);
 		gfx_cube_draw((u8 *)stream, stream_va, (u8 *)usc, (u32)(usc_va - GFX_USC_BASE), &t, mvp);
 		for (i = 0; i < target_size / 4; i++)
 			target[i] = POISON;
 
 		err = render(vm.handle, stream_va, target_va, &t);
-		put_hex("  render at ", pass ? 75 : 30, 2);
+		put_hex("  render at ", pass ? deg2 : 30, 3);
 		out(1, " degrees: ");
 		if (err) {
 			put_hex("SUBMIT_JOBS error -", (u64)-err, 2);
