@@ -323,7 +323,7 @@ phone instead of guessing.
 | --- | --- | --- |
 | K2c-1 | VM switch probe (`powervr.apple_selftest=3`): which means make the GPU take a new root | **done** (2026-11-22): only the host's MMU register writes + TLB invalidation; model: one VM at a time |
 | K2c-2 | User VMs: `CREATE_VM_CONTEXT` without an Imagination memory context, A11 heaps, `pvr_apple_switch_vm()` (patch 0014); checked from userspace with `pvr-test` | **passes on the phone** (2026-11-22) |
-| K2c-3 | Render contexts and `SUBMIT_JOBS`: geometry + fragment jobs turned into Apple TA/3D commands in the work rings (one command area per engine, rules 1-5) | |
+| K2c-3 | `SUBMIT_JOBS`: a client's render (its stream, target, colour) run through the kernel's TA/3D commands in its VM, synchronously (patches 0015-0016); checked with `pvr-cube` | written, host-tested, compile-checked (2026-11-22) |
 | K2c-4 | Completion: `drm_sched` fences signalled from the firmware's events (rule 5), timeouts | |
 
 **Running K2c-1:** as K2b, with `powervr.apple_selftest=3`. Expected: a
@@ -422,4 +422,62 @@ pvr-test: all checks passed
 
 The GPU ID packs the logged ID registers (0.0.7.225); one phantom from the
 three clusters (powervr's `ROGUE_REQ_NUM_PHANTOMS`).
+
+### K2c-3: renders from userspace
+
+**What the client supplies, what the kernel keeps.** The cube's draw is
+self-contained: a VDM stream with PPP state and vertices, two shaders, all
+addressed through the stream's GPU address and USC offsets. Everything else
+in the proven job is the kernel's: the tiler's parameter-manager state and
+heaps, the background clear and end-of-tile programs, the PBE descriptor.
+An A11 client has no compiler for the latter (Mesa's powervr driver emits
+Imagination's ISA), so version 1 of the job format keeps them in the kernel:
+
+- `SUBMIT_JOBS` with one job of type `DRM_PVR_JOB_TYPE_GEOMETRY` (no context,
+  flags, sync operations, HWRT dataset) whose command stream is a `struct
+  pvr_apple_render` (`pvr_apple.h`, 64 bytes): magic `XDR1`, the VM handle,
+  the stream's and the target's GPU addresses in that VM, width, height,
+  row pitch (x2r10g10b10, up to 1152x2464: the tiler's region-header and TPC
+  areas are sized for the panel), the clear colour.
+- The ioctl runs it synchronously and returns when both commands have
+  retired. Contexts, sync objects and `drm_sched` fences are K2c-4.
+
+**How a client frame runs.** Rebuilding a whole job per render would also
+rewrite the queue structures, whose fields the firmware updates; the proven
+resubmission (the cube's frames) never does. So a client frame reuses the
+kernel's job in the heap (from the boot self-test, hence
+`powervr.apple_selftest=1`) and rewrites only the per-render part
+(`gfx_client_frame()`: TA screen and tiling registers and program, the
+stream base; 3D sizes, PBE descriptor, clear colour), then queues it like
+`gfx_frame_ta()`. Host-tested: for the kernel's own stream and target it
+gives exactly the frame path's bytes; with another target its screen
+registers follow.
+
+**Client VMs** map the kernel's pages at their fixed GPU addresses (shader
+page `0x11_0000_0000`, data pages `0x15_...`, tiler heap `0x16_...`), read
+back at init from a client job's tables; GPU VA 0 gets the zero page without
+the parameter-manager bit, as in the kernel's jobs that run on the phone
+(K2b). The scanout buffer is not mapped. Before each render the GPU switches
+to the client's VM (K2c-1's writes) and its TLB is invalidated (powervr's own
+flush after `VM_MAP`/`VM_UNMAP` needs Imagination's firmware).
+
+**`pvr-cube`** (`tools/regread/pvr-cube.c`, in the payload): compiles the
+kernel's render library in, creates a VM with a stream buffer, a shader
+buffer (USC heap) and a target, builds the proven cube draw relocated to
+those addresses (`gfx_cube_draw()`), submits two renders (30 and 75 degrees)
+and checks the pixels: corners = the clear colour `0xe66337ff`, centre = a
+cube face, no poison left. `pvr-cube show` also copies the image to the
+middle of `/dev/fb0`.
+
+**Running K2c-3:** boot with `powervr.apple_enable=1 powervr.apple_selftest=1
+cma=160M`, then on the phone:
+
+```
+echo 0 > /sys/class/vtconsole/vtcon1/bind
+pvr-cube show
+```
+
+Expected: two lines ending in `ok`, then `pvr-cube: the GPU rendered the cube
+for userspace`, and the cube (75 degrees) on a violet square in the middle of
+the screen.
 

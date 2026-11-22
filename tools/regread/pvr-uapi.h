@@ -103,6 +103,39 @@ struct x_pvr_create_context_args {
 	x_u64 callstack_addr;
 };
 
+struct x_pvr_job {
+	x_u32 type;			/* 0: geometry */
+	x_u32 context_handle;
+	x_u32 flags;
+	x_u32 cmd_stream_len;
+	x_u64 cmd_stream;
+	struct x_pvr_obj_array sync_ops;
+	x_u32 hwrt_set_handle;
+	x_u32 hwrt_data_index;
+};
+
+struct x_pvr_submit_jobs_args {
+	struct x_pvr_obj_array jobs;
+};
+
+/*
+ * x-droid's Apple render job (version 1), the command stream of a geometry
+ * job: drivers/gpu/drm/imagination/pvr_apple.h, struct pvr_apple_render.
+ */
+#define X_PVR_APPLE_RENDER_MAGIC	0x31524458	/* "XDR1" */
+
+struct x_pvr_apple_render {
+	x_u32 magic;
+	x_u32 vm_context_handle;
+	x_u64 stream_va;
+	x_u64 target_va;
+	x_u32 width, height;
+	x_u32 stride_px;
+	x_u32 format;			/* 0: x2r10g10b10 */
+	x_u32 clear_rgba[4];		/* IEEE single bits */
+	x_u64 _reserved;
+};
+
 struct x_gem_close {
 	x_u32 handle;
 	x_u32 pad;
@@ -116,6 +149,7 @@ struct x_gem_close {
 #define X_IOCTL_PVR_VM_MAP		X_IOW(X_DRM_COMMAND_BASE + 0x05, struct x_pvr_vm_map_args)
 #define X_IOCTL_PVR_VM_UNMAP		X_IOW(X_DRM_COMMAND_BASE + 0x06, struct x_pvr_vm_unmap_args)
 #define X_IOCTL_PVR_CREATE_CONTEXT	X_IOWR(X_DRM_COMMAND_BASE + 0x07, struct x_pvr_create_context_args)
+#define X_IOCTL_PVR_SUBMIT_JOBS		X_IOW(X_DRM_COMMAND_BASE + 0x0d, struct x_pvr_submit_jobs_args)
 #define X_IOCTL_GEM_CLOSE		X_IOW(0x09, struct x_gem_close)
 
 #endif

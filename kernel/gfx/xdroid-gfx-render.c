@@ -350,24 +350,32 @@ static void queue(u8 *heap, u32 ent, u32 dm, u32 q, u32 cmd, u32 S)
 
 /* ---- the tiler command (work ring 0) ---- */
 
-static void cube_draw(u8 *heap, const struct gfx_target *t, u32 tx, u32 ty, const u32 mvp[16]);
+/*
+ * What differs between the kernel's own jobs and a client's: a client's
+ * job reads the client's VDM stream and stores into the client's render
+ * target, both GPU addresses in its VM; the kernel then writes no stream
+ * and maps no scanout buffer. 0: the kernel's stream page / scanout buffer.
+ */
+struct job_params {
+	u64 stream_va;
+	u64 target_va;
+};
 
-static void job_ta(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 *mvp)
+/*
+ * The TA command's per-render part: its register blocks (screen and tiling
+ * for the target, the VDM stream base) and its program (the TE_TPC stride
+ * depends on the target too). Written by job_ta() and before every client
+ * frame. Returns the program's length in words.
+ */
+static u32 ta_regs(u8 *heap, const struct gfx_target *t, const struct job_params *jp)
 {
 	const u32 S = GFX_HEAP_SCRATCH;
-	const u32 q = S, cmd = S + 0x4000, ctx = S + 0x8000, useq = S + 0xc000;
+	const u32 cmd = S + 0x4000, useq = S + 0xc000;
 	const u32 stamp = S + 0xd000, misc = S + 0x10000, pb = S + 0x12000;
 	const u32 blka = cmd + 0x3b4, blkb = cmd + 0x30;
-	const u32 npages = GFX_TA_HEAP_SIZE / 0x4000;
-	u32 tx, ty, mx, my, tpm, prog[96], n = 0, off35, i, c;
-	u64 term_va, blk_b[12];
+	u32 tx, ty, mx, my, tpm, prog[96], n = 0, off35, i;
+	u64 blk_b[12];
 	u32 blk_a[8];
-	static const struct { int page; u32 off; } ta_pages[] = {
-		{ 0, STREAM }, { 2, 0x124000 }, { 3, 0x128000 }, { 4, 0x12c000 },
-		{ 5, 0x130000 }, { 6, 0x134000 }, { 7, 0x138000 }, { 8, 0x13c000 },
-		{ 9, 0x140000 }, { 10, 0x144000 }, { 11, 0x14c000 }, { 12, 0x150000 },
-		{ 13, 0x154000 },
-	};
 
 	mtile_dims(t, &tx, &ty, &mx, &my);
 	tpm = mx * my;
@@ -415,23 +423,48 @@ static void job_ta(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 
 	blk_b[7] = data_va(PREEMPT2);				/* 0x10118 */
 	blk_b[8] = 1;						/* 0x14c38 */
 	blk_b[9] = data_va(4) | 1ULL << 63;			/* 0x14c30 heapmeta */
-	blk_b[10] = data_va(0);					/* 0x14c20 VDM stream base */
+	blk_b[10] = jp->stream_va ? jp->stream_va : data_va(0);	/* 0x14c20 VDM stream base */
 	blk_b[11] = 0;						/* cluster 0 */
+
+	put_words(heap, blka, blk_a, 8);
+	for (i = 0; i < 12; i++)
+		put64(heap, blkb + 8 * i, blk_b[i]);
+	put_words(heap, useq, prog, n);
+	return n;
+}
+
+static void job_ta(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 *mvp,
+		   const struct job_params *jp)
+{
+	const u32 S = GFX_HEAP_SCRATCH;
+	const u32 q = S, cmd = S + 0x4000, ctx = S + 0x8000, useq = S + 0xc000;
+	const u32 stamp = S + 0xd000, misc = S + 0x10000, pb = S + 0x12000;
+	const u32 npages = GFX_TA_HEAP_SIZE / 0x4000;
+	u32 tx, ty, mx, my, n, i, c;
+	u64 term_va;
+	static const struct { int page; u32 off; } ta_pages[] = {
+		{ 0, STREAM }, { 2, 0x124000 }, { 3, 0x128000 }, { 4, 0x12c000 },
+		{ 5, 0x130000 }, { 6, 0x134000 }, { 7, 0x138000 }, { 8, 0x13c000 },
+		{ 9, 0x140000 }, { 10, 0x144000 }, { 11, 0x14c000 }, { 12, 0x150000 },
+		{ 13, 0x154000 },
+	};
+
+	mtile_dims(t, &tx, &ty, &mx, &my);
+	n = ta_regs(heap, t, jp);
 
 	/* parameter-manager page list: physical page numbers of the PM heap */
 	for (i = 0; i < npages; i++)
 		put32(heap, 0x154000 + 4 * i, (u32)((heap_pa + GFX_TA_HEAP + 0x4000ULL * i) >> 12));
 	pm_slot_block(heap, misc + 0x400, data_va(13), npages);
 	put32(heap, misc + 0x460, gfx_fw_va(misc + 0x500));
-	put_words(heap, blka, blk_a, 8);
-	for (i = 0; i < 12; i++)
-		put64(heap, blkb + 8 * i, blk_b[i]);
 	/* PB Info +0xa0: block list, macro-tile array, VHEAP */
 	put64(heap, pb + 0xa0, data_va(7));
 	put64(heap, pb + 0xa8, data_va(MTILE_PAGE));
 	put64(heap, pb + 0xb0, data_va(VHEAP_PAGE));
-	if (mvp) {
-		cube_draw(heap, t, tx, ty, mvp);
+	if (jp->stream_va) {
+		/* the client's stream */
+	} else if (mvp) {
+		gfx_cube_draw(heap + STREAM, data_va(0), heap + SHADER, 0, t, mvp);
 	} else {
 		/* iOS's clear stream: barrier, PPP state = the terminate, stream terminate */
 		term_va = data_va(0) + 0x400;
@@ -495,7 +528,6 @@ static void job_ta(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 
 	put32(heap, misc + 0x0, 1);
 	put32(heap, misc + 0x4, 0);
 	put32(heap, GFX_RING_IDX(0) + 0x20, 1);			/* ring 0 producer */
-	put_words(heap, useq, prog, n);
 }
 
 /* ---- the 3D command (work ring 1) ---- */
@@ -511,17 +543,20 @@ static u64 frag_launch(u32 off, u32 chunks)
 		| (u64)(off >> 6) << 38;
 }
 
-static void job_3d(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4])
+/*
+ * The 3D command's per-render part: its register blocks (sizes for the
+ * target), the PBE image descriptor (the target's address, size and
+ * pitch) and the clear colour in the background pixel shader. Written by
+ * job_3d() and before every client frame.
+ */
+static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
+		    const struct job_params *jp)
 {
 	const u32 S = GFX_HEAP_SCRATCH + 0x30000;
-	const u32 q = S, cmd = S + 0x4000, ctx = S + 0x8000, useq = S + 0xc000;
-	const u32 stamp = S + 0xd000, misc = S + 0x10000;
-	const u32 pb = GFX_HEAP_SCRATCH + 0x12000;		/* the TA's PB Info */
-	const u32 slot_blk = GFX_HEAP_SCRATCH + 0x10400;	/* and slot block */
+	const u32 cmd = S + 0x4000;
 	const u32 blka = cmd + 0x3b0, blkb = cmd + 0x68;
-	const u64 D = data_va(EOT_PAGE);
-	u32 tx, ty, mx, my, rgn, blk_a[15], prog[96], n = 0, off25, i, l1;
-	u64 blk_b[20], pbe_va, w0, w1, pitch, npages, pa0;
+	u32 tx, ty, mx, my, rgn, blk_a[15], i;
+	u64 blk_b[20], pbe_va, w0, w1, pitch;
 	u8 *p;
 
 	mtile_dims(t, &tx, &ty, &mx, &my);
@@ -554,6 +589,44 @@ static void job_3d(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 
 	blk_b[17] = rgn;			/* 0x16048 ISP_RGN */
 	blk_b[18] = 0x10280;			/* 0x10038 tile_config (process empty tiles) */
 
+	put_words(heap, blka, blk_a, 15);
+	for (i = 0; i < 20; i++)
+		put64(heap, blkb + 8 * i, blk_b[i]);
+
+	p = heap + SHADER;
+	for (i = 0; i < 4; i++) {		/* r0..r3 = the colour (f32), 10-bit tile store */
+		p[0x400 + 6 * i] = 0x52;
+		p[0x401 + 6 * i] = 2 * i;
+		put32(p, 0x402 + 6 * i, rgba[i]);
+	}
+
+	pbe_va = jp->target_va ? jp->target_va : GFX_FB_VA + (t->fb_pa & (GFX_GPU_PAGE - 1));
+	pitch = (u64)(t->stride_px * 4 / 16 - 1) << 12;
+	w0 = (((FMT_W0 & ~0x3fULL) | 0x02) & 0x007fffff) | (u64)((t->width - 1) & 0x1ff) << 23;
+	w1 = ((t->width - 1) >> 9 & 0x1f) | ((t->height - 1) & 0x3fff) << 5;
+	p = heap + EOT_HEAP;
+	put32(p, 0x00, (u32)w0);
+	put32(p, 0x04, (u32)w1);
+	put32(p, 0x08, (u32)(pbe_va >> 4));
+	put32(p, 0x0c, (u32)((pbe_va >> 36) | pitch));
+}
+
+static void job_3d(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4],
+		   const struct job_params *jp)
+{
+	const u32 S = GFX_HEAP_SCRATCH + 0x30000;
+	const u32 q = S, cmd = S + 0x4000, ctx = S + 0x8000, useq = S + 0xc000;
+	const u32 stamp = S + 0xd000, misc = S + 0x10000;
+	const u32 pb = GFX_HEAP_SCRATCH + 0x12000;		/* the TA's PB Info */
+	const u32 slot_blk = GFX_HEAP_SCRATCH + 0x10400;	/* and slot block */
+	const u32 blka = cmd + 0x3b0, blkb = cmd + 0x68;
+	const u64 D = data_va(EOT_PAGE);
+	u32 prog[96], n = 0, off25, i, l1;
+	u64 npages, pa0;
+	u8 *p;
+
+	d3_regs(heap, t, rgba, jp);
+
 	/* program: op 0x24 (3D start), wait, op 0x25 (3D end), op 0x18 */
 #define W(v) (prog[n++] = (u32)(v))
 #define ST(o, v) do { W(0x2000000e); W(gfx_fw_va(stamp + (o))); W(v); } while (0)
@@ -575,9 +648,6 @@ static void job_3d(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 
 #undef ST
 #undef W
 
-	put_words(heap, blka, blk_a, 15);
-	for (i = 0; i < 20; i++)
-		put64(heap, blkb + 8 * i, blk_b[i]);
 
 	/* USC: background state program (0x100), end of tile (0x300), clear pixel shader (0x400) */
 	p = heap + SHADER;
@@ -593,26 +663,13 @@ static void job_3d(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 
 	p[0x322] = 0x40;			/* jump to 0x580 */
 	p[0x323] = 0xc0;
 	put32(p, 0x324, 0x580);
-	for (i = 0; i < 4; i++) {		/* r0..r3 = the colour (f32), 10-bit tile store */
-		p[0x400 + 6 * i] = 0x52;
-		p[0x401 + 6 * i] = 2 * i;
-		put32(p, 0x402 + 6 * i, rgba[i]);
-	}
 	memcpy(p + 0x418, STORE_F32_10, 8);
 	memcpy(p + 0x420, G10_STOP, 2);
 	memcpy(p + 0x500, AGC_EOT, sizeof(AGC_EOT));
 	memcpy(p + 0x580, G10_STOP, 2);
 
 	/* end-of-tile / background data block: the PBE image descriptor and state */
-	pbe_va = GFX_FB_VA + (t->fb_pa & (GFX_GPU_PAGE - 1));
-	pitch = (u64)(t->stride_px * 4 / 16 - 1) << 12;
-	w0 = (((FMT_W0 & ~0x3fULL) | 0x02) & 0x007fffff) | (u64)((t->width - 1) & 0x1ff) << 23;
-	w1 = ((t->width - 1) >> 9 & 0x1f) | ((t->height - 1) & 0x3fff) << 5;
 	p = heap + EOT_HEAP;
-	put32(p, 0x00, (u32)w0);
-	put32(p, 0x04, (u32)w1);
-	put32(p, 0x08, (u32)(pbe_va >> 4));
-	put32(p, 0x0c, (u32)((pbe_va >> 36) | pitch));
 	put32(p, 0x14, 0xc0000000);
 	put32(p, 0xc0, 0x000e0000);
 	put32(p, 0xc4, 0x340);
@@ -641,14 +698,16 @@ static void job_3d(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 
 	/* the scanout buffer at GFX_FB_VA: L0 entry, one L2 table per 2 MiB */
 	pa0 = t->fb_pa & ~(u64)(GFX_GPU_PAGE - 1);
 	npages = (t->fb_pa - pa0 + 4ULL * t->stride_px * t->rows + GFX_GPU_PAGE - 1) / GFX_GPU_PAGE;
-	put32(heap, GFX_HEAP_GPU_ROOT + 4 * ((GFX_FB_VA >> 30) & 0x3ff),
-	      (u32)(((heap_pa + FB_L1) >> 12) << 4) | 1);
-	for (l1 = 0; l1 < (npages + 127) / 128; l1++) {
-		u32 l2 = FB_L2 + 0x400 * l1;
+	if (!jp->target_va) {
+		put32(heap, GFX_HEAP_GPU_ROOT + 4 * ((GFX_FB_VA >> 30) & 0x3ff),
+		      (u32)(((heap_pa + FB_L1) >> 12) << 4) | 1);
+		for (l1 = 0; l1 < (npages + 127) / 128; l1++) {
+			u32 l2 = FB_L2 + 0x400 * l1;
 
-		put64(heap, FB_L1 + 8 * (((GFX_FB_VA >> 21) & 0x1ff) + l1), (heap_pa + l2) | 3);
-		for (i = 0; i < 128 && 128 * l1 + i < npages; i++)
-			put64(heap, l2 + 8 * i, (pa0 + (u64)GFX_GPU_PAGE * (128 * l1 + i)) | 1);
+			put64(heap, FB_L1 + 8 * (((GFX_FB_VA >> 21) & 0x1ff) + l1), (heap_pa + l2) | 3);
+			for (i = 0; i < 128 && 128 * l1 + i < npages; i++)
+				put64(heap, l2 + 8 * i, (pa0 + (u64)GFX_GPU_PAGE * (128 * l1 + i)) | 1);
+		}
 	}
 
 	/* the spare target page (pre-filled, any stray store shows) */
@@ -689,15 +748,28 @@ static void job_3d(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 
 
 void gfx_job_clear(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4])
 {
-	job_ta(heap, heap_pa, t, NULL);
-	job_3d(heap, heap_pa, t, rgba);
+	const struct job_params jp = { 0, 0 };
+
+	job_ta(heap, heap_pa, t, NULL, &jp);
+	job_3d(heap, heap_pa, t, rgba, &jp);
 }
 
 void gfx_job_cube(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4],
 		  const u32 mvp[16])
 {
-	job_ta(heap, heap_pa, t, mvp);
-	job_3d(heap, heap_pa, t, rgba);
+	const struct job_params jp = { 0, 0 };
+
+	job_ta(heap, heap_pa, t, mvp, &jp);
+	job_3d(heap, heap_pa, t, rgba, &jp);
+}
+
+void gfx_job_client(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4],
+		    u64 stream_va, u64 target_va)
+{
+	const struct job_params jp = { stream_va, target_va };
+
+	job_ta(heap, heap_pa, t, NULL, &jp);
+	job_3d(heap, heap_pa, t, rgba, &jp);
 }
 
 /*
@@ -710,22 +782,28 @@ static const s8 CUBE_FACES[6][5] = {	/* normal axis, sign, colour */
 	{ 1, -1, 1, 0, 1 }, { 2, 1, 0, 0, 1 }, { 2, -1, 1, 1, 0 },
 };
 
-static void cube_draw(u8 *heap, const struct gfx_target *t, u32 tx, u32 ty, const u32 mvp[16])
+void gfx_cube_draw(u8 *stream, u64 stream_va, u8 *usc, u32 usc_off, const struct gfx_target *t,
+		   const u32 mvp[16])
 {
 	static const u8 order[6] = { 0, 1, 2, 0, 2, 3 };
 	static const s8 quad[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
-	const u64 va0 = data_va(0), ua = va0 + VERTS_PTR_OFF;
+	const u64 va0 = stream_va, ua = va0 + VERTS_PTR_OFF;
+	const u32 vs_prog = usc_off + DRAW_VS_PROG, fs_prog = usc_off + DRAW_FS_PROG;
+	const u32 varying = usc_off + DRAW_VARYING, vmain = usc_off + DRAW_VMAIN;
+	const u32 fmain = usc_off + DRAW_FMAIN;
 	u32 chunks[64], ptr_n[8], ptr_off[8], words[48];
-	u32 n = 0, nw = 0, c, i, f, v, off = VERTS_OFF;
-	u8 *p = heap + SHADER;
+	u32 n = 0, nw = 0, c, i, f, v, off = VERTS_OFF, tx, ty, mx, my;
+	u8 *p = usc;
+
+	mtile_dims(t, &tx, &ty, &mx, &my);
 
 	/* programs: vertex state (iOS: load u0:u1 with opcode 0x03, launch with
 	 * all register chunks and bit 36), fragment state (launch, bit 15 =
 	 * varyings), the shaders, the varying block */
 	put64(p, DRAW_VS_PROG, 0x03 | 2 << 21 | (ua >> 2) << 26);
-	put64(p, DRAW_VS_PROG + 8, 0x1000f | 1ULL << 36 | (u64)(DRAW_VMAIN >> 6) << 38);
+	put64(p, DRAW_VS_PROG + 8, 0x1000f | 1ULL << 36 | (u64)(vmain >> 6) << 38);
 	memcpy(p + DRAW_VS_PROG + 16, G10_STOP, 2);
-	put64(p, DRAW_FS_PROG, 0x9051f | 0x8000 | 1ULL << 32 | (u64)(DRAW_FMAIN >> 6) << 38);
+	put64(p, DRAW_FS_PROG, 0x9051f | 0x8000 | 1ULL << 32 | (u64)(fmain >> 6) << 38);
 	memcpy(p + DRAW_FS_PROG + 8, FS58, 4);
 	memcpy(p + DRAW_FS_PROG + 12, G10_STOP, 2);
 	memcpy(p + DRAW_VMAIN, VCUBE, sizeof(VCUBE));
@@ -742,7 +820,7 @@ static void cube_draw(u8 *heap, const struct gfx_target *t, u32 tx, u32 ty, cons
 #define C(v) (chunks[n++] = (u32)(v))
 	c = 0; CHUNK_BEGIN(); C(0x000c0000); C(4); C(0);				/* varyings: 4 f32 */
 	ptr_n[c++] = 3; CHUNK_BEGIN();
-	C(0x000000c0); C(0xffff8002); C(DRAW_FS_PROG | 1 << 2); C(DRAW_VARYING); C(2);
+	C(0x000000c0); C(0xffff8002); C(fs_prog | 1 << 2); C(varying); C(2);
 	ptr_n[c++] = 5; CHUNK_BEGIN(); C(0x00020000); C(0x08010000);		/* OUTPUT_SEL */
 	ptr_n[c++] = 2; CHUNK_BEGIN();
 	C(0x0000001f); C(0x00040000); C(0x002e0f00); C(0x0e000000); C(0x002e0f00); C(0x0e000000);
@@ -760,7 +838,7 @@ static void cube_draw(u8 *heap, const struct gfx_target *t, u32 tx, u32 ty, cons
 
 	/* VDM: barrier, vertex state (8 outputs), the PPP pointers, the index list */
 #define WD(v) (words[nw++] = (u32)(v))
-	WD(0x20000160); WD(0x48004000); WD(2); WD(DRAW_VS_PROG | 1 << 2); WD(8);
+	WD(0x20000160); WD(0x48004000); WD(2); WD(vs_prog | 1 << 2); WD(8);
 	for (i = 0; i < 7; i++) {
 		u64 a = va0 + ptr_off[i];
 
@@ -770,12 +848,12 @@ static void cube_draw(u8 *heap, const struct gfx_target *t, u32 tx, u32 ty, cons
 	WD(ptr_n[7] << 8 | (u32)((va0 + ptr_off[7]) >> 32)); WD((u32)(va0 + ptr_off[7]));
 	WD(0xc0000000);
 #undef WD
-	put_words(heap, STREAM, words, nw);
-	put64(heap, STREAM + VERTS_PTR_OFF, va0 + VERTS_OFF);
-	put_words(heap, STREAM + 0x400, chunks, n);
+	put_words(stream, 0, words, nw);
+	put64(stream, VERTS_PTR_OFF, va0 + VERTS_OFF);
+	put_words(stream, 0x400, chunks, n);
 
 	/* the vertex buffer: the matrix, then 36 vertices (x y z, r g b a) */
-	put_words(heap, STREAM + off, mvp, 16);
+	put_words(stream, off, mvp, 16);
 	off += 64;
 	for (f = 0; f < 6; f++) {
 		int ax = CUBE_FACES[f][0], sg = CUBE_FACES[f][1];
@@ -788,10 +866,10 @@ static void cube_draw(u8 *heap, const struct gfx_target *t, u32 tx, u32 ty, cons
 			q[u] = quad[order[v]][0] * sg;
 			q[w] = quad[order[v]][1];
 			for (i = 0; i < 3; i++, off += 4)
-				put32(heap, STREAM + off, f32_signed(q[i], 1));
+				put32(stream, off, f32_signed(q[i], 1));
 			for (i = 0; i < 3; i++, off += 4)
-				put32(heap, STREAM + off, CUBE_FACES[f][2 + i] ? 0x3f800000 : 0);
-			put32(heap, STREAM + off, 0x3f800000);
+				put32(stream, off, CUBE_FACES[f][2 + i] ? 0x3f800000 : 0);
+			put32(stream, off, 0x3f800000);
 			off += 4;
 		}
 	}
@@ -813,7 +891,8 @@ void gfx_frame_ta(u8 *heap, u32 k, const u32 mvp[16])
 	memset(heap + S + 0xd000, 0, 0x20);
 	memset(heap + S + 0x30000 + 0xd000, 0, 0x20);
 	memset(heap + MTILE_HEAP, 0, 3 * GFX_GPU_PAGE);
-	put_words(heap, STREAM + VERTS_OFF, mvp, 16);
+	if (mvp)
+		put_words(heap, STREAM + VERTS_OFF, mvp, 16);
 	memset(heap + misc + 0x400, 0, 0x88);
 	pm_slot_block(heap, misc + 0x400, data_va(13), GFX_TA_HEAP_SIZE / 0x4000);
 	put32(heap, misc + 0x460, gfx_fw_va(misc + 0x500));
@@ -825,6 +904,16 @@ void gfx_frame_ta(u8 *heap, u32 k, const u32 mvp[16])
 	put32(heap, GFX_RING0_ENT + 0x20 * e + 0x8, next);
 	put32(heap, GFX_RING0_ENT + 0x20 * e + 0xc, 0);
 	put32(heap, GFX_RING_IDX(0) + 0x20, next);
+}
+
+void gfx_client_frame(u8 *heap, u32 k, const struct gfx_target *t, const u32 rgba[4],
+		      u64 stream_va, u64 target_va)
+{
+	const struct job_params jp = { stream_va, target_va };
+
+	ta_regs(heap, t, &jp);
+	d3_regs(heap, t, rgba, &jp);
+	gfx_frame_ta(heap, k, NULL);
 }
 
 u32 gfx_frame_3d_done(u32 k)

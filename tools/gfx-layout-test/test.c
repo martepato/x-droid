@@ -165,6 +165,98 @@ int main(int argc, char **argv)
 			bad += mbad;
 		}
 
+		/* the relocatable draw at the kernel's addresses: the cube job's own bytes */
+		{
+			unsigned char *st = calloc(1, GFX_DRAW_STREAM_SIZE), *us = calloc(1, GFX_DRAW_USC_SIZE);
+			int dbad = 0;
+
+			gfx_cube_draw(st, GFX_GPU_DATA_VA, us, 0, &t, mvp);
+			dbad += compare("draw stream", st, want + 0x114000, GFX_DRAW_STREAM_SIZE, 0x114000);
+			dbad += compare("draw usc", us + 0x600, want + 0x110600, GFX_DRAW_USC_SIZE - 0x600, 0x110600);
+			/* elsewhere: a client's stream at 0x20_0000_4000, its shaders at USC offset 0x8000_4000 */
+			memset(st, 0, GFX_DRAW_STREAM_SIZE);
+			memset(us, 0, GFX_DRAW_USC_SIZE);
+			gfx_cube_draw(st, 0x2000004000ULL, us, 0x80004000, &t, mvp);
+			{
+				u32 w3, ptr_lo, ptr_hi, ppp_lo;
+				u64 vlaunch;
+
+				memcpy(&w3, st + 12, 4);
+				memcpy(&ptr_lo, st + 0x3e8, 4); memcpy(&ptr_hi, st + 0x3ec, 4);
+				memcpy(&ppp_lo, st + 24, 4);
+				memcpy(&vlaunch, us + 0x608, 8);
+				dbad += w3 != ((0x80004000 + 0x600) | 4);
+				dbad += ((u64)ptr_hi << 32 | ptr_lo) != 0x2000004000ULL + 0x1000;
+				dbad += ppp_lo != (u32)(0x2000004000ULL + 0x400);
+				dbad += (vlaunch >> 38) != (0x80004000 + 0x700) >> 6;
+			}
+			printf("relocatable draw: %s\n", dbad ? "WRONG" : "the cube job's bytes at its own addresses; addresses follow a move");
+			bad += dbad != 0;
+			free(st); free(us);
+		}
+
+		/* a client's job: the clear job except the stream page, the scanout tables and two words */
+		{
+			unsigned char *cl = calloc(1, GFX_HEAP_JOB_SPAN), *cj = calloc(1, GFX_HEAP_JOB_SPAN);
+			const u32 crgba[4] = { gfx_f32_ratio(6, 10), gfx_f32_ratio(2, 10), gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
+			int jbad = 0, ndiff = 0;
+			u64 v;
+
+			gfx_job_clear(cl, heap_pa, &t, crgba);
+			gfx_job_client(cj, heap_pa, &t, crgba, GFX_GPU_DATA_VA, GFX_FB_VA);
+			for (size_t i = 0; i < GFX_HEAP_JOB_SPAN; i += 4) {
+				int ok = (i >= 0x114000 && i < 0x118000) ||	/* stream page */
+					 (i >= 0x1b8000 && i < 0x1bc000) ||	/* scanout L1 */
+					 (i >= 0x10d000 && i < 0x10e800) ||	/* scanout L2s (and VA 0's) */
+					 i == GFX_HEAP_GPU_ROOT + 4 * 0x60;	/* root entry of 0x18_... */
+				if (memcmp(cl + i, cj + i, 4)) {
+					ndiff++;
+					if (!ok && jbad++ < 8)
+						printf("client job differs at %#zx\n", i);
+				}
+			}
+			/* now a real client: its stream and target elsewhere */
+			memset(cj, 0, GFX_HEAP_JOB_SPAN);
+			gfx_job_client(cj, heap_pa, &t, crgba, 0x2000004000ULL, 0x2000100000ULL);
+			memcpy(&v, cj + 0x80000 + 0x4000 + 0x30 + 8 * 10, 8);
+			jbad += v != 0x2000004000ULL;				/* VDM stream base */
+			{
+				u32 a, b;
+				memcpy(&a, cj + 0x1b0000 + 8, 4); memcpy(&b, cj + 0x1b0000 + 0xc, 4);
+				jbad += a != (u32)(0x2000100000ULL >> 4);
+				jbad += (b & 0xfff) != (u32)(0x2000100000ULL >> 36);
+			}
+			nruns = 0;
+			jbad += gfx_job_mappings(cj, heap_pa, GFX_HEAP_JOB_SPAN, record, NULL) != 0;
+			for (int i = 0; i < nruns; i++)
+				jbad += runs[i].va >= GFX_FB_VA;		/* no scanout buffer */
+			printf("client job: %s (%d words differ from the clear job, all in the stream page and scanout tables; %d runs)\n",
+			       jbad ? "WRONG" : "as expected", ndiff, nruns);
+			bad += jbad != 0;
+			
+			/* a client frame with the kernel's own stream and target = the proven frame path */
+			{
+				unsigned char *fa = calloc(1, GFX_HEAP_JOB_SPAN), *fb = calloc(1, GFX_HEAP_JOB_SPAN);
+				const struct gfx_target small = { 0, 256, 128, 250, 120 };
+				int fbad;
+				u32 ppp;
+
+				gfx_job_clear(fa, heap_pa, &t, crgba);
+				gfx_frame_ta(fa, 1, NULL);
+				gfx_job_clear(fb, heap_pa, &t, crgba);
+				gfx_client_frame(fb, 1, &t, crgba, GFX_GPU_DATA_VA, GFX_FB_VA);
+				fbad = compare("client frame", fb, fa, GFX_HEAP_JOB_SPAN, 0);
+				/* another target: its screen size lands in PPP_SCREEN (TA block A word 3) */
+				gfx_client_frame(fb, 2, &small, crgba, 0x2000004000ULL, 0x2000100000ULL);
+				memcpy(&ppp, fb + 0x80000 + 0x4000 + 0x3b4 + 12, 4);
+				fbad += ppp != (249 | 119 << 16);
+				printf("client frame: %s\n", fbad ? "WRONG" : "identical to the frame path for the kernel's target; follows another target");
+				bad += fbad != 0;
+				free(fa); free(fb);
+			}
+			free(cl); free(cj);
+		}
+
 		/* animation frames: the lab's anim_frame commands against gfx_frame_ta/_3d */
 		for (int k = 1; k <= 300; k += 299) {
 			char line[4096];

@@ -51,6 +51,41 @@ void gfx_job_clear(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 
 void gfx_job_cube(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4],
 		  const u32 mvp[16]);
 
+/*
+ * A client's job: the same TA + 3D pair, reading the VDM stream at
+ * stream_va and storing into the render target at target_va (GPU addresses
+ * in the client's VM; target: t->width x t->height, t->stride_px pixels per
+ * row, x2r10g10b10; t->fb_pa and t->rows unused). The kernel writes no
+ * stream and maps no scanout buffer; its own pages (gfx_job_mappings())
+ * must be mapped in the client's VM.
+ */
+void gfx_job_client(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4],
+		    u64 stream_va, u64 target_va);
+
+/*
+ * A client's frame k on the job already in the heap (any gfx_job_*() since
+ * the init, its frames done): rewrites the per-render part of the TA and 3D
+ * commands for this target, stream and colour, resets the tiler's state and
+ * queues the TA command on ring entry k, as gfx_frame_ta(). Then, after the
+ * TA's retirement, gfx_frame_3d(heap, k). The kernel's own pages must be
+ * mapped in the client's VM (gfx_job_client()'s mappings, without the
+ * scanout buffer).
+ */
+void gfx_client_frame(u8 *heap, u32 k, const struct gfx_target *t, const u32 rgba[4],
+		      u64 stream_va, u64 target_va);
+
+/*
+ * The cube's draw, relocatable: the VDM stream, its PPP state and the vertex
+ * buffer into stream (GFX_DRAW_STREAM_SIZE bytes, at GPU address stream_va),
+ * the shaders into usc (GFX_DRAW_USC_SIZE bytes, at USC offset usc_off,
+ * a multiple of 64: GPU address GFX_USC_BASE + usc_off), for a target of
+ * t->width x t->height. The kernel's cube job uses it on its own pages.
+ */
+#define GFX_DRAW_STREAM_SIZE	0x1500
+#define GFX_DRAW_USC_SIZE	0x900
+void gfx_cube_draw(u8 *stream, u64 stream_va, u8 *usc, u32 usc_off, const struct gfx_target *t,
+		   const u32 mvp[16]);
+
 /* the cube's matrix for a rotation of deg degrees (about y and x), fixed point */
 void gfx_cube_mvp(u32 deg, u32 width, u32 height, u32 mvp[16]);
 
@@ -67,7 +102,10 @@ void gfx_cube_mvp(u32 deg, u32 width, u32 height, u32 mvp[16]);
 int gfx_job_mappings(const u8 *heap, u64 heap_pa, u32 heap_size,
 		     int (*map)(void *priv, u64 va, u64 pa, u64 size, u32 flags), void *priv);
 
-/* animation frame k >= 1 after gfx_job_cube (see xdroid-gfx-render.c) */
+/*
+ * animation frame k >= 1 after gfx_job_cube (see xdroid-gfx-render.c); also
+ * puts any job built in the heap on ring entry k (mvp NULL: no new matrix)
+ */
 void gfx_frame_ta(u8 *heap, u32 k, const u32 mvp[16]);
 void gfx_frame_3d(u8 *heap, u32 k);
 u32 gfx_frame_3d_done(u32 k);
