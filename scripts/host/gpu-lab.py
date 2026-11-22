@@ -1224,6 +1224,20 @@ def job_ta(heap_pa):
         vdm = vdm + b"\0" * (ppp_off - len(vdm)) + ppp
     if os.environ.get("XD_TA_DRAW", "0") == "1":
         vdm = ta_draw_stream(W, H, tx, ty)
+    elif os.environ.get("XD_TA_CLEAR", "1") == "1":
+        # Renders without a draw (XD_TA_CLEAR=0: the batch-init stream above,
+        # which leaves every tile but tile 0 unprocessed). The PPP terminate
+        # makes the tiler write region headers for every tile, so the 3D
+        # pass (tile_config 0x10038 bit 16, process empty tiles) runs the
+        # background program on all of them.
+        # iOS's clear (capture v-c64all, post-commit): the kernel links the
+        # stream head past the template blocks to a VDM barrier, one PPP
+        # state block = the PPP terminate (02000000, clip right << 18 |
+        # bottom in tiles, 0) and STREAM_TERMINATE.
+        term_off = 0x400
+        term_va = va(0) + term_off
+        vdm = struct.pack("<4I", 0x20000160, 3 << 8 | term_va >> 32, term_va & 0xffffffff, 0xc0000000)
+        vdm += b"\0" * (term_off - len(vdm)) + struct.pack("<3I", 0x02000000, (tx - 1) << 18 | (ty - 1), 0)
     # Parameter buffer: G10's PB Info matches M1's buffer manager Info
     # (Asahi fw/buffer.rs: cur_id = -1 at +0xc ...); the three addresses the
     # hardware gets (+0xa0/+0xa8/+0xb0 -> 0x14440/0x14600/0x145f8) taken as

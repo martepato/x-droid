@@ -2414,3 +2414,27 @@ vec2 uv):
 - Fragment code: colour `51 00 01 80 00 00 10 00` (iterate the vec4 into
   the colour halves); texture `51 03 81 00` (iterate uv), `21 01 00 40 0f
   c8 00 80 00 20` (sample), `38 00` (wait).
+
+**Clears without geometry** (2026-11-22, step 4):
+
+A render pass with no draw now clears every tile of the panel (read back:
+rows 0-2435, all 1125 pixels, the clear colour; nothing of the previous
+image left).
+
+- **iOS's clear stream** (capture `v-c64all`, post-commit: the kernel links
+  the stream head past the template blocks): `20000160` (VDM barrier),
+  `00000315 0016c02c` (one PPP state block = the PPP terminate `02000000
+  <clip right << 18 | bottom> 0`), `c0000000`. The lab sends exactly that
+  for renders without a draw (`XD_TA_CLEAR=1`, default).
+- **What did it**: the PPP terminate. With the lab's old no-draw stream (a
+  PPP W-clamp block and terminate, `XD_TA_CLEAR=0`) the same pass changes
+  only tile 0 (a 32x32 block at the top left), as in every earlier
+  clear-only run. With the PPP terminate the tiler writes region headers for
+  every tile (Orchard saw the same on the A10: "region headers written for
+  every tile"), and the 3D pass, with tile_config `0x10038` bit 16
+  ("process empty tiles", from the record's clear/draw flag `+0x608`,
+  already set by the lab) runs the background program on all of them. The
+  earlier "only tile 0 is stored" notes came from passes without a working
+  tiler stream, not from a missing empty-tile switch.
+- `scripts/host/fb-read.py rows Y... | px X,Y...` reads the framebuffer back
+  (full scanout buffer, decoded x2r10g10b10).
