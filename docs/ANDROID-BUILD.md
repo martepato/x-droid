@@ -173,6 +173,19 @@ Not verified yet:
   `hKernelFWExtractor` gets the PMP firmware out of it (needs the boot log).
 - `adb shell` over USB.
 
+**Display driver on the Android kernel (2026-11-22):** the first boot with
+`kernel/android-patches/0007` (Orchard 7.3-rc1, LLVM 18 on the build
+machine). `apple-h10p` takes over from simpledrm at 0.76 s and fbdev moves
+to the full panel (140x152 characters). The build's `dtb.img` was stale (see
+"Running it"); for this boot the Apple device trees were rebuilt on the Mac
+from the same patched tree. The 98 for other boards were byte-identical to
+the build machine's, and the six A11 ones differed only by the node. They
+were swapped into the payloads. Android itself stopped in first-stage init:
+`generic_init` reads every volume of `nvme0n1p1` as on 2026-11-16 but no
+longer finds the `android` directory in iOS's preboot volume ("Missing block
+device for android dir" every 5 s). The images have to be copied to the
+phone again (see "Getting Android onto the phone").
+
 ## Known gaps for D221 once it boots
 
 - Screen density is the generic 400 dpi; the panel is 458 ppi. If the UI
