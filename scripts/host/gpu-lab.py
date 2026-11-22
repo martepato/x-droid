@@ -2263,6 +2263,7 @@ def main():
     gd.add_argument("--win-pa", type=lambda v: int(v, 0), default=0x80c100000)
     gd.add_argument("--heap-pa", type=lambda v: int(v, 0), default=0x80c400000)
     gd.add_argument("--job", choices=sorted(JOBS), help="also write the job's words (job.words, deferred.words)")
+    gd.add_argument("--anim-frames", default="", help="also write anim_frame K's lab commands (frame-K.cmds), e.g. 1,300")
     an = sub.add_parser("anim", help="more cube frames without a firmware restart (after try --job ta3d)")
     an.add_argument("--frames", type=int, default=2, help="frames after frame 0")
     an.add_argument("--t0", type=float, default=0.6, help="frame 0's XD_CUBE_T")
@@ -2340,6 +2341,10 @@ def main():
                     "".join("%#x %#x\n" % (o, ws[o]) for o in sorted(ws)))
             print("golden job %s: %d words (+%d deferred), heap offsets %#x..%#x" % (
                 args.job, len(job), len(deferred), min(job), max(job)))
+        for k in (int(v) for v in args.anim_frames.split(",") if v):
+            ta_c, _, d_c, _ = anim_frame(k, 0.6 + 2 * math.pi * k / 360)
+            open(os.path.join(args.outdir, "frame-%d.cmds" % k), "w").write(
+                "".join(c + "\n" for c in ta_c + d_c if not c.startswith("send ")))
         print("golden layout: %d window words, %d heap words -> %s" % (
             len(m.words["win"]), len(m.words["heap"]), args.outdir))
     elif args.what == "anim" and args.loop:

@@ -60,6 +60,45 @@ static const u8 AGC_EOT[12] = { 0x02, 0x00, 0x04, 0x00, 0x71, 0x01, 0x00, 0x41, 
 static const u8 G10_STOP[2] = { 0x08, 0x01 };
 static const u8 G10_WAIT[2] = { 0x38, 0x00 };
 
+/*
+ * The cube (gfx_job_cube): Apple's compiled vertex shader
+ * scripts/host/kernels/vcube.metal (g10-compile.py, vcube: position =
+ * mvp * buffer(0) vertex, colour passed on), and the start of its fragment
+ * shader fcol (iterate the vec4 colour into the colour halves).
+ */
+static const u8 VCUBE[214] = {
+	0x6e, 0x12, 0x00, 0x8a, 0x05, 0x80, 0x1e, 0x00, 0xc2, 0x00, 0x00, 0x00, 0xc2, 0x02,
+	0x02, 0x00, 0x8e, 0xb0, 0xca, 0x1c, 0x26, 0x80, 0x80, 0x00, 0x8e, 0x88, 0xc4, 0x00,
+	0x26, 0x80, 0xc0, 0x10, 0x05, 0x01, 0x4c, 0x05, 0x20, 0xc8, 0xf2, 0x00, 0x05, 0x69,
+	0x02, 0x05, 0x20, 0xc8, 0xf2, 0x00, 0x05, 0x41, 0x12, 0x05, 0x20, 0xc8, 0xf2, 0x00,
+	0x05, 0x21, 0x22, 0x05, 0x20, 0xc8, 0xf2, 0x00, 0x05, 0x91, 0x32, 0x05, 0x20, 0xc8,
+	0xf2, 0x00, 0x05, 0xb1, 0x5c, 0x45, 0x20, 0xc8, 0x72, 0x00, 0x38, 0x00, 0xca, 0x8b,
+	0xda, 0x80, 0x24, 0xe4, 0x04, 0x00, 0xca, 0x63, 0xdc, 0x80, 0x24, 0xe6, 0x04, 0x00,
+	0xca, 0x69, 0xde, 0x80, 0x24, 0xe8, 0x04, 0x00, 0xca, 0x01, 0xe0, 0xc0, 0x24, 0xea,
+	0x04, 0x00, 0xca, 0x41, 0xd0, 0x82, 0x24, 0xe2, 0x04, 0x00, 0xca, 0x63, 0xd2, 0x82,
+	0x24, 0xd8, 0x04, 0x00, 0xca, 0x4b, 0xd4, 0x82, 0x24, 0xda, 0x04, 0x00, 0xca, 0x03,
+	0xd6, 0xc2, 0x24, 0xc0, 0x04, 0x00, 0xca, 0x41, 0xc8, 0x84, 0x24, 0xd0, 0x04, 0x00,
+	0xca, 0x21, 0xca, 0x84, 0x24, 0xd8, 0x04, 0x00, 0xca, 0x09, 0xcc, 0x84, 0x24, 0xd2,
+	0x04, 0x00, 0xca, 0x01, 0xce, 0xc4, 0x24, 0xc0, 0x04, 0x00, 0x38, 0x01, 0x01, 0x19,
+	0x44, 0x80, 0x01, 0xb1, 0x45, 0x80, 0x01, 0xb9, 0x46, 0x80, 0x01, 0xc1, 0x47, 0x80,
+	0x01, 0x41, 0x40, 0x80, 0x01, 0x21, 0x41, 0x80, 0x01, 0x09, 0x42, 0x80, 0x81, 0x01,
+	0x43, 0x80, 0x08, 0x01
+};
+static const u8 FCOL_ITERATE[8] = { 0x51, 0x00, 0x01, 0x80, 0x00, 0x00, 0x10, 0x00 };
+static const u8 PACK_F16[8] = { 0x48, 0x00, 0xc2, 0x00, 0x48, 0x0c, 0x00, 0x00 };
+static const u8 STORE_F16_10[8] = { 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf1, 0xff };
+static const u8 FS58[4] = { 0x58, 0xf3, 0x02, 0x00 };
+/* iOS's varying block for one vec4 varying (capture v-vary64) */
+static const u8 VARYING_VEC4[12] = { 0x05, 0x05, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1f, 0x01, 0x01, 0x00 };
+#define DRAW_VS_PROG	0x600	/* USC offsets of the draw's programs */
+#define DRAW_FS_PROG	0x640
+#define DRAW_VARYING	0x680
+#define DRAW_VMAIN	0x700
+#define DRAW_FMAIN	0x800
+#define VERTS_OFF	0x1000	/* in the stream page: matrix + vertices */
+#define VERTS_PTR_OFF	0x3e8	/* their GPU address, loaded into u0:u1 */
+#define CUBE_VERTS	36
+
 static void put32(u8 *buf, u32 off, u32 val)
 {
 	buf[off + 0] = val;
@@ -114,6 +153,78 @@ u32 gfx_f32_ratio(u64 num, u64 den)
 		exp++;
 	}
 	return (u32)(exp + 127) << 23 | (m24 & 0x7fffff);
+}
+
+static u32 f32_signed(s64 num, u64 den)
+{
+	if (!num)
+		return 0;
+	return num < 0 ? 0x80000000 | gfx_f32_ratio(-num, den) : gfx_f32_ratio(num, den);
+}
+
+/* sin(d degrees), Q30, d = 0..90 */
+static const s32 SIN_Q30[91] = {
+	0, 18739379, 37473049, 56195305, 74900443, 93582766, 112236583, 130856211, 149435979,
+	167970228, 186453311, 204879599, 223243478, 241539355, 259761657, 277904834, 295963357,
+	313931728, 331804471, 349576144, 367241333, 384794656, 402230767, 419544355, 436730145,
+	453782903, 470697435, 487468587, 504091252, 520560366, 536870912, 553017922, 568996477,
+	584801711, 600428808, 615873009, 631129609, 646193961, 661061475, 675727625, 690187940,
+	704438018, 718473518, 732290163, 745883746, 759250125, 772385229, 785285058, 797945680,
+	810363241, 822533958, 834454122, 846120104, 857528349, 868675383, 879557810, 890172315,
+	900515665, 910584710, 920376381, 929887697, 939115760, 948057759, 956710970, 965072759,
+	973140576, 980911966, 988384560, 995556083, 1002424350, 1008987269, 1015242840,
+	1021189159, 1026824413, 1032146887, 1037154959, 1041847103, 1046221891, 1050277989,
+	1054014162, 1057429273, 1060522280, 1063292242, 1065738315, 1067859754, 1069655912,
+	1071126243, 1072270298, 1073087729, 1073578288, 1073741824
+};
+
+static s64 sin_deg(u32 d)
+{
+	d %= 360;
+	if (d <= 90)
+		return SIN_Q30[d];
+	if (d <= 180)
+		return SIN_Q30[180 - d];
+	if (d <= 270)
+		return -SIN_Q30[d - 180];
+	return -SIN_Q30[360 - d];
+}
+
+static void mat_mul_q30(s64 r[4][4], s64 a[4][4], s64 b[4][4])
+{
+	int i, j, k;
+
+	for (i = 0; i < 4; i++)
+		for (j = 0; j < 4; j++) {
+			s64 acc = 0;
+
+			for (k = 0; k < 4; k++)
+				acc += a[i][k] * b[k][j] >> 30;
+			r[i][j] = acc;
+		}
+}
+
+void gfx_cube_mvp(u32 deg, u32 width, u32 height, u32 mvp[16])
+{
+	const s64 one = 1LL << 30, c = sin_deg(deg + 90), sn = sin_deg(deg);
+	/* x scale: the cube's bounding sphere (radius sqrt 3, 4.5 away) spans 80 %
+	 * of the width (0.8 sqrt(17.25) / sqrt(3) in Q30); y keeps pixels square */
+	const s64 sx = 2059793955LL, sy = sx * width / height;
+	s64 proj[4][4] = { { sx, 0, 0, 0 }, { 0, sy, 0, 0 },
+			   { 0, 0, -10 * one / 9, -10 * one / 9 }, { 0, 0, -one, 0 } };
+	s64 view[4][4] = { { one, 0, 0, 0 }, { 0, one, 0, 0 }, { 0, 0, one, -9 * one / 2 },
+			   { 0, 0, 0, one } };
+	s64 ry[4][4] = { { c, 0, sn, 0 }, { 0, one, 0, 0 }, { -sn, 0, c, 0 }, { 0, 0, 0, one } };
+	s64 rx[4][4] = { { one, 0, 0, 0 }, { 0, c, -sn, 0 }, { 0, sn, c, 0 }, { 0, 0, 0, one } };
+	s64 m1[4][4], m2[4][4], m[4][4];
+	int r, k;
+
+	mat_mul_q30(m1, ry, rx);
+	mat_mul_q30(m2, view, m1);
+	mat_mul_q30(m, proj, m2);
+	for (k = 0; k < 4; k++)		/* column-major, as Metal's float4x4 */
+		for (r = 0; r < 4; r++)
+			mvp[4 * k + r] = f32_signed(m[r][k], 1ULL << 30);
 }
 
 /* one 16 KiB GPU page: L0 (32-bit), L1 and L2 (64-bit) entries */
@@ -173,7 +284,9 @@ static void queue(u8 *heap, u32 ent, u32 dm, u32 q, u32 cmd, u32 S)
 
 /* ---- the tiler command (work ring 0) ---- */
 
-static void job_ta(u8 *heap, u64 heap_pa, const struct gfx_target *t)
+static void cube_draw(u8 *heap, const struct gfx_target *t, u32 tx, u32 ty, const u32 mvp[16]);
+
+static void job_ta(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 *mvp)
 {
 	const u32 S = GFX_HEAP_SCRATCH;
 	const u32 q = S, cmd = S + 0x4000, ctx = S + 0x8000, useq = S + 0xc000;
@@ -251,15 +364,19 @@ static void job_ta(u8 *heap, u64 heap_pa, const struct gfx_target *t)
 	put64(heap, pb + 0xa0, data_va(7));
 	put64(heap, pb + 0xa8, data_va(MTILE_PAGE));
 	put64(heap, pb + 0xb0, data_va(VHEAP_PAGE));
-	/* iOS's clear stream: barrier, PPP state = the terminate, stream terminate */
-	term_va = data_va(0) + 0x400;
-	put32(heap, STREAM + 0x0, 0x20000160);
-	put32(heap, STREAM + 0x4, 3 << 8 | (u32)(term_va >> 32));
-	put32(heap, STREAM + 0x8, (u32)term_va);
-	put32(heap, STREAM + 0xc, 0xc0000000);
-	put32(heap, STREAM + 0x400, 0x02000000);
-	put32(heap, STREAM + 0x404, (tx - 1) << 18 | (ty - 1));
-	put32(heap, STREAM + 0x408, 0);
+	if (mvp) {
+		cube_draw(heap, t, tx, ty, mvp);
+	} else {
+		/* iOS's clear stream: barrier, PPP state = the terminate, stream terminate */
+		term_va = data_va(0) + 0x400;
+		put32(heap, STREAM + 0x0, 0x20000160);
+		put32(heap, STREAM + 0x4, 3 << 8 | (u32)(term_va >> 32));
+		put32(heap, STREAM + 0x8, (u32)term_va);
+		put32(heap, STREAM + 0xc, 0xc0000000);
+		put32(heap, STREAM + 0x400, 0x02000000);
+		put32(heap, STREAM + 0x404, (tx - 1) << 18 | (ty - 1));
+		put32(heap, STREAM + 0x408, 0);
+	}
 	put32(heap, pb + 0xc, 0xffffffff);			/* PB cur_id = -1 */
 
 	/* GPU mappings */
@@ -506,6 +623,159 @@ static void job_3d(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 
 
 void gfx_job_clear(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4])
 {
-	job_ta(heap, heap_pa, t);
+	job_ta(heap, heap_pa, t, NULL);
 	job_3d(heap, heap_pa, t, rgba);
+}
+
+void gfx_job_cube(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4],
+		  const u32 mvp[16])
+{
+	job_ta(heap, heap_pa, t, mvp);
+	job_3d(heap, heap_pa, t, rgba);
+}
+
+/*
+ * The cube's draw (gpu-lab.py ta_draw_stream / draw_programs with
+ * XD_DRAW_CUBE=1): programs in USC memory, the VDM stream with iOS's
+ * draw-state words for one vec4 varying, the PPP chunks, the vertex buffer.
+ */
+static const s8 CUBE_FACES[6][5] = {	/* normal axis, sign, colour */
+	{ 0, 1, 1, 0, 0 }, { 0, -1, 0, 1, 1 }, { 1, 1, 0, 1, 0 },
+	{ 1, -1, 1, 0, 1 }, { 2, 1, 0, 0, 1 }, { 2, -1, 1, 1, 0 },
+};
+
+static void cube_draw(u8 *heap, const struct gfx_target *t, u32 tx, u32 ty, const u32 mvp[16])
+{
+	static const u8 order[6] = { 0, 1, 2, 0, 2, 3 };
+	static const s8 quad[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
+	const u64 va0 = data_va(0), ua = va0 + VERTS_PTR_OFF;
+	u32 chunks[64], ptr_n[8], ptr_off[8], words[48];
+	u32 n = 0, nw = 0, c, i, f, v, off = VERTS_OFF;
+	u8 *p = heap + SHADER;
+
+	/* programs: vertex state (iOS: load u0:u1 with opcode 0x03, launch with
+	 * all register chunks and bit 36), fragment state (launch, bit 15 =
+	 * varyings), the shaders, the varying block */
+	put64(p, DRAW_VS_PROG, 0x03 | 2 << 21 | (ua >> 2) << 26);
+	put64(p, DRAW_VS_PROG + 8, 0x1000f | 1ULL << 36 | (u64)(DRAW_VMAIN >> 6) << 38);
+	memcpy(p + DRAW_VS_PROG + 16, G10_STOP, 2);
+	put64(p, DRAW_FS_PROG, 0x9051f | 0x8000 | 1ULL << 32 | (u64)(DRAW_FMAIN >> 6) << 38);
+	memcpy(p + DRAW_FS_PROG + 8, FS58, 4);
+	memcpy(p + DRAW_FS_PROG + 12, G10_STOP, 2);
+	memcpy(p + DRAW_VMAIN, VCUBE, sizeof(VCUBE));
+	memcpy(p + DRAW_FMAIN, FCOL_ITERATE, 8);
+	memcpy(p + DRAW_FMAIN + 8, PACK_F16, 8);
+	memcpy(p + DRAW_FMAIN + 16, STORE_F16_10, 8);
+	memcpy(p + DRAW_FMAIN + 24, G10_STOP, 2);
+	memcpy(p + DRAW_VARYING, VARYING_VEC4, 12);
+	memcpy(p + DRAW_VARYING + 12, VARYING_VEC4, 12);
+	memcpy(p + DRAW_VARYING + 24, VARYING_VEC4, 12);
+
+	/* PPP chunks at stream +0x400 (each: words, then its pointer in the stream) */
+#define CHUNK_BEGIN() (ptr_off[c] = 0x400 + 4 * n)
+#define C(v) (chunks[n++] = (u32)(v))
+	c = 0; CHUNK_BEGIN(); C(0x000c0000); C(4); C(0);				/* varyings: 4 f32 */
+	ptr_n[c++] = 3; CHUNK_BEGIN();
+	C(0x000000c0); C(0xffff8002); C(DRAW_FS_PROG | 1 << 2); C(DRAW_VARYING); C(2);
+	ptr_n[c++] = 5; CHUNK_BEGIN(); C(0x00020000); C(0x08010000);		/* OUTPUT_SEL */
+	ptr_n[c++] = 2; CHUNK_BEGIN();
+	C(0x0000001f); C(0x00040000); C(0x002e0f00); C(0x0e000000); C(0x002e0f00); C(0x0e000000);
+	ptr_n[c++] = 6; CHUNK_BEGIN();						/* region clip, viewport */
+	C(0x00000c00); C(0x80000000 | (tx - 1)); C(ty - 1);
+	C(gfx_f32_ratio(t->width, 2)); C(gfx_f32_ratio(t->width, 2));
+	C(gfx_f32_ratio(t->height, 2)); C(0x80000000 | gfx_f32_ratio(t->height, 2));
+	C(0); C(0x3f800000);
+	ptr_n[c++] = 9; CHUNK_BEGIN(); C(0x00210000); C(0x1e3ce508); C(0x4a0 | 1);	/* cull back faces */
+	ptr_n[c++] = 3; CHUNK_BEGIN(); C(0x00000020); C(0);
+	ptr_n[c++] = 2; CHUNK_BEGIN(); C(0x02000000); C((tx - 1) << 18 | (ty - 1)); C(0);	/* terminate */
+	ptr_n[c++] = 3;
+#undef C
+#undef CHUNK_BEGIN
+
+	/* VDM: barrier, vertex state (8 outputs), the PPP pointers, the index list */
+#define WD(v) (words[nw++] = (u32)(v))
+	WD(0x20000160); WD(0x48004000); WD(2); WD(DRAW_VS_PROG | 1 << 2); WD(8);
+	for (i = 0; i < 7; i++) {
+		u64 a = va0 + ptr_off[i];
+
+		WD(ptr_n[i] << 8 | (u32)(a >> 32)); WD((u32)a);
+	}
+	WD(0x6e440600); WD(CUBE_VERTS); WD(0); WD(0); WD(0xaa);
+	WD(ptr_n[7] << 8 | (u32)((va0 + ptr_off[7]) >> 32)); WD((u32)(va0 + ptr_off[7]));
+	WD(0xc0000000);
+#undef WD
+	put_words(heap, STREAM, words, nw);
+	put64(heap, STREAM + VERTS_PTR_OFF, va0 + VERTS_OFF);
+	put_words(heap, STREAM + 0x400, chunks, n);
+
+	/* the vertex buffer: the matrix, then 36 vertices (x y z, r g b a) */
+	put_words(heap, STREAM + off, mvp, 16);
+	off += 64;
+	for (f = 0; f < 6; f++) {
+		int ax = CUBE_FACES[f][0], sg = CUBE_FACES[f][1];
+		int u = (ax + 1) % 3, w = (ax + 2) % 3;
+
+		for (v = 0; v < 6; v++) {
+			s32 q[3];
+
+			q[ax] = sg;
+			q[u] = quad[order[v]][0] * sg;
+			q[w] = quad[order[v]][1];
+			for (i = 0; i < 3; i++, off += 4)
+				put32(heap, STREAM + off, f32_signed(q[i], 1));
+			for (i = 0; i < 3; i++, off += 4)
+				put32(heap, STREAM + off, CUBE_FACES[f][2 + i] ? 0x3f800000 : 0);
+			put32(heap, STREAM + off, 0x3f800000);
+			off += 4;
+		}
+	}
+}
+
+/*
+ * Frame k >= 1 of the animation without restarting the firmware (gpu-lab.py
+ * anim_frame): new matrix, the parameter manager back to frame 0's state,
+ * the tiler command resubmitted with the next scheduling entry; work-ring
+ * slots and indices mod 256, tokens mod 128. The caller rings the doorbell,
+ * waits for GFX_TA_DONE, calls gfx_frame_3d(), rings again and waits for
+ * gfx_frame_3d_done(k).
+ */
+void gfx_frame_ta(u8 *heap, u32 k, const u32 mvp[16])
+{
+	const u32 S = GFX_HEAP_SCRATCH, misc = S + 0x10000, pb = S + 0x12000, cmd = S + 0x4000;
+	const u32 e = k % GFX_RING_ENTRIES, next = (k + 1) % GFX_RING_ENTRIES;
+
+	memset(heap + S + 0xd000, 0, 0x20);
+	memset(heap + S + 0x30000 + 0xd000, 0, 0x20);
+	memset(heap + MTILE_HEAP, 0, 3 * GFX_GPU_PAGE);
+	put_words(heap, STREAM + VERTS_OFF, mvp, 16);
+	memset(heap + misc + 0x400, 0, 0x88);
+	pm_slot_block(heap, misc + 0x400, data_va(13), GFX_TA_HEAP_SIZE / 0x4000);
+	put32(heap, misc + 0x460, gfx_fw_va(misc + 0x500));
+	put32(heap, pb + 0xc, 0xffffffff);
+	put32(heap, cmd + 0x550, (0x33000033 & ~0x7f00) | (k % 128) << 8);
+	put32(heap, S + 0x3000 + 4 * e, gfx_fw_va(cmd));
+	put32(heap, GFX_RING0_ENT + 0x20 * e + 0x0, 0);
+	put32(heap, GFX_RING0_ENT + 0x20 * e + 0x4, gfx_fw_va(S));
+	put32(heap, GFX_RING0_ENT + 0x20 * e + 0x8, next);
+	put32(heap, GFX_RING0_ENT + 0x20 * e + 0xc, 0);
+	put32(heap, GFX_RING_IDX(0) + 0x20, next);
+}
+
+u32 gfx_frame_3d_done(u32 k)
+{
+	return (GFX_3D_DONE_VAL & ~0x7f00) | ((k + 1) % 128) << 8;
+}
+
+void gfx_frame_3d(u8 *heap, u32 k)
+{
+	const u32 S = GFX_HEAP_SCRATCH + 0x30000, cmd = S + 0x4000;
+	const u32 e = k % GFX_RING_ENTRIES, next = (k + 1) % GFX_RING_ENTRIES;
+
+	put32(heap, cmd + 0x8a4, gfx_frame_3d_done(k));
+	put32(heap, S + 0x3000 + 4 * e, gfx_fw_va(cmd));
+	put32(heap, GFX_RING1_ENT + 0x20 * e + 0x0, 1);
+	put32(heap, GFX_RING1_ENT + 0x20 * e + 0x4, gfx_fw_va(S));
+	put32(heap, GFX_RING1_ENT + 0x20 * e + 0x8, next);
+	put32(heap, GFX_RING1_ENT + 0x20 * e + 0xc, 0);
+	put32(heap, GFX_RING_IDX(1) + 0x20, next);
 }

@@ -110,7 +110,7 @@ apply_series() { # <git dir> <base commit> <patch dir>
   fi
   want="$base $(cat "$pdir"/*.patch | sha256sum | cut -d' ' -f1)"
   if [ "$(cat "$stamp" 2>/dev/null || true)" = "$want $(git -C "$dir" rev-parse HEAD)" ]; then
-    echo "kernel: patches already applied"
+    echo "$(basename "$dir"): patches already applied"
     return
   fi
   [ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ] \
@@ -120,7 +120,7 @@ apply_series() { # <git dir> <base commit> <patch dir>
     am -q "$pdir"/*.patch \
     || { git -C "$dir" am --abort; die "patches in $pdir do not apply to $base"; }
   echo "$want $(git -C "$dir" rev-parse HEAD)" > "$stamp"
-  echo "kernel: applied $(ls "$pdir"/*.patch | wc -l) patch(es) on ${base:0:12}"
+  echo "$(basename "$dir"): applied $(ls "$pdir"/*.patch | wc -l) patch(es) on ${base:0:12}"
 }
 
 # rustup installs into ~/.cargo/bin, which a root or non-login shell often
@@ -194,6 +194,8 @@ if [ "$STEP_FETCH" = 1 ]; then
 fi
 
 if [ "$STEP_M1N1" = 1 ]; then
+  log "Applying m1n1-patches"
+  apply_series "$SRC_DIR/m1n1" "$M1N1_COMMIT" "$REPO_DIR/m1n1-patches"
   log "Building m1n1"
   # CHAINLOADING=1 is what the Hoolock pongoOS guide asks for.
   make -C "$SRC_DIR/m1n1" -j"$JOBS" CHAINLOADING=1

@@ -44,6 +44,21 @@ u32 gfx_f32_ratio(u64 num, u64 den);
  */
 void gfx_job_clear(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4]);
 
+/*
+ * The same with a cube drawn over the clear: six coloured faces transformed
+ * by mvp (16 f32 bits, column-major) in the vertex shader, back faces culled.
+ */
+void gfx_job_cube(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4],
+		  const u32 mvp[16]);
+
+/* the cube's matrix for a rotation of deg degrees (about y and x), fixed point */
+void gfx_cube_mvp(u32 deg, u32 width, u32 height, u32 mvp[16]);
+
+/* animation frame k >= 1 after gfx_job_cube (see xdroid-gfx-render.c) */
+void gfx_frame_ta(u8 *heap, u32 k, const u32 mvp[16]);
+void gfx_frame_3d(u8 *heap, u32 k);
+u32 gfx_frame_3d_done(u32 k);
+
 /* completion: the TA's op 0x18 stamp, the 3D command's retirement record */
 #define GFX_TA_DONE_OFF		(GFX_HEAP_SCRATCH + 0xd004)
 #define GFX_TA_DONE_VAL		0x22222222
