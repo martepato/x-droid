@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
-Date: Sun, 22 Nov 2026 22:44:30 +0100
+Date: Sun, 22 Nov 2026 23:06:12 +0100
 Subject: [PATCH] drm: x-droid: KMS driver for the Apple A11 display pipe
 
 x-droid's KMS driver for disp0 of the A11 (drivers/gpu/drm/h10p, the
@@ -26,8 +26,8 @@ Bring-up code for x-droid, not for upstream.
  drivers/gpu/drm/Makefile             |    1 +
  drivers/gpu/drm/h10p/Kconfig         |   14 +
  drivers/gpu/drm/h10p/Makefile        |    2 +
- drivers/gpu/drm/h10p/h10p_drv.c      | 1004 ++++++++++++++++++++++++++
- 6 files changed, 1040 insertions(+)
+ drivers/gpu/drm/h10p/h10p_drv.c      | 1012 ++++++++++++++++++++++++++
+ 6 files changed, 1048 insertions(+)
  create mode 100644 drivers/gpu/drm/h10p/Kconfig
  create mode 100644 drivers/gpu/drm/h10p/Makefile
  create mode 100644 drivers/gpu/drm/h10p/h10p_drv.c
@@ -115,10 +115,10 @@ index 000000000..b81b09b65
 +obj-$(CONFIG_DRM_APPLE_H10P) += h10p_drv.o
 diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
 new file mode 100644
-index 000000000..e55f6c07e
+index 000000000..5d0030130
 --- /dev/null
 +++ b/drivers/gpu/drm/h10p/h10p_drv.c
-@@ -0,0 +1,1004 @@
+@@ -0,0 +1,1012 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * DRM/KMS driver for the Apple A11 (T8015) display pipe, disp0.
@@ -517,8 +517,13 @@ index 000000000..e55f6c07e
 +
 +	if (new_state->crtc)
 +		crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
++	/*
++	 * A plane may stay attached to a disabled CRTC: drm_hwcomposer turns
++	 * the display off (Android's screen off) with ACTIVE 0 and no mode on
++	 * the CRTC only, leaving the plane as it was. It is then invisible.
++	 */
 +	ret = drm_atomic_helper_check_plane_state(new_state, crtc_state, DRM_PLANE_NO_SCALING,
-+						  DRM_PLANE_NO_SCALING, false, false);
++						  DRM_PLANE_NO_SCALING, false, true);
 +	if (ret || !new_state->visible)
 +		return ret;
 +
@@ -613,6 +618,9 @@ index 000000000..e55f6c07e
 +		return 0;
 +	if (crtc_state->mode.hdisplay != h->width || crtc_state->mode.vdisplay != h->height)
 +		return -EINVAL;
++	/* Enabled but inactive (DPMS off): the layer is off, no plane needed. */
++	if (!crtc_state->active)
++		return 0;
 +
 +	return drm_atomic_helper_check_crtc_primary_plane(crtc_state);
 +}
