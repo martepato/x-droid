@@ -802,3 +802,11 @@ that never came) and the PMP ("Failed to wake PMP": left running while the
 next kernel uploads its firmware again). Patch 0021 fixes both, only during
 a kexec. The `g_multi` gadget error is the same on every boot.
 
+**First Mac-built kernel (2026-11-22, patches 0001-0021, Homebrew clang
+23.1.5):** kexec'd from the build above, up 18 s after the jump. The GPU
+self-test passes (tiler 0 us, 3D 1140 us, `pixels e66337ff`), NVMe and the
+USB network work. SMC and PMP still fail to wake: the kernel before it (no
+0021) had already left them broken, and a kernel cannot bring them back, so
+testing 0021 needs a full boot of a 0021 kernel and then a kexec. Without the
+SMC, `reboot -f` still works (the watchdog's restart handler takes over).
+
