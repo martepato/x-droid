@@ -10,13 +10,16 @@ Logged one by one at info level they kept the 115200-baud serial console
 busy all the time and starved userspace. Count them (reported with the
 cube's status line every minute) and log other messages rate-limited.
 
+Also clear the cube's background to white instead of near-black, so the
+whole panel, the area beside the notch included, is easy to check.
+
 Test code for x-droid's GPU bring-up, not for upstream.
 ---
- drivers/soc/apple/xdroid-gfx-kf-core.c | 20 +++++++++++++++++---
- 1 file changed, 17 insertions(+), 3 deletions(-)
+ drivers/soc/apple/xdroid-gfx-kf-core.c | 25 ++++++++++++++++++++-----
+ 1 file changed, 20 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/soc/apple/xdroid-gfx-kf-core.c b/drivers/soc/apple/xdroid-gfx-kf-core.c
-index c476b83..289ae40 100644
+index c476b83..18a6407 100644
 --- a/drivers/soc/apple/xdroid-gfx-kf-core.c
 +++ b/drivers/soc/apple/xdroid-gfx-kf-core.c
 @@ -118,6 +118,8 @@
@@ -67,6 +70,18 @@ index c476b83..289ae40 100644
  			mark = ktime_get();
  		}
  		next = ktime_add_us(next, 16667);
+@@ -604,8 +618,9 @@ static int gfx_kf_selftest(struct gfx_kf *kf)
+ {
+ 	const u32 rgba[4] = { gfx_f32_ratio(6, 10), gfx_f32_ratio(2, 10),
+ 			      gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
+-	const u32 cube_rgba[4] = { gfx_f32_ratio(1, 10), gfx_f32_ratio(1, 10),
+-				   gfx_f32_ratio(15, 100), gfx_f32_ratio(1, 1) };
++	/* white: the panel's edges and the area beside the notch are easy to check */
++	const u32 cube_rgba[4] = { gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1),
++				   gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
+ 	const u32 want = 0xe66337ff;
+ 	struct gfx_target t;
+ 	u32 mvp[16];
 -- 
 2.54.0 (Apple Git-157)
 
