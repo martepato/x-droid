@@ -24,7 +24,7 @@ userspace (the compiler), not for the kernel.
 | --- | --- | --- |
 | K1a | Init layout in C (`kernel/gfx/xdroid-gfx-layout.c`), byte for byte the lab's (`tools/gfx-layout-test/run.sh` against `gpu-lab.py golden`) | **done** (identical, 2026-11-22) |
 | K1b | Render job in C (`kernel/gfx/xdroid-gfx-render.c`): TA + 3D for a full-panel clear, checked word for word against `gpu-lab.py golden --job ta3d` (15,438 words, float register values from integer arithmetic) | **done** (identical, 2026-11-22) |
-| K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube: next |
+| K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube + whole panel: patch 0006 + `m1n1-patches/0001`, checked on the Mac, not built yet |
 | K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands | |
 | K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches") | |
 
@@ -71,3 +71,12 @@ git); rebuild the payload on the Mac with the GPU arguments:
 `scripts/host/build-payload.py --bootargs "earlycon console=tty0
 console=ttySAC0,115200 loglevel=7 pd_ignore_unused xdroid_gfx_kf.enable=1
 xdroid_gfx_kf.fender_state=1 xdroid_gfx_kf.selftest=1 cma=160M"`.
+
+**The endless cube from the kernel (patch 0006, `selftest=2`).** The cube's
+job, its fixed-point matrices and the per-frame resubmission are checked on
+the Mac (`tools/gfx-layout-test/run.sh`): cube frame 0 and animation frames 1
+and 300 (past the ring wrap) identical to the lab's words; the Q30 matrices
+within 6e-8 of double precision over all 360 degrees. The whole panel needs
+x-droid's m1n1 (`m1n1-patches/0001`: `x-droid,hidden-rows` on the
+framebuffer node); without it the target is Linux's part of the panel.
+Payload command line: as above with `xdroid_gfx_kf.selftest=2`.
