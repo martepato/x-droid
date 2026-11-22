@@ -251,11 +251,11 @@ index 000000000..e55f6c07e
 +/*
 + * iOS's 'RGBA' (bytes R, G, B, A: DRM's ABGR8888), from its pixel
 + * descriptor (fw 0xfffffff004f86e70: class 2, 4 bytes, component order
-+ * 03 00 01 02): the format-word function (fw 0xfffffff005c6ae60) puts the
++ * 02 01 00 03): the format-word function (fw 0xfffffff005c6ae60) puts the
 + * four 2-bit order fields into bits 13-20, where 'BGRA', which has none,
 + * keeps iBoot's 0x1c8001; bits 21-27 are those of 'BGRA'.
 + */
-+#define H10P_FMT_XBGR8888	0x05726001
++#define H10P_FMT_XBGR8888	0x0578c001
 +
 +static unsigned int abgr_format = H10P_FMT_XBGR8888;
 +module_param(abgr_format, uint, 0644);

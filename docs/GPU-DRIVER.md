@@ -870,7 +870,7 @@ modelled on Orchard's `adbe`):
 - **Device tree:** the display-pipe node gets `apple,t8015-display-pipe`
   (the probe's compatible second) and the four display power domains the
   boot framebuffer holds. That needed one full boot; the probe now needs
-  `apple_h10p.enable=0`.
+  `h10p_drv.enable=0`.
 
 **Checks on the phone:**
 - `kms-flip` (two dumb buffers, a bar moving 64 rows per frame): 300 flips

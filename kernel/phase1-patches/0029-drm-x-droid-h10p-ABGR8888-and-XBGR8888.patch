@@ -9,10 +9,10 @@ client-composed frame fails to import (ADDFB2 -EINVAL) and drm_hwcomposer
 presents nothing.
 
 The format word is iOS's for 'RGBA': its pixel descriptor
-(fw 0xfffffff004f86e70) has component order 03 00 01 02, which the
+(fw 0xfffffff004f86e70) has component order 02 01 00 03, which the
 format-word function (fw 0xfffffff005c6ae60) writes into bits 13-20 as
 four 2-bit fields; bits 21-27 come from type, class and size, as for
-'BGRA'. That gives 0x05726001. The abgr_format parameter (writable)
+'BGRA'. That gives 0x0578c001. The abgr_format parameter (writable)
 lets a different word be tried while bring-up confirms it on the panel.
 ---
  drivers/gpu/drm/h10p/h10p_drv.c | 32 ++++++++++++++++++++++++++++----
@@ -29,11 +29,11 @@ index cf4c51332..e55f6c07e 100644
 +/*
 + * iOS's 'RGBA' (bytes R, G, B, A: DRM's ABGR8888), from its pixel
 + * descriptor (fw 0xfffffff004f86e70: class 2, 4 bytes, component order
-+ * 03 00 01 02): the format-word function (fw 0xfffffff005c6ae60) puts the
++ * 02 01 00 03): the format-word function (fw 0xfffffff005c6ae60) puts the
 + * four 2-bit order fields into bits 13-20, where 'BGRA', which has none,
 + * keeps iBoot's 0x1c8001; bits 21-27 are those of 'BGRA'.
 + */
-+#define H10P_FMT_XBGR8888	0x05726001
++#define H10P_FMT_XBGR8888	0x0578c001
 +
 +static unsigned int abgr_format = H10P_FMT_XBGR8888;
 +module_param(abgr_format, uint, 0644);
