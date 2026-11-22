@@ -10,5 +10,6 @@ They are re-applied only when they or the commit change.
 | 0002 GPU endpoints, Fender power, RGX ID | After the handshake: starts the firmware's GPU endpoints (0x20, 0x21); with `xdroid_gfx_kf.fender_state=N` requests Fender power state N and, if reached, logs the first GPU core (RGX) registers. Adds the RGX window to the test node. |
 | 0003 lab interface for the GPU init data | A 4 MiB heap and `/sys/kernel/debug/gfx-kf/` (`info`, `window`, `heap`, `cmd`): write words into the window and heap, send raw RTKit messages, request Fender states, restart the firmware without rebooting. Driven by `scripts/host/gpu-lab.py`. |
 | 0004 patch the kept firmware image | Lab commands `fwpoke` (words into the image the next restart loads) and `fwreset`; `gpu-lab.py probe` uses them to plant crash checkpoints. |
+| 0005 render a frame without the lab | The GPU init data (`xdroid-gfx-layout.c`) and a full-screen clear through the tiler and 3D pipeline (`xdroid-gfx-render.c`), copies of `kernel/gfx/` (checked against the lab by `tools/gfx-layout-test/run.sh`). `xdroid_gfx_kf.selftest=1` (also at runtime, then unbind/bind) renders the clear at probe and checks the simple-framebuffer's pixels. The module becomes composite (`xdroid-gfx-kf-core.c`); name and parameters unchanged. |
 
 The Android kernel has its own set in `kernel/android-patches/`.
