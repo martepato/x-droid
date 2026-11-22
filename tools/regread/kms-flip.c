@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT
+/*
+ * kms-flip: page flips on the A11 display through KMS (x-droid GPU driver
+ * milestone K3d, docs/GPU-DRIVER.md; the driver is drivers/gpu/drm/h10p).
+ *
+ *   kms-flip [CARD] [FRAMES]     default /dev/dri/card1, 300 frames
+ *
+ * Two XRGB8888 dumb buffers on a dark blue background; every frame draws a
+ * white bar 64 rows further down into the buffer not being scanned out and
+ * flips to it with a completion event, then waits for that event. Prints
+ * the frames per second over the run and how many events skipped a vblank
+ * sequence number (a flip that took more than one frame). A torn frame
+ * would show the bar split; at 60 Hz the bar crosses the screen in about
+ * 0.65 s.
+ *
+ * Holds DRM master while it runs: the console comes back when it exits.
+ *
+ * Freestanding: raw aarch64 Linux syscalls, no libc, static.
+ */
+
+#define PROG "kms-flip"
+#include "sys.h"
+
+#define SYS_ioctl		29
+#define SYS_clock_gettime	113
+#define CLOCK_MONOTONIC		1
+
+static long kms_ioctl(int fd, unsigned long req, void *arg)
+{
+	return sys6(SYS_ioctl, fd, (long)req, (long)arg, 0, 0, 0);
+}
+
+#include "kms.h"
+
+#define BG	0x00102040u
+#define BAR	0x00ffffffu
+#define BAR_H	64
+
+struct timespec64 { long sec, nsec; };
+
+static u64 now_us(void)
+{
+	struct timespec64 t;
+
+	sys6(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&t, 0, 0, 0, 0);
+	return (u64)t.sec * 1000000 + (u64)t.nsec / 1000;
+}
+
+static void put_dec(const char *label, u64 v)
+{
+	char buf[24];
+	int i = 23;
+
+	buf[i] = 0;
+	do {
+		buf[--i] = '0' + v % 10;
+		v /= 10;
+	} while (v && i);
+	out(1, label);
+	out(1, buf + i);
+}
+
+static void must(const char *what, long ret)
+{
+	char buf[8];
+
+	if (ret < 0 && ret > -4096) {
+		hex(buf, (u64)-ret, 2);
+		out(2, PROG ": ");
+		out(2, what);
+		out(2, " failed: error -");
+		out(2, buf);
+		out(2, "\n");
+		quit(1);
+	}
+}
+
+static void rows(struct kms *k, struct kms_buf *b, u32 y0, u32 n, u32 v)
+{
+	u32 x, y, stride = b->pitch / 4;
+
+	for (y = y0; y < y0 + n && y < k->height; y++)
+		for (x = 0; x < k->width; x++)
+			b->map[y * stride + x] = v;
+}
+
+static void run(int argc, char **argv)
+{
+	const char *card = argc > 1 ? argv[1] : "/dev/dri/card1";
+	u32 frames = 300, i, bar_y[2] = { 0, 0 }, y = 0;
+	u32 skipped = 0, prev_seq = 0;
+	struct kms k;
+	struct kms_buf b[2];
+	struct kms_event_vblank ev;
+	u64 t0 = 0, t1 = 0, n;
+
+	if (argc > 2) {
+		if (!parse(argv[2], &n) || !n || n > 100000)
+			fail("usage: kms-flip [CARD] [FRAMES]");
+		frames = (u32)n;
+	}
+	must("open", kms_open(&k, card));
+	put_dec(PROG ": mode ", k.width);
+	put_dec("x", k.height);
+	put_dec(" at ", k.mode.vrefresh);
+	out(1, " Hz\n");
+	for (i = 0; i < 2; i++) {
+		must("dumb buffer", kms_new_buf(&k, &b[i]));
+		rows(&k, &b[i], 0, k.height, BG);
+	}
+	must("SETCRTC", kms_set(&k, &b[0]));
+
+	for (i = 1; i <= frames; i++) {
+		struct kms_buf *back = &b[i & 1];
+
+		rows(&k, back, bar_y[i & 1], BAR_H, BG);	/* its old bar */
+		y = (y + BAR_H) % k.height;
+		rows(&k, back, y, BAR_H, BAR);
+		bar_y[i & 1] = y;
+		__asm__ volatile("dsb st" ::: "memory");
+		must("PAGE_FLIP", kms_flip(&k, back, i));
+		must("flip event", kms_wait_flip(&k, &ev));
+		if (i == 1)
+			t0 = now_us();
+		else if (ev.sequence != prev_seq + 1)
+			skipped++;
+		prev_seq = ev.sequence;
+		t1 = now_us();
+	}
+	if (frames > 1) {
+		u64 fps100 = (u64)(frames - 1) * 100000000 / (t1 - t0 ? t1 - t0 : 1);
+
+		put_dec(PROG ": ", frames);
+		put_dec(" flips, ", fps100 / 100);
+		put_dec(".", fps100 % 100 / 10);
+		put_dec("", fps100 % 10);
+		put_dec(" flips/s, vblank sequence skipped ", skipped);
+		out(1, " times\n");
+	}
+	quit(0);
+}
+
+ENTRY(run);

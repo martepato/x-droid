@@ -13,9 +13,13 @@ and offers one XRGB8888 primary plane on GenPipe 0:
    base 0x50020 (physical - DRAM base), stride 0x50028; they are
    double-buffered and taken at the next frame boundary after the swap
    commit 0x4602c = 0x1000 | tag << 8;
- - a flip completes at the vblank (status 0x45818 bit 20, disp0's third
-   interrupt) where 0x46030 reports the swap's tag, after three vblanks
-   or 100 ms at the latest;
+ - vblank is status 0x45818 bit 20 on disp0's third interrupt; a flip
+   completes where iOS completes swaps, at bit 10 on disp0's first
+   interrupt (the frame boundary): at the first one where the live base
+   and format read the committed values (measured: the boundary after
+   the commit; 0x46030 reports the tag a frame later and is the
+   fallback, as are three frames and 100 ms), and the commit tail waits
+   for that before it releases the old buffers;
  - disabling the CRTC, and shutdown (so a kexec'd kernel adopts the pipe
    again), scan out iBoot's surface cleared to black in iBoot's format;
  - the boot framebuffer is retired from simpledrm with the aperture
@@ -32,8 +36,8 @@ Bring-up code for x-droid, not for upstream.
  drivers/gpu/drm/Makefile             |   1 +
  drivers/gpu/drm/h10p/Kconfig         |  14 +
  drivers/gpu/drm/h10p/Makefile        |   2 +
- drivers/gpu/drm/h10p/h10p_drv.c      | 827 +++++++++++++++++++++++++++
- 6 files changed, 847 insertions(+), 1 deletion(-)
+ drivers/gpu/drm/h10p/h10p_drv.c      | 879 +++++++++++++++++++++++++++
+ 6 files changed, 899 insertions(+), 1 deletion(-)
  create mode 100644 drivers/gpu/drm/h10p/Kconfig
  create mode 100644 drivers/gpu/drm/h10p/Makefile
  create mode 100644 drivers/gpu/drm/h10p/h10p_drv.c
@@ -107,10 +111,10 @@ index 000000000..b81b09b65
 +obj-$(CONFIG_DRM_APPLE_H10P) += h10p_drv.o
 diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
 new file mode 100644
-index 000000000..00e0fd763
+index 000000000..9633606f5
 --- /dev/null
 +++ b/drivers/gpu/drm/h10p/h10p_drv.c
-@@ -0,0 +1,827 @@
+@@ -0,0 +1,879 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * DRM/KMS driver for the Apple A11 (T8015) display pipe, disp0.
@@ -135,9 +139,17 @@ index 000000000..00e0fd763
 + *    0x1000 | tag << 8, the tag a 4-bit swap number; 0x46030 bits 11:8
 + *    report the last applied tag; 0x46038 counts frames; 0x46020 is the run
 + *    mode (0x41 or 0x42 while the pipe runs);
-+ *  - vblank: status 0x45818 (write one to clear, except bit 0), enable
-+ *    0x4581c, bit 20 at every frame boundary, delivered on disp0's third
-+ *    interrupt (AIC 217);
++ *  - interrupts: status 0x45818 (write one to clear, except bit 0), enable
++ *    0x4581c. Bit 20 is the vblank (iOS only timestamps it), on disp0's
++ *    third interrupt (AIC 217). Bit 10, on disp0's first (AIC 220), comes
++ *    at the frame boundary; iOS completes swaps there (its interrupt
++ *    action calls the swap-done path when bit 10 is set and 0x45004 & 0x70
++ *    is 0). Measured on the phone: a swap committed during frame N is
++ *    latched at the boundary to N + 1 (the live base and format read the
++ *    new values at that bit 10), and 0x46030 reports its tag only later in
++ *    frame N + 1. A flip therefore completes at the first bit 10 where the
++ *    live base and format are the committed ones, the tag being a
++ *    fallback;
 + *  - XRGB8888 is iOS's 'BGRA' format word 0x057c8001. iBoot's own surface
 + *    is a two-plane 'b3a8' (0x03dc8001) whose first plane Linux sees as
 + *    x2r10g10b10.
@@ -187,8 +199,13 @@ index 000000000..00e0fd763
 +/* Interrupts */
 +#define H10P_IRQ_STATUS		0x45818		/* W1C, except bit 0 */
 +#define H10P_IRQ_ENABLE		0x4581c
-+#define H10P_ST_VBI		BIT(20)
-+#define H10P_IRQ_INDEX		2		/* AIC 217 */
++#define H10P_ST_VBI		BIT(20)		/* vblank */
++#define H10P_ST_VBI_MASK	(BIT(20) | BIT(21))
++#define H10P_ST_SWAP		BIT(10)		/* swap applied */
++#define H10P_IRQ_VBI_INDEX	2		/* AIC 217 */
++#define H10P_IRQ_SWAP_INDEX	0		/* AIC 220 */
++#define H10P_PIPE_STATE		0x45004
++#define H10P_PIPE_STATE_BUSY	0x70		/* iOS skips the swap-done path */
 +
 +/* Swap commit */
 +#define H10P_RUN_MODE		0x46020
@@ -252,6 +269,8 @@ index 000000000..00e0fd763
 +	/* Protected by drm.event_lock. */
 +	struct drm_pending_vblank_event *event;
 +	u32 event_tag;
++	u32 event_base;
++	u32 event_format;
 +	unsigned int event_vbls;
 +	struct timer_list flip_timer;
 +};
@@ -289,21 +308,46 @@ index 000000000..00e0fd763
 +	drm_crtc_vblank_put(&h->crtc);
 +}
 +
-+static irqreturn_t h10p_irq(int irq, void *data)
++/* Read and acknowledge the status bits a line owns. */
++static u32 h10p_irq_ack(struct h10p *h, u32 mask)
++{
++	u32 status = readl(h->regs + H10P_IRQ_STATUS) & mask;
++
++	if (status)
++		writel(status, h->regs + H10P_IRQ_STATUS);
++	return status;
++}
++
++static irqreturn_t h10p_irq_vbi(int irq, void *data)
++{
++	struct h10p *h = data;
++	u32 status = h10p_irq_ack(h, H10P_ST_VBI_MASK);
++
++	if (!status)
++		return IRQ_NONE;
++	/* The status latches while vblank is off: count it only while on. */
++	if ((status & H10P_ST_VBI) && READ_ONCE(h->vbl_enabled))
++		drm_crtc_handle_vblank(&h->crtc);
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t h10p_irq_swap(int irq, void *data)
 +{
 +	struct h10p *h = data;
 +	struct drm_pending_vblank_event *done = NULL;
 +	u32 status;
 +
 +	spin_lock(&h->drm.event_lock);
-+	status = readl(h->regs + H10P_IRQ_STATUS) & ~1u;
++	status = h10p_irq_ack(h, H10P_ST_SWAP);
 +	if (!status) {
 +		spin_unlock(&h->drm.event_lock);
 +		return IRQ_NONE;
 +	}
-+	writel(status, h->regs + H10P_IRQ_STATUS);
-+	if (h->event && (status & H10P_ST_VBI)) {
-+		if (h10p_done_tag(h) == h->event_tag) {
++	if (h->event && !(readl(h->regs + H10P_PIPE_STATE) & H10P_PIPE_STATE_BUSY)) {
++		/* Latched at this boundary: the pipe scans the new buffer now. */
++		if ((readl(h->regs + H10P_LAYER_BASE) == h->event_base &&
++		     readl(h->regs + H10P_LAYER_FORMAT) == h->event_format) ||
++		    h10p_done_tag(h) == h->event_tag) {
 +			done = h->event;
 +			h->event = NULL;
 +		} else if (++h->event_vbls >= H10P_FLIP_VBLANKS) {
@@ -314,10 +358,6 @@ index 000000000..00e0fd763
 +		}
 +	}
 +	spin_unlock(&h->drm.event_lock);
-+
-+	/* The status latches while vblank is off: count it only while on. */
-+	if ((status & H10P_ST_VBI) && READ_ONCE(h->vbl_enabled))
-+		drm_crtc_handle_vblank(&h->crtc);
 +	h10p_send_event(h, done);
 +
 +	return IRQ_HANDLED;
@@ -364,6 +404,8 @@ index 000000000..00e0fd763
 +	if (armed) {
 +		h->event = *event;
 +		h->event_tag = tag;
++		h->event_base = base;
++		h->event_format = format;
 +		h->event_vbls = 0;
 +		*event = NULL;
 +	}
@@ -540,9 +582,10 @@ index 000000000..00e0fd763
 +	struct h10p *h = to_h10p(crtc->dev);
 +
 +	/* The boundary bit latched while vblank was off: not a vblank now. */
-+	writel(H10P_ST_VBI, h->regs + H10P_IRQ_STATUS);
++	writel(H10P_ST_VBI_MASK | H10P_ST_SWAP, h->regs + H10P_IRQ_STATUS);
 +	WRITE_ONCE(h->vbl_enabled, true);
-+	writel(h->saved_enable | H10P_ST_VBI, h->regs + H10P_IRQ_ENABLE);
++	/* Flips hold a vblank reference: swap completion runs with vblank. */
++	writel(h->saved_enable | H10P_ST_VBI | H10P_ST_SWAP, h->regs + H10P_IRQ_ENABLE);
 +
 +	return 0;
 +}
@@ -597,9 +640,28 @@ index 000000000..00e0fd763
 +	.atomic_commit = drm_atomic_helper_commit,
 +};
 +
-+/* Enable the CRTC before the planes, so a flip always has vblank. */
++/*
++ * drm_atomic_helper_commit_tail_rpm() (the CRTC before the planes, so a flip
++ * always has vblank), but waiting for the flips instead of the next vblank:
++ * the pipe takes a swap at a frame boundary and reports its tag up to a
++ * frame after that boundary's vblank. Old buffers are released only once
++ * the pipe has moved off them, and a blocking commit returns only then.
++ */
++static void h10p_commit_tail(struct drm_atomic_commit *state)
++{
++	struct drm_device *dev = state->dev;
++
++	drm_atomic_helper_commit_modeset_disables(dev, state);
++	drm_atomic_helper_commit_modeset_enables(dev, state);
++	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
++	drm_atomic_helper_fake_vblank(state);
++	drm_atomic_helper_commit_hw_done(state);
++	drm_atomic_helper_wait_for_flip_done(dev, state);
++	drm_atomic_helper_cleanup_planes(dev, state);
++}
++
 +static const struct drm_mode_config_helper_funcs h10p_mode_config_helpers = {
-+	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
++	.atomic_commit_tail = h10p_commit_tail,
 +};
 +
 +static int h10p_dumb_create(struct drm_file *file, struct drm_device *drm,
@@ -670,29 +732,12 @@ index 000000000..00e0fd763
 +	return 0;
 +}
 +
-+static int h10p_dram_base(struct h10p *h)
-+{
-+	struct device_node *np = of_find_node_by_type(NULL, "memory");
-+	struct resource res;
-+	int ret;
-+
-+	if (!np)
-+		return -ENODEV;
-+	ret = of_address_to_resource(np, 0, &res);
-+	of_node_put(np);
-+	if (ret)
-+		return ret;
-+	h->dram_base = res.start;
-+	return 0;
-+}
-+
 +/* Check that the pipe runs as iBoot (or a parked earlier kernel) leaves it; reads only. */
 +static int h10p_adopt(struct h10p *h)
 +{
 +	struct device *dev = h->drm.dev;
 +	u32 run = readl(h->regs + H10P_RUN_MODE), size, frame;
 +	u64 surface;
-+	int ret;
 +
 +	h->boot_format = readl(h->regs + H10P_LAYER_FORMAT);
 +	if ((run != 0x41 && run != 0x42) || !(readl(h->regs + H10P_LAYER_CTRL) & BIT(31)) ||
@@ -716,9 +761,12 @@ index 000000000..00e0fd763
 +		return dev_err_probe(dev, -ENODEV, "unexpected layer %ux%u, stride %u\n",
 +				     h->width, h->height, h->boot_stride);
 +
-+	ret = h10p_dram_base(h);
-+	if (ret)
-+		return dev_err_probe(dev, ret, "no memory node\n");
++	/*
++	 * The pipe's bus is 32 bits wide with DRAM's physical base (not the
++	 * start of Linux's memory node, which m1n1 moves up) at bus address 0:
++	 * the window that holds m1n1's framebuffer.
++	 */
++	h->dram_base = h->boot_fb.start & ~(u64)U32_MAX;
 +	surface = h->dram_base + h->boot_base;
 +	h->boot_size = (u64)h->boot_stride * h->height;
 +	/* m1n1's framebuffer is a window into the surface iBoot scans out. */
@@ -869,13 +917,21 @@ index 000000000..00e0fd763
 +	if (ret)
 +		goto put_fb;
 +
-+	irq = platform_get_irq(pdev, H10P_IRQ_INDEX);
++	writel(H10P_ST_VBI_MASK | H10P_ST_SWAP, h->regs + H10P_IRQ_STATUS);
++	irq = platform_get_irq(pdev, H10P_IRQ_VBI_INDEX);
 +	if (irq < 0) {
 +		ret = irq;
 +		goto put_fb;
 +	}
-+	writel(H10P_ST_VBI, h->regs + H10P_IRQ_STATUS);
-+	ret = devm_request_irq(dev, irq, h10p_irq, 0, dev_name(dev), h);
++	ret = devm_request_irq(dev, irq, h10p_irq_vbi, 0, "apple-h10p-vblank", h);
++	if (ret)
++		goto put_fb;
++	irq = platform_get_irq(pdev, H10P_IRQ_SWAP_INDEX);
++	if (irq < 0) {
++		ret = irq;
++		goto put_fb;
++	}
++	ret = devm_request_irq(dev, irq, h10p_irq_swap, 0, "apple-h10p-swap", h);
 +	if (ret)
 +		goto put_fb;
 +
