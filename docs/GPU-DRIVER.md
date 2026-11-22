@@ -684,9 +684,9 @@ ORs them into a pending word for the action, and for bit 20 takes a
 timestamp (a vtable call whose result goes to object `+0x1c90`). The action
 handles bits 11, 19, 20, 30 and 31. Elsewhere
 (`0xfffffff005c74e40`) iOS writes disp0 + `0x4581c` with its value ORed with
-`0xc0180c08` (bits 3, 10, 11, 19, 20, 30, 31): the enable mask. The probe in
-the kext's other bits: `0x45820` gets `0x80000` (bit 19) written,
-`0x4580c` gets 1.
+`0xc0180c08` (bits 3, 10, 11, 19, 20, 30, 31): the enable mask. Nearby,
+iOS writes `0x80000` (bit 19) to `0x45820` and 1 to `0x4580c`; their roles
+are open.
 
 **On the phone, read-only** (`regread 0x218045800 16`): status `0x45818` =
 `0x00300600` (bits 9, 10, 20, 21: set and never acknowledged under Linux),
