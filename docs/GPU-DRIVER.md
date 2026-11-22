@@ -635,8 +635,8 @@ and the GPU renders straight into the buffer being scanned out (GPU.md
 | | What | Status |
 | --- | --- | --- |
 | K3a | From the kext: each block's offset in `disp0`, the GenPipe layer's base and stride registers, the VFTG's frame/vblank status. Confirmed read-only on the phone: the live layer base reads the scanout address, its stride 4544 | **done** (2026-11-22): GenPipe 0 at `disp0` + `0x50000`, base `0x50020` = scanout - `0x800000000`, stride `0x50028` = 4544 |
-| K3b | Vblank: the frame counter or interrupt at 60 Hz, read-only first | frame boundary **found on the phone** (2026-11-22): status bits 10, 20, 21 of `+0x45818` at 60/s; interrupt not yet delivered (probe v2, patch 0019) |
-| K3c | A page flip from the kernel: the layer base switched between two buffers at the frame boundary (directly at vblank, or through PIODMA as iOS does); the cube without tearing | |
+| K3b | Vblank: the frame counter or interrupt at 60 Hz, read-only first | **done** (2026-11-22): status bits 20/21 of `+0x45818` at 60/s, interrupt on AIC 217 (disp0's third) with them enabled in `+0x4581c` |
+| K3c | A page flip from the kernel: the layer base switched between two buffers at the frame boundary (directly at vblank, or through PIODMA as iOS does); the cube without tearing | a plain write of `+0x50020` does not take (probe v2): the pipe takes new state another way |
 | K3d | A KMS driver that adopts iBoot's mode (as Orchard's `adbe`), its planes scanning out the GPU's buffers, vblank events | |
 
 ### K3a: the layer registers (2026-11-22)
@@ -733,4 +733,51 @@ xdroid_disp_probe.flip=1` (`powervr.apple_selftest=1` makes the screen
 violet first), then `dmesg | grep disp0`. On the screen: a green band across
 the middle for three seconds about 4 s after the kernel starts, if the base
 write takes effect by itself.
+
+**Probe v2 (2026-11-22, patch 0019, `xdroid_disp_probe.flip=1`):**
+
+```
+disp0: interrupts in a second, enable 0xc0180c08 (iOS's bits added): [0] 64 (bits 0x400) [1] 0 (bits 0x0) [2] 64 (bits 0x300000) [3] 0 (bits 0x0) [4] 0 (bits 0x0)
+disp0: interrupts in a second, enable 0x0 (cleared): [0] 0 ... [4] 0
+disp0: flip: layer base 0xb1624000 -> 0xc400000 (buffer 0x000000080c400000), reads 0xb1624000 after the next frame
+disp0: flip back: layer base reads 0xb1624000
+```
+
+- **The vblank interrupt is AIC 217** (disp0's third, index 2): with iOS's
+  enable bits it fires with status bits 20 and 21 (`0x300000`), 64 times in
+  the slightly-over-a-second window; AIC 220 (index 0) carries bit 10. The
+  first probe listened on AIC 220 only. `+0x4581c` is an enable (cleared:
+  nothing fires). Interrupt 1, 3 and 4 stayed silent.
+- **A plain write of the layer base does not take:** `+0x50020` reads
+  iBoot's address again after the next frame (no green band on the
+  screen). The pipe takes new layer state another way: a pending copy and a
+  commit, or iOS's register streams through the PIODMA engine. K3c reads
+  that from the kext (GenPipe's swap programming, `program_swap`,
+  `swap_flush_stream`).
+
+## The development loop: kexec instead of DFU (2026-11-22)
+
+Every phone boot through checkm8 needs the DFU button combination. A
+running Linux can boot the next kernel itself:
+
+- **Kernel:** `CONFIG_KEXEC_FILE=y` (`kernel/d221.config`); powervr stops the
+  GPU firmware in its shutdown hook (patch 0020), so the next kernel boots
+  it again from scratch.
+- **One CPU:** the A11's secondary CPUs start through spin tables and can
+  never be stopped, so arm64 refuses kexec while more than one CPU is
+  known: boots for this loop use `nr_cpus=1` (the script adds it).
+- **`tools/regread/kexec-load`:** `kexec_file_load(2)` of an uncompressed
+  Image and a ramdisk with a command line, then `reboot(LINUX_REBOOT_CMD_KEXEC)`.
+- **`scripts/host/kexec.sh [--bootargs "..."]`:** rebuilds the ramdisk with
+  the current tools (`build-payload.py`), serves `out/Image.gz`,
+  `out/initramfs-fw.gz` and the loader over HTTP on the USB network
+  (`172.16.42.2:8642`; busybox `wget` on the phone, 8.5 MB in 0.6 s), checks
+  their checksums on the phone, starts the loader and waits for the new
+  shell.
+- The device tree stays the running kernel's (m1n1's): a change to the
+  device tree or to m1n1 still needs `boot.sh` (DFU).
+
+Checked so far: everything up to the jump on a kernel without kexec (the
+loader then reports `kexec_file_load` -38, ENOSYS). The first real kexec
+needs one more DFU boot of a kernel with patch 0020 and `nr_cpus=1`.
 
