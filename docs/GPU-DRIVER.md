@@ -25,7 +25,7 @@ userspace (the compiler), not for the kernel.
 | K1a | Init layout in C (`kernel/gfx/xdroid-gfx-layout.c`), byte for byte the lab's (`tools/gfx-layout-test/run.sh` against `gpu-lab.py golden`) | **done** (identical, 2026-11-22) |
 | K1b | Render job in C (`kernel/gfx/xdroid-gfx-render.c`): TA + 3D for a full-panel clear, checked word for word against `gpu-lab.py golden --job ta3d` (15,438 words, float register values from integer arithmetic) | **done** (identical, 2026-11-22) |
 | K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube + whole panel: **runs on the phone** (patches 0006-0007 + `m1n1-patches/0001`, 2026-11-22) |
-| K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands; steps K2a-K2d below | K2a **runs on the phone** (2026-11-22) |
+| K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands; steps K2a-K2d below | **done** (2026-11-22): K2a-K2d run on the phone; renders from userspace through contexts and syncobjs |
 | K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches") | |
 
 ## K2: the DRM interface
@@ -78,8 +78,8 @@ variant keeps the first part and replaces the second:
 | --- | --- | --- |
 | K2a | powervr probes the A11, boots the firmware, sends the init data; the gfx-kf self-tests (clear, endless cube) run from powervr (patches 0008-0009, `CONFIG_DRM_POWERVR_APPLE`) | **runs on the phone** (2026-11-22): probe, firmware init, endless cube, `renderD128` |
 | K2b | Jobs on powervr's page tables: the kernel VM context's root at `T+0x914c`, the self-test's memory mapped through powervr's MMU code instead of the heap's own tables (patches 0011-0012) | **runs on the phone** (2026-11-22) |
-| K2c | `CREATE_VM_CONTEXT`, `CREATE_CONTEXT` and `SUBMIT_JOBS` (geometry + fragment) translated into Apple TA/3D commands, completion through the firmware's events and `drm_sched` fences; steps below | K2c-1 done: VM switching measured (patch 0013) |
-| K2d | A userspace test: allocate, map, submit a clear and the cube through the UAPI | |
+| K2c | `CREATE_VM_CONTEXT`, `CREATE_CONTEXT` and `SUBMIT_JOBS` (geometry + fragment) translated into Apple TA/3D commands, completion through the firmware's events and `drm_sched` fences; steps below | **done** (2026-11-22): K2c-1..4 run on the phone (patches 0013-0017) |
+| K2d | A userspace test: allocate, map, submit a clear and the cube through the UAPI | **done** (2026-11-22): `pvr-test` (VMs, buffers, mappings) and `pvr-cube` (renders, synchronous and queued with syncobjs) pass on the phone |
 
 ### Compile check on the Mac
 
