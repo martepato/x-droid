@@ -225,6 +225,17 @@ DRM display stack on the phone (2026-11-22, snowcastle 0003, minigbm-upstream
   CPU is idle (0.2 %); waking brings the frames back. Before patch 0030 the
   off commit failed with -22 and the layer stayed on.
 - The panel itself stays powered (see `docs/GPU-DRIVER.md`, For Android).
+- Second hardware layer (kernel patch 0031 folded into Android 0007,
+  tested with a Mac-built kernel, 2026-11-22): drm_hwcomposer puts moving
+  content on the overlay and SurfaceFlinger's composition of the rest on
+  the primary. Its statistics after a session: 94 % of all pixels scanned
+  out directly, 6 % composed; 1 failed test commit in 2861 frames, no failed
+  commits. A static screen is flattened into one composed image (the
+  overlay off). Scrolling Settings: 26 of 48 SurfaceFlinger frames needed
+  no composition at all. The app itself now limits the frame rate: its own
+  frames take 46 ms (median; 90th percentile 89 ms), 71 of 125 slow in
+  "issue draw commands", i.e. drawing through SwiftShader on the CPU. Faster
+  apps need the GPU (Mesa).
 
 ## Known gaps for D221 once it boots
 
