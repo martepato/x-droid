@@ -36,9 +36,13 @@ if [ "${1:-}" = "--install-key" ]; then
     mkdir -p "$(dirname "$KEY")"
     ssh-keygen -q -t ed25519 -N "" -C "x-droid ios-ssh" -f "$KEY"
   fi
-  with_password 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys &&
-    k=$(cat) && { grep -qxF "$k" ~/.ssh/authorized_keys || echo "$k" >> ~/.ssh/authorized_keys; } &&
-    chmod 600 ~/.ssh/authorized_keys && echo "key installed for $(whoami) in $HOME/.ssh"' < "$KEY.pub"
+  # Shell built-ins plus mkdir/chmod only: palera1n's rootless shell may
+  # lack touch, grep and whoami (its tools live under /var/jb).
+  with_password 'PATH=/var/jb/usr/bin:/var/jb/bin:$PATH; f=$HOME/.ssh/authorized_keys;
+    mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh" && : >> "$f" && IFS= read -r k &&
+    have=; while IFS= read -r l; do [ "$l" = "$k" ] && have=1; done < "$f";
+    { [ -n "$have" ] || printf "%s\n" "$k" >> "$f"; } &&
+    chmod 600 "$f" && echo "key installed in $f"' < "$KEY.pub"
   exit 0
 fi
 
