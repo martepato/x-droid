@@ -78,7 +78,7 @@ variant keeps the first part and replaces the second:
 | --- | --- | --- |
 | K2a | powervr probes the A11, boots the firmware, sends the init data; the gfx-kf self-tests (clear, endless cube) run from powervr (patches 0008-0009, `CONFIG_DRM_POWERVR_APPLE`) | **runs on the phone** (2026-11-22): probe, firmware init, endless cube, `renderD128` |
 | K2b | Jobs on powervr's page tables: the kernel VM context's root at `T+0x914c`, the self-test's memory mapped through powervr's MMU code instead of the heap's own tables (patches 0011-0012) | **runs on the phone** (2026-11-22) |
-| K2c | `CREATE_VM_CONTEXT`, `CREATE_CONTEXT` and `SUBMIT_JOBS` (geometry + fragment) translated into Apple TA/3D commands, completion through the firmware's stamps and `drm_sched` fences | |
+| K2c | `CREATE_VM_CONTEXT`, `CREATE_CONTEXT` and `SUBMIT_JOBS` (geometry + fragment) translated into Apple TA/3D commands, completion through the firmware's events and `drm_sched` fences; steps below | VM switch probe written (patch 0013) |
 | K2d | A userspace test: allocate, map, submit a clear and the cube through the UAPI | |
 
 ### Compile check on the Mac
@@ -282,4 +282,51 @@ powervr 204000000.gpu: self-test: cube frame 3600, 60 frames/s (last: tiler 187 
 The root lies in ordinary kernel memory (powervr's page-table pages,
 written cached and cleaned with `dma_sync`), not in the firmware heap: the
 GPU walks powervr's tables, with the same speed as the lab's.
+
+### K2c: jobs from userspace
+
+**Shape (Orchard's A10 driver, `bringup-driver-with-selftests.patch`).**
+Orchard keeps powervr's whole job path (contexts, queues, `drm_sched`,
+HWRT datasets, free lists, sync objects) and replaces only what touches
+Imagination's firmware: Apple-specific command-stream definitions (which
+register fields userspace may set, `pvr_apple_cmd_geom_stream` /
+`_frag_stream`), a queue backend that writes Apple commands into the work
+rings instead of the kernel CCB (`pvr_apple_queue.c`), contexts and VMs
+without firmware objects, a "reserved" mapping helper for the driver's own
+pages in every VM (`pvr_vm_map_reserved()`: GPU VA 0 and the data page),
+and their rules 1-9 for ordering (A11 has already confirmed rule 4, the
+retirement before the next dispatch, and rules 8-9).
+
+**First question: per-client page tables on the A11.** From the firmware
+(this session's reading, patch 0013's message):
+
+- the GPU MMU has 32 context slots; `T+0x914c` holds a root per slot,
+  `T+0x9150..` masks of valid slots; the firmware writes them into the GPU
+  MMU (context number -> GPU `0x17030`, root >> 12 -> `0x17038`, fw
+  `0x19abe`) on its GPU power-up path (fw `0x1c290`, called from the
+  scheduler at `0x21154` / `0x222c8`);
+- its TLB invalidation (`0x7ff` -> `0x18030`, wait for bit 0 of `0x18038`,
+  fw `0x16288`) also copies changed generation words (`T+0x9148`) to the
+  acknowledged copies at `X+0x100`;
+- its own page-table walker (fw `0x19e20`, for its accesses to GPU memory)
+  rereads a slot's root each time and notices a change;
+- the parameter manager runs in context 2 (GPU.md), so a job's memory and
+  the PM's heap must be reachable from the slots its units use.
+
+Two models follow: one slot per client VM (as iOS presumably does: a root
+per process), or one VM at a time in every slot, switched while the GPU is
+idle (Orchard's rule 6 on the A10). Both need to know whether the GPU MMU
+picks up a changed root between jobs. Self-test 3 measures that on the
+phone instead of guessing.
+
+| | Step | Status |
+| --- | --- | --- |
+| K2c-1 | VM switch probe (`powervr.apple_selftest=3`): which means make the GPU take a new root | written, compile-checked (2026-11-22) |
+| K2c-2 | User VMs: `CREATE_VM_CONTEXT` without an Imagination memory context, the driver's reserved pages mapped into each, the VM model from K2c-1 | |
+| K2c-3 | Render contexts and `SUBMIT_JOBS`: geometry + fragment jobs turned into Apple TA/3D commands in the work rings (one command area per engine, rules 1-5) | |
+| K2c-4 | Completion: `drm_sched` fences signalled from the firmware's events (rule 5), timeouts | |
+
+**Running K2c-1:** as K2b, with `powervr.apple_selftest=3`. Expected: a
+`vm probe:` line per step until one says `ran on VM B`, then `back to VM
+A ... on VM A`, then the cube turning as before.
 
