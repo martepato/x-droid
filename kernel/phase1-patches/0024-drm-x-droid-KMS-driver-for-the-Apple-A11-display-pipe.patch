@@ -7,9 +7,12 @@ drivers/gpu/drm/h10p: a KMS driver for disp0 of the A11 (T8015), modelled
 on Orchard's adbe driver for the A9 and from iOS 16.7.16's
 AppleMobileDispH10P (docs/GPU-DRIVER.md, K3a-K3d). It adopts the mode
 iBoot leaves running (timing generator, DSI link and panel untouched)
-and offers one XRGB8888 primary plane on GenPipe 0:
+and offers one primary plane on GenPipe 0, XRGB8888 or XRGB2101010:
 
- - plane registers: format 0x5001c (iOS's 'BGRA' word 0x057c8001),
+ - plane registers: format 0x5001c (XRGB8888: iOS's 'BGRA' word
+   0x057c8001; XRGB2101010: iBoot's own 'b3a8' 0x03dc8001, 30-bit RGB
+   with an alpha plane the layer ignores, iBoot's second-plane registers
+   kept; iOS's single-plane 'w30r' is extended range, not DRM's format),
    base 0x50020 (physical - DRAM base), stride 0x50028; they are
    double-buffered and taken at the next frame boundary after the swap
    commit 0x4602c = 0x1000 | tag << 8;
@@ -36,8 +39,8 @@ Bring-up code for x-droid, not for upstream.
  drivers/gpu/drm/Makefile             |   1 +
  drivers/gpu/drm/h10p/Kconfig         |  14 +
  drivers/gpu/drm/h10p/Makefile        |   2 +
- drivers/gpu/drm/h10p/h10p_drv.c      | 879 +++++++++++++++++++++++++++
- 6 files changed, 899 insertions(+), 1 deletion(-)
+ drivers/gpu/drm/h10p/h10p_drv.c      | 887 +++++++++++++++++++++++++++
+ 6 files changed, 907 insertions(+), 1 deletion(-)
  create mode 100644 drivers/gpu/drm/h10p/Kconfig
  create mode 100644 drivers/gpu/drm/h10p/Makefile
  create mode 100644 drivers/gpu/drm/h10p/h10p_drv.c
@@ -111,18 +114,18 @@ index 000000000..b81b09b65
 +obj-$(CONFIG_DRM_APPLE_H10P) += h10p_drv.o
 diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
 new file mode 100644
-index 000000000..9633606f5
+index 000000000..f80acdd8d
 --- /dev/null
 +++ b/drivers/gpu/drm/h10p/h10p_drv.c
-@@ -0,0 +1,879 @@
+@@ -0,0 +1,887 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * DRM/KMS driver for the Apple A11 (T8015) display pipe, disp0.
 + *
 + * iBoot leaves the MIPI DSI link, the panel and the timing generator running.
 + * This driver adopts that mode and never programs timings, clocks or the
-+ * link. It offers one XRGB8888 primary plane on the pipe's first GenPipe
-+ * layer. The plane's registers are double-buffered: writes land in a pending
++ * link. It offers one primary plane, XRGB8888 or XRGB2101010, on the pipe's
++ * first GenPipe layer. The plane's registers are double-buffered: writes land in a pending
 + * copy, and a swap commit makes the pipe take them at the next frame
 + * boundary. A flip event therefore never arrives before the new buffer is
 + * being scanned out.
@@ -150,9 +153,13 @@ index 000000000..9633606f5
 + *    frame N + 1. A flip therefore completes at the first bit 10 where the
 + *    live base and format are the committed ones, the tag being a
 + *    fallback;
-+ *  - XRGB8888 is iOS's 'BGRA' format word 0x057c8001. iBoot's own surface
-+ *    is a two-plane 'b3a8' (0x03dc8001) whose first plane Linux sees as
-+ *    x2r10g10b10.
++ *  - XRGB8888 is iOS's 'BGRA' format word 0x057c8001. XRGB2101010 is
++ *    iBoot's own 'b3a8' (0x03dc8001): 30-bit RGB in plane 0 and an 8-bit
++ *    alpha plane, which the layer ignores (iBoot's is all zeros and the
++ *    image shows). The plane keeps iBoot's second-plane registers (its
++ *    buffer is in iBoot's carve-out); only plane 0 is ever programmed.
++ *    iOS's single-plane 10-bit 'w30r' is an extended-range (wide gamut)
++ *    encoding, not DRM's XRGB2101010.
 + *
 + * Disabling the CRTC scans out iBoot's surface again, cleared to black, in
 + * iBoot's format: the layer and the link are never switched off.
@@ -257,6 +264,7 @@ index 000000000..9633606f5
 +	bool vbl_enabled;
 +
 +	/* Staged by the plane update, committed by the CRTC flush. */
++	u32 next_format;
 +	u32 next_base;
 +	u32 next_stride;
 +	bool next_dirty;
@@ -483,6 +491,8 @@ index 000000000..9633606f5
 +	/* Checked in atomic_check. */
 +	if (!h10p_pa_to_bus(h, drm_fb_dma_get_gem_addr(fb, new_state, 0), H10P_ALIGN, &bus))
 +		return;
++	h->next_format = fb->format->format == DRM_FORMAT_XRGB2101010 ? h->boot_format :
++			 H10P_FMT_XRGB8888;
 +	h->next_base = bus;
 +	h->next_stride = fb->pitches[0];
 +	h->next_dirty = true;
@@ -504,6 +514,7 @@ index 000000000..9633606f5
 +
 +static const u32 h10p_formats[] = {
 +	DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_XRGB2101010,
 +};
 +
 +static const u64 h10p_modifiers[] = {
@@ -533,7 +544,7 @@ index 000000000..9633606f5
 +	crtc->state->event = NULL;
 +	if (h->next_dirty) {
 +		h->next_dirty = false;
-+		h10p_commit(h, H10P_FMT_XRGB8888, h->next_base, h->next_stride, &event);
++		h10p_commit(h, h->next_format, h->next_base, h->next_stride, &event);
 +	}
 +	if (!event)
 +		return;

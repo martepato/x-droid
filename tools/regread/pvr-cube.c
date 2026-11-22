@@ -6,6 +6,7 @@
  *   pvr-cube [show | dump FILE] [at DEG] [W H]    default 75 degrees, 256 x 256
  *   pvr-cube queue [W H]
  *   pvr-cube kms [SECONDS]                       default 10 s, /dev/dri/card1
+ *   pvr-cube kms10 [SECONDS]                     the same in XRGB2101010
  *
  * Creates a VM and three buffers in it: the VDM stream with its PPP state
  * and vertices (general heap), the shaders (USC code heap) and the render
@@ -32,7 +33,8 @@
  * frame the GPU renders the cube at the next angle (one degree per frame)
  * straight into the buffer not being scanned out (render format 1,
  * xrgb8888), then the tool flips to it and waits for the flip's event. No
- * copies. Prints frames per second and the average render time.
+ * copies. Prints frames per second and the average render time. "kms10":
+ * the same with XRGB2101010 buffers and render format 0 (x2r10g10b10).
  *
  * Needs a kernel booted with powervr.apple_selftest=1 (the kernel's job
  * must have run once; a running cube, selftest 2, makes submissions -EBUSY).
@@ -402,7 +404,7 @@ static void dump(volatile u32 *img, const struct gfx_target *t, const char *path
 }
 
 /* K3d: the cube on the whole screen through KMS, rendered into the scanout buffers */
-static int kms_cube(u64 seconds)
+static int kms_cube(u64 seconds, int ten)
 {
 	const x_u64 stream_va = 0x2000000000ULL, usc_va = 0x1180000000ULL;
 	const x_u64 target_va[2] = { 0x2000100000ULL, 0x2000100000ULL + 0x1000000ULL };
@@ -422,7 +424,8 @@ static int kms_cube(u64 seconds)
 		struct kms_prime_handle ex = { 0, 0x80000 | O_RDWR, -1 }, im = { 0, 0, -1 };
 		struct x_pvr_vm_map_args m = { 0 };
 
-		must("dumb buffer", kms_new_buf(&k, &b[i]));
+		must("dumb buffer", kms_new_buf_fmt(&k, &b[i], ten ? KMS_FMT_XRGB2101010 :
+								       KMS_FMT_XRGB8888));
 		ex.handle = b[i].handle;
 		must("PRIME_HANDLE_TO_FD", kms_ioctl(k.fd, KMS_IOCTL_PRIME_HANDLE_TO_FD, &ex));
 		im.fd = ex.fd;
@@ -439,11 +442,12 @@ static int kms_cube(u64 seconds)
 	t.height = k.height;
 	t.stride_px = b[0].pitch / 4;
 	t.rows = k.height;
-	t.format = GFX_FMT_XRGB8888;
+	t.format = ten ? GFX_FMT_X2R10G10B10 : GFX_FMT_XRGB8888;
 	if (t.width > 1152 || t.height > 2464 || b[0].pitch % 16)
 		fail("kms: mode too large for the render library");
 	stream = new_bo(vm.handle, 0x4000, stream_va, &h_stream);
 	usc = new_bo(vm.handle, 0x4000, usc_va, &h_usc);
+	out(1, ten ? "pvr-cube: XRGB2101010\n" : "pvr-cube: XRGB8888\n");
 	put_hex("pvr-cube: kms ", t.width, 4);
 	put_hex(" x ", t.height, 4);
 	put_hex(", pitch ", b[0].pitch, 4);
@@ -509,15 +513,16 @@ static void run(int argc, char **argv)
 	u64 deg2 = 75;			/* the second render's angle */
 	u64 w, h;
 
-	if (argc > a && seq(argv[a], "kms")) {
+	if (argc > a && (seq(argv[a], "kms") || seq(argv[a], "kms10"))) {
 		u64 seconds = 10;
+		int ten = seq(argv[a], "kms10");
 
 		if (argc > a + 1 && (!parse(argv[a + 1], &seconds) || !seconds || seconds > 3600))
-			fail("usage: pvr-cube kms [SECONDS]");
+			fail("usage: pvr-cube kms|kms10 [SECONDS]");
 		fd = sys6(SYS_openat, AT_FDCWD, (long)"/dev/dri/renderD128", O_RDWR, 0, 0, 0);
 		if (fd < 0)
 			fail("cannot open /dev/dri/renderD128");
-		quit(kms_cube(seconds));
+		quit(kms_cube(seconds, ten));
 	}
 	if (argc > a && seq(argv[a], "queue")) {
 		do_queue = 1;

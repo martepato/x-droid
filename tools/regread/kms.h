@@ -45,6 +45,12 @@ struct kms_crtc {
 struct kms_create_dumb { u32 height, width, bpp, flags, handle, pitch; u64 size; };
 struct kms_map_dumb { u32 handle, pad; u64 offset; };
 struct kms_fb_cmd { u32 fb_id, width, height, pitch, bpp, depth, handle; };
+struct kms_fb_cmd2 {
+	u32 fb_id, width, height, pixel_format, flags;
+	u32 handles[4], pitches[4], offsets[4];
+	u32 _pad;
+	u64 modifier[4];
+};
 struct kms_page_flip { u32 crtc_id, fb_id, flags, reserved; u64 user_data; };
 struct kms_prime_handle { u32 handle, flags; int fd; };
 
@@ -61,6 +67,10 @@ struct kms_event_vblank {
 #define KMS_IOCTL_PAGE_FLIP	KMS_IOWR(0xb0, sizeof(struct kms_page_flip))
 #define KMS_IOCTL_CREATE_DUMB	KMS_IOWR(0xb2, sizeof(struct kms_create_dumb))
 #define KMS_IOCTL_MAP_DUMB	KMS_IOWR(0xb3, sizeof(struct kms_map_dumb))
+#define KMS_IOCTL_ADDFB2	KMS_IOWR(0xb8, sizeof(struct kms_fb_cmd2))
+
+#define KMS_FMT_XRGB8888	0x34325258	/* 'XR24' */
+#define KMS_FMT_XRGB2101010	0x30335258	/* 'XR30' */
 #define KMS_IOCTL_PRIME_HANDLE_TO_FD	KMS_IOWR(0x2d, sizeof(struct kms_prime_handle))
 #define KMS_IOCTL_PRIME_FD_TO_HANDLE	KMS_IOWR(0x2e, sizeof(struct kms_prime_handle))
 
@@ -125,12 +135,12 @@ static long kms_open(struct kms *k, const char *path)
 	return 0;
 }
 
-/* An XRGB8888 dumb buffer of the mode's size, mapped, with a framebuffer. */
-static long kms_new_buf(struct kms *k, struct kms_buf *b)
+/* A dumb buffer of the mode's size, mapped, with a framebuffer of format fourcc. */
+static long kms_new_buf_fmt(struct kms *k, struct kms_buf *b, u32 fourcc)
 {
 	struct kms_create_dumb c = { k->height, k->width, 32, 0, 0, 0, 0 };
 	struct kms_map_dumb m = { 0 };
-	struct kms_fb_cmd f = { 0 };
+	struct kms_fb_cmd2 f = { 0 };
 	long err, map;
 
 	err = kms_ioctl(k->fd, KMS_IOCTL_CREATE_DUMB, &c);
@@ -146,11 +156,10 @@ static long kms_new_buf(struct kms *k, struct kms_buf *b)
 		return map;
 	f.width = k->width;
 	f.height = k->height;
-	f.pitch = c.pitch;
-	f.bpp = 32;
-	f.depth = 24;
-	f.handle = c.handle;
-	err = kms_ioctl(k->fd, KMS_IOCTL_ADDFB, &f);
+	f.pixel_format = fourcc;
+	f.handles[0] = c.handle;
+	f.pitches[0] = c.pitch;
+	err = kms_ioctl(k->fd, KMS_IOCTL_ADDFB2, &f);
 	if (err)
 		return err;
 	b->handle = c.handle;
@@ -159,6 +168,12 @@ static long kms_new_buf(struct kms *k, struct kms_buf *b)
 	b->fb = f.fb_id;
 	b->map = (volatile u32 *)map;
 	return 0;
+}
+
+/* An XRGB8888 dumb buffer of the mode's size, mapped, with a framebuffer. */
+static inline long kms_new_buf(struct kms *k, struct kms_buf *b)
+{
+	return kms_new_buf_fmt(k, b, KMS_FMT_XRGB8888);
 }
 
 static long kms_set(struct kms *k, struct kms_buf *b)

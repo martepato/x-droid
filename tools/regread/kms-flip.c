@@ -4,6 +4,7 @@
  * milestone K3d, docs/GPU-DRIVER.md; the driver is drivers/gpu/drm/h10p).
  *
  *   kms-flip [CARD] [FRAMES]     default /dev/dri/card1, 300 frames
+ *   kms-flip grad [SECONDS]      10-bit gradient test, default 15 s
  *
  * Two XRGB8888 dumb buffers on a dark blue background; every frame draws a
  * white bar 64 rows further down into the buffer not being scanned out and
@@ -12,6 +13,13 @@
  * sequence number (a flip that took more than one frame). A torn frame
  * would show the bar split; at 60 Hz the bar crosses the screen in about
  * 0.65 s.
+ *
+ * "grad": one XRGB2101010 buffer with four horizontal bands, top to
+ * bottom: a dark grey ramp (black to a quarter, 256 levels of 10 bits), the
+ * same ramp rounded to 8-bit steps (64 levels), a full black-to-white ramp
+ * in 10 bits (1024 levels) and the same in 8-bit steps (256 levels). If
+ * the 10 bits reach the panel, bands 1 and 3 look smoother (no visible
+ * steps) than bands 2 and 4.
  *
  * Holds DRM master while it runs: the console comes back when it exits.
  *
@@ -84,6 +92,45 @@ static void rows(struct kms *k, struct kms_buf *b, u32 y0, u32 n, u32 v)
 			b->map[y * stride + x] = v;
 }
 
+static void grey10(struct kms *k, struct kms_buf *b, u32 y0, u32 y1, u32 top, int step8)
+{
+	u32 x, y, v, stride = b->pitch / 4;
+
+	for (x = 0; x < k->width; x++) {
+		v = (u32)((u64)x * top / (k->width - 1));	/* 0..top, 10-bit code */
+		if (step8)
+			v &= ~3u;				/* an 8-bit level */
+		v = v << 20 | v << 10 | v;
+		for (y = y0; y < y1; y++)
+			b->map[y * stride + x] = v;
+	}
+}
+
+static void grad(u64 seconds)
+{
+	struct kms k;
+	struct kms_buf b;
+	u32 q;
+
+	must("open", kms_open(&k, "/dev/dri/card1"));
+	must("XRGB2101010 buffer", kms_new_buf_fmt(&k, &b, KMS_FMT_XRGB2101010));
+	q = k.height / 4;
+	grey10(&k, &b, 0, q, 255, 0);
+	grey10(&k, &b, q, 2 * q, 255, 1);
+	grey10(&k, &b, 2 * q, 3 * q, 1023, 0);
+	grey10(&k, &b, 3 * q, k.height, 1023, 1);
+	__asm__ volatile("dsb st" ::: "memory");
+	must("SETCRTC (XRGB2101010)", kms_set(&k, &b));
+	put_dec(PROG ": grad: 10-bit / 8-bit bands for ", seconds);
+	out(1, " s\n");
+	{
+		struct { long sec, nsec; } ts = { (long)seconds, 0 };
+
+		sys6(SYS_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
+	}
+	quit(0);
+}
+
 static void run(int argc, char **argv)
 {
 	const char *card = argc > 1 ? argv[1] : "/dev/dri/card1";
@@ -94,6 +141,12 @@ static void run(int argc, char **argv)
 	struct kms_event_vblank ev;
 	u64 t0 = 0, t1 = 0, n;
 
+	if (argc > 1 && seq(argv[1], "grad")) {
+		n = 15;
+		if (argc > 2 && (!parse(argv[2], &n) || !n || n > 3600))
+			fail("usage: kms-flip grad [SECONDS]");
+		grad(n);
+	}
 	if (argc > 2) {
 		if (!parse(argv[2], &n) || !n || n > 100000)
 			fail("usage: kms-flip [CARD] [FRAMES]");
