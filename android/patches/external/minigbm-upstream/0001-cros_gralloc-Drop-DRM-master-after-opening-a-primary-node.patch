@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 22:06:47 +0100
+Subject: [PATCH] cros_gralloc: Drop DRM master after opening a primary node
+
+On a display without a render node (a KMS-only driver, for example
+x-droid's driver for the Apple A11 display pipe) the allocator opens
+the card node. The kernel makes the first process to open a primary
+node its DRM master, and the allocator service usually starts before
+the composer: drm_hwcomposer's drmSetMaster() then fails ("DRM/KMS
+master access required") and it runs headless, while the screen keeps
+showing the kernel console's framebuffer.
+
+Allocation needs no master rights: dumb buffers and PRIME export work
+for any client of the primary node. Drop them right after opening, so
+the composer can take them.
+---
+ cros_gralloc/cros_gralloc_driver.cc | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/cros_gralloc/cros_gralloc_driver.cc b/cros_gralloc/cros_gralloc_driver.cc
+index 047a39b..63abf26 100644
+--- a/cros_gralloc/cros_gralloc_driver.cc
++++ b/cros_gralloc/cros_gralloc_driver.cc
+@@ -103,6 +103,15 @@ static struct driver *init_try_node_path(char const *node)
+ 	if (fd < 0)
+ 		return NULL;
+ 
++	/*
++	 * The first process to open a primary (card) node becomes its DRM
++	 * master. Buffer allocation needs no master rights (dumb buffers,
++	 * PRIME export), but while this process holds them the composer's
++	 * drmSetMaster() fails and it has no display: give them back.
++	 */
++	if (drmGetNodeTypeFromFd(fd) == DRM_NODE_PRIMARY && drmIsMaster(fd))
++		drmDropMaster(fd);
++
+ 	drv = drv_create(fd, NULL);
+ 	if (!drv)
+ 		close(fd);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -212,18 +212,29 @@ fi
 command -v repo >/dev/null 2>&1 || export PATH="$HOME/bin:$PATH"
 
 # --- 2. patches to platform projects ------------------------------------------
-if [ "$STEP_PATCH" = 1 ]; then
-  log "Applying android/patches"
-  [ -d "$DEVICE_DIR" ] || die "$DEVICE_DIR is missing; run with STEP_SYNC=1 first"
-  # android/patches/<project path>/NNNN-*.patch, any depth
+# android/patches/<project path>/NNNN-*.patch, any depth, each series on the
+# commit the manifest asks for, so patches never stack on old ones. Some
+# projects (external/minigbm-upstream, ...) only exist once `breakfast` has
+# fetched the device's dependencies: "deferred" skips those that are missing
+# (the build step applies them after breakfast), "all" requires every one.
+apply_android_patches() { # deferred | all
+  local pdir path base
   while IFS= read -r pdir; do
     path="${pdir#"$REPO_DIR"/android/patches/}"
-    [ -d "$ANDROID_DIR/$path" ] || die "android/patches/$path has no project at $ANDROID_DIR/$path"
-    # The commit the manifest asks for, so patches never stack on old ones.
+    if [ ! -d "$ANDROID_DIR/$path" ]; then
+      [ "$1" = deferred ] || die "android/patches/$path has no project at $ANDROID_DIR/$path"
+      echo "$path: not checked out yet, patched after breakfast"
+      continue
+    fi
     base="$(cd "$ANDROID_DIR" && repo forall "$path" -c 'git rev-parse "$REPO_LREV"')"
     [ -n "$base" ] || die "cannot resolve the manifest revision of $path"
     apply_series "$ANDROID_DIR/$path" "$base" "$pdir"
   done < <(find "$REPO_DIR/android/patches" -name '*.patch' -exec dirname {} \; | sort -u)
+}
+if [ "$STEP_PATCH" = 1 ]; then
+  log "Applying android/patches"
+  [ -d "$DEVICE_DIR" ] || die "$DEVICE_DIR is missing; run with STEP_SYNC=1 first"
+  apply_android_patches deferred
 fi
 
 # --- 3. kernel ------------------------------------------------------------------
@@ -310,6 +321,13 @@ if [ "$STEP_BUILD" = 1 ]; then
     source build/envsetup.sh
     # breakfast also fetches the trees listed in lineage.dependencies.
     breakfast snowcastle "$VARIANT" || exit 1
+    # The projects breakfast has just fetched (already patched ones are
+    # left alone).
+    if [ "$STEP_PATCH" = 1 ]; then
+      set -eu
+      apply_android_patches all
+      set +eu
+    fi
     m -j"$JOBS" snow || exit 1
   ) || die "the Android build failed"
 fi
