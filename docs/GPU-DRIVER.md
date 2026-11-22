@@ -323,7 +323,7 @@ phone instead of guessing.
 | --- | --- | --- |
 | K2c-1 | VM switch probe (`powervr.apple_selftest=3`): which means make the GPU take a new root | **done** (2026-11-22): only the host's MMU register writes + TLB invalidation; model: one VM at a time |
 | K2c-2 | User VMs: `CREATE_VM_CONTEXT` without an Imagination memory context, A11 heaps, `pvr_apple_switch_vm()` (patch 0014); checked from userspace with `pvr-test` | **passes on the phone** (2026-11-22) |
-| K2c-3 | `SUBMIT_JOBS`: a client's render (its stream, target, colour) run through the kernel's TA/3D commands in its VM, synchronously (patches 0015-0016); checked with `pvr-cube` | written, host-tested, compile-checked (2026-11-22) |
+| K2c-3 | `SUBMIT_JOBS`: a client's render (its stream, target, colour) run through the kernel's TA/3D commands in its VM, synchronously (patches 0015-0016); checked with `pvr-cube` | **renders on the phone** (2026-11-22) |
 | K2c-4 | Completion: `drm_sched` fences signalled from the firmware's events (rule 5), timeouts | |
 
 **Running K2c-1:** as K2b, with `powervr.apple_selftest=3`. Expected: a
@@ -480,4 +480,22 @@ pvr-cube show
 Expected: two lines ending in `ok`, then `pvr-cube: the GPU rendered the cube
 for userspace`, and the cube (75 degrees) on a violet square in the middle of
 the screen.
+
+**K2c-3 on the phone (2026-11-22, patches 0001-0016, `powervr.apple_selftest=1`).**
+The GPU renders the cube for userspace at the first try, in the client's VM,
+from the client's buffers:
+
+```
+pvr-cube: 0x0100 x 0x0100 target, buffers mapped in a new VM
+  render at 0x1e degrees: corner 0xe66337ff, centre 0xc00003ff, clear 0x00afbc cube 0x005044 untouched 0x000000  ok
+  render at 0x4b degrees: corner 0xe66337ff, centre 0xc00fffff, clear 0x00b61a cube 0x0049e6 untouched 0x000000  ok
+  shown in the middle of /dev/fb0
+pvr-cube: the GPU rendered the cube for userspace
+```
+
+Every pixel written (clear + cube = 65536), the centre a blue face at 30
+degrees and a cyan one at 75. Also passing: 640x480, the panel's 1125x2436
+into a client buffer (11 MB), and an odd 100x37. Each run creates a VM and
+three buffers and destroys them after (the reserved mappings come and go
+with the VM); the GPU stays on the last client VM until the next switch.
 
