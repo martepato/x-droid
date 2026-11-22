@@ -637,7 +637,7 @@ and the GPU renders straight into the buffer being scanned out (GPU.md
 | K3a | From the kext: each block's offset in `disp0`, the GenPipe layer's base and stride registers, the VFTG's frame/vblank status. Confirmed read-only on the phone: the live layer base reads the scanout address, its stride 4544 | **done** (2026-11-22): GenPipe 0 at `disp0` + `0x50000`, base `0x50020` = scanout - `0x800000000`, stride `0x50028` = 4544 |
 | K3b | Vblank: the frame counter or interrupt at 60 Hz, read-only first | **done** (2026-11-22): status bits 20/21 of `+0x45818` at 60/s, interrupt on AIC 217 (disp0's third) with them enabled in `+0x4581c` |
 | K3c | A page flip from the kernel: the layer base switched between two buffers at the frame boundary (directly at vblank, or through PIODMA as iOS does); the cube without tearing | **flip works** (2026-11-22, probe v3): the layer registers are double-buffered; `+0x4602c = 0x1000 \| tag << 8` commits them at the next frame, `+0x46030` bits 11:8 report the tag. The cube through it: with K3d |
-| K3d | A KMS driver that adopts iBoot's mode (as Orchard's `adbe`), its planes scanning out the GPU's buffers, vblank events | **done** (2026-11-22): `drivers/gpu/drm/h10p` (patch 0024) replaces simpledrm, one XRGB8888 plane, flips at 60 Hz with events; the cube full screen at 60 fps, rendered by the GPU straight into the scanout buffers (patch 0025, `pvr-cube kms`) |
+| K3d | A KMS driver that adopts iBoot's mode (as Orchard's `adbe`), its planes scanning out the GPU's buffers, vblank events | **done** (2026-11-22): `drivers/gpu/drm/h10p` (patch 0024) replaces simpledrm, one XRGB8888 plane, flips at 60 Hz with events; the cube full screen at 60 fps, rendered by the GPU straight into the scanout buffers (patch 0025, `pvr-cube kms`); XRGB2101010 too, 10-bit confirmed on the panel |
 
 ### K3a: the layer registers (2026-11-22)
 
@@ -883,9 +883,28 @@ modelled on Orchard's `adbe`):
   - Result: 600 frames at 59.96 fps, 1.4 ms of GPU time per frame. The
     screen showed the cube spinning correctly.
 
-**Open:** XRGB2101010 on the plane (iOS's 'w30r' word would be
-`0x017c8001`, unchecked), Mesa on top (no milestone yet), and runtime power management
-of the display.
+**10-bit (XRGB2101010) on the plane.** iOS's only single-plane 10-bit
+layer format, 'w30r' (word `0x017c8001` by the rules above), is
+CoreVideo's wide-gamut extended-range encoding (0.0-1.0 at about codes
+384-895), not DRM's XRGB2101010. The standard-range 10-bit format is
+iBoot's own 'b3a8': 30-bit RGB in plane 0 plus an 8-bit alpha plane.
+- **The alpha plane is ignored:** iBoot's alpha plane (`0x50024` =
+  `0xb20b4000`, stride `0x440`, in iBoot's carve-out) is all zeros, and the
+  image still shows.
+- **The driver** offers XRGB2101010 with iBoot's word `0x03dc8001` and
+  never programs plane 1, which keeps iBoot's registers. fbdev stays on
+  XRGB8888 (fbdev has no depth 30).
+- **On the phone:**
+  - `pvr-cube kms10`: the GPU renders x2r10g10b10 (render format 0) into
+    XRGB2101010 scanout buffers, 300 frames at 59.96 fps, 1.4 ms per
+    frame.
+  - `kms-flip grad` shows four bands: dark and full grey ramps in 10-bit
+    and the same rounded to 8-bit steps. The 10-bit bands looked smoother
+    than the 8-bit ones, so the 10 bits reach the panel (with the pipe's
+    dither stage in between).
+
+**Open:** Mesa on top (no milestone yet) and runtime power management of
+the display.
 
 ## The development loop: kexec instead of DFU (2026-11-22)
 
