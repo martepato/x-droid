@@ -922,8 +922,69 @@ def default_tverts():
     return [c for v in (tl, tr, bl, tr, br, bl) for c in v]
 
 
+# The rotating cube (XD_DRAW_CUBE=1, frame time XD_CUBE_T): buffer = the 4x4
+# MVP matrix (column-major, Metal float4x4) then 36 vertices (x y z, r g b a)
+# for scripts/host/kernels/vcube.metal (vcube: o.pos = mvp * pos on the GPU;
+# fcol). Same draw state as the per-vertex colour (one vec4 varying); its
+# launch takes all 16 register chunks (field 0: the matrix needs more than
+# one chunk; iOS counts the exact number, more only costs parallelism).
+# Back faces are culled with PPP_CTRL bits 0-1 (XD_PPP_CULL; Orchard: cull
+# mode there), so the convex cube needs no depth buffer.
+CUBE_FACES = [   # (normal axis, sign, colour); vertices CCW seen from outside
+    (0, 1, (1, 0, 0)), (0, -1, (0, 1, 1)), (1, 1, (0, 1, 0)),
+    (1, -1, (1, 0, 1)), (2, 1, (0, 0, 1)), (2, -1, (1, 1, 0))]
+
+
+def cube_on():
+    return os.environ.get("XD_DRAW_CUBE", "0") == "1"
+
+
+def mat_mul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
+
+
+def cube_mvp(t):
+    """Perspective (Metal clip space, z in 0..w) x view (camera 4.5 units
+    back) x model (rotations about y and x by t), row-major."""
+    W, H = render_size()
+    # x scale: the cube's bounding sphere (radius sqrt 3, 4.5 units away)
+    # spans 80 % of the render's width; y scale keeps pixels square
+    near, far = 1.0, 10.0
+    sx = 0.8 * math.sqrt(4.5 ** 2 - 3) / math.sqrt(3)
+    proj = [[sx, 0, 0, 0], [0, sx * W / H, 0, 0],
+            [0, 0, far / (near - far), near * far / (near - far)], [0, 0, -1, 0]]
+    view = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, -4.5], [0, 0, 0, 1]]
+    cy, sy, cx, sx = math.cos(t), math.sin(t), math.cos(0.7 * t), math.sin(0.7 * t)
+    ry = [[cy, 0, sy, 0], [0, 1, 0, 0], [-sy, 0, cy, 0], [0, 0, 0, 1]]
+    rx = [[1, 0, 0, 0], [0, cx, -sx, 0], [0, sx, cx, 0], [0, 0, 0, 1]]
+    return mat_mul(proj, mat_mul(view, mat_mul(ry, rx)))
+
+
+def cube_tris():
+    """36 vertices (x, y, z, colour): two CCW triangles per face."""
+    out = []
+    for ax, sg, col in CUBE_FACES:
+        u, v = [(1, 2), (2, 0), (0, 1)][ax]
+        def p(a, b):
+            q = [0.0, 0.0, 0.0]
+            q[ax], q[u], q[v] = sg, a * sg, b
+            return q
+        quad = [p(-1, -1), p(1, -1), p(1, 1), p(-1, 1)]
+        for i in (0, 1, 2, 0, 2, 3):
+            out.append((quad[i], col))
+    return out
+
+
+def cube_data(t):
+    m = cube_mvp(t)
+    data = [m[r][c] for c in range(4) for r in range(4)]          # column-major
+    for pos, col in cube_tris():
+        data += list(pos) + list(col) + [1.0]
+    return data
+
+
 def vary_on():
-    return os.environ.get("XD_DRAW_VARY", "0") == "1"
+    return os.environ.get("XD_DRAW_VARY", "0") == "1" or cube_on()
 
 
 def default_cverts():
@@ -945,6 +1006,8 @@ def draw_verts():
     if not v:
         return None
     if v == "1":
+        if cube_on():
+            return cube_data(float(os.environ.get("XD_CUBE_T", "0.6")))
         return default_cverts() if vary_on() else default_tverts() if tex_on() else default_verts()
     return [float(x) for x in v.split(",")]
 
@@ -969,7 +1032,7 @@ def ta_draw_stream(W, H, tx, ty):
         [0x00020000, 0x08010000 if vary_on() else 0x06010000 if tex_on() else 0x04010000],   # OUTPUT_SEL
         [0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000],
         [0x00000c00, 0x80000000 | (tx - 1), ty - 1, f(W / 2), f(W / 2 * vk), f(H / 2), f(-H / 2 * vk), 0, f(1.0)],
-        [0x00210000, 0x1e3ce508, 0x000004a0],
+        [0x00210000, 0x1e3ce508, 0x000004a0 | int(os.environ.get("XD_PPP_CULL", "0"), 0) & 3],   # PPP_CTRL: cull
         [0x00000020, 0],
     ]
     term = [0x02000000, (tx - 1) << 18 | (ty - 1), 0]
@@ -985,7 +1048,7 @@ def ta_draw_stream(W, H, tx, ty):
     for n, a in ptrs[:-1]:
         words += pp(n, a)
     verts = draw_verts()
-    count = len(verts) // (6 if vary_on() else 4 if tex_on() else 2) if verts else 3   # INDEX_LIST2
+    count = (36 if cube_on() else len(verts) // (6 if vary_on() else 4 if tex_on() else 2)) if verts else 3
     words += [0x6e440600, count, 0, 0, 0xaa] + pp(*ptrs[-1]) + [0xc0000000]
     s = struct.pack("<%dI" % len(words), *words)
     unif = [float(v) for v in os.environ.get("XD_DRAW_FS_UNIF", "").split(",") if v]
@@ -1033,7 +1096,8 @@ def draw_programs():
     vmain = AGC_VMAIN
     extra = []
     if draw_verts():
-        name, src, frag = (("vcol", "vcol.metal", "fcol") if vary_on() else ("vtex", "vtex.metal", "ftex")
+        name, src, frag = (("vcube", "vcube.metal", "fcol") if cube_on() else ("vcol", "vcol.metal", "fcol")
+                           if vary_on() else ("vtex", "vtex.metal", "ftex")
                            if tex_on() else ("vbuf", "vbuf.metal", "fmain"))
         obj = os.path.join(REPO, ".cache", "frag", "%s.vertex.obj" % name)
         if not os.path.exists(obj):
@@ -1045,7 +1109,7 @@ def draw_programs():
             # pack, tile store, stop; compiled for BGRA8, so its store is the
             # 8-bit one: keep the iterate, take pack + store for the target
             # format as colour_pixel_shader does
-            fobj = os.path.join(REPO, ".cache", "frag", "vcol.fragment.obj")
+            fobj = os.path.join(REPO, ".cache", "frag", "%s.fragment.obj" % name)
             fcode = sections_of(open(fobj, "rb").read())[("__TEXT", "__text")]
             fmain = fcode[:8] + G10_PACK_F16 + bytes.fromhex(PBE_FMT[fmt3d()][1]) + G10_STOP
             extra = [(DRAW_VARYING, VARYING_VEC4)]
@@ -1069,7 +1133,8 @@ def draw_programs():
         ua = GPU_DATA_VA + VERTS_PTR_OFF                 # u0:u1 = the vertex buffer's address
         # launch bit 36: as iOS per shader (set for vcol and vmain, clear for vbuf and vtex)
         vs = (struct.pack("<QQ", 0x03 | 2 << 21 | (ua >> 2) << 26,
-                          0x1001f | (1 << 36 if vary_on() else 0) | (DRAW_VMAIN >> 6) << 38) + G10_STOP)   # vtex: clear
+                          (0x1000f if cube_on() else 0x1001f) | (1 << 36 if os.environ.get("XD_VS_BIT36", "1" if vary_on() else "0") == "1" else 0)
+                          | (DRAW_VMAIN >> 6) << 38) + G10_STOP)   # vtex, vbuf: clear
     return [(DRAW_VS_PROG, vs), (DRAW_FS_PROG, fs), (DRAW_VMAIN, vmain), (DRAW_FMAIN, fmain)] + extra
 
 
