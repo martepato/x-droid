@@ -77,7 +77,7 @@ variant keeps the first part and replaces the second:
 | | What | Status |
 | --- | --- | --- |
 | K2a | powervr probes the A11, boots the firmware, sends the init data; the gfx-kf self-tests (clear, endless cube) run from powervr (patches 0008-0009, `CONFIG_DRM_POWERVR_APPLE`) | **runs on the phone** (2026-11-22): probe, firmware init, endless cube, `renderD128` |
-| K2b | Jobs on powervr's page tables: the kernel VM context's root at `T+0x914c`, the self-test's memory mapped through powervr's MMU code instead of the heap's own tables (patches 0011-0012) | written, host-tested and compile-checked (2026-11-22) |
+| K2b | Jobs on powervr's page tables: the kernel VM context's root at `T+0x914c`, the self-test's memory mapped through powervr's MMU code instead of the heap's own tables (patches 0011-0012) | **runs on the phone** (2026-11-22) |
 | K2c | `CREATE_VM_CONTEXT`, `CREATE_CONTEXT` and `SUBMIT_JOBS` (geometry + fragment) translated into Apple TA/3D commands, completion through the firmware's stamps and `drm_sched` fences | |
 | K2d | A userspace test: allocate, map, submit a clear and the cube through the UAPI | |
 
@@ -266,4 +266,20 @@ context's at 0x...` and `self-test: 12 GPU mappings (3928 pages) through
 powervr's page tables`, then the cube as before (status line `0 in
 flight`). `powervr.apple_heap_tables=1` gives K2a's behaviour for
 comparison.
+
+**K2b on the phone (2026-11-22, patches 0001-0012, same command line as
+K2a).** The GPU runs on powervr's page tables at the first try:
+
+```
+powervr 204000000.gpu: GPU page-table root: the kernel VM context's at 0x0000000801558000
+powervr 204000000.gpu: self-test: cube on 1125x2436 at 0x8b1624000 (stride 1136 px)
+powervr 204000000.gpu: self-test: 12 GPU mappings (3928 pages) through powervr's page tables
+powervr 204000000.gpu: GFX firmware initialized (213 us)
+powervr 204000000.gpu: self-test: cube frame 0: tiler 0 us, 3D 1080 us; turning at 60 frames/s
+powervr 204000000.gpu: self-test: cube frame 3600, 60 frames/s (last: tiler 187 us, 3D 1058 us), 7201 completion messages, 0 in flight
+```
+
+The root lies in ordinary kernel memory (powervr's page-table pages,
+written cached and cleaned with `dma_sync`), not in the firmware heap: the
+GPU walks powervr's tables, with the same speed as the lab's.
 
