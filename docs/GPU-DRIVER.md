@@ -80,3 +80,10 @@ within 6e-8 of double precision over all 360 degrees. The whole panel needs
 x-droid's m1n1 (`m1n1-patches/0001`: `x-droid,hidden-rows` on the
 framebuffer node); without it the target is Linux's part of the panel.
 Payload command line: as above with `xdroid_gfx_kf.selftest=2`.
+
+**First run of the kernel cube (2026-11-22, patches 0005-0006, new m1n1).**
+The thread starts and runs at 60 frames/s (the firmware's per-command
+messages arrive every 8 ms, two per frame), but the driver logged each of
+those messages at info level: 120 lines a second on the 115200-baud serial
+console kept the CPU printing and starved userspace (the shell no longer
+answered). Patch 0007 counts them instead.
