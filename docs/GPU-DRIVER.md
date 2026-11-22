@@ -25,7 +25,7 @@ userspace (the compiler), not for the kernel.
 | K1a | Init layout in C (`kernel/gfx/xdroid-gfx-layout.c`), byte for byte the lab's (`tools/gfx-layout-test/run.sh` against `gpu-lab.py golden`) | **done** (identical, 2026-11-22) |
 | K1b | Render job in C (`kernel/gfx/xdroid-gfx-render.c`): TA + 3D for a full-panel clear, checked word for word against `gpu-lab.py golden --job ta3d` (15,438 words, float register values from integer arithmetic) | **done** (identical, 2026-11-22) |
 | K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube + whole panel: **runs on the phone** (patches 0006-0007 + `m1n1-patches/0001`, 2026-11-22) |
-| K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands; steps K2a-K2d below | K2a written, compile-checked (2026-11-22) |
+| K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands; steps K2a-K2d below | K2a **runs on the phone** (2026-11-22) |
 | K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches") | |
 
 ## K2: the DRM interface
@@ -76,7 +76,7 @@ variant keeps the first part and replaces the second:
 
 | | What | Status |
 | --- | --- | --- |
-| K2a | powervr probes the A11, boots the firmware, sends the init data; the gfx-kf self-tests (clear, endless cube) run from powervr (patches 0008-0009, `CONFIG_DRM_POWERVR_APPLE`) | written and compile-checked on the Mac (2026-11-22) |
+| K2a | powervr probes the A11, boots the firmware, sends the init data; the gfx-kf self-tests (clear, endless cube) run from powervr (patches 0008-0009, `CONFIG_DRM_POWERVR_APPLE`) | **runs on the phone** (2026-11-22): probe, firmware init, endless cube, `renderD128` |
 | K2b | Jobs on powervr's VM: the kernel VM context's root at `T+0x914c`, the self-test's buffers as GEM objects mapped through `pvr_vm_map()` instead of the heap's own page tables | |
 | K2c | `CREATE_VM_CONTEXT`, `CREATE_CONTEXT` and `SUBMIT_JOBS` (geometry + fragment) translated into Apple TA/3D commands, completion through the firmware's stamps and `drm_sched` fences | |
 | K2d | A userspace test: allocate, map, submit a clear and the cube through the UAPI | |
@@ -200,3 +200,30 @@ retired command), then acknowledge it. The status line now ends with the
 count, which must stay near 0. Fewer completion messages
 than commands: the firmware can announce several retirements with one
 message (Orchard saw the same).
+
+**K2a on the phone (2026-11-22, patches 0001-0010, booted with
+`powervr.apple_enable=1 powervr.apple_selftest=2 cma=160M`).** powervr
+probes the A11 and the cube turns from its self-test; the in-flight fix
+holds:
+
+```
+xdroid-gfx-kf 204d20000.gfx-kf: gfx-kf: not started (boot with xdroid_gfx_kf.enable=1)
+powervr 204000000.gpu: apple/gfx-t8015.bin (381728 bytes) in window ..., heap ...
+powervr 204000000.gpu: GFX firmware running, Fender power state 1
+powervr 204000000.gpu: [drm] Apple GPU: CORE_ID 0x7e1, CORE_REVISION 0x0 (ID 0.0.7.225, not checked)
+powervr 204000000.gpu: self-test: cube on 1125x2436 at 0x8b1624000 (stride 1136 px)
+powervr 204000000.gpu: GFX firmware initialized (209 us)
+powervr 204000000.gpu: self-test: cube frame 0: tiler 0 us, 3D 1086 us; turning at 60 frames/s
+[drm] Initialized powervr 1.0.0 for 204000000.gpu on minor 1
+powervr 204000000.gpu: self-test: cube frame 3600, 60 frames/s (last: tiler 153 us, 3D 1071 us), 7201 completion messages, 0 in flight
+```
+
+- `/dev/dri/card1` and `/dev/dri/renderD128` exist (simpledrm is card0).
+- The firmware reports taking the init data (`T+0xb188` = 1) 209 us after
+  the init message. Frame 0's "tiler 0 us": the tiler had finished during
+  that wait.
+- With the retirement-event wait the firmware's in-flight count stays 0,
+  and it now sends one completion message per command (7201 for frame 0's
+  two commands plus 3600 frames of two), where it sent about 0.65 per
+  command before: each retirement is handled on its own.
+
