@@ -2358,3 +2358,55 @@ XD_DRAW_VERTS=1 XD_TA_HEAP=0x400000 XD_TA_HEAP_SIZE=0x3000000 XD_SIZE=1125x2436 
 - Lab: the vertices sit at stream page `+0x1000` (float2), their address
   at `+0x3e8`; INDEX_LIST2 = number of vertices; `default_verts()` builds
   the star and square for the render size.
+
+**Per-vertex colours and textures** (2026-11-22, step 3; iOS captures
+`v-vary64` and `v-tex64`: `ios-capture.sh NAME 64 64 --vary|--tex --all`):
+
+Both render exactly, with Apple's compiled shaders
+(`scripts/host/kernels/vcol.metal`, `vtex.metal`) and the draw state
+iOS's driver writes for them, word for word.
+
+- **Per-vertex colour** (`XD_DRAW_VARY=1 XD_DRAW_VERTS=1`, 6 floats per
+  vertex): the star and square with a colour per corner. Read back: square
+  corners white, orange (1, 0.5, 0), dark green (0, 0.4, 0), violet (0.5,
+  0, 1), its centre (0.50, 0.45, 0.00) = halfway along the orange - dark
+  green diagonal; star corners red, green, blue, cyan, magenta, yellow, the
+  centre (0.67, 0.67, 0.67) = the down triangle's average.
+- **Texture** (`XD_DRAW_TEX=1 XD_DRAW_VERTS=1`, x y u v per vertex): a
+  900x900 px square sampling iOS's 4x4 RGBA8 test texture (texel (x, y) =
+  0x10 (x + 1), 0x20 (y + 1), 0x5a, 0xff) with nearest filtering: all 16
+  texel blocks read back exact.
+
+What one varying changes, from the captures (plain draw -> vec4 colour /
+vec2 uv):
+
+| Piece | Plain | Colour (vec4) | uv (vec2) |
+| --- | --- | --- | --- |
+| VDM vertex output count (word after the state-program word) | 4 | 8 | 6 |
+| Varying chunk (Rogue VARYING0, f32 linear components) | `000c0000 0 0` | `.. 4 0` | `.. 2 0` |
+| PDS-state chunk | `c0 ffff8002 <fs> 0 0` | `.. <varying block> 2` | `c0 ffff8212 <fs> <varying block> 2` |
+| OUTPUT_SEL (vertex size) | `04010000` | `08010000` | `06010000` |
+| Varying block (USC memory; G10's counterpart of the A10's DOUTI program) | - | `05 05 00 00 0c 00 00 00 1f 01 01 00` x3 | `03 03 00 00 0c 00 00 00 1d 01 01 00` x3 |
+| Fragment launch | `0x9051f` | bit 15 set | bit 15 set |
+
+- The vertex launch's bit 36 follows the shader (set for vmain and vcol,
+  clear for vbuf and vtex); bits 38+ are the main offset (vcol and vtex at
+  USC `0x140`, found in the dumps).
+- **Texture binding**: the fragment state program first loads the texture
+  state (`17 00 10 00 | addr >> 2 << 26`) and the sampler (`13 00 10 18 |
+  addr >> 2 << 26`); iOS's words copied, only the address replaced. Texture
+  state (iOS's for the 4x4): `1b44050a` (RGBA8 `0x44050a`, twiddled
+  `0x0a`, width - 1 at bit 27), `00000600` (height - 1 at bit 41: the
+  texture unit keeps the older size placement, unlike the PBE), `{w3:w2}` =
+  texel address >> 2 (iOS: `0x5_40007880` = `0x15_0001_e200 >> 2`), 0, 0;
+  sampler at +0x18: `000e0000 00c00780` (nearest, clamp; the A10's too).
+  Texels are twiddled, Morton order with the y bit first (iOS's upload in
+  the dump, as Orchard found on the A10).
+- Apple's fragment shaders end with the store for the pipeline's format
+  (`g10-compile.py` compiles for BGRA8: `09 02 .. f0 ff`); the lab keeps
+  the iterate/sample code and uses the store for the target format
+  (BGR10A2 `09 00 .. f1 ff`), as for its own colour shader. With the 8-bit
+  store into the 10-bit target the colours came out scrambled.
+- Fragment code: colour `51 00 01 80 00 00 10 00` (iterate the vec4 into
+  the colour halves); texture `51 03 81 00` (iterate uv), `21 01 00 40 0f
+  c8 00 80 00 20` (sample), `38 00` (wait).

@@ -865,6 +865,48 @@ DRAW_VARYING = 0x680                       # USC offset of the varying block
 VARYING_VEC4 = bytes.fromhex("050500000c0000001f010100") * 3   # iOS, one vec4 varying
 
 
+# Step 3b: a texture (XD_DRAW_TEX=1): x, y, u, v per vertex, Apple's
+# compiled scripts/host/kernels/vtex.metal (vtex / ftex: uv varying, sample),
+# draw state as iOS's (capture v-tex64, `capture --tex`): VDM vertex outputs
+# 6, varying chunk 2, PDS-state {0xc0, 0xffff8212, fs, varying block, 2},
+# OUTPUT_SEL 0x06010000, vertex launch bit 36 clear, fragment launch bit 15,
+# the uv varying block below, and the fragment state program first loads the
+# texture state (op 0x17) and the sampler (op 0x13): both words as iOS's,
+# only the address replaced. Texture state = iOS's for its 4x4 RGBA8
+# texture: 1b44050a (RGBA8, twiddled, width - 1 at bit 27), 00000600
+# (height - 1 at bit 41), {w3:w2} = texel address >> 2, then 0, 0; the
+# sampler (nearest, clamp) follows at +0x18: 000e0000 00c00780. Texels are
+# twiddled: Morton order with the y bit first (iOS's upload, as Orchard
+# found on the A10).
+VARYING_VEC2 = bytes.fromhex("030300000c0000001d010100") * 3   # iOS, one vec2 varying
+TEX_OFF, TEXSTATE_OFF = 0x2000, 0x3000      # in the stream page: texels, texture state + sampler
+TEX_LOAD_STATE = 0x00100017                 # iOS's load words (low bits; address at bit 26)
+TEX_LOAD_SAMPLER = 0x18100013
+
+
+def tex_on():
+    return os.environ.get("XD_DRAW_TEX", "0") == "1"
+
+
+def tex_texels():
+    """4x4 RGBA8 texels as iOS's capture: texel (x, y) = (0x10 (x + 1),
+    0x20 (y + 1), 0x5a, 0xff), stored in Morton order, y bit first."""
+    out = bytearray(64)
+    for y in range(4):
+        for x in range(4):
+            i = (y & 1) | (x & 1) << 1 | (y & 2) << 1 | (x & 2) << 2
+            out[4 * i:4 * i + 4] = bytes([0x10 * (x + 1), 0x20 * (y + 1), 0x5a, 0xff])
+    return bytes(out)
+
+
+def default_tverts():
+    """A 900x900 px square in the middle of the render, uv 0..1 (v down)."""
+    W, H = render_size()
+    hx, hy = 900 / W, 900 / H
+    tl, tr, bl, br = (-hx, hy, 0, 0), (hx, hy, 1, 0), (-hx, -hy, 0, 1), (hx, -hy, 1, 1)
+    return [c for v in (tl, tr, bl, tr, br, bl) for c in v]
+
+
 def vary_on():
     return os.environ.get("XD_DRAW_VARY", "0") == "1"
 
@@ -888,7 +930,7 @@ def draw_verts():
     if not v:
         return None
     if v == "1":
-        return default_cverts() if vary_on() else default_verts()
+        return default_cverts() if vary_on() else default_tverts() if tex_on() else default_verts()
     return [float(x) for x in v.split(",")]
 
 
@@ -906,9 +948,10 @@ def ta_draw_stream(W, H, tx, ty):
     f = fbits
     vk = float(os.environ.get("XD_DRAW_VP_SCALE", "1"))   # viewport scale (a0, m0 pairs): shrink about the centre
     chunks = [
-        [0x000c0000, 4 if vary_on() else 0, 0],         # VARYING0: f32 linear components
-        [0x000000c0, 0xffff8002, DRAW_FS_PROG | 1 << 2] + ([DRAW_VARYING, 2] if vary_on() else [0, 0]),
-        [0x00020000, 0x08010000 if vary_on() else 0x04010000],   # OUTPUT_SEL: vertex size
+        [0x000c0000, 4 if vary_on() else 2 if tex_on() else 0, 0],   # VARYING0: f32 linear components
+        [0x000000c0, 0xffff8212 if tex_on() else 0xffff8002, DRAW_FS_PROG | 1 << 2]
+        + ([DRAW_VARYING, 2] if vary_on() or tex_on() else [0, 0]),
+        [0x00020000, 0x08010000 if vary_on() else 0x06010000 if tex_on() else 0x04010000],   # OUTPUT_SEL
         [0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000],
         [0x00000c00, 0x80000000 | (tx - 1), ty - 1, f(W / 2), f(W / 2 * vk), f(H / 2), f(-H / 2 * vk), 0, f(1.0)],
         [0x00210000, 0x1e3ce508, 0x000004a0],
@@ -922,11 +965,12 @@ def ta_draw_stream(W, H, tx, ty):
         ptrs.append((len(c), va0 + base + len(data)))
         data += struct.pack("<%dI" % len(c), *c)
     pp = lambda n, a: [n << 8 | (a >> 32), a & 0xffffffff]
-    words = [0x20000160, 0x48004000, 2, DRAW_VS_PROG | 1 << 2, 8 if vary_on() else 4]   # vertex outputs
+    words = [0x20000160, 0x48004000, 2, DRAW_VS_PROG | 1 << 2,
+             8 if vary_on() else 6 if tex_on() else 4]   # vertex outputs
     for n, a in ptrs[:-1]:
         words += pp(n, a)
     verts = draw_verts()
-    count = len(verts) // (6 if vary_on() else 2) if verts else 3   # INDEX_LIST2: index count
+    count = len(verts) // (6 if vary_on() else 4 if tex_on() else 2) if verts else 3   # INDEX_LIST2
     words += [0x6e440600, count, 0, 0, 0xaa] + pp(*ptrs[-1]) + [0xc0000000]
     s = struct.pack("<%dI" % len(words), *words)
     unif = [float(v) for v in os.environ.get("XD_DRAW_FS_UNIF", "").split(",") if v]
@@ -938,6 +982,12 @@ def ta_draw_stream(W, H, tx, ty):
         if VERTS_OFF + 4 * len(verts) > GPU_PAGE or len(s) > VERTS_OFF:
             sys.exit("ERROR: too many vertices for the stream page")
         s = s + b"\0" * (VERTS_OFF - len(s)) + struct.pack("<%df" % len(verts), *verts)
+    if tex_on():
+        ta = va0 + TEX_OFF
+        state = struct.pack("<6I", 0x1b44050a, 0x00000600, (ta >> 2) & 0xffffffff, ta >> 34, 0, 0)
+        state += struct.pack("<2I", 0x000e0000, 0x00c00780)            # sampler at +0x18
+        s = s + b"\0" * (TEX_OFF - len(s)) + tex_texels()
+        s = s + b"\0" * (TEXSTATE_OFF - len(s)) + state
     return s
 
 
@@ -948,7 +998,7 @@ def draw_programs():
     the fragment main (XD_DRAW_FS: default r0 = halves (1.0, 0), r1 = 0,
     tile store f16, stop)."""
     vs = struct.pack("<Q", 0x1001f | 1 << 36 | (DRAW_VMAIN >> 6) << 38) + G10_STOP
-    fs = (struct.pack("<Q", 0x9051f | (0x8000 if vary_on() else 0) | 1 << 32 | (DRAW_FMAIN >> 6) << 38)
+    fs = (struct.pack("<Q", 0x9051f | (0x8000 if vary_on() or tex_on() else 0) | 1 << 32 | (DRAW_FMAIN >> 6) << 38)
           + bytes.fromhex(os.environ.get("XD_DRAW_FS58", "58f30200")) + G10_STOP)
     # XD_DRAW_FS_U01=address: the fragment state program first loads u0:u1 =
     # that 64-bit value (a buffer address for compiled shaders that write
@@ -968,7 +1018,8 @@ def draw_programs():
     vmain = AGC_VMAIN
     extra = []
     if draw_verts():
-        name, src, frag = ("vcol", "vcol.metal", "fcol") if vary_on() else ("vbuf", "vbuf.metal", "fmain")
+        name, src, frag = (("vcol", "vcol.metal", "fcol") if vary_on() else ("vtex", "vtex.metal", "ftex")
+                           if tex_on() else ("vbuf", "vbuf.metal", "fmain"))
         obj = os.path.join(REPO, ".cache", "frag", "%s.vertex.obj" % name)
         if not os.path.exists(obj):
             sys.exit("ERROR: compile it first: scripts/host/g10-compile.py "
@@ -983,6 +1034,18 @@ def draw_programs():
             fcode = sections_of(open(fobj, "rb").read())[("__TEXT", "__text")]
             fmain = fcode[:8] + G10_PACK_F16 + bytes.fromhex(PBE_FMT[fmt3d()][1]) + G10_STOP
             extra = [(DRAW_VARYING, VARYING_VEC4)]
+        if tex_on():
+            # Apple's ftex: pack (split), iterate uv, sample, wait, tile store,
+            # stop; compiled for BGRA8: swap its 8-bit store for the target's
+            fobj = os.path.join(REPO, ".cache", "frag", "vtex.fragment.obj")
+            fcode = sections_of(open(fobj, "rb").read())[("__TEXT", "__text")]
+            st8 = bytes.fromhex(PBE_FMT["bgra8"][1])
+            assert fcode.count(st8) == 1
+            fmain = fcode.replace(st8, bytes.fromhex(PBE_FMT[fmt3d()][1]))
+            extra = [(DRAW_VARYING, VARYING_VEC2)]
+            sa = GPU_DATA_VA + TEXSTATE_OFF
+            fs = struct.pack("<QQ", TEX_LOAD_STATE | (sa >> 2) << 26,
+                             TEX_LOAD_SAMPLER | ((sa + 0x18) >> 2) << 26) + fs
         # iOS's vertex state program for this shader (capture v-vbuf64,
         # `capture --vbuf`): `03 00 40 90 ..` = load opcode 0x03, dest u0,
         # count 2, from the qword holding the buffer's address (iOS keeps it
@@ -991,7 +1054,7 @@ def draw_programs():
         ua = GPU_DATA_VA + VERTS_PTR_OFF                 # u0:u1 = the vertex buffer's address
         # launch bit 36: as iOS per shader (set for vcol and vmain, clear for vbuf and vtex)
         vs = (struct.pack("<QQ", 0x03 | 2 << 21 | (ua >> 2) << 26,
-                          0x1001f | (1 << 36 if vary_on() else 0) | (DRAW_VMAIN >> 6) << 38) + G10_STOP)
+                          0x1001f | (1 << 36 if vary_on() else 0) | (DRAW_VMAIN >> 6) << 38) + G10_STOP)   # vtex: clear
     return [(DRAW_VS_PROG, vs), (DRAW_FS_PROG, fs), (DRAW_VMAIN, vmain), (DRAW_FMAIN, fmain)] + extra
 
 
