@@ -635,7 +635,7 @@ and the GPU renders straight into the buffer being scanned out (GPU.md
 | | What | Status |
 | --- | --- | --- |
 | K3a | From the kext: each block's offset in `disp0`, the GenPipe layer's base and stride registers, the VFTG's frame/vblank status. Confirmed read-only on the phone: the live layer base reads the scanout address, its stride 4544 | **done** (2026-11-22): GenPipe 0 at `disp0` + `0x50000`, base `0x50020` = scanout - `0x800000000`, stride `0x50028` = 4544 |
-| K3b | Vblank: the frame counter or interrupt at 60 Hz, read-only first | |
+| K3b | Vblank: the frame counter or interrupt at 60 Hz, read-only first | interrupt path found in the kext (status `+0x45818`, enable `+0x4581c`, bit 20); probe written (patch 0018) |
 | K3c | A page flip from the kernel: the layer base switched between two buffers at the frame boundary (directly at vblank, or through PIODMA as iOS does); the cube without tearing | |
 | K3d | A KMS driver that adopts iBoot's mode (as Orchard's `adbe`), its planes scanning out the GPU's buffers, vblank events | |
 
@@ -673,4 +673,35 @@ half is non-zero (reads 0), and `0x4870c` (reads `0x100`). Nothing there
 counts frames in a second's read; the kext's M3 timing parameters
 (`vbi-advance-lines`, `m3_event_callback_gated`) suggest that vblank on the
 A11 is signalled through the M3 coprocessor's mailbox: K3b.
+
+### K3b: the vblank interrupt (2026-11-22)
+
+**From the kext.** The display driver creates a filter interrupt source on
+disp0's interrupt 0 (AIC 220; `0xfffffff005c779d0`, filter
+`0xfffffff005c75074`, action `0xfffffff005c751e8`). The filter reads disp0
++ `0x45818`, writes the set bits back except bit 0 (write one to clear),
+ORs them into a pending word for the action, and for bit 20 takes a
+timestamp (a vtable call whose result goes to object `+0x1c90`). The action
+handles bits 11, 19, 20, 30 and 31. Elsewhere
+(`0xfffffff005c74e40`) iOS writes disp0 + `0x4581c` with its value ORed with
+`0xc0180c08` (bits 3, 10, 11, 19, 20, 30, 31): the enable mask. The probe in
+the kext's other bits: `0x45820` gets `0x80000` (bit 19) written,
+`0x4580c` gets 1.
+
+**On the phone, read-only** (`regread 0x218045800 16`): status `0x45818` =
+`0x00300600` (bits 9, 10, 20, 21: set and never acknowledged under Linux),
+`0x45820` and `0x45828` hold the same value, enable `0x4581c` = `0x8`
+(iBoot leaves only bit 3). In a scan of the 22 registers the kext both
+reads and writes, only VFTG `0x48024` changed between two reads (low bits
+`0x88` -> `0x82`).
+
+**The probe** (patch 0018, `xdroid_disp_probe.enable=1`) settles it with
+two writes only (acknowledging the status, enabling bit 20 for a second):
+it counts each status bit's returns in a second of polling and the
+interrupts with bit 20 enabled. A bit that comes back 60 times a second is
+the frame boundary; the interrupt count shows whether AIC 220 delivers it.
+
+**Running K3b:** add `xdroid_disp_probe.enable=1` to the command line (any
+GPU settings), then `dmesg | grep disp0`. Expected: `bits back: ... bit 20:
+60` (or 59-61), and `bit 20 enabled for a second: ~60 interrupts`.
 

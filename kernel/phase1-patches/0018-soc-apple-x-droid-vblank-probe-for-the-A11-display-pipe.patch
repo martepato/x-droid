@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:07:07 +0100
+Subject: [PATCH] soc: apple: x-droid: vblank probe for the A11 display pipe
+
+Milestone K3b of x-droid's driver plan. From iOS's display driver
+(AppleMobileDispH10P): disp0's interrupt 0 (AIC 220) has its status at
+disp0 + 0x45818 (acknowledged by writing the set bits back, except bit
+0) and its enable mask at disp0 + 0x4581c (iOS ORs in bits 3, 10, 11, 19,
+20, 30, 31; iBoot leaves bit 3). The interrupt filter timestamps bit 20,
+the frame-boundary candidate.
+
+With xdroid_disp_probe.enable=1 the probe logs status and mask, polls the
+status for a second counting each bit's returns, then enables bit 20
+alone for a second and counts interrupts (a storm guard restores the
+mask after 2000), and restores iBoot's mask. It changes no timing,
+layer or link. Adds the disp0 node to t8015.dtsi.
+
+Test code for x-droid's display bring-up, not for upstream.
+---
+ arch/arm64/boot/dts/apple/t8015.dtsi  |  12 ++
+ drivers/soc/apple/Kconfig             |   9 ++
+ drivers/soc/apple/Makefile            |   1 +
+ drivers/soc/apple/xdroid-disp-probe.c | 164 ++++++++++++++++++++++++++
+ 4 files changed, 186 insertions(+)
+ create mode 100644 drivers/soc/apple/xdroid-disp-probe.c
+
+diff --git a/arch/arm64/boot/dts/apple/t8015.dtsi b/arch/arm64/boot/dts/apple/t8015.dtsi
+index 44b9b2efb..d3f7d82ec 100644
+--- a/arch/arm64/boot/dts/apple/t8015.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015.dtsi
+@@ -491,6 +491,18 @@ gfx_kf: gfx-kf@204d20000 {
+ 		 * same hardware as gfx-kf above, whose test driver must then stay
+ 		 * off. Idle unless booted with powervr.apple_enable=1.
+ 		 */
++		/*
++		 * x-droid: the display pipe (ADT disp0, interrupt 0 = AIC 220),
++		 * for its vblank probe (drivers/soc/apple/xdroid-disp-probe.c).
++		 * Idle unless booted with xdroid_disp_probe.enable=1.
++		 */
++		disp0_probe: display-pipe@218000000 {
++			compatible = "x-droid,t8015-disp0-probe";
++			reg = <0x2 0x18000000 0x0 0x2a6000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 220 IRQ_TYPE_LEVEL_HIGH>;
++		};
++
+ 		gpu: gpu@204000000 {
+ 			compatible = "apple,t8015-gpu";
+ 			reg = <0x2 0x04000000 0x0 0x100000>,
+diff --git a/drivers/soc/apple/Kconfig b/drivers/soc/apple/Kconfig
+index 326e37dee..3d6c741c3 100644
+--- a/drivers/soc/apple/Kconfig
++++ b/drivers/soc/apple/Kconfig
+@@ -57,6 +57,15 @@ config XDROID_GFX_KF_TEST
+ 	  drive the GPU, and does nothing unless the kernel command line has
+ 	  xdroid_gfx_kf.enable=1.
+ 
++config XDROID_DISP_PROBE
++	tristate "x-droid: Apple A11 display pipe vblank probe"
++	depends on ARM64
++	depends on ARCH_APPLE || COMPILE_TEST
++	help
++	  Probes the interrupt status of the A11 (T8015) display pipe for
++	  its frame-boundary bit, as a bring-up test. Does nothing unless
++	  the kernel command line has xdroid_disp_probe.enable=1.
++
+ config APPLE_SART
+ 	tristate "Apple SART DMA address filter"
+ 	depends on ARCH_APPLE || COMPILE_TEST
+diff --git a/drivers/soc/apple/Makefile b/drivers/soc/apple/Makefile
+index 4293570ab..f89ba8c92 100644
+--- a/drivers/soc/apple/Makefile
++++ b/drivers/soc/apple/Makefile
+@@ -18,4 +18,5 @@ obj-$(CONFIG_XDROID_GFX) += xdroid-gfx.o
+ xdroid-gfx-y := xdroid-gfx-layout.o xdroid-gfx-render.o xdroid-gfx-exports.o
+ 
+ obj-$(CONFIG_XDROID_GFX_KF_TEST) += xdroid-gfx-kf.o
++obj-$(CONFIG_XDROID_DISP_PROBE) += xdroid-disp-probe.o
+ xdroid-gfx-kf-y := xdroid-gfx-kf-core.o
+diff --git a/drivers/soc/apple/xdroid-disp-probe.c b/drivers/soc/apple/xdroid-disp-probe.c
+new file mode 100644
+index 000000000..6b5cb252f
+--- /dev/null
++++ b/drivers/soc/apple/xdroid-disp-probe.c
+@@ -0,0 +1,164 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++/*
++ * x-droid: vblank probe for the display pipe of the Apple A11 (T8015), disp0.
++ *
++ * x-droid's driver plan, milestone K3b (docs/GPU-DRIVER.md). From iOS's
++ * display driver (com.apple.driver.AppleMobileDispH10P): disp0's interrupt 0
++ * (AIC 220) has its status at disp0 + 0x45818, acknowledged by writing the
++ * set bits back except bit 0 (the interrupt filter at fw 0xfffffff005c75074),
++ * and its enable mask at disp0 + 0x4581c, into which iOS ORs bits 3, 10, 11,
++ * 19, 20, 30 and 31 (0xfffffff005c74e40). The filter timestamps bit 20: the
++ * vblank candidate. iBoot leaves the mask at bit 3 only.
++ *
++ * With xdroid_disp_probe.enable=1 this driver, at probe:
++ *
++ *  1. logs status and enable;
++ *  2. acknowledges the status, polls it every 0.5 ms for a second and counts
++ *     how often each bit comes back (the mask does not matter for the status);
++ *  3. enables bit 20 alone, takes the interrupt for a second (acknowledging
++ *     in the handler) and counts, then restores iBoot's mask. More than 2000
++ *     interrupts restore the mask at once (a storm guard).
++ *
++ * A bit that comes back 60 times a second is the frame boundary. It changes
++ * nothing else: no timing, no layer, no link. Everything is logged with the
++ * prefix "disp0".
++ */
++
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#define DISP_IRQ_STATUS		0x45818		/* write 1 to clear, except bit 0 */
++#define DISP_IRQ_ENABLE		0x4581c
++#define DISP_VBI_CANDIDATE	BIT(20)
++#define DISP_STORM		2000
++
++static bool enable;
++module_param(enable, bool, 0444);
++MODULE_PARM_DESC(enable, "probe the A11 display pipe's interrupt status at boot");
++
++struct disp_probe {
++	struct device *dev;
++	void __iomem *regs;
++	u32 enable0;		/* iBoot's mask, restored */
++	atomic_t irqs, vbi;
++	u32 bits_seen;
++};
++
++static irqreturn_t disp_probe_irq(int irq, void *data)
++{
++	struct disp_probe *d = data;
++	u32 st = readl(d->regs + DISP_IRQ_STATUS) & ~1u;
++
++	if (st)
++		writel(st, d->regs + DISP_IRQ_STATUS);
++	d->bits_seen |= st;
++	if (st & DISP_VBI_CANDIDATE)
++		atomic_inc(&d->vbi);
++	if (atomic_inc_return(&d->irqs) == DISP_STORM)
++		writel(d->enable0, d->regs + DISP_IRQ_ENABLE);
++	return st ? IRQ_HANDLED : IRQ_NONE;
++}
++
++/* Poll the status for a second, acknowledging, and count each bit's returns. */
++static void disp_probe_poll(struct disp_probe *d)
++{
++	unsigned int counts[32] = { 0 }, polls = 0, b;
++	unsigned long end;
++	u32 st;
++	char line[256];
++	int n = 0;
++
++	st = readl(d->regs + DISP_IRQ_STATUS) & ~1u;
++	writel(st, d->regs + DISP_IRQ_STATUS);
++	end = jiffies + HZ;
++	while (time_before(jiffies, end)) {
++		st = readl(d->regs + DISP_IRQ_STATUS) & ~1u;
++		if (st) {
++			for (b = 0; b < 32; b++)
++				if (st & BIT(b))
++					counts[b]++;
++			writel(st, d->regs + DISP_IRQ_STATUS);
++		}
++		polls++;
++		usleep_range(500, 600);
++	}
++	for (b = 0; b < 32; b++)
++		if (counts[b])
++			n += scnprintf(line + n, sizeof(line) - n, " bit %u: %u", b, counts[b]);
++	dev_info(d->dev, "disp0: polled the status %u times in a second, bits back:%s\n", polls,
++		 n ? line : " none");
++}
++
++static int disp_probe_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct disp_probe *d;
++	int irq, err;
++
++	if (!enable) {
++		dev_info(dev, "disp0: probe not run (boot with xdroid_disp_probe.enable=1)\n");
++		return -ENODEV;
++	}
++	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
++	if (!d)
++		return -ENOMEM;
++	d->dev = dev;
++	atomic_set(&d->irqs, 0);
++	atomic_set(&d->vbi, 0);
++	/* Mapped without claiming it: a display driver may own the window later. */
++	{
++		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++
++		if (!res)
++			return -EINVAL;
++		d->regs = devm_ioremap(dev, res->start, resource_size(res));
++		if (!d->regs)
++			return -ENOMEM;
++	}
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	d->enable0 = readl(d->regs + DISP_IRQ_ENABLE);
++	dev_info(dev, "disp0: status %#x, enable %#x (layer base %#x, stride %u)\n",
++		 readl(d->regs + DISP_IRQ_STATUS), d->enable0, readl(d->regs + 0x50020),
++		 readl(d->regs + 0x50028));
++
++	disp_probe_poll(d);
++
++	err = devm_request_irq(dev, irq, disp_probe_irq, 0, "xdroid-disp-probe", d);
++	if (err)
++		return dev_err_probe(dev, err, "disp0: no interrupt\n");
++	writel(d->enable0 | DISP_VBI_CANDIDATE, d->regs + DISP_IRQ_ENABLE);
++	msleep(1000);
++	writel(d->enable0, d->regs + DISP_IRQ_ENABLE);
++	devm_free_irq(dev, irq, d);
++	dev_info(dev, "disp0: bit 20 enabled for a second: %d interrupts, %d with bit 20, bits seen %#x%s\n",
++		 atomic_read(&d->irqs), atomic_read(&d->vbi), d->bits_seen,
++		 atomic_read(&d->irqs) >= DISP_STORM ? " (storm guard hit)" : "");
++	return 0;
++}
++
++static const struct of_device_id disp_probe_of_match[] = {
++	{ .compatible = "x-droid,t8015-disp0-probe" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, disp_probe_of_match);
++
++static struct platform_driver disp_probe_driver = {
++	.driver = {
++		.name = "xdroid-disp-probe",
++		.of_match_table = disp_probe_of_match,
++	},
++	.probe = disp_probe_probe,
++};
++module_platform_driver(disp_probe_driver);
++
++MODULE_DESCRIPTION("x-droid: Apple A11 display pipe vblank probe");
++MODULE_LICENSE("Dual MIT/GPL");
