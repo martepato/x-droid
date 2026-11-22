@@ -1,0 +1,54 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+/*
+ * A11 GPU render jobs (TA + 3D) as the x-droid lab proved them
+ * (scripts/host/gpu-lab.py job_ta3d with its default settings; docs/GPU.md).
+ * Kernel-agnostic: fills the heap buffer; no floating point (float register
+ * values are computed with integer arithmetic). Checked word for word
+ * against `gpu-lab.py golden --job ta3d` by tools/gfx-layout-test.
+ */
+#ifndef XDROID_GFX_RENDER_H
+#define XDROID_GFX_RENDER_H
+
+#include "xdroid-gfx-layout.h"
+
+/* GPU virtual addresses */
+#define GFX_GPU_DATA_VA		0x1500000000ULL	/* data pages (16 KiB each) */
+#define GFX_TA_HEAP_VA		0x1600000000ULL	/* tiler / parameter-manager heap */
+#define GFX_FB_VA		0x1800000000ULL	/* the scanout buffer */
+#define GFX_GPU_PAGE		0x4000
+
+/* heap layout of the render job (offsets into the 64 MiB lab heap) */
+#define GFX_HEAP_JOB_SPAN	0x200000	/* every job word lies below this */
+#define GFX_TA_HEAP		0x400000	/* PM pages: 48 MiB */
+#define GFX_TA_HEAP_SIZE	0x3000000
+#define GFX_TA_BIG_HEAP		0x3800000	/* TPC and region headers, 128 KiB each */
+
+/* a linear render target: the scanout buffer */
+struct gfx_target {
+	u64 fb_pa;		/* physical address of row 0 */
+	u32 stride_px;		/* row pitch in pixels (4 bytes each) */
+	u32 rows;		/* rows mapped for the GPU */
+	u32 width, height;	/* render size in pixels */
+};
+
+/* IEEE single-precision bits of num / den (num, den > 0), round to nearest even */
+u32 gfx_f32_ratio(u64 num, u64 den);
+
+/*
+ * A full-target clear: the TA command on work ring 0 (iOS's clear stream)
+ * and the 3D command on ring 1 (background clear to rgba, f32 bits; the end
+ * of tile stores through the PBE into the target, x2r10g10b10). Written into
+ * the zeroed heap (at least GFX_HEAP_JOB_SPAN bytes). Ring 0's producer index
+ * is set; ring 1's (GFX_RING_IDX(1) + 0x20 = 1) must be written only after
+ * the TA command has retired (gfx_ta_retired()), then the doorbell rung.
+ */
+void gfx_job_clear(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4]);
+
+/* completion: the TA's op 0x18 stamp, the 3D command's retirement record */
+#define GFX_TA_DONE_OFF		(GFX_HEAP_SCRATCH + 0xd004)
+#define GFX_TA_DONE_VAL		0x22222222
+#define GFX_3D_DONE_OFF		(GFX_HEAP_SCRATCH + 0x30000 + 0xd008)
+#define GFX_3D_DONE_VAL		0x33000133
+#define GFX_DOORBELL		0x83000000000000ULL	/* endpoint 0x21 */
+
+#endif

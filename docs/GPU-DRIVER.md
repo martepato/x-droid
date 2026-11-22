@@ -23,7 +23,7 @@ userspace (the compiler), not for the kernel.
 | | What | Status |
 | --- | --- | --- |
 | K1a | Init layout in C (`kernel/gfx/xdroid-gfx-layout.c`), byte for byte the lab's (`tools/gfx-layout-test/run.sh` against `gpu-lab.py golden`) | **done** (identical, 2026-11-22) |
-| K1b | Render job in C: TA + 3D for a full-panel clear, then the cube; checked word for word against `gpu-lab.py golden --job ta3d` | in progress |
+| K1b | Render job in C (`kernel/gfx/xdroid-gfx-render.c`): TA + 3D for a full-panel clear, checked word for word against `gpu-lab.py golden --job ta3d` (15,438 words, float register values from integer arithmetic) | **done** (identical, 2026-11-22) |
 | K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel, then the endless cube from a kernel thread (rings mod 256, events acknowledged) | |
 | K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands | |
 | K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches") | |
