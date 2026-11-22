@@ -24,7 +24,7 @@ userspace (the compiler), not for the kernel.
 | --- | --- | --- |
 | K1a | Init layout in C (`kernel/gfx/xdroid-gfx-layout.c`), byte for byte the lab's (`tools/gfx-layout-test/run.sh` against `gpu-lab.py golden`) | **done** (identical, 2026-11-22) |
 | K1b | Render job in C (`kernel/gfx/xdroid-gfx-render.c`): TA + 3D for a full-panel clear, checked word for word against `gpu-lab.py golden --job ta3d` (15,438 words, float register values from integer arithmetic) | **done** (identical, 2026-11-22) |
-| K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: written, applies on 0001-0004, not built yet |
+| K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube: next |
 | K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands | |
 | K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches") | |
 
@@ -55,3 +55,19 @@ dmesg | grep selftest
 Expected: `gfx-kf: selftest passed: tiler N us, 3D N us after the doorbell;
 pixels e66337ff e66337ff e66337ff`, and the screen (Linux's part of the
 panel) violet.
+
+**First result (2026-11-22, kernel 7.2.0 with patch 0005, booted with
+`xdroid_gfx_kf.selftest=1`):** the self-test passes at boot, 0.07 s after the
+firmware's RTKit boot, with no lab involved:
+
+```
+gfx-kf: selftest: clearing 1125x2346 at 0x8b1687d80 (stride 1136 px)
+gfx-kf: selftest passed: tiler 574 us, 3D 1098 us after the doorbell; pixels e66337ff e66337ff e66337ff (want e66337ff)
+```
+
+Note for building: the build machine's `out/bootargs.txt` is the default
+command line and its payload has no `firmware/` (Apple's files are not in
+git); rebuild the payload on the Mac with the GPU arguments:
+`scripts/host/build-payload.py --bootargs "earlycon console=tty0
+console=ttySAC0,115200 loglevel=7 pd_ignore_unused xdroid_gfx_kf.enable=1
+xdroid_gfx_kf.fender_state=1 xdroid_gfx_kf.selftest=1 cma=160M"`.
