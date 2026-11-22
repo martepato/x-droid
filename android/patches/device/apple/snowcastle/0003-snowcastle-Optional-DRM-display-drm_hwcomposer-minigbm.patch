@@ -7,9 +7,9 @@ SNOWCASTLE_DISPLAY=drm drops the framebuffer display and builds the
 DRM stack of device/mainline/common instead: minigbm-upstream as the
 allocator and drm_hwcomposer as the composer (picked explicitly, since
 TARGET_INITIAL_BRINGUP would choose drmfb-composer, which flips without
-events). SurfaceFlinger composes in BGRA_8888, the format the A11
-display driver scans out. The default stays framebuffer, so other
-devices are unchanged.
+events). SurfaceFlinger composes in RGBA_8888 (hardcoded for a physical
+display), which the A11 display driver scans out as ABGR8888. The
+default stays framebuffer, so other devices are unchanged.
 
 On D221 (ro.boot.x_droid_board, set by the x-droid payload) the
 composer and minigbm get the display driver's node, /dev/dri/card1:
@@ -23,8 +23,8 @@ not compile for arm64.
 ---
  BoardConfig.mk                  |  8 ++++++++
  configs/init/init.snowcastle.rc |  9 +++++++++
- device.mk                       | 17 +++++++++++++++++
- 3 files changed, 34 insertions(+)
+ device.mk                       | 12 ++++++++++++
+ 3 files changed, 29 insertions(+)
 
 diff --git a/BoardConfig.mk b/BoardConfig.mk
 index 38cbdc3..f368d2c 100644
@@ -66,7 +66,7 @@ index d435117..35ca54c 100644
  on property:sys.bootstat.first_boot_completed=1
      write /sys/class/vtconsole/vtcon0/bind 0
 diff --git a/device.mk b/device.mk
-index 710911d..4b36f6e 100644
+index 710911d..0ead3e8 100644
 --- a/device.mk
 +++ b/device.mk
 @@ -8,7 +8,12 @@ DEVICE_PATH := device/apple/snowcastle
@@ -82,7 +82,7 @@ index 710911d..4b36f6e 100644
  
  ifeq ($(SNOWCASTLE_PARTITION_SCHEME),apfs)
  SNOWCASTLE_USE_GENERIC_INIT := true
-@@ -17,7 +22,19 @@ endif
+@@ -17,7 +22,14 @@ endif
  # Inherit from mainline/common
  TARGET_HEALTH_HAL := default-aidl
  TARGET_INITIAL_BRINGUP := true
@@ -91,11 +91,6 @@ index 710911d..4b36f6e 100644
 +# TARGET_INITIAL_BRINGUP would pick drmfb-composer, which flips without
 +# events; drm_hwcomposer uses the driver's atomic commits and vblank events.
 +TARGET_GRAPHICS_COMPOSER_HAL := drm_hwcomposer
-+# BGRA_8888 (HAL_PIXEL_FORMAT 5, DRM ARGB8888): the format the A11 display
-+# driver scans out, as device/mainline/generic's hardware_detect picks it
-+# for framebuffer displays.
-+PRODUCT_VENDOR_PROPERTIES += \
-+    ro.surface_flinger.native_window_buffers_format=5
 +else
  TARGET_USES_FRAMEBUFFER_DISPLAY := true
 +endif

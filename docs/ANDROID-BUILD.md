@@ -29,7 +29,7 @@ kernel version:
 | boringssl visibility, four `system/core` changes | `android/patches/external/boringssl`, `android/patches/system/core` | The patch list of `device/mainline/generic`, which snowcastle builds on. Without the boringssl one the build stops in Soong (`libcrypto_static ... not visible`); the others are runtime fixes, one of them for zram on kernels 6.15+. All abandoned on Gerrit, so kept here. See `android/patches/README.md`. |
 | Framebuffer copy, row by row | `android/patches/hardware/libhardware` | The stock gralloc rounds buffer widths up to an even number while its framebuffer code copies as if they matched the panel. The iPhone X is 1125 px wide, so each row landed one pixel further along: a diagonally skewed picture on the first boot. |
 | A11 display driver | `kernel/android-patches/0007`, `CONFIG_DRM_APPLE_H10P` in `x-droid.config` (snowcastle patch 0001) | x-droid's KMS driver for the display pipe (`docs/GPU-DRIVER.md` K3d) replaces simpledrm. Android's framebuffer path keeps working on its `/dev/fb0`, now the full panel (1125x2436, simpledrm had m1n1's 2346-row window below the notch); page flips at 60 Hz and 10-bit scanout are there for the DRM composer stack later. |
-| DRM display stack | `android/patches/device/apple/snowcastle` (0003), `DISPLAY_STACK` in the build script (default `drm`) | `SNOWCASTLE_DISPLAY=drm` replaces the framebuffer HALs with minigbm and drm_hwcomposer on the display driver: tear-free 60 Hz flips with events, 10-bit capable, and the pipe turned off while the screen is off. On D221 `init.snowcastle.rc` points both at `/dev/dri/card1`; SurfaceFlinger composes in BGRA_8888 (`ro.surface_flinger.native_window_buffers_format=5`), which the driver scans out as ARGB8888. Every graphics buffer is then a contiguous, cached buffer of the display driver, so the payload adds `cma=256M` (the default pool is 16 MiB). `DISPLAY_STACK=framebuffer` builds the old path. minigbm-upstream patch 0001: the allocator (and every mapper user) opens the card node first and the kernel makes the first opener DRM master; drm_hwcomposer, which opens it only when SurfaceFlinger connects, then logs `DRM/KMS master access required` and runs headless (SurfaceFlinger: `Invalid present fence` every frame, the screen keeps the console). minigbm now drops master right after opening. |
+| DRM display stack | `android/patches/device/apple/snowcastle` (0003), `DISPLAY_STACK` in the build script (default `drm`) | `SNOWCASTLE_DISPLAY=drm` replaces the framebuffer HALs with minigbm and drm_hwcomposer on the display driver: tear-free 60 Hz flips with events, 10-bit capable, and the pipe turned off while the screen is off. On D221 `init.snowcastle.rc` points both at `/dev/dri/card1`; SurfaceFlinger's client target on a physical display is always RGBA_8888 (hardcoded), which the driver scans out as ABGR8888 (phase-1 patch 0029). Every graphics buffer is then a contiguous, cached buffer of the display driver, so the payload adds `cma=256M` (the default pool is 16 MiB). `DISPLAY_STACK=framebuffer` builds the old path. minigbm-upstream patch 0001: the allocator (and every mapper user) opens the card node first and the kernel makes the first opener DRM master; drm_hwcomposer, which opens it only when SurfaceFlinger connects, then logs `DRM/KMS master access required` and runs headless (SurfaceFlinger: `Invalid present fence` every frame, the screen keeps the console). minigbm now drops master right after opening. |
 | Serial console arguments | `EXTRA_BOOTARGS` in the build script | Puts kernel log and Android's root console on the DCSD cable, as in phase 1. |
 | Foreground on the performance cores | `android/patches/device/apple/snowcastle` (0002), `androidboot.x_droid_board` added by the build script | snowcastle puts every cpuset on CPUs 0-3. On the A11 those are the four efficiency cores, so SurfaceFlinger and the foreground app never used the two fast ones (4-5). Tried by hand on the console on 2026-11-16: much smoother, still not fluid. |
 
@@ -206,6 +206,25 @@ firmware on the first try and registers the touchscreen at 11.9 s.
 password) puts the repo's own key (`.cache/ios-ssh/`, git-ignored) into
 root's `authorized_keys` on the phone. From then on `ios-ssh.sh` logs in
 with the key only, so scripted iOS steps need no password.
+
+DRM display stack on the phone (2026-11-22, snowcastle 0003, minigbm-upstream
+0001, kernel patches through 0030 folded into Android 0007):
+
+- drm_hwcomposer is DRM master on `/dev/dri/card1` and scans SurfaceFlinger's
+  frames out in ABGR8888; colors confirmed on the panel. Layers the single
+  plane cannot take (the 1920x1920 wallpaper, ...) fail to import once
+  (`could not create drm fb -22`) and are composed by the GPU path instead,
+  as intended.
+- Speed: during swipes 67 frames in 3.8 s (about 18 fps), 63 of them late,
+  every one client-composed: SurfaceFlinger's RenderEngine runs on
+  SwiftShader (the CPU) and takes 32 ms per 1125x2436 frame, about half of
+  all six cores. The display path is not the limit; Android using the GPU
+  is the fix.
+- Screen off: SurfaceFlinger's `setPowerMode(Off)` reaches the driver (CRTC
+  inactive, the layer off), the screen is black (seen on the phone), and the
+  CPU is idle (0.2 %); waking brings the frames back. Before patch 0030 the
+  off commit failed with -22 and the layer stayed on.
+- The panel itself stays powered (see `docs/GPU-DRIVER.md`, For Android).
 
 ## Known gaps for D221 once it boots
 
