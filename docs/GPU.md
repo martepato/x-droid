@@ -2318,3 +2318,43 @@ What it took, each from an existing source:
   `rgn_words`); the TPC and region headers moved to 128 KiB each
   (`XD_TA_BIG`, pages 40-55, heap `0x3800000`; full screen needs 30 / 19
   KiB); `XD_DRAW_VP_SCALE` shrinks the triangle about the centre.
+
+**Own geometry from a vertex buffer** (2026-11-22, step 2):
+
+`XD_DRAW_VERTS=1` (or `XD_DRAW_VERTS="x,y,x,y,..."`, NDC, triangle list)
+draws a six-pointed star (two triangles) in the middle of the panel and a
+200x200 px square at (60, 60) (two triangles) from a vertex buffer. Read
+back exact: the square fills rows and columns 60-259; the star is
+symmetric about x = 562.5, 1 px at both apexes (rows 914, 1521), full
+width (525 / 527 px) at the two triangles' horizontal edges (rows 1067,
+1369), 353 px at the centre row.
+
+```
+XD_DRAW_VERTS=1 XD_TA_HEAP=0x400000 XD_TA_HEAP_SIZE=0x3000000 XD_SIZE=1125x2436 \
+  XD_3D_FMT=bgr10a2 XD_DRAW_COLOR=1,0.06,0.94,1 XD_3D_CLEAR=0,0.85,1,1 \
+  XD_TA_DRAW=1 XD_3D_BG=clear XD_3D_PBE_FB=0,0 XD_SCREEN=0 \
+  scripts/host/gpu-lab.py try --job ta3d --settle 3
+```
+
+- **Vertex shader**: Apple's compiler (`g10-compile.py
+  scripts/host/kernels/vbuf.metal fmain --vertex vbuf -o .cache/frag/vbuf`):
+  `position = buffer(0)[vertex_id]`. Its code for iOS's capture shader is
+  byte for byte the captured vmain, and iOS runs the same `vbuf` code
+  (capture `v-vbuf64`, below). It reads buffer(0)'s address from u0:u1
+  (`c2 00 00 00`, `c2 02 02 00`), adds the vertex index (`0e`), loads
+  (`05 .. c4`), waits (`38 00`) and writes the outputs as vmain does.
+- **iOS's vertex state program for it** (`ios-capture.sh v-vbuf64 64 64
+  --vbuf --all`; `capture --vbuf` binds a real `MTLBuffer` and prints its
+  `gpuAddress`, here `0x150001e100`): `03 00 40 90 83 17 00 15` = **load
+  opcode `0x03`**, dest u0, count 2, from GPU `0x15_00178390`, the qword
+  holding the buffer's address (iOS keeps it right before the draw's
+  region-clip/viewport PPP chunk); then the launch `1f 00 01 00 c0 00 00
+  00` with **mode bit 36 clear** (the buffer-less vmain's launch has it
+  set), then `08 01`. The VDM stream is otherwise iOS's triangle stream
+  (`20000160 48004000 2 00068044 4 ...`, INDEX_LIST2 = vertex count).
+- A first attempt with the `0x17` uniform load (the end-of-tile program's
+  image-descriptor load) and the mode bit set faulted in UL1C1 (USC L1,
+  cluster 1) at a garbage address: the vertex stage did not see u0:u1.
+- Lab: the vertices sit at stream page `+0x1000` (float2), their address
+  at `+0x3e8`; INDEX_LIST2 = number of vertices; `default_verts()` builds
+  the star and square for the render size.

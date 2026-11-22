@@ -828,9 +828,9 @@ AGC_VMAIN = bytes.fromhex(
 # (position = buffer(0)[vertex_id]; build: g10-compile.py
 # scripts/host/kernels/vbuf.metal fmain --vertex vbuf -o .cache/frag/vbuf).
 # The compiler's code for iOS's capture shader equals the captured vmain byte
-# for byte; `vbuf` reads buffer(0)'s address from u0:u1 (c2 moves), as
-# compiled compute kernels do, so the vertex state program loads u0:u1 with
-# the 0x17 uniform load first.
+# for byte, and iOS runs the same `vbuf` code (capture v-vbuf64); it reads
+# buffer(0)'s address from u0:u1 (c2 moves), which the vertex state program
+# loads first (see draw_programs).
 VERTS_OFF, VERTS_PTR_OFF = 0x1000, 0x3e8   # in the stream page: float2 vertices, their address
 
 
@@ -940,8 +940,14 @@ def draw_programs():
             sys.exit("ERROR: compile it first: scripts/host/g10-compile.py "
                      "scripts/host/kernels/vbuf.metal fmain --vertex vbuf -o .cache/frag/vbuf")
         vmain = sections_of(open(obj, "rb").read())[("__TEXT", "__text")]
+        # iOS's vertex state program for this shader (capture v-vbuf64,
+        # `capture --vbuf`): `03 00 40 90 ..` = load opcode 0x03, dest u0,
+        # count 2, from the qword holding the buffer's address (iOS keeps it
+        # just before the viewport chunk), then the launch with the mode
+        # bit (36) clear: `1f 00 01 00 c0 00 00 00`, then stop.
         ua = GPU_DATA_VA + VERTS_PTR_OFF                 # u0:u1 = the vertex buffer's address
-        vs = struct.pack("<Q", (0x400017 & ((1 << 26) - 1)) | (ua >> 2) << 26) + vs
+        vs = (struct.pack("<QQ", 0x03 | 2 << 21 | (ua >> 2) << 26,
+                          0x1001f | (DRAW_VMAIN >> 6) << 38) + G10_STOP)
     return [(DRAW_VS_PROG, vs), (DRAW_FS_PROG, fs), (DRAW_VMAIN, vmain), (DRAW_FMAIN, fmain)]
 
 
