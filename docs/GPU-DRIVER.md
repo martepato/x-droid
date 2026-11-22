@@ -1,0 +1,41 @@
+# A11 GPU kernel driver: plan and status
+
+Goal: the kernel drives the A11 (T8015, G10) GPU itself, without the Python
+lab (`scripts/host/gpu-lab.py`), first for an in-kernel self-test render,
+then for userspace through a DRM interface. The hardware and firmware
+protocol it implements is in [GPU.md](GPU.md); everything there was proven
+on the phone through the lab first.
+
+## Shape (from Orchard's A10 driver)
+
+Orchard's A10 driver (OrchardLinux/gpu, `a10/DRIVER.md`) is an Apple
+firmware variant of mainline's PowerVR driver (`drivers/gpu/drm/imagination`):
+the protocol-free parts (ioctls, GEM, `drm_gpuvm`, the Rogue MMU) are reused,
+Apple-specific files add the firmware boot (RTKit on the GFX IOP), Fender
+power, the init data, rings, job submission and completion. The A11 runs a
+firmware of the same family, uses Rogue's VDM/PPP formats and Rogue-style
+page tables (16 KiB pages, 128 entries per 2 MiB), so the same shape fits.
+Its shader ISA is Apple's own (close to the M1's AGX); that matters for
+userspace (the compiler), not for the kernel.
+
+## Milestones
+
+| | What | Status |
+| --- | --- | --- |
+| K1a | Init layout in C (`kernel/gfx/xdroid-gfx-layout.c`), byte for byte the lab's (`tools/gfx-layout-test/run.sh` against `gpu-lab.py golden`) | **done** (identical, 2026-11-22) |
+| K1b | Render job in C: TA + 3D for a full-panel clear, then the cube; checked word for word against `gpu-lab.py golden --job ta3d` | in progress |
+| K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel, then the endless cube from a kernel thread (rings mod 256, events acknowledged) | |
+| K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands | |
+| K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches") | |
+
+## Method
+
+Each structure is ported from the lab with its proven values (the lab's
+`XD_*` experiment knobs resolved to their defaults) and checked against the
+lab's golden output on the Mac before any phone run, as Orchard did with
+their `tools/layout-test`.
+
+- `scripts/host/gpu-lab.py golden OUTDIR [--job NAME]` writes what the lab
+  would put into the firmware window and the heap (`win.bin`, `heap.bin`,
+  `job.words`, `deferred.words`) for fixed example physical addresses.
+- `tools/gfx-layout-test/run.sh` builds the C code on the Mac and compares.

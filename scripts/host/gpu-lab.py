@@ -2258,6 +2258,11 @@ def main():
     t.add_argument("--job", choices=sorted(JOBS), help="queue a known job (see job_*)")
     t.add_argument("--poke", action="append", default=[],
                    help="extra 'heap OFF VALUE' or 'win OFF VALUE' words before init")
+    gd = sub.add_parser("golden", help="write the init layout's window and heap images (for the C port's test)")
+    gd.add_argument("outdir")
+    gd.add_argument("--win-pa", type=lambda v: int(v, 0), default=0x80c100000)
+    gd.add_argument("--heap-pa", type=lambda v: int(v, 0), default=0x80c400000)
+    gd.add_argument("--job", choices=sorted(JOBS), help="also write the job's words (job.words, deferred.words)")
     an = sub.add_parser("anim", help="more cube frames without a firmware restart (after try --job ta3d)")
     an.add_argument("--frames", type=int, default=2, help="frames after frame 0")
     an.add_argument("--t0", type=float, default=0.6, help="frame 0's XD_CUBE_T")
@@ -2273,7 +2278,8 @@ def main():
     c.add_argument("line")
     args = ap.parse_args()
 
-    ensure_debugfs()
+    if args.what != "golden":                  # golden runs on the Mac only
+        ensure_debugfs()
     if args.what == "info":
         print(info()[0])
     elif args.what == "restart":
@@ -2304,6 +2310,38 @@ def main():
     elif args.what == "fetch":
         with open(args.file, "wb") as f:
             f.write(fetch(args.region, args.off, args.length))
+    elif args.what == "golden":
+        # what write_layout() leaves in the window (from WIN_INIT) and the heap
+        # (up to HEAP_MAPPED) after zeroing, for given physical addresses
+        m = layout_g10p(args.win_pa, args.heap_pa)
+        win, heap = bytearray(0x100000), bytearray(HEAP_MAPPED)
+        for region, buf in (("win", win), ("heap", heap)):
+            for off, val in m.words[region].items():
+                struct.pack_into("<I", buf, off, val)
+        os.makedirs(args.outdir, exist_ok=True)
+        open(os.path.join(args.outdir, "win.bin"), "wb").write(bytes(win[WIN_INIT:]))
+        open(os.path.join(args.outdir, "heap.bin"), "wb").write(bytes(heap))
+        open(os.path.join(args.outdir, "pa.txt"), "w").write("%#x %#x\n" % (args.win_pa, args.heap_pa))
+        if args.job:
+            def words(lines):
+                out = {}
+                for line in lines:
+                    f = line.split()
+                    assert f[0] == "heap", line
+                    base = int(f[1], 0)
+                    for i, v in enumerate(f[2:]):
+                        out[base + 4 * i] = int(v, 0)
+                return out
+            DEFERRED.clear()
+            job = words(job_lines(args.job, args.heap_pa))
+            deferred = words(DEFERRED)
+            for name, ws in (("job.words", job), ("deferred.words", deferred)):
+                open(os.path.join(args.outdir, name), "w").write(
+                    "".join("%#x %#x\n" % (o, ws[o]) for o in sorted(ws)))
+            print("golden job %s: %d words (+%d deferred), heap offsets %#x..%#x" % (
+                args.job, len(job), len(deferred), min(job), max(job)))
+        print("golden layout: %d window words, %d heap words -> %s" % (
+            len(m.words["win"]), len(m.words["heap"]), args.outdir))
     elif args.what == "anim" and args.loop:
         anim_loop(args.loop, args.t0, args.fps or 60)
     elif args.what == "anim":
