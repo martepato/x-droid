@@ -42,27 +42,47 @@ G10C = load_compiler()
 
 
 def kernels():
-    """[(name, source file)] for every k_* function in the corpus."""
+    """[(name, source file)] for every corpus program: compute kernels k_*,
+    and render pipelines as two entries fs_X.vs / fs_X.fs (fragment function
+    fs_X with vertex function vs_X, or vs_default if there is no vs_X)."""
     out = []
     for path in sorted(glob.glob(os.path.join(CORPUS, "*.metal"))):
         src = open(path).read()
         # kernel void k_x(...), and macro calls F2(k_x, ...) at the start of a line
         for m in re.finditer(r"\bkernel\s+void\s+(k_\w+)|^[A-Z]\w*\(\s*(k_\w+)", src, re.M):
             out.append((m.group(1) or m.group(2), path))
+        for m in re.finditer(r"\bfragment\s+[\w<>:, ]+?\s+(fs_\w+)\s*\(|^[A-Z]\w*\(\s*(fs_\w+)",
+                             src, re.M):
+            fs = m.group(1) or m.group(2)
+            out.append((fs + ".vs", path))
+            out.append((fs + ".fs", path))
     return out
 
 
+def vertex_for(src, fs):
+    vs = "vs_" + fs[3:]
+    return vs if re.search(r"\b%s\b" % vs, src) else "vs_default"
+
+
 def code(path, name, arch):
-    """The __TEXT,__text bytes of kernel `name` compiled for `arch` (cached)."""
+    """The __TEXT,__text bytes of program `name` compiled for `arch` (cached)."""
     src = open(path, "rb").read()
     key = hashlib.sha256(src + name.encode() + arch.encode()).hexdigest()[:20]
     os.makedirs(CACHE, exist_ok=True)
     cached = os.path.join(CACHE, "%s.%s.%s.bin" % (name, arch, key))
     if not os.path.exists(cached):
         tmp = os.path.join(CACHE, "tmp-%s" % key)
-        obj = G10C.compile_kernel(path, name, tmp, arch="applegpu_" + arch)
+        if name.endswith((".vs", ".fs")):
+            fs = name[:-3]
+            objs = G10C.compile_render(path, vertex_for(src.decode(), fs), fs, tmp,
+                                       arch="applegpu_" + arch)
+            obj = objs["vertex" if name.endswith(".vs") else "fragment"]
+            leftovers = [tmp, tmp + ".vertex.obj", tmp + ".fragment.obj"]
+        else:
+            obj = G10C.compile_kernel(path, name, tmp, arch="applegpu_" + arch)
+            leftovers = [tmp, tmp + ".obj"]
         text = G10C.sections(obj)[("__TEXT", "__text")][1]
-        for f in (tmp, tmp + ".obj"):
+        for f in leftovers:
             if os.path.exists(f):
                 os.remove(f)
         with open(cached, "wb") as f:
@@ -118,16 +138,32 @@ def g10_len(b):
         return 4
     if op == 0x0f:                              # texture sample/read, as on the A12
         return 6
-    if op == 0x1e and len(b) > 1 and b[1] & 3:  # icmpsel (a destination): always long
+    if op == 0x48:                              # wait_pix, as on the A12
+        return 4
+    if op & 0x7f == 0x09:                       # 09 st_tile (as on the A12), 89 tile load
         return 8
+    if op & 0x81 == 0x81 and len(b) > 5 and b[1] == 0xc0 and b[5] == 0x20:
+        return 6                                # texture loads 81/83/87 c0 .. .. 00 20
+    if op & 0x7f == 0x01:                       # vertex output store, as on the A12
+        return 4
+    if op == 0x51 and len(b) > 3:               # varying load (ldcf): long form flag
+        return 8 if b[3] & 0x80 else 4
+    if op in (0x11, 0xc1, 0x58):                # frag coord input, discard, signal_pix
+        return 4
+    if op == 0x1e and len(b) > 1 and b[1] & 1:  # icmpsel (destination type 1 or 3): long;
+        return 8                                # types 0 and 2 are the if forms
+    if op == 0x41:                              # before the final stop of driver kernels
+        return 4
+    if op == 0x71:                              # condition before push_exec (driver kernels)
+        return 6
     if op & 0x3f == 0x12:                       # immediate: bit 6 = 32 bits
         return 6 if op & 0x40 else 4
     if op & 0x1f == 0x02:                       # uniform moves, special registers
         return 4
     if lo == 0xa:                               # fp32 ALU, selector in bits 7:4
         return {0x0: 4, 0x4: 6, 0x8: 6, 0xc: 8}.get(op >> 4, 8)
-    if lo == 0x6 and op >> 4 in (0x4, 0x8):     # fp16 fmul, fadd
-        return 6
+    if lo == 0x6 and op != 0x26:                # fp16: the fp32 pattern (fmul/fadd seen;
+        return {0x0: 4, 0x4: 6, 0x8: 6, 0xc: 8}.get(op >> 4, 8)  # the rest by analogy)
     if lo == 0xe and len(b) > 5:                # integer/control: long form flag
         return 8 if b[5] & 0x80 else 6
     return 0

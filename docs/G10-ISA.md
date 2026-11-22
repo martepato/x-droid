@@ -2,7 +2,8 @@
 
 The groundwork for a Mesa compiler backend for the A11's GPU (Apple G10,
 `applegpu_g10p`). Phase 4 of `docs/GPU.md`. Status: **instruction lengths
-known for every instruction in our corpus; operand fields partly known.**
+known (validated on all of Apple's precompiled A11 kernels); operand fields
+partly known.**
 
 ## Method: Apple's compiler as the oracle
 
@@ -37,27 +38,38 @@ Kernels without a thread index have all their work in the preamble.
 
 ## Lengths
 
-From the corpus (71 kernels, every one tiles exactly from its first byte to
-its last `08 01`), by first byte `op`:
+`g10_len()` in `tools/re/g10isa.py`, by first byte `op`. **Validated:** all
+97 corpus programs (compute kernels, vertex and fragment programs) and **all
+94 of Apple's precompiled driver kernels** (`ds.g10p`, 984 380 bytes: clear,
+blit, end-of-tile and background programs, three of them 176-318 KiB) tile
+exactly, every program from its first byte to its final `08 01`.
 
 | First byte | Instructions | Bytes |
 |---|---|---|
 | `x5` | memory: `05` device/threadgroup load (`85`: 16-bit), `45` store, `15` atomic | 8 |
 | `x2`, bit 4 clear | `02`/`42`/`c2` moves between registers and uniforms; `62`/`e2`/`a2` special registers (`get_sr`) | 4 |
 | `12`/`92`, `52`/`d2` | immediate to register: bit 6 = 32-bit immediate | 4 / 6 |
-| `xa` | fp32, operation in bits 7:4: `0` single-operand (rcp, rsqrt, exp2, log2, floor, sin parts), `4` fmul, `8` fadd, `c` fma, `1`/`3`/`7`/`f` compare-select | 4, 6, 6, 8, 8 |
-| `46`, `86` | fp16 fmul, fadd | 6 |
+| `xa` | fp32, operation in bits 7:4: `0` single-operand (rcp, rsqrt, exp2, log2, floor, sin parts), `4` fmul, `8` fadd, `c` fma, others (`1`/`3`/`7`/`f`, ...) compare-select | 4, 6, 6, 8, 8 |
+| `x6` except `26` | fp16, the same pattern (`46` fmul, `86` fadd seen in the corpus; `16`, `d6`, ... in Apple's kernels) | 4, 6, 6, 8, 8 |
 | `26` | push_exec | 6 |
-| `xe` | integer and control: `0e` iadd, `4e` isub, `8e` imul/imad, `7e` bit ops, `2e` bfi, `6e` bfeil, `ee` asr, `3e` popcount/bitrev/ffs, `be` convert, `1e` icmpsel / if, `9e` while, `de` pop_exec | 6, or 8 when bit 7 of byte 5 is set; `1e` with a destination (icmpsel) always 8 |
+| `xe` | integer and control: `0e` iadd, `4e` isub, `8e` imul/imad, `7e` bit ops, `2e` bfi, `6e` bfeil, `ee` asr, `3e` popcount/bitrev/ffs, `be` convert, `9e` while, `de` pop_exec | 6, or 8 when bit 7 of byte 5 is set |
+| `1e` | destination type 1 or 3 (bits 9:8): icmpsel; 0 or 2: if | 8; 6 (or 8 with the long flag) |
 | `20`, `00 c0` | jmp_exec_none, jmp_exec_any (bytes identical to the A12's) | 6 |
-| `21`, `61` | iter (varyings; identical to the A12's) | 4 |
-| `0f` | texture sample/read (identical to the A12's) | 6 |
+| `21`, `61` | iter (varyings), as on the A12 | 4 |
+| `51` | varying load (ldcf), as on the A12: bit 7 of byte 3 = long form | 4 / 8 |
+| `01`, `81` | vertex output store, as on the A12 | 4 |
+| `0f`; `81`/`83`/`87` `c0 .. .. 00 20` | texture sample/read, as on the A12; texture loads (channel mask in the low bits) | 6 |
+| `09`, `89` | st_tile (as on the A12), tile load | 8 |
+| `48`, `58` | wait_pix, signal_pix, as on the A12 | 4 |
+| `11`, `c1` | fragment coordinate input, discard | 4 |
+| `41` | before the final stop of driver kernels (`41 01 00 80`) | 4 |
+| `71` | condition before push_exec (driver kernels) | 6 |
 | `38`, `08`, `0d` | wait, stop (`08 01`) / trap (`08 00`), threadgroup barrier | 2 |
 
-Apple's own precompiled driver kernels (`ds.g10p`, 94 objects, mostly
-vertex, fragment and end-of-tile programs) still hit first bytes the
-compute corpus does not have: `d6` (72 kernels), `16`, `41`, `01`, `81`,
-`94`. The next corpus step is render pipelines.
+Rows marked "as on the A12" are byte-identical to the A12's encoding of the
+same instruction (applegpu names them), so most of the fragment pipeline
+(varyings, textures, tile stores, pixel ordering) is G13-compatible already;
+the ALU, move and memory encodings are the A11's own.
 
 ## Header
 
@@ -95,11 +107,8 @@ compare-select conditions (umin `0f`, umax `17`, imin `2f`).
 
 ## Next
 
-1. Render pipelines in the corpus (vertex and fragment programs:
-   varyings, discard, blending, tile loads and stores): the opcodes of
-   Apple's driver kernels.
-2. Operand fields: register numbers, uniforms, immediates and modifiers
+1. Operand fields: register numbers, uniforms, immediates and modifiers
    (negate, abs, saturate, discard/cache hints), by varying one operand at a
    time.
-3. A G10 disassembler (applegpu-style descriptor table), then an encoder in
+2. A G10 disassembler (applegpu-style descriptor table), then an encoder in
    Mesa (starting from the AGX backend, `src/asahi/compiler`).
