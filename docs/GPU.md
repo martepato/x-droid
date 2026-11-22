@@ -2211,3 +2211,33 @@ The background program's marker is not written yet.
   `800ffd33`, clear (0.1, 0.2, 0.5, 0.4) -> `46633600`; BGRA8 clear
   `661a3380`, triangle `b300ff4d` (the hardware rounds the f16 0.69995 and
   0.30005 up).
+
+**Renders above 512 px** (2026-11-22):
+
+- iOS's 3D program (16.7.16 kernel encoder `0xfffffff006b91308`, the
+  version whose firmware the lab loads): op 0x24 (start, 0x74 bytes), the
+  3D-done wait, **op 0x25** (3D end, 0x48 bytes: `+0x04` command `+0x8b4`,
+  `+0x08/+0x0c` command `+0x8a0/+0x8a4` = the stamp address and value op
+  0x18 writes, `+0x10` PB Info, `+0x14` desc `+0x800` (PM slot block),
+  `+0x18` 1, `+0x1c` launch records, `+0x20/+0x24` command `+0x890/+0x860`,
+  `+0x28` = op 0x24 `+0x20`, `+0x2c` the command, `+0x30` its `+0xc`,
+  `+0x34` command `+0x748`, `+0x38` desc `+0x792`, `+0x44` the address just
+  after the op), then **op 0x18** (`0x40000018`, end of program: retires the
+  command via fw `0x13814`). The lab used op 43 instead (a finalize that
+  also retires). Now `XD_3D_END=ios` (default): stamps `0x25252525` (after op
+  0x25) and `0x18181818` (op 0x18's store) land, no crash.
+- fw `0x13814` checks that a command completes in order within its
+  scheduling entry (expected index at `0x5db10 + q * 40`, entries 44 bytes);
+  the entry comes from bits 8-14 of the command's token (TA `+0x550`, 3D
+  `+0x8a4`). Both were `0x33000033` (entry 0); the 3D token is now
+  `0x33000133` (`XD_3D_TOKEN`). Only scheduler slot 0 is set up (ring entry
+  `+0x0c` = 1 crashes at bind).
+- **The real limit is parameter (PM) memory.** With 1 MiB of PM pages (64 x
+  16 KiB) the tiler runs out between 512 and 768 px with the triangle:
+  the firmware then reports out-of-order completions (op 43, op 0x18) as the
+  TA stalls and a partial render runs. Confirmed the other way round:
+  `XD_TA_HEAP_SIZE=0x40000` (16 pages) makes a 512 px render stall the TA
+  (no TA stamps) while the 3D pass still runs. A render without geometry
+  needs no PM pages and completes at 1024. The lab heap is a fixed 4 MiB
+  (`HEAP_SIZE SZ_4M` in the gfx-kf patch, I/O RAM up to `0x3e0000`), so
+  full-screen renders (36 x 77 tiles) need a larger heap or PM growth.

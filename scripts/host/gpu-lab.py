@@ -88,7 +88,7 @@ GPU_SPARE = 0x11c000     # zeroed page behind every other GPU page we map
 # 0x17_0001_0400); the firmware's power-up path writes the 0x17 into
 # GPU+0x11874. The layout maps STATE_BASE to the output page.
 STATE_BASE = 0x1700000000
-TA_HEAP_VA, TA_HEAP, TA_HEAP_SIZE = 0x1600000000, 0x200000, 0x100000   # TVB heap (heap 0x200000..)
+TA_HEAP_VA, TA_HEAP, TA_HEAP_SIZE = 0x1600000000, 0x200000, int(os.environ.get("XD_TA_HEAP_SIZE", "0x100000"), 0)   # TVB heap (heap 0x200000..)
 GPU_L1D, GPU_L2D = 0x148000, 0x10cc00
 GPU_L1C, GPU_L2C = 0x120000, 0x10c800
 
@@ -1099,7 +1099,7 @@ def job_ta(heap_pa):
 MARK_3D = 0x3d3d3d3d
 
 
-def job_3d(heap_pa, base=0, pb_off=None, slot=None):
+def job_3d(heap_pa, base=0, pb_off=None, slot=None, slot_blk=None):
     """A 3D (fragment) command, type 1 (0x900 bytes), on work ring 1 (data
     master 1, handler 0x28fc, case 1 at 0x2960): microsequence +0x14/+0x18
     (first op 0x24, 3D start), context state +0x1c, context-chain value
@@ -1310,8 +1310,32 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
             fw_va(misc)]                                # +0x70 -> u64 counter (1)
     assert len(op36) * 4 == 0x74
     st = lambda off, v: [0x2000000e, fw_va(stamp + off), v]
-    prog = op36 + st(0x10, 0x36363636) + [0x201] + st(0, 0x44444444) \
-        + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
+    prog = op36 + st(0x10, 0x36363636) + [0x201] + st(0, 0x44444444)
+    if os.environ.get("XD_3D_END", "ios") == "ios":
+        # iOS's tail (16.7.16 kernel encoder 0xfffffff006b91308): op 0x25 (3D
+        # end, 0x48 bytes) then op 0x18 (end of program, retires once). Op 43
+        # retired the command a second time, which the firmware reports as
+        # "OoO SKU completions" once the render is big enough for its own 3D
+        # retirement to finish first (768 px and up).
+        off25 = 4 * len(prog)
+        op25 = [0x25,
+                0,                                      # +0x04 command +0x8b4 (chain value)
+                fw_va(stamp + 0x14), 0x18181818,        # +0x08/+0x0c command +0x8a0/+0x8a4: the
+                                                        # stamp op 0x18 writes when it retires
+                fw_va(pb),                              # +0x10 PB Info (desc +0x808)
+                fw_va(slot_blk) if slot_blk else 0,     # +0x14 desc +0x800 (PM slot block)
+                1,                                      # +0x18
+                fw_va(misc + 0x100),                    # +0x1c launch records
+                fw_va(cmd + 0x890), fw_va(cmd + 0x860),  # +0x20, +0x24
+                0x5a5a,                                 # +0x28 = op 36 +0x20
+                fw_va(cmd), 0,                          # +0x2c command, +0x30 its +0xc
+                fw_va(cmd + 0x748),                     # +0x34
+                0, 0, 0,                                # +0x38 desc +0x792, +0x3c, +0x40
+                fw_va(useq + off25 + 0x48)]             # +0x44 address after the op
+        assert len(op25) * 4 == 0x48
+        prog += op25 + st(0xc, 0x25252525) + [0x40000018]
+    else:
+        prog += [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
     if v2:
         # op 38's block A: 0x15378, 0x15380, 0x15120..0x15148, 0x16038, 0x16030,
         # 0x11f70, 0x15300, 0x15308, 0x15358, 0x14648 (15 words)
@@ -1407,7 +1431,10 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
     for page, off in ((1, GPU_BUFFER), (8, 0x13c000), (10, 0x144000), (11, 0x124000), (12, 0x128000)):
         w += gpu_map(heap_pa, va(page), off, GPU_L1B, GPU_L2B, leaf)
     w += [
-        "heap %#x 0x1 %#x 0x1 0x0" % (ent, fw_va(q)),      # entry: data master 1, queue, index 1
+        # entry: data master 1, queue, index 1, scheduler slot (+0x0c):
+        # the TA uses slot 0; sharing it makes the two commands complete in
+        # strict order (fw 0x13814), which big renders break.
+        "heap %#x 0x1 %#x 0x1 %#x" % (ent, fw_va(q), int(os.environ.get("XD_3D_SCHED_SLOT", "0"), 0)),
         "heap %#x %#x %#x" % (q, fw_va(qstate), fw_va(cmdring)),
         "heap %#x %#x" % (q + 0x08, fw_va(S + 0x9000)),
         "heap %#x %#x" % (q + 0x0c, fw_va(S + 0x6000)),
@@ -1429,7 +1456,12 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None):
         # +0x608, +0x5b8
         "heap %#x %#x %#x" % (cmd + (0x498 if v2 else 0x14), fw_va(useq), 4 * len(prog)),
         "heap %#x %#x %#x" % (cmd + (0x608 if v2 else 0x8d8), fw_va(misc + 0x200), fw_va(misc + 0x240)),
-        "heap %#x %#x 0x0 0x33000033 0x0" % (cmd + (0x5b8 if v2 else 0x89c), fw_va(stamp + 8)),
+        # completion record {stamp address, 0, token}: token bits 8-14 pick
+        # the scheduling entry. The TA's token is 0x33000033 (entry 0); the 3D
+        # command gets its own entry (XD_3D_TOKEN) so the two need not
+        # complete in order.
+        "heap %#x %#x 0x0 %#x 0x0" % (cmd + (0x5b8 if v2 else 0x89c), fw_va(stamp + 8),
+                                      int(os.environ.get("XD_3D_TOKEN", "0x33000133"), 0)),
         "heap %#x 0x1 0x0" % misc,
         "heap %#x 0x1" % (idxb + 0x20),                    # ring 1 producer index
     ] + poke_blob(useq, struct.pack("<%dI" % len(prog), *prog))
@@ -1457,7 +1489,8 @@ def job_ta3d(heap_pa):
     _m = -(-(-(-_t // 4)) // 4) * 4
     os.environ.setdefault("XD_3D_16048", str(-(-(5 * _m * _m) // 4) * 4 // 4))
     cmd3d = HEAP_SCRATCH + 0x30000 + 0x4000
-    return job_ta(heap_pa) + job_3d(heap_pa, base=0x30000, pb_off=pb, slot=TA_SLOT) + [
+    return job_ta(heap_pa) + job_3d(heap_pa, base=0x30000, pb_off=pb, slot=TA_SLOT,
+                                    slot_blk=HEAP_SCRATCH + 0x10400) + [
         "heap %#x %#x %#x" % (cmd3d + 0x20, fw_va(HEAP_SCRATCH + 0x10400), fw_va(pb)),
         "heap %#x %#x" % (pb + 0xbc, fw_va(pb + 0x800)),
     ]
