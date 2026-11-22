@@ -888,14 +888,29 @@ def tex_on():
     return os.environ.get("XD_DRAW_TEX", "0") == "1"
 
 
+# XD_TEX_PATTERN=vivid (default): 16 clearly different colours, row by row;
+# =ios: iOS's capture texture (texel (x, y) = 0x10 (x + 1), 0x20 (y + 1),
+# 0x5a, 0xff: exact to read back, but too low in contrast to see blocks).
+TEX_VIVID = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0),
+             (0, 255, 255), (255, 0, 255), (255, 255, 255), (0, 0, 0),
+             (255, 128, 0), (128, 0, 255), (255, 128, 192), (128, 255, 0),
+             (0, 0, 128), (0, 128, 128), (128, 128, 128), (128, 64, 0)]
+
+
+def texel(x, y):
+    if os.environ.get("XD_TEX_PATTERN", "vivid") == "ios":
+        return (0x10 * (x + 1), 0x20 * (y + 1), 0x5a)
+    return TEX_VIVID[4 * y + x]
+
+
 def tex_texels():
-    """4x4 RGBA8 texels as iOS's capture: texel (x, y) = (0x10 (x + 1),
-    0x20 (y + 1), 0x5a, 0xff), stored in Morton order, y bit first."""
+    """4x4 RGBA8 texels (texel(x, y), alpha 0xff), stored in Morton order,
+    y bit first, as iOS uploads them."""
     out = bytearray(64)
     for y in range(4):
         for x in range(4):
             i = (y & 1) | (x & 1) << 1 | (y & 2) << 1 | (x & 2) << 2
-            out[4 * i:4 * i + 4] = bytes([0x10 * (x + 1), 0x20 * (y + 1), 0x5a, 0xff])
+            out[4 * i:4 * i + 4] = bytes(texel(x, y)) + b"\xff"
     return bytes(out)
 
 
