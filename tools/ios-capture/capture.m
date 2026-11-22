@@ -9,7 +9,7 @@
 // ios-capture-scan.py finds the render record by its markers (tan(60)/W,
 // the clear colour, the texture's GPU address).
 //
-//   capture OUTDIR [W H] [--draw] [--vbuf] [--load] [--dontcare] [--all] [--fmt rgba8|rgba16f|bgr10a2|r8|...]
+//   capture OUTDIR [W H] [--draw] [--vbuf] [--vary] [--tex] [--load] [--dontcare] [--all] [--fmt rgba8|rgba16f|bgr10a2|r8|...]
 //
 // No Apple code or data; build with tools/ios-capture/build.sh.
 
@@ -32,7 +32,19 @@ static const char *kShader =
     "  V o; o.pos = float4(p[vid], 0.0, 1.0); return o; }\n"
     "vertex V vbuf(uint vid [[vertex_id]], const device float2 *p [[buffer(0)]]) {\n"
     "  V o; o.pos = float4(p[vid], 0.0, 1.0); return o; }\n"
-    "fragment half4 fmain(V in [[stage_in]]) { return half4(FCOLOR); }\n";
+    "fragment half4 fmain(V in [[stage_in]]) { return half4(FCOLOR); }\n"
+    // --vary: per-vertex colour (x, y, r, g, b, a per vertex in buffer 0)
+    "struct VIn { packed_float2 pos; packed_float4 col; };\n"
+    "struct VC { float4 pos [[position]]; float4 col; };\n"
+    "vertex VC vcol(uint vid [[vertex_id]], const device VIn *v [[buffer(0)]]) {\n"
+    "  VC o; o.pos = float4(v[vid].pos, 0.0, 1.0); o.col = v[vid].col; return o; }\n"
+    "fragment half4 fcol(VC in [[stage_in]]) { return half4(in.col); }\n"
+    // --tex: a 4x4 texture sampled through a uv varying (x, y, u, v per vertex)
+    "struct VT { float4 pos [[position]]; float2 uv; };\n"
+    "vertex VT vtex(uint vid [[vertex_id]], const device float4 *v [[buffer(0)]]) {\n"
+    "  VT o; o.pos = float4(v[vid].xy, 0.0, 1.0); o.uv = v[vid].zw; return o; }\n"
+    "fragment half4 ftex(VT in [[stage_in]], texture2d<half> t [[texture(0)]],\n"
+    "                    sampler s [[sampler(0)]]) { return t.sample(s, in.uv); }\n";
 static char g_fcolor[128] = "0.0h, 1.0h, 0.0h, 1.0h";   // --fcolor r,g,b,a
 
 static int g_all = 0;   // --all: also every other readable+writable region
@@ -85,7 +97,7 @@ int main(int argc, char **argv) {
         }
         const char *dir = argv[1];
         NSUInteger w = 64, h = 64;
-        BOOL draw = NO, vbuf = NO, load = NO, dontcare = NO;
+        BOOL draw = NO, vbuf = NO, vary = NO, vtex = NO, load = NO, dontcare = NO;
         MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;   // --fmt NAME: the render target's format
         NSUInteger bpp = 4;
         int pos = 0;
@@ -109,6 +121,10 @@ int main(int argc, char **argv) {
                 draw = YES;
             else if (!strcmp(argv[i], "--vbuf"))       // draw from a vertex buffer (vbuf, buffer 0)
                 draw = vbuf = YES;
+            else if (!strcmp(argv[i], "--vary"))       // per-vertex colour varying (vcol/fcol)
+                draw = vary = YES;
+            else if (!strcmp(argv[i], "--tex"))        // texture through a uv varying (vtex/ftex)
+                draw = vtex = YES;
             else if (!strcmp(argv[i], "--load"))       // loadAction Load instead of Clear
                 load = YES;
             else if (!strcmp(argv[i], "--all"))        // dump every read/write region too
@@ -178,8 +194,9 @@ int main(int argc, char **argv) {
                 return 1;
             }
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-            pd.vertexFunction = [lib newFunctionWithName:vbuf ? @"vbuf" : @"vmain"];
-            pd.fragmentFunction = [lib newFunctionWithName:@"fmain"];
+            pd.vertexFunction = [lib newFunctionWithName:vary ? @"vcol" : vtex ? @"vtex"
+                                                         : vbuf ? @"vbuf" : @"vmain"];
+            pd.fragmentFunction = [lib newFunctionWithName:vary ? @"fcol" : vtex ? @"ftex" : @"fmain"];
             pd.colorAttachments[0].pixelFormat = fmt;
             pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
             if (!pso) {
@@ -207,6 +224,39 @@ int main(int argc, char **argv) {
                 printf("vertex buffer: gpuAddress 0x%llx cpu %p\n",
                        (unsigned long long)vb.gpuAddress, vb.contents);
                 [enc setVertexBuffer:vb offset:0 atIndex:0];
+            }
+            if (vary) {
+                // red, green, blue corners, then a marker tail
+                static const float v[22] = { -0.5f, -0.5f, 1, 0, 0, 1,   0.5f, -0.5f, 0, 1, 0, 1,
+                                              0.0f,  0.5f, 0, 0, 1, 1,   1234.5f, 2345.5f, 3456.5f, 4567.5f };
+                id<MTLBuffer> vb = [dev newBufferWithBytes:v length:sizeof v
+                                                   options:MTLResourceStorageModeShared];
+                printf("vertex buffer: gpuAddress 0x%llx\n", (unsigned long long)vb.gpuAddress);
+                [enc setVertexBuffer:vb offset:0 atIndex:0];
+            }
+            if (vtex) {
+                // uv = position + 0.5; a 4x4 RGBA8 texture whose texel (x, y) = (0x10x, 0x20y, 0x5a, 0xff)
+                static const float v[16] = { -0.5f, -0.5f, 0.0f, 1.0f,   0.5f, -0.5f, 1.0f, 1.0f,
+                                              0.0f,  0.5f, 0.5f, 0.0f,   1234.5f, 2345.5f, 3456.5f, 4567.5f };
+                id<MTLBuffer> vb = [dev newBufferWithBytes:v length:sizeof v
+                                                   options:MTLResourceStorageModeShared];
+                printf("vertex buffer: gpuAddress 0x%llx\n", (unsigned long long)vb.gpuAddress);
+                [enc setVertexBuffer:vb offset:0 atIndex:0];
+                MTLTextureDescriptor *t4 = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
+                id<MTLTexture> tx = [dev newTextureWithDescriptor:t4];
+                uint8_t texels[64];
+                for (int y = 0; y < 4; y++)
+                    for (int x = 0; x < 4; x++) {
+                        uint8_t *p = texels + 4 * (4 * y + x);
+                        p[0] = 0x10 * (x + 1); p[1] = 0x20 * (y + 1); p[2] = 0x5a; p[3] = 0xff;
+                    }
+                [tx replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:texels bytesPerRow:16];
+                printf("texture: gpuResourceID 0x%llx\n", (unsigned long long)tx.gpuResourceID._impl);
+                MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];   // nearest, clamp to edge
+                id<MTLSamplerState> ss = [dev newSamplerStateWithDescriptor:sd];
+                [enc setFragmentTexture:tx atIndex:0];
+                [enc setFragmentSamplerState:ss atIndex:0];
             }
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
