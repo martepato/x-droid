@@ -4,6 +4,7 @@
  * (x-droid GPU driver milestone K2c-3, docs/GPU-DRIVER.md).
  *
  *   pvr-cube [show | dump FILE] [at DEG] [W H]    default 75 degrees, 256 x 256
+ *   pvr-cube queue [W H]
  *
  * Creates a VM and three buffers in it: the VDM stream with its PPP state
  * and vertices (general heap), the shaders (USC code heap) and the render
@@ -20,6 +21,10 @@
  * writes the second render's pixels (x2r10g10b10, width x height, no row
  * padding) to FILE.
  *
+ * "queue" (K2c-4): the same renders through a render context instead: two
+ * jobs queued at once, the second waiting for the first's syncobj and
+ * signalling another, which the tool then waits for; both targets checked.
+ *
  * Needs a kernel booted with powervr.apple_selftest=1 (the kernel's job
  * must have run once; a running cube, selftest 2, makes submissions -EBUSY).
  *
@@ -35,6 +40,8 @@
 
 #define SYS_read	63
 #define SYS_ioctl	29
+#define SYS_clock_gettime	113
+#define CLOCK_MONOTONIC	1
 #define O_WRONLY	1
 #define O_CREAT		0100
 #define O_TRUNC		01000
@@ -119,7 +126,12 @@ static volatile u32 *new_bo(x_u32 vm, x_u64 size, x_u64 va, x_u32 *handle)
 	return (volatile u32 *)map;
 }
 
-static long render(x_u32 vm, x_u64 stream_va, x_u64 target_va, const struct gfx_target *t)
+/*
+ * One render job: synchronous in VM vm (ctx 0), or queued on context ctx
+ * (vm 0) with nops sync operations.
+ */
+static long submit(x_u32 vm, x_u32 ctx, x_u64 stream_va, x_u64 target_va, const struct gfx_target *t,
+		   struct x_pvr_sync_op *ops, x_u32 nops)
 {
 	struct x_pvr_apple_render r = { 0 };
 	struct x_pvr_job job = { 0 };
@@ -137,12 +149,148 @@ static long render(x_u32 vm, x_u64 stream_va, x_u64 target_va, const struct gfx_
 	r.clear_rgba[2] = gfx_f32_ratio(1, 1);
 	r.clear_rgba[3] = gfx_f32_ratio(1, 1);
 	job.type = 0;		/* geometry: the whole render */
+	job.context_handle = ctx;
+	job.sync_ops.stride = sizeof(struct x_pvr_sync_op);
+	job.sync_ops.count = nops;
+	job.sync_ops.array = (x_u64)(long)ops;
 	job.cmd_stream_len = sizeof(r);
 	job.cmd_stream = (x_u64)(long)&r;
 	args.jobs.stride = sizeof(job);
 	args.jobs.count = 1;
 	args.jobs.array = (x_u64)(long)&job;
 	return xioctl(X_IOCTL_PVR_SUBMIT_JOBS, &args);
+}
+
+static long render(x_u32 vm, x_u64 stream_va, x_u64 target_va, const struct gfx_target *t)
+{
+	return submit(vm, 0, stream_va, target_va, t, 0, 0);
+}
+
+/* count the target's pixels; 0 if it holds a correct cube render, else 1 */
+static int check(volatile u32 *target, const struct gfx_target *t)
+{
+	u64 x, y, clear = 0, poison = 0, other = 0;
+	u32 c, centre = target[(t->height / 2) * t->stride_px + t->width / 2];
+	int bad;
+
+	for (y = 0; y < t->height; y++)
+		for (x = 0; x < t->width; x++) {
+			c = target[y * t->stride_px + x];
+			if (c == CLEAR)
+				clear++;
+			else if (c == POISON)
+				poison++;
+			else
+				other++;
+		}
+	put_hex("corner ", target[0], 8);
+	put_hex(", centre ", centre, 8);
+	put_hex(", clear ", clear, 6);
+	put_hex(" cube ", other, 6);
+	put_hex(" untouched ", poison, 6);
+	bad = target[0] != CLEAR || target[(t->height - 1) * t->stride_px + t->width - 1] != CLEAR ||
+	      centre == CLEAR || centre == POISON || poison || !other;
+	out(1, bad ? "  WRONG\n" : "  ok\n");
+	return bad;
+}
+
+static long long now_ns(void)
+{
+	long ts[2] = { 0, 0 };
+
+	sys6(SYS_clock_gettime, CLOCK_MONOTONIC, (long)ts, 0, 0, 0, 0);
+	return ts[0] * 1000000000LL + ts[1];
+}
+
+/*
+ * K2c-4: a render context, two jobs queued at once (30 and 45 degrees, own
+ * stream and target each), job 2 waiting for job 1's syncobj A and
+ * signalling B; wait for B, check both targets.
+ */
+static int queue_test(const struct gfx_target *t, x_u64 target_size)
+{
+	const x_u64 stream_va[2] = { 0x2000000000ULL, 0x2000010000ULL };
+	const x_u64 target_va[2] = { 0x2000100000ULL, 0x2000100000ULL + 0x4000000ULL };
+	const x_u64 usc_va = 0x1180000000ULL;
+	struct x_pvr_vm_context_args vm = { 0 };
+	struct x_pvr_create_context_args cc = { 0 };
+	struct x_syncobj_create sa = { 0 }, sb = { 0 };
+	struct x_pvr_sync_op ops1[1], ops2[2];
+	struct x_syncobj_wait w = { 0 };
+	volatile u32 *stream[2], *usc, *target[2];
+	x_u32 hs[2], hu, ht[2], mvp[16], i;
+	long long t0, t_submit, t_done;
+	long err;
+	int bad = 0;
+
+	must("CREATE_VM_CONTEXT", xioctl(X_IOCTL_PVR_CREATE_VM_CONTEXT, &vm));
+	usc = new_bo(vm.handle, 0x4000, usc_va, &hu);
+	for (i = 0; i < 2; i++) {
+		stream[i] = new_bo(vm.handle, 0x4000, stream_va[i], &hs[i]);
+		target[i] = new_bo(vm.handle, target_size, target_va[i], &ht[i]);
+		gfx_cube_mvp(i ? 45 : 30, t->width, t->height, mvp);
+		gfx_cube_draw((u8 *)stream[i], stream_va[i], (u8 *)usc,
+			      (u32)(usc_va - GFX_USC_BASE), t, mvp);
+		for (x_u64 j = 0; j < target_size / 4; j++)
+			target[i][j] = POISON;
+	}
+	cc.type = 0;			/* render */
+	cc.vm_context_handle = vm.handle;
+	must("CREATE_CONTEXT", xioctl(X_IOCTL_PVR_CREATE_CONTEXT, &cc));
+	must("SYNCOBJ_CREATE", xioctl(X_IOCTL_SYNCOBJ_CREATE, &sa));
+	must("SYNCOBJ_CREATE", xioctl(X_IOCTL_SYNCOBJ_CREATE, &sb));
+	out(1, "  queue: render context, syncobjs A and B\n");
+
+	ops1[0] = (struct x_pvr_sync_op){ sa.handle, X_PVR_SYNC_OP_FLAG_SIGNAL, 0 };
+	ops2[0] = (struct x_pvr_sync_op){ sa.handle, X_PVR_SYNC_OP_FLAG_WAIT, 0 };
+	ops2[1] = (struct x_pvr_sync_op){ sb.handle, X_PVR_SYNC_OP_FLAG_SIGNAL, 0 };
+	t0 = now_ns();
+	err = submit(0, cc.handle, stream_va[0], target_va[0], t, ops1, 1);
+	must("SUBMIT_JOBS (job 1, signals A)", err);
+	err = submit(0, cc.handle, stream_va[1], target_va[1], t, ops2, 2);
+	must("SUBMIT_JOBS (job 2, waits for A, signals B)", err);
+	t_submit = now_ns();
+
+	w.handles = (x_u64)(long)&sb.handle;
+	w.count_handles = 1;
+	w.timeout_nsec = now_ns() + 5000000000LL;
+	err = xioctl(X_IOCTL_SYNCOBJ_WAIT, &w);
+	t_done = now_ns();
+	put_hex("  queue: both submitted after ", (u64)(t_submit - t0) / 1000, 6);
+	put_hex(" us, B signalled after ", (u64)(t_done - t0) / 1000, 6);
+	out(1, " us\n");
+	if (err) {
+		put_hex("  queue: SYNCOBJ_WAIT error -", (u64)-err, 2);
+		out(1, "\n");
+		bad++;
+	}
+	for (i = 0; i < 2; i++) {
+		put_hex("  queued render at ", i ? 45 : 30, 3);
+		out(1, " degrees: ");
+		bad += check(target[i], t);
+	}
+
+	{
+		struct x_pvr_destroy_context_args dc = { cc.handle, 0 };
+		struct x_syncobj_destroy sd = { 0 };
+		struct x_gem_close cl = { 0 };
+
+		must("DESTROY_CONTEXT", xioctl(X_IOCTL_PVR_DESTROY_CONTEXT, &dc));
+		sd.handle = sa.handle;
+		xioctl(X_IOCTL_SYNCOBJ_DESTROY, &sd);
+		sd.handle = sb.handle;
+		xioctl(X_IOCTL_SYNCOBJ_DESTROY, &sd);
+		cl.handle = hu;
+		xioctl(X_IOCTL_GEM_CLOSE, &cl);
+		for (i = 0; i < 2; i++) {
+			cl.handle = hs[i];
+			xioctl(X_IOCTL_GEM_CLOSE, &cl);
+			cl.handle = ht[i];
+			xioctl(X_IOCTL_GEM_CLOSE, &cl);
+		}
+		xioctl(X_IOCTL_PVR_DESTROY_VM_CONTEXT, &vm);
+	}
+	return bad;
 }
 
 /* read a small decimal from a sysfs file */
@@ -243,11 +391,14 @@ static void run(int argc, char **argv)
 	x_u32 h_stream, h_usc, h_target, mvp[16];
 	x_u64 target_size;
 	const char *dump_path = 0;
-	int do_show = 0, a = 1, pass, bad = 0;
+	int do_show = 0, do_queue = 0, a = 1, pass, bad = 0;
 	u64 deg2 = 75;			/* the second render's angle */
 	u64 w, h;
 
-	if (argc > a && seq(argv[a], "show")) {
+	if (argc > a && seq(argv[a], "queue")) {
+		do_queue = 1;
+		a++;
+	} else if (argc > a && seq(argv[a], "show")) {
 		do_show = 1;
 		a++;
 	} else if (argc > a + 1 && seq(argv[a], "dump")) {
@@ -273,6 +424,14 @@ static void run(int argc, char **argv)
 	fd = sys6(SYS_openat, AT_FDCWD, (long)"/dev/dri/renderD128", O_RDWR, 0, 0, 0);
 	if (fd < 0)
 		fail("cannot open /dev/dri/renderD128");
+	if (do_queue) {
+		put_hex("pvr-cube: ", t.width, 4);
+		put_hex(" x ", t.height, 4);
+		out(1, " targets, queued through a render context\n");
+		bad = queue_test(&t, target_size);
+		out(1, bad ? "pvr-cube: FAILED\n" : "pvr-cube: queued renders done, in order, signalled\n");
+		quit(bad ? 1 : 0);
+	}
 	must("CREATE_VM_CONTEXT", xioctl(X_IOCTL_PVR_CREATE_VM_CONTEXT, &vm));
 	stream = new_bo(vm.handle, 0x4000, stream_va, &h_stream);
 	usc = new_bo(vm.handle, 0x4000, usc_va, &h_usc);

@@ -136,6 +136,43 @@ struct x_pvr_apple_render {
 	x_u64 _reserved;
 };
 
+struct x_pvr_destroy_context_args {
+	x_u32 handle;
+	x_u32 _padding_4;
+};
+
+/* a job's sync operation: wait for, or signal, a syncobj (binary or timeline) */
+#define X_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ		0
+#define X_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ	1
+#define X_PVR_SYNC_OP_FLAG_SIGNAL			(1u << 31)
+#define X_PVR_SYNC_OP_FLAG_WAIT				0
+
+struct x_pvr_sync_op {
+	x_u32 handle;
+	x_u32 flags;
+	x_u64 value;
+};
+
+struct x_syncobj_create {
+	x_u32 handle;
+	x_u32 flags;
+};
+
+struct x_syncobj_destroy {
+	x_u32 handle;
+	x_u32 pad;
+};
+
+struct x_syncobj_wait {
+	x_u64 handles;
+	long long timeout_nsec;		/* absolute, CLOCK_MONOTONIC */
+	x_u32 count_handles;
+	x_u32 flags;
+	x_u32 first_signaled;
+	x_u32 pad;
+	x_u64 deadline_nsec;
+};
+
 struct x_gem_close {
 	x_u32 handle;
 	x_u32 pad;
@@ -150,6 +187,10 @@ struct x_gem_close {
 #define X_IOCTL_PVR_VM_UNMAP		X_IOW(X_DRM_COMMAND_BASE + 0x06, struct x_pvr_vm_unmap_args)
 #define X_IOCTL_PVR_CREATE_CONTEXT	X_IOWR(X_DRM_COMMAND_BASE + 0x07, struct x_pvr_create_context_args)
 #define X_IOCTL_PVR_SUBMIT_JOBS		X_IOW(X_DRM_COMMAND_BASE + 0x0d, struct x_pvr_submit_jobs_args)
+#define X_IOCTL_PVR_DESTROY_CONTEXT	X_IOW(X_DRM_COMMAND_BASE + 0x08, struct x_pvr_destroy_context_args)
 #define X_IOCTL_GEM_CLOSE		X_IOW(0x09, struct x_gem_close)
+#define X_IOCTL_SYNCOBJ_CREATE		X_IOWR(0xBF, struct x_syncobj_create)
+#define X_IOCTL_SYNCOBJ_DESTROY		X_IOWR(0xC0, struct x_syncobj_destroy)
+#define X_IOCTL_SYNCOBJ_WAIT		X_IOWR(0xC3, struct x_syncobj_wait)
 
 #endif

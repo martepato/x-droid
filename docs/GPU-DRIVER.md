@@ -324,7 +324,7 @@ phone instead of guessing.
 | K2c-1 | VM switch probe (`powervr.apple_selftest=3`): which means make the GPU take a new root | **done** (2026-11-22): only the host's MMU register writes + TLB invalidation; model: one VM at a time |
 | K2c-2 | User VMs: `CREATE_VM_CONTEXT` without an Imagination memory context, A11 heaps, `pvr_apple_switch_vm()` (patch 0014); checked from userspace with `pvr-test` | **passes on the phone** (2026-11-22) |
 | K2c-3 | `SUBMIT_JOBS`: a client's render (its stream, target, colour) run through the kernel's TA/3D commands in its VM, synchronously (patches 0015-0016); checked with `pvr-cube` | **renders on the phone** (2026-11-22) |
-| K2c-4 | Completion: `drm_sched` fences signalled from the firmware's events (rule 5), timeouts | |
+| K2c-4 | Render contexts, sync objects, `drm_sched`: queued renders, fences signalled after the firmware's retirement events (patch 0017); checked with `pvr-cube queue` | written, compile-checked (2026-11-22) |
 
 **Running K2c-1:** as K2b, with `powervr.apple_selftest=3`. Expected: a
 `vm probe:` line per step until one says `ran on VM B`, then `back to VM
@@ -523,4 +523,45 @@ double precision, nearest triangle per pixel), on every second pixel of the
 At 75 degrees the green face is genuinely a 3-4 pixel strip (about 0.2 mm
 on the panel), too thin to see; `pvr-cube show at 45` shows three nearly
 equal faces (confirmed on the screen, 2026-11-22).
+
+### K2c-4: contexts, sync objects, fences
+
+Orchard keeps powervr's whole job path for the A10 (job parsing, HWRT
+datasets, free lists, queues) because Mesa drives it; their backend is a
+`drm_sched` per queue whose `run_job` returns an Apple job's fence. powervr's
+geometry jobs require an HWRT dataset (Imagination firmware objects) and
+Imagination's command-stream format, which the A11's version-1 render job
+does not use, so the A11 keeps powervr's pieces that fit and adds its own
+scheduler:
+
+- **Contexts:** `CREATE_CONTEXT` (type render, no static context state or
+  call stack) builds a powervr context without firmware objects or queues;
+  the handle, the per-file list and teardown stay powervr's. The context
+  gets one entity on a device-wide `drm_sched` instance (the GPU does one
+  render at a time). Releasing the context flushes its queued jobs.
+- **Submission:** `SUBMIT_JOBS` with a context handle (the render's
+  `vm_context_handle` 0: the VM is the context's) queues the job and
+  returns. powervr's `pvr_sync.c` helpers, which work on any
+  `drm_sched_job`, turn its sync operations into dependencies (WAIT) and
+  attach its finished fence to syncobjs (SIGNAL, binary or timeline), in
+  powervr's order: collect, add dependencies, arm, update fences, push, push
+  fences.
+- **Completion:** `run_job` runs the render with K2c-3's path (TA, then 3D,
+  each waited for until retired: stamp, then event) and returns a fence that
+  is already signalled, with the render's error if it failed; a failed
+  dependency skips the render. Without a context handle `SUBMIT_JOBS` stays
+  synchronous (K2c-3, `pvr-cube`).
+- Not yet: implicit synchronisation through buffer reservations, more than
+  one job per `SUBMIT_JOBS`, renders overlapping on the GPU (the next render
+  is queued only after the previous one has retired, so a job waits in the
+  scheduler, not on the GPU).
+
+**`pvr-cube queue`**: a VM, a render context and syncobjs A and B; two renders
+(30 and 45 degrees, own stream and target each) queued at once, the second
+waiting for A (signalled by the first) and signalling B; the tool waits for B
+(5 s at most) and checks both targets.
+
+**Running K2c-4:** as K2c-3 (`powervr.apple_selftest=1`), then `pvr-cube
+queue`: both renders `ok`, last line `pvr-cube: queued renders done, in order,
+signalled`.
 
