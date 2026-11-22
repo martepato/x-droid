@@ -903,8 +903,40 @@ iBoot's own 'b3a8': 30-bit RGB in plane 0 plus an 8-bit alpha plane.
     than the 8-bit ones, so the 10 bits reach the panel (with the pipe's
     dither stage in between).
 
-**Open:** Mesa on top (no milestone yet) and runtime power management of
-the display.
+**For Android (2026-11-22, patches 0026-0027):**
+- **Cached buffers.** Without a GPU driver, Android's apps and SurfaceFlinger
+  render with the CPU, which reads write-combined memory very slowly. The
+  driver's own buffers are now cached (`map_noncoherent`). The damaged rows
+  are written back before each plane update, framebuffers carry the dirty
+  hook (fbdev's drawing becomes commits), and new dumb buffers are written
+  back once, so the allocator's zeroing cannot later land on a GPU render.
+  On the phone: flips at 59.96/s, the GPU cube at 59.96 fps, no warnings.
+- **Display off.** Disabling the CRTC (Android's screen off, fbdev blank)
+  commits the layer control word (`0x50004`) as 0, as iOS's GenPipe does
+  for a swap with no surface for the layer (`0xfffffff005c6c8f8`). The pipe
+  stops reading the 11 MB frame 60 times a second. Each commit writes the
+  control word read at probe (iBoot's `0x80000001`) with the next buffer.
+  Shutdown puts iBoot's layer back (its surface, cleared, its format), so
+  a kexec'd kernel adopts the pipe. On the phone: blank 0 -> layer
+  `0x00000000`, unblank -> `0x80000001`; blank, kexec, and the next kernel
+  adopts the pipe and flips at 60/s. The saving could not be measured:
+  the SMC exposes no system power on this kernel, and the battery's
+  charge current is held constant by the charger.
+- **The panel stays on.** iOS's panel driver (`AppleSummitLCD`, ADT
+  `lcd,summit` under `mipi-dsim`) switches the panel off in `_lcdEnable`
+  by cutting its supplies (`function-vdd`, `function-vci`), asserting
+  reset and turning off high-speed mode and the DSI interface. Powering
+  on replays the cold start (supplies, reset, DSI PHY, vendor commands
+  such as `0x15` `B2 AC` and `53 20`). It never sends the DCS sleep
+  commands (`0x28`, `0x10`). The DSI PHY and PLL are set up by iBoot, so
+  a full panel power-off is out of reach until that sequence is derived.
+  With the layer off the panel shows black, and on an OLED black pixels
+  draw almost nothing; brightness to 0 (Orchard's DSI backlight driver,
+  Android's lights HAL) does the rest.
+
+**Open:** Mesa on top (no milestone yet), the full panel power-off (the
+cold-start sequence above), and runtime power management of the pipe's
+power domains.
 
 ## The development loop: kexec instead of DFU (2026-11-22)
 

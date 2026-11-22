@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 17:50:07 +0100
+Subject: [PATCH] drm: x-droid: h10p: cached buffers
+
+Without a GPU driver, Android's apps and SurfaceFlinger render with the
+CPU, and the CPU reads write-combined (uncached) memory very slowly. The
+driver's own buffers (dumb buffers, fbdev) become cached
+(drm_gem_dma_object.map_noncoherent, through a gem_create_object hook):
+
+ - before a plane update the dirty cache lines of the damaged rows are
+   written back to RAM (drm_fb_dma_sync_non_coherent()); the plane gets
+   FB_DAMAGE_CLIPS so DIRTYFB limits that to the rows that changed;
+ - framebuffers get the dirty hook (drm_gem_fb_create_with_dirty), so
+   fbdev's drawing becomes commits and is written back too;
+ - a new dumb buffer is written back once: the allocator zeroed it
+   through the cache, and those dirty lines could otherwise land on top
+   of what the GPU later renders into it.
+
+Buffers imported from other drivers stay write-combined (the helpers'
+rule for private objects).
+
+Bring-up code for x-droid, not for upstream.
+---
+ drivers/gpu/drm/h10p/h10p_drv.c | 49 +++++++++++++++++++++++++++++++--
+ 1 file changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
+index f80acdd8d..279037e39 100644
+--- a/drivers/gpu/drm/h10p/h10p_drv.c
++++ b/drivers/gpu/drm/h10p/h10p_drv.c
+@@ -41,6 +41,14 @@
+  *    iOS's single-plane 10-bit 'w30r' is an extended-range (wide gamut)
+  *    encoding, not DRM's XRGB2101010.
+  *
++ * Buffers the driver allocates (dumb buffers, fbdev) are cached
++ * (map_noncoherent): without a GPU driver, Android's apps and SurfaceFlinger
++ * render with the CPU, and the CPU reads uncached memory very slowly. Before
++ * a plane update the dirty cache lines of the damaged rows are written back
++ * (drm_fb_dma_sync_non_coherent()); framebuffers carry a dirty hook so that
++ * CPU drawing (fbdev, DIRTYFB) reaches the display the same way. Buffers
++ * imported from other drivers stay write-combined.
++ *
+  * Disabling the CRTC scans out iBoot's surface again, cleared to black, in
+  * iBoot's format: the layer and the link are never switched off.
+  *
+@@ -69,6 +77,7 @@
+ #include <drm/clients/drm_client_setup.h>
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
++#include <drm/drm_damage_helper.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_dumb_buffers.h>
+ #include <drm/drm_fb_dma_helper.h>
+@@ -361,6 +370,7 @@ static int h10p_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_co
+ 
+ static void h10p_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
+ {
++	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(state, plane);
+ 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+ 	struct h10p *h = to_h10p(plane->dev);
+ 	struct drm_framebuffer *fb = new_state->fb;
+@@ -368,6 +378,8 @@ static void h10p_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_
+ 
+ 	if (!new_state->visible)
+ 		return;
++	/* Cached buffers: write the damaged rows back before the pipe reads them. */
++	drm_fb_dma_sync_non_coherent(plane->dev, old_state, new_state);
+ 	/* Checked in atomic_check. */
+ 	if (!h10p_pa_to_bus(h, drm_fb_dma_get_gem_addr(fb, new_state, 0), H10P_ALIGN, &bus))
+ 		return;
+@@ -526,7 +538,8 @@ static const struct drm_connector_funcs h10p_connector_funcs = {
+ };
+ 
+ static const struct drm_mode_config_funcs h10p_mode_config_funcs = {
+-	.fb_create = drm_gem_fb_create,
++	/* the dirty hook turns CPU drawing (fbdev, DIRTYFB) into commits */
++	.fb_create = drm_gem_fb_create_with_dirty,
+ 	.atomic_check = drm_atomic_helper_check,
+ 	.atomic_commit = drm_atomic_helper_commit,
+ };
+@@ -555,16 +568,45 @@ static const struct drm_mode_config_helper_funcs h10p_mode_config_helpers = {
+ 	.atomic_commit_tail = h10p_commit_tail,
+ };
+ 
++/* The driver's own buffers are cached; imported ones stay write-combined. */
++static struct drm_gem_object *h10p_gem_create_object(struct drm_device *drm, size_t size)
++{
++	struct drm_gem_dma_object *obj = kzalloc_obj(*obj);
++
++	if (!obj)
++		return ERR_PTR(-ENOMEM);
++	obj->map_noncoherent = true;
++	return &obj->base;
++}
++
+ static int h10p_dumb_create(struct drm_file *file, struct drm_device *drm,
+ 			    struct drm_mode_create_dumb *args)
+ {
++	struct drm_gem_dma_object *dma_obj;
++	struct drm_gem_object *obj;
+ 	int ret;
+ 
+ 	ret = drm_mode_size_dumb(drm, args, H10P_ALIGN, 0);
++	if (ret)
++		return ret;
++	ret = drm_gem_dma_dumb_create_internal(file, drm, args);
+ 	if (ret)
+ 		return ret;
+ 
+-	return drm_gem_dma_dumb_create_internal(file, drm, args);
++	/*
++	 * The allocator zeroed the buffer through the cache: write that back
++	 * now, or the dirty lines could later land on top of what a device
++	 * (the GPU) rendered into the buffer.
++	 */
++	obj = drm_gem_object_lookup(file, args->handle);
++	if (obj) {
++		dma_obj = to_drm_gem_dma_obj(obj);
++		if (dma_obj->map_noncoherent)
++			dma_sync_single_for_device(drm->dev, dma_obj->dma_addr, obj->size,
++						   DMA_TO_DEVICE);
++		drm_gem_object_put(obj);
++	}
++	return 0;
+ }
+ 
+ DEFINE_DRM_GEM_DMA_FOPS(h10p_fops);
+@@ -572,6 +614,7 @@ DEFINE_DRM_GEM_DMA_FOPS(h10p_fops);
+ static const struct drm_driver h10p_drm_driver = {
+ 	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
+ 	.fops = &h10p_fops,
++	.gem_create_object = h10p_gem_create_object,
+ 	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(h10p_dumb_create),
+ 	DRM_FBDEV_DMA_DRIVER_OPS,
+ 	.name = "apple-h10p",
+@@ -704,6 +747,8 @@ static int h10p_modeset_init(struct h10p *h)
+ 	if (ret)
+ 		return ret;
+ 	drm_plane_helper_add(&h->plane, &h10p_plane_helper_funcs);
++	/* damage clips limit the cache write-back to the rows that changed */
++	drm_plane_enable_fb_damage_clips(&h->plane);
+ 
+ 	ret = drmm_crtc_init_with_planes(drm, &h->crtc, &h->plane, NULL, &h10p_crtc_funcs, NULL);
+ 	if (ret)
