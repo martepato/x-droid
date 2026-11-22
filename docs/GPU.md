@@ -2505,3 +2505,17 @@ culls the back faces, interpolates and fills the full 1125x2436 panel.
   address and the vblank interrupt (today Linux has only m1n1's static
   framebuffer through simpledrm). Not a GPU bug; single frames read back
   exact.
+- **Retirement before the next dispatch** (found 2026-11-22, after the
+  kernel cube crashed the firmware at frame 93068, 26 minutes): a command's
+  stamp is written before the firmware retires it; its event on the host
+  event ring comes after the retirement (OrchardLinux, A10 kernel notes,
+  rule 4). Dispatching the next command right after the stamp can land in
+  between, and that command never leaves the firmware's in-flight count
+  (`X+0x69c8`, u32; per priority a u16 at `X+0x69d4` + 2 x priority; up at
+  fw `0xc54c` per submission, down at `0xcab0` per retirement). Measured: +42
+  a second at 60 fps (commands minus completion messages); the u16 wraps
+  after 65536 and the next retirement panics "Underflow of
+  perpriority_inflight_commands[0] = 0x0 num_commands 0x1" (fw `0xcc46`).
+  So: stamp, then the event (producer `+0x20` of the event ring's index
+  block reaches the command's number), then the next dispatch. The lab's
+  short `anim` runs never got near the wrap.

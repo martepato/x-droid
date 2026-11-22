@@ -105,7 +105,8 @@ powervr.apple_enable=1 powervr.apple_selftest=2 cma=160M
 Expected in `dmesg`: `powervr 204000000.gpu: GFX firmware running, Fender
 power state 1`, `Apple GPU: CORE_ID 0x7e1, ...`, `GFX firmware initialized`,
 `self-test: cube frame 0: ...`, the cube turning on the whole panel, a
-status line every minute, and `/dev/dri/renderD128`. With
+status line every minute ending in `0 in flight` (or 1; a growing number is
+the leak above), and `/dev/dri/renderD128`. With
 `powervr.apple_selftest=1`: the panel violet and `self-test passed: ...
 pixels e66337ff e66337ff e66337ff`.
 
@@ -181,6 +182,21 @@ gfx-kf: selftest: cube frame 0: tiler 573 us, 3D 1150 us; turning at 60 frames/s
 gfx-kf: cube frame 3600, 60 frames/s (last: tiler 150 us, 3D 1124 us), 5878 completion messages
 ```
 
-About 1.3 ms of GPU time per full-panel frame. Fewer completion messages
+About 1.3 ms of GPU time per full-panel frame.
+
+**The cube crashed the firmware after 26 minutes (2026-11-22).** At frame
+93068 the firmware panicked "Underflow of perpriority_inflight_commands[0] =
+0x0 num_commands 0x1" (firmware `0xcc46`). The firmware counts each submitted
+command into `X+0x69c8` and a 16-bit per-priority copy at `X+0x69d4`
+(`0xc54c`) and subtracts on retirement (`0xcab0`). Read on the phone during
+the cube, both grew by about 42 a second: the command rate (120/s) minus the
+completion messages (about 78/s). 65536 / 42 s is the 26 minutes. Cause, from
+OrchardLinux's A10 driver ("rule 4": the stamp is written before the
+firmware retires the command, the event after): the cube dispatched the next
+command as soon as the stamp appeared, sometimes before the retirement, and
+such a command never left the count. Fix (patches 0009 and 0010): after each
+stamp, wait for the command's event (the event ring's producer, one per
+retired command), then acknowledge it. The status line now ends with the
+count, which must stay near 0. Fewer completion messages
 than commands: the firmware can announce several retirements with one
 message (Orchard saw the same).

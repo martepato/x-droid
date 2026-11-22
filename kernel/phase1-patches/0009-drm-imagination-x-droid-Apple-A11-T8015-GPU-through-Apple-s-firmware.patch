@@ -21,6 +21,11 @@ Milestone K2a of x-droid's driver plan (docs/GPU-DRIVER.md):
    (CONFIG_XDROID_GFX); the firmware reports taking it at T+0xb188;
  - powervr.apple_selftest=1 clears the screen and checks the pixels,
    2 keeps a cube turning at 60 frames/s (the gfx-kf self-tests);
+ - every command waits for the firmware's event (posted after the
+   retirement) as well as for its stamp before the next is dispatched
+   (OrchardLinux's rule 4): dispatching right after the stamp leaked the
+   firmware's in-flight count until it wrapped after 26 minutes of cube
+   and the firmware panicked; the count is in the cube's status line;
  - static device information (3 clusters, 32x32 tiles, 40-bit
    addresses); the ID registers are only logged, with 32-bit reads;
  - no interrupt (it goes to the firmware's coprocessor), optional core
@@ -35,13 +40,13 @@ Bring-up code for x-droid, not for upstream.
  arch/arm64/boot/dts/apple/t8015.dtsi      |  17 +
  drivers/gpu/drm/imagination/Kconfig       |  15 +
  drivers/gpu/drm/imagination/Makefile      |   6 +
- drivers/gpu/drm/imagination/pvr_apple.c   | 610 ++++++++++++++++++++++
+ drivers/gpu/drm/imagination/pvr_apple.c   | 648 ++++++++++++++++++++++
  drivers/gpu/drm/imagination/pvr_apple.h   |  24 +
  drivers/gpu/drm/imagination/pvr_debugfs.c |   4 +
  drivers/gpu/drm/imagination/pvr_device.c  |  72 ++-
  drivers/gpu/drm/imagination/pvr_device.h  |  15 +
  drivers/gpu/drm/imagination/pvr_drv.c     |  34 ++
- 9 files changed, 792 insertions(+), 5 deletions(-)
+ 9 files changed, 830 insertions(+), 5 deletions(-)
  create mode 100644 drivers/gpu/drm/imagination/pvr_apple.c
  create mode 100644 drivers/gpu/drm/imagination/pvr_apple.h
 
@@ -118,10 +123,10 @@ index a5c5e386f..dbacc9f73 100644
  
 diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
 new file mode 100644
-index 000000000..670b93184
+index 000000000..1d065dfea
 --- /dev/null
 +++ b/drivers/gpu/drm/imagination/pvr_apple.c
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,648 @@
 +// SPDX-License-Identifier: GPL-2.0-only OR MIT
 +/*
 + * Apple A11 (T8015) support: the A11's GPU ("G10") runs Apple's GFX firmware
@@ -209,6 +214,8 @@ index 000000000..670b93184
 +
 +/* T+0xb188: set to 1 by the firmware's main task once it took the init data */
 +#define HEAP_T_INIT_DONE	(GFX_HEAP_T + 0xb188)
++/* X+0x69c8: the firmware's count of commands in flight (per priority: u16 at X+0x69d4) */
++#define HEAP_X_INFLIGHT		(GFX_HEAP_X + 0x69c8)
 +
 +struct pvr_apple {
 +	struct pvr_device *pvr_dev;
@@ -226,6 +233,7 @@ index 000000000..670b93184
 +	bool booted;		/* firmware running, Fender state 1 */
 +	bool initialized;	/* init data taken; holds a runtime PM reference */
 +	atomic_t done_msgs;	/* MSG_AGX_DONE received */
++	u32 events;		/* firmware events expected so far, one per retired command */
 +
 +	struct gfx_target target;	/* self-test */
 +	struct task_struct *cube;
@@ -490,6 +498,34 @@ index 000000000..670b93184
 +	return 0;
 +}
 +
++/*
++ * The firmware writes a command's stamp before it retires the command and
++ * posts an event to the host after the retirement (OrchardLinux's A10
++ * driver, "rule 4"). A command dispatched in between drops out of the
++ * firmware's in-flight accounting: with the cube, X+0x69c8 grew by about
++ * 42 a second until the per-priority u16 wrapped after 26 minutes and the
++ * firmware panicked "Underflow of perpriority_inflight_commands[0]". So
++ * after a command's stamp, wait for its event too, then acknowledge the
++ * events (with its 256-entry ring full the firmware takes no more work).
++ */
++static int pvr_apple_wait_retired(struct pvr_apple *apple)
++{
++	u8 want = ++apple->events;
++	ktime_t start = ktime_get();
++	u32 prod;
++
++	while ((s8)((u8)(prod = READ_ONCE(*(u32 *)(apple->heap + GFX_EVENT_IDX + 0x20))) - want) < 0) {
++		if (ktime_us_delta(ktime_get(), start) > USEC_PER_SEC) {
++			dev_err(apple->dev, "no firmware event %u after the stamp (producer %#x)\n",
++				apple->events, prod);
++			return -ETIMEDOUT;
++		}
++		usleep_range(20, 50);
++	}
++	WRITE_ONCE(*(u32 *)(apple->heap + GFX_EVENT_IDX), prod);
++	return 0;
++}
++
 +static int pvr_apple_doorbell(struct pvr_apple *apple)
 +{
 +	wmb();
@@ -551,22 +587,24 @@ index 000000000..670b93184
 +		err = pvr_apple_doorbell(apple);
 +		if (!err)
 +			err = pvr_apple_wait_word(apple, GFX_TA_DONE_OFF, GFX_TA_DONE_VAL, &ta_us);
++		if (!err)
++			err = pvr_apple_wait_retired(apple);
 +		if (!err) {
 +			gfx_frame_3d(apple->heap, k);
 +			err = pvr_apple_doorbell(apple);
 +		}
 +		if (!err)
 +			err = pvr_apple_wait_word(apple, GFX_3D_DONE_OFF, gfx_frame_3d_done(k), &d3_us);
++		if (!err)
++			err = pvr_apple_wait_retired(apple);
 +		if (err)
 +			break;
-+		/* acknowledge the firmware's events: with its event ring full it takes no more work */
-+		WRITE_ONCE(*(u32 *)(apple->heap + GFX_EVENT_IDX),
-+			   READ_ONCE(*(u32 *)(apple->heap + GFX_EVENT_IDX + 0x20)));
 +		if (k % 3600 == 0) {
 +			dev_info(apple->dev,
-+				 "self-test: cube frame %u, %lld frames/s (last: tiler %lld us, 3D %lld us), %d completion messages\n",
++				 "self-test: cube frame %u, %lld frames/s (last: tiler %lld us, 3D %lld us), %d completion messages, %u in flight\n",
 +				 k, 3600LL * USEC_PER_SEC / ktime_us_delta(ktime_get(), mark), ta_us,
-+				 d3_us, atomic_read(&apple->done_msgs));
++				 d3_us, atomic_read(&apple->done_msgs),
++				 READ_ONCE(*(u32 *)(apple->heap + HEAP_X_INFLIGHT)));
 +			mark = ktime_get();
 +		}
 +		next = ktime_add_us(next, 16667);
@@ -598,12 +636,16 @@ index 000000000..670b93184
 +	int err, i;
 +
 +	err = pvr_apple_wait_word(apple, GFX_TA_DONE_OFF, GFX_TA_DONE_VAL, &ta_us);
++	if (!err)
++		err = pvr_apple_wait_retired(apple);
 +	if (err)
 +		return err;
 +	WRITE_ONCE(*(u32 *)(apple->heap + GFX_RING_IDX(1) + 0x20), 1);
 +	err = pvr_apple_doorbell(apple);
 +	if (!err)
 +		err = pvr_apple_wait_word(apple, GFX_3D_DONE_OFF, GFX_3D_DONE_VAL, &d3_us);
++	if (!err)
++		err = pvr_apple_wait_retired(apple);
 +	if (err)
 +		return err;
 +
@@ -654,6 +696,7 @@ index 000000000..670b93184
 +
 +	memset(apple->win + GFX_WIN_INIT, 0, GFX_WIN_SIZE - GFX_WIN_INIT);
 +	memset(apple->heap, 0, APPLE_HEAP_SIZE);
++	apple->events = 0;
 +	msg = gfx_layout_init(apple->win, apple->heap, apple->win_dma, apple->heap_dma);
 +
 +	if (pvr_apple_selftest == 1 || pvr_apple_selftest == 2) {
