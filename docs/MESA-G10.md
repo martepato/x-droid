@@ -41,6 +41,10 @@ passes stay. What changes:
 | uniforms | A11 ALU instructions take no uniform sources (Apple's compiler always moves uniforms into registers first): lower every uniform source (`agx_lower_uniform_sources.c` already does this for some instructions). |
 | 64-bit | The A11 has a native 64-bit add (`agx_lower_64bit.c` can keep it). |
 
+`tools/re/g10enc.py` is the reference: an encoder from semantic fields
+whose round trip reproduces 97.8 % of the A11's ALU instructions byte for
+byte; the G10 packer in Mesa follows it.
+
 **Checked offline, before any phone work:** compile the corpus shaders
 (`tools/re/g10-corpus`) with Mesa's compiler for the A11 and disassemble
 both its output and Apple's with `tools/re/g10dis.py`; the instruction

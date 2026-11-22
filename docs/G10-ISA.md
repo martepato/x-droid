@@ -188,6 +188,42 @@ the mapped classes the undecoded bits are mostly byte 7 of the 8-byte forms
 (bits 56-62: X/Y sizes and modifiers) and the `x2` class's bit 14 (a
 seventh destination bit: more than 32 registers are addressable there).
 
+## Reference encoder (`tools/re/g10enc.py`)
+
+Instructions as semantic records (operation, destination, sources with
+value/hint/size/abs/neg, saturate, selector, shift, width, ...), an
+`encode()` and a `parse()`. The round trip parses every instruction of the
+encodable classes (fp32/fp16 ALU, integer ALU, compare-selects) in the
+corpus and Apple's kernels, encodes it again and compares the bytes:
+**40 454 of 41 354 (97.8 %) come back byte-exact**; iadd, isub, bfi, bfeil
+and all fp16 add/multiply/compare-select instructions completely, icmpsel
+9282 of 9285, bitop 3273 of 3289. This is the template for the G10 packer
+in Mesa (`docs/MESA-G10.md`).
+
+Fields the round trip established (beyond those above):
+
+- **8-bit immediates keep bits 7:6 apart from their operand byte:** B's in
+  bits 45:44 (6-byte forms: fp, iadd, bitop), and in compare-selects B's
+  in 39:38, X's in 57:56, Y's in 61:60. Seen in clamps:
+  `1e .. .. 3f cb .. 3f 30` = "x < 255 ? x : 255" (B = Y = `3f` | 3 << 6).
+- **iadd/isub bit 44** with a register B: B sign-extended (64-bit address
+  arithmetic with a signed index).
+- **icmpsel:** header bit 8 = 32-bit result, byte 4 bit 0 = the selected
+  values X/Y are 32-bit (bits 1, 2: A, B 32-bit).
+- **Long integer forms** (bit 47) without a third source carry byte 7 bits
+  61:56 in three 2-bit groups: most likely the register extension bits
+  (G13's bits 11:10 of each operand) for halves above 63, i.e. the long form
+  is how the A11 reaches more than 32 registers (the `x2` class's bit 14 is
+  a seventh destination bit). Which group belongs to D, A and B is open;
+  the encoder carries them as one field.
+- Carried as raw fields (their per-bit meaning not decoded): byte 4 of
+  bfi/bfeil/asr/imadd (sizes), header bit 8 of the integer classes other
+  than iadd/isub.
+
+Still missing in the round trip: bit 25 of the fp single-operand form
+(360 instructions), bit 60 of fp16 compare-selects (190), bits 43 and 62
+of imadd (110), byte 7 of a few fp32 compare-selects (26).
+
 ## Disassembler
 
 `tools/re/g10dis.py FILE [OFFSET]` / `--hex "..."` disassembles A11 code
