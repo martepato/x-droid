@@ -2247,12 +2247,14 @@ The background program's marker is not written yet.
 `out/` payload rebuilt on the Mac with `build-payload.py` so the ramdisk
 carries `firmware/apple/gfx-t8015.bin` again):
 
-The triangle now renders at 512, 768, 1024 and 1120x2336 (the whole
-screen on whole tiles), exact by readback: full-screen neon pink
-`fff0f7c2` on black `c0000000`.
+The triangle now renders at 512, 768, 1024 and over the whole panel,
+1125x2346 (the device tree's framebuffer: 1125 x 2346, stride 4544 bytes,
+`x2r10g10b10`, exactly 0xa2a980 bytes; the memory after it is not RAM),
+exact by readback: neon pink `fff0f7c2` on black `c0000000`, every
+visible pixel through row 2345.
 
 ```
-XD_TA_HEAP=0x400000 XD_TA_HEAP_SIZE=0x3000000 XD_SIZE=1120x2336 \
+XD_TA_HEAP=0x400000 XD_TA_HEAP_SIZE=0x3000000 XD_SIZE=1125x2346 \
   XD_3D_FMT=bgr10a2 XD_DRAW_COLOR=1,0.06,0.94,1 XD_3D_CLEAR=0,0,0,1 \
   XD_TA_DRAW=1 XD_3D_BG=clear XD_3D_PBE_FB=0,0 XD_SCREEN=0 \
   scripts/host/gpu-lab.py try --job ta3d --settle 3
@@ -2299,10 +2301,13 @@ What it took, each from an existing source:
   channel read 1/16 with alpha 0 (a 16-sample resolve). iOS's captured
   1024 px descriptor holds about 16370 in both fields, i.e. iOS sets the
   store extent near its maximum. `XD_3D_PBE_DIM=old` keeps the old form.
-- **Whole tiles inside the framebuffer**: the PBE stores whole 32x32
-  tiles, so a 2346-row render (74 tile rows) wrote past the framebuffer
-  (GPU MMU fault, unit 0x12, at `FB_VA + 0xa31c4a`). 1120x2336 leaves the
-  right 5 and bottom 10 pixels; covering them needs a padded render target.
+- **The PBE clips to the descriptor's size.** Orchard's A10 notes: for a
+  100x60 target "the image state just holds the real size" and linear
+  NPOT targets render correctly. With the size in the right bits the same
+  holds here (1125x2000 at (0,0): exactly 1125 pixels per row stored,
+  columns 1125-1135 and rows 2000+ untouched), so partial edge tiles need
+  no padding. The earlier overrun past the framebuffer (GPU MMU fault, unit
+  0x12, at `FB_VA + 0xa31c4a`) came from the old 16x size placement.
 - `XD_SIZE=WxH` for non-square renders (`render_size`, `mtile_dims`,
   `rgn_words`); the TPC and region headers moved to 128 KiB each
   (`XD_TA_BIG`, pages 40-55, heap `0x3800000`; full screen needs 30 / 19
