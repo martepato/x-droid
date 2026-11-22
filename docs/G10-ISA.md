@@ -144,6 +144,44 @@ operands.
   byte 6 (long form); convert's mode in byte 2 (f->u32 8, u32->f a,
   s32->f b), its rounding in bit 38.
 
+## Conditions, sizes and the rest (2026-11-23, field probes)
+
+`tools/re/g10-corpus/fields.metal` varies one property at a time.
+
+- **fp compare-select:** the opcode's selector (bits 7:4) is
+  `(M1 condition << 1) | 1`: eq `1a`, lt `3a`, gt `5a`, min (ltn) `7a`, ge
+  `ba`, le `da`, max (gtn) `fa`; "not equal" etc. swap X and Y.
+- **Integer compare-select:** condition in bits 37:35, the M1's numbering
+  (ult 1, ugt 2, seq 4, slt 5, sgt 6).
+- **Integer sizes** (iadd/isub, byte 4): D bits 1:0, A bits 3:2, B bits
+  5:4, each 0/1/2 = 16/32/64 bits (immediates 0): `15` = 32-bit, `00` =
+  16-bit on halves (`0e 02 c1 c0 00 00` = r0l <- r0h + r0l), `2a` = **a
+  native 64-bit add** (the A12's compiler needs four instructions), `1a` =
+  64-bit D and A with a 32-bit B (address arithmetic with a shift).
+  imadd's byte 4 differs (`0d` 32-bit, `0e` 64-bit product: `umulhi` writes
+  r0_r1 and keeps r1).
+- **fp modifiers** (byte 4): A abs 32, A neg 33, A 32-bit 34, B abs 35, B
+  neg 36, B 32-bit 37, saturate 38 (fadd32 of two halves: 34 and 37
+  clear). fma's C modifiers in byte 6: abs 48, neg 49, 32-bit 50.
+- **fp16:** fma16 and the fp16 compare-selects are 8 bytes; rcp/floor on
+  halves are the fp32 single-operand forms with bit 26 (16-bit source) clear
+  and a 16-bit destination.
+- **bfi/bfeil:** A (byte 2), B (byte 3), sizes (byte 4), field width in
+  bits 44:40, long flag 47, the shift (C) in byte 6. **asr:** A, B, sizes.
+  **pop_exec:** count in bits 39:38. **while_icmp:** A, B, condition 37:35,
+  count 39:38.
+- **convert modes** (byte 2): f->u32 8, f->s32 9, u32->f a, s32->f b
+  (16-bit destination for ->half).
+
+**Coverage** (`tools/re/g10spec.py`, all 162 785 instructions of the corpus
+and Apple's kernels): 65 % are in classes with an A11 field map, 24 % in
+classes that are byte-identical to the A12 or are memory instructions
+(applegpu's fields), 11 % left: push_exec (`26`), `71` (Apple's kernels
+only: a destination and two typed operands, before push_exec), `ae`. Within
+the mapped classes the undecoded bits are mostly byte 7 of the 8-byte forms
+(bits 56-62: X/Y sizes and modifiers) and the `x2` class's bit 14 (a
+seventh destination bit: more than 32 registers are addressable there).
+
 ## Disassembler
 
 `tools/re/g10dis.py FILE [OFFSET]` / `--hex "..."` disassembles A11 code

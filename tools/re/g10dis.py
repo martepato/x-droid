@@ -42,7 +42,20 @@ INT_OPS = {0x0: "iadd", 0x4: "isub", 0x8: "imadd", 0x7: "bitop", 0x2: "bfi", 0x6
            0xd: "pop_exec"}
 BITOP_TT = {0x8: "and", 0xe: "or", 0x6: "xor", 0x5: "not", 0x3: "not"}
 BITCOUNT = {0x8: "popcount", 0x4: "bitrev", 0xc: "ffs"}
-ICMP_CC = {0: "eq", 1: "ult", 2: "ugt", 5: "slt", 6: "sgt"}
+ICMP_CC = {0: "ueq", 1: "ult", 2: "ugt", 4: "seq", 5: "slt", 6: "sgt"}
+# fp compare-select: the opcode's bits 7:4 are (M1 condition << 1) | 1
+FCMP_CC = {0: "eq", 1: "lt", 2: "gt", 3: "ltn", 5: "ge", 6: "le", 7: "gtn"}
+SIZE = {0: 16, 1: 32, 2: 64}
+
+
+def ireg(byte, size):
+    """An integer source of the given size (16/32/64 bits; type 0 = immediate)."""
+    t, n = byte >> 6, byte & 0x3f
+    if t == 0:
+        return "#%d" % n
+    if size == 64:
+        return "r%d_r%d" % (n >> 1, (n >> 1) + 1)
+    return reg(n, size == 32)
 
 
 def reg(half, size32=True):
@@ -156,14 +169,19 @@ def decode(b):
         if mods & 0x40:
             mn += ".sat"
         hi = (b[5] >> 4) & 3 if n == 6 else 0
-        a = src(b[2], size32, fp=True) + (".abs" if mods & 0x01 else "")
-        bb = src(b[3], size32, hi, fp=True) + (".neg" if mods & 0x10 else "")
+        # byte 4: A abs/neg/32-bit = bits 0/1/2, B abs/neg/32-bit = bits 3/4/5
+        a = (src(b[2], bool(mods & 0x04), fp=True) + (".abs" if mods & 0x01 else "") +
+             (".neg" if mods & 0x02 else ""))
+        bb = (src(b[3], bool(mods & 0x20), hi, fp=True) + (".abs" if mods & 0x08 else "") +
+              (".neg" if mods & 0x10 else ""))
         f["A"], f["B"] = b[2] & 0x3f, b[3] & 0x3f
         ops = [d, a, bb]
-        if base == "fmadd":
-            ops.append(src(b[5], size32))
+        if base == "fmadd":         # C in byte 5, its modifiers in byte 6 (neg 1, 32-bit 2)
+            ops.append(src(b[5], bool(b[6] & 0x04), fp=True) + (".abs" if b[6] & 0x01 else "") +
+                       (".neg" if b[6] & 0x02 else ""))
         elif base == "fcmpsel":
-            ops = ["cc%x" % sel] + ops + [src(b[5], size32), src(b[6], size32)]
+            cc = FCMP_CC.get(sel >> 1, "cc%x" % sel) if sel & 1 else "cc%x" % sel
+            ops = [cc] + ops + [src(b[5], size32, fp=True), src(b[6], size32, fp=True)]
         return n, mn, ", ".join(ops), f
     if op == 0x26:
         return n, "push_exec", b[1:n].hex(" "), f
@@ -184,6 +202,9 @@ def decode(b):
                                                        ", rte" if b[4] & 0x40 else ""), f
         f["A"], f["B"] = b[2] & 0x3f, b[3] & 0x3f
         ops = [d, src(b[2]), src(b[3])]
+        if name in ("iadd", "isub"):        # byte 4: D 1:0, A 3:2, B 5:4 (0/1/2 = 16/32/64)
+            sd, sa, sb = (SIZE.get((b[4] >> k) & 3, 32) for k in (0, 2, 4))
+            ops = [ireg(0x40 | f["D"], sd), ireg(b[2], sa), ireg(b[3], sb)]
         if b[5] & 0x7f and name in ("iadd", "isub"):
             ops[-1] += ", lsl %d" % (b[5] & 0xf)
         if name == "imadd" and n == 8:
