@@ -81,7 +81,13 @@ The steps, each switchable with `STEP_<NAME>=0`:
 | `COLLECT` | Copies the results to `out/android/` and assembles the D221 payloads |
 
 Re-running is safe: patches are only re-applied when they or their base
-changed, so an unchanged tree is not rebuilt.
+changed, so an unchanged tree is not rebuilt. One exception, by design:
+`dtb.img` is removed before every build, because LineageOS's rule for it
+(`vendor/lineage/build/tasks/kernel.mk`) does not depend on the kernel's
+device-tree sources and would otherwise never pick up a `.dts` change from
+a kernel patch (seen 2026-11-22: the new kernel with the old device trees).
+The collect step checks that the board's device trees carry the display
+pipe node from `kernel/android-patches/0007`.
 
 ## Results
 

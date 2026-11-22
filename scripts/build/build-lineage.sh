@@ -292,6 +292,12 @@ if [ "$STEP_BUILD" = 1 ]; then
   [ -f "$ANDROID_DIR/build/envsetup.sh" ] || die "no platform source in $ANDROID_DIR"
   export TARGET_KERNEL_CLANG_PATH="$LLVM_PATH"
   export SNOWCASTLE_PARTITION_SCHEME="$PARTITION_SCHEME"
+  # LineageOS's dtb.img rule (vendor/lineage/build/tasks/kernel.mk) depends
+  # only on dtc and its output directory, not on the kernel's device-tree
+  # sources: once built, it is never rebuilt when a kernel patch changes a
+  # .dts. Removing it makes the build compile the device trees again (about
+  # a minute).
+  rm -f "$PRODUCT_OUT/dtb.img"
   (
     cd "$ANDROID_DIR"
     # envsetup.sh and the functions it defines are not written for -e/-u.
@@ -316,6 +322,24 @@ if [ "$STEP_COLLECT" = 1 ]; then
     [ -f "$PRODUCT_OUT/$f" ] || die "$PRODUCT_OUT/$f is missing; did the build finish?"
     cp "$PRODUCT_OUT/$f" "$dst/$f"
   done
+
+  # The board's device trees must carry the nodes our kernel patches add
+  # (kernel/android-patches 0007: the display pipe); a stale dtb.img would
+  # boot the new kernel without them.
+  python3 - "$dst/dtb.img" "apple,$BOARD" "apple,t8015-display-pipe" <<'PY' \
+    || die "dtb.img has no $BOARD device tree with the display-pipe node (stale device trees?)"
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+board, node = sys.argv[2].encode(), sys.argv[3].encode()
+i = n = ok = 0
+while (j := d.find(b"\xd0\x0d\xfe\xed", i)) >= 0:
+    blob = d[j:j + struct.unpack(">I", d[j + 4:j + 8])[0]]
+    if board in blob:
+        n += 1
+        ok += node in blob
+    i = j + 4
+sys.exit(0 if n and ok == n else 1)
+PY
 
   # Same layout as the device tree's make-m1n1-blobs.sh (m1n1, variables,
   # device trees, kernel, ramdisk), with our extra kernel arguments added.
