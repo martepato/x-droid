@@ -186,6 +186,19 @@ longer finds the `android` directory in iOS's preboot volume ("Missing block
 device for android dir" every 5 s). The images have to be copied to the
 phone again (see "Getting Android onto the phone").
 
+**Android on the display driver (2026-11-22, after copying the images
+again):** `generic_init` finds the `android` directory on `nvme0n1p1` again,
+and Android boots to completion (`sys.boot_completed` at about 130 s).
+SurfaceFlinger and the boot animation run on the framebuffer HALs
+(`gralloc-2-0`, `hwcomposer-2-2`), on `apple-h10p`'s `/dev/fb0`
+(1125x2436, 32 bpp). `wm size` reports 1125x2436: the UI now uses the
+whole panel, up into the notch area (seen on the phone). SurfaceFlinger
+idles at about 3.5 % of one core. The touch module from the new
+`vendor_dlkm.img` loads, but touch stays off: its firmware
+(`apple/d221-touch-C1R1FC0,2.bin`) was in the deleted `android/firmware`
+folder, together with `apple/pmp-t8015.bin`. Both are in `firmware/apple/`
+on the Mac, to be copied back (docs/TOUCH.md, step 3).
+
 ## Known gaps for D221 once it boots
 
 - Screen density is the generic 400 dpi; the panel is 458 ppi. If the UI
