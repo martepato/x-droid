@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 18:00:32 +0100
+Subject: [PATCH] snowcastle: Optional DRM display (drm_hwcomposer, minigbm)
+
+SNOWCASTLE_DISPLAY=drm drops the framebuffer display and builds the
+DRM stack of device/mainline/common instead: minigbm-upstream as the
+allocator and drm_hwcomposer as the composer (picked explicitly, since
+TARGET_INITIAL_BRINGUP would choose drmfb-composer, which flips without
+events). The default stays framebuffer, so other devices are unchanged.
+
+On D221 (ro.boot.x_droid_board, set by the x-droid payload) the
+composer and minigbm get the display driver's node, /dev/dri/card1:
+simpledrm takes card0 before x-droid's driver retires it, and
+drm_hwcomposer stops scanning at the first missing card node.
+---
+ configs/init/init.snowcastle.rc |  9 +++++++++
+ device.mk                       | 12 ++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/configs/init/init.snowcastle.rc b/configs/init/init.snowcastle.rc
+index d435117..35ca54c 100644
+--- a/configs/init/init.snowcastle.rc
++++ b/configs/init/init.snowcastle.rc
+@@ -25,6 +25,15 @@ on early-boot && property:ro.boot.x_droid_board=d221
+     write /dev/cpuset/foreground_window/cpus 0-5
+     write /dev/cpuset/top-app/cpus 0-5
+ 
++# iPhone X (D221): x-droid's display driver (apple-h10p) is /dev/dri/card1,
++# simpledrm having taken card0 before the driver retired it. drm_hwcomposer
++# scans card0, card1, ... only up to the first missing node, so it is given
++# the node; minigbm the same, for determinism. Unused with the framebuffer
++# display.
++on early-init && property:ro.boot.x_droid_board=d221
++    setprop vendor.hwc.drm.device /dev/dri/card1
++    setprop vendor.minigbm.device /dev/dri/card1
++
+ # Display
+ on property:sys.bootstat.first_boot_completed=1
+     write /sys/class/vtconsole/vtcon0/bind 0
+diff --git a/device.mk b/device.mk
+index 710911d..0ead3e8 100644
+--- a/device.mk
++++ b/device.mk
+@@ -8,7 +8,12 @@ DEVICE_PATH := device/apple/snowcastle
+ # Defaults
+ SNOWCASTLE_PARTITION_SCHEME ?= normal
+ SNOWCASTLE_USE_GENERIC_INIT ?= false
++# framebuffer: the framebuffer HALs (gralloc 2.0, hwcomposer 2.2) on fbdev,
++# for every device. drm: minigbm and drm_hwcomposer on a KMS driver with
++# atomic modesetting and page flips (x-droid's A11 display driver).
++SNOWCASTLE_DISPLAY ?= framebuffer
+ $(warning Using $(SNOWCASTLE_PARTITION_SCHEME) partition scheme)
++$(warning Using $(SNOWCASTLE_DISPLAY) display)
+ 
+ ifeq ($(SNOWCASTLE_PARTITION_SCHEME),apfs)
+ SNOWCASTLE_USE_GENERIC_INIT := true
+@@ -17,7 +22,14 @@ endif
+ # Inherit from mainline/common
+ TARGET_HEALTH_HAL := default-aidl
+ TARGET_INITIAL_BRINGUP := true
++ifeq ($(SNOWCASTLE_DISPLAY),drm)
++TARGET_USES_FRAMEBUFFER_DISPLAY := false
++# TARGET_INITIAL_BRINGUP would pick drmfb-composer, which flips without
++# events; drm_hwcomposer uses the driver's atomic commits and vblank events.
++TARGET_GRAPHICS_COMPOSER_HAL := drm_hwcomposer
++else
+ TARGET_USES_FRAMEBUFFER_DISPLAY := true
++endif
+ include device/mainline/common/optional/options.mk
+ $(call inherit-product, device/mainline/common/mainline_common.mk)
+ 

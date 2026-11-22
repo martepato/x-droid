@@ -50,6 +50,7 @@ STEP_SYNC="${STEP_SYNC:-1}"       # repo init + repo sync
 STEP_PATCH="${STEP_PATCH:-1}"     # apply android/patches/ to platform projects
 STEP_KERNEL="${STEP_KERNEL:-1}"   # kernel source + Android patches + APFS module
 STEP_TOOLS="${STEP_TOOLS:-1}"     # firmware tools and m1n1 into the device tree
+DISPLAY_STACK="${DISPLAY_STACK:-drm}"  # drm or framebuffer (snowcastle's SNOWCASTLE_DISPLAY)
 STEP_BUILD="${STEP_BUILD:-1}"     # breakfast + m snow
 STEP_COLLECT="${STEP_COLLECT:-1}" # copy results to out/android/, assemble payloads
 FORCE="${FORCE:-0}"               # 1 = continue despite too little disk or RAM
@@ -292,6 +293,9 @@ if [ "$STEP_BUILD" = 1 ]; then
   [ -f "$ANDROID_DIR/build/envsetup.sh" ] || die "no platform source in $ANDROID_DIR"
   export TARGET_KERNEL_CLANG_PATH="$LLVM_PATH"
   export SNOWCASTLE_PARTITION_SCHEME="$PARTITION_SCHEME"
+  # minigbm + drm_hwcomposer on x-droid's display driver instead of the
+  # framebuffer HALs (snowcastle patch 0003).
+  export SNOWCASTLE_DISPLAY="$DISPLAY_STACK"
   # LineageOS's dtb.img rule (vendor/lineage/build/tasks/kernel.mk) depends
   # only on dtc and its output directory, not on the kernel's device-tree
   # sources: once built, it is never rebuilt when a kernel patch changes a
@@ -346,12 +350,18 @@ PY
   # m1n1 picks the device tree whose compatible is "apple,$BOARD".
   # androidboot.x_droid_board (ro.boot.x_droid_board) is always added, even
   # when EXTRA_BOOTARGS is overridden: our snowcastle patches key D221-only
-  # settings on it (the CPU split in init.snowcastle.rc).
+  # settings on it (the CPU split and the DRM node in init.snowcastle.rc).
+  # With the DRM display every graphics buffer is a contiguous buffer of the
+  # display driver, from the CMA pool (16 MiB by default; one full-screen
+  # buffer is 11 MiB): cma=256M. Free CMA memory stays usable for movable
+  # pages.
+  cma=""
+  [ "$DISPLAY_STACK" = drm ] && cma="cma=256M"
   assemble() { # <vars file> <ramdisk> <output>
     {
       cat "$dst/m1n1.bin"
-      printf '%s androidboot.x_droid_board=%s %s\n' "$(tr -d '\n' < "$dst/$1")" \
-        "$BOARD" "$EXTRA_BOOTARGS" | sed 's/ *$//'
+      printf '%s androidboot.x_droid_board=%s %s %s\n' "$(tr -d '\n' < "$dst/$1")" \
+        "$BOARD" "$cma" "$EXTRA_BOOTARGS" | sed 's/  */ /g; s/ *$//'
       cat "$dst/dtb.img" "$dst/kernel" "$dst/$2"
     } > "$dst/$3"
   }
