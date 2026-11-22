@@ -810,3 +810,19 @@ USB network work. SMC and PMP still fail to wake: the kernel before it (no
 testing 0021 needs a full boot of a 0021 kernel and then a kexec. Without the
 SMC, `reboot -f` still works (the watchdog's restart handler takes over).
 
+**Patch 0021 on the phone (2026-11-22):** after a full boot of the Mac-built
+kernel (SMC, PMP and GPU up), a kexec brought the SMC back (the reboot
+notifier fix and the RTKit quiesce work) but not the PMP ("Failed to wake
+PMP"): shutting its RTKit down leaves the PMP's CPU running, and the next
+kernel copies the firmware under it. iOS's stop path for this coprocessor
+(`AppleA7IOP`'s CPU stop, `0xfffffff00575f8fc` in iOS 16.7.16, with
+`AppleA7IOPV4PMP`'s run method `0xfffffff0057643d4`: a plain write of its
+argument to the `control` register, the third ADT `reg` entry,
+`0x232400000`) writes 0 there after an idle check that is a no-op on V4;
+a restart maps the firmware again and writes 1. 0021 now does the same:
+the CPU stops at shutdown during a kexec and, before every firmware
+upload, at probe. The next kexec brought the PMP back even from the broken
+state the earlier kernel had left (the probe-time stop), and a further
+kexec from that kernel keeps SMC, PMP and GPU (self-test passes) with no
+errors. So the kexec loop now keeps the whole phone working.
+

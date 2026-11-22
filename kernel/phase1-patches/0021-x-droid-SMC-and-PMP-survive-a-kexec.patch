@@ -14,9 +14,12 @@ wake up SMC") and the PMP ("Failed to wake PMP") do not:
    quiesce it as the driver's unbind path does (a real reboot or
    power-off still needs the SMC after the devices are shut down, so
    only for a kexec);
- - pmp-t8015-v1 leaves the PMP firmware running, while the next kernel
-   uploads it again and wakes the coprocessor: at shutdown during a
-   kexec, shut its RTKit down.
+ - pmp-t8015-v1 leaves the PMP's CPU running, while the next kernel
+   uploads the firmware under it and wakes the coprocessor: at shutdown
+   during a kexec, shut its RTKit down and stop the CPU; and before
+   uploading, stop a CPU an earlier kernel left running. Stopping is
+   iOS's AppleA7IOPV4PMP run method with 0 (the control register; 1
+   starts it), as AppleA7IOP's stop path does before a restart.
 
 Real reboots and power-off are unchanged.
 
@@ -24,11 +27,11 @@ Bring-up code for x-droid, not for upstream.
 ---
  drivers/mfd/macsmc.c                | 15 +++++++++++++++
  drivers/power/reset/macsmc-reboot.c |  8 ++++++++
- drivers/soc/apple/pmp_t8015_v1.c    | 15 +++++++++++++++
- 3 files changed, 38 insertions(+)
+ drivers/soc/apple/pmp_t8015_v1.c    | 28 ++++++++++++++++++++++++++++
+ 3 files changed, 51 insertions(+)
 
 diff --git a/drivers/mfd/macsmc.c b/drivers/mfd/macsmc.c
-index c259d074b..4d58cd07a 100644
+index c259d074b26..4d58cd07a00 100644
 --- a/drivers/mfd/macsmc.c
 +++ b/drivers/mfd/macsmc.c
 @@ -9,6 +9,7 @@
@@ -67,7 +70,7 @@ index c259d074b..4d58cd07a 100644
  module_platform_driver(apple_smc_driver);
  
 diff --git a/drivers/power/reset/macsmc-reboot.c b/drivers/power/reset/macsmc-reboot.c
-index eebc9e2e1..e5864dd75 100644
+index eebc9e2e1d2..e5864dd7530 100644
 --- a/drivers/power/reset/macsmc-reboot.c
 +++ b/drivers/power/reset/macsmc-reboot.c
 @@ -5,6 +5,7 @@
@@ -93,7 +96,7 @@ index eebc9e2e1..e5864dd75 100644
  	case SYS_RESTART:
  		val = SMC_KEY(rest);
 diff --git a/drivers/soc/apple/pmp_t8015_v1.c b/drivers/soc/apple/pmp_t8015_v1.c
-index 8b7983ba5..3519fc3a0 100644
+index 8b7983ba54c..eb11f29a5e5 100644
 --- a/drivers/soc/apple/pmp_t8015_v1.c
 +++ b/drivers/soc/apple/pmp_t8015_v1.c
 @@ -7,6 +7,7 @@
@@ -104,7 +107,23 @@ index 8b7983ba5..3519fc3a0 100644
  #include <linux/module.h>
  #include <linux/of.h>
  #include <linux/of_platform.h>
-@@ -139,9 +140,22 @@ static int apple_pmp_probe(struct platform_device *pdev)
+@@ -55,6 +56,15 @@ static int apple_pmp_upload_firmware(struct apple_pmp *pmp)
+ 		return -ENOSPC;
+ 	}
+ 
++	/*
++	 * Stop the PMP's CPU first, as iOS's AppleA7IOPV4PMP does before it
++	 * starts it again (its run method writes the control register; 0 stops
++	 * the CPU): a kernel before a kexec may have left it running, and the
++	 * new image must not change under it. Without a running PMP (a boot
++	 * from iBoot) this changes nothing.
++	 */
++	writel(0, pmp->ctl_base);
++
+ 	memcpy_toio(pmp->sram_base, fw->data, fw->size);
+ 
+ 	/* Map PMP SRAM to its reset vector (0x0) */
+@@ -139,9 +149,26 @@ static int apple_pmp_probe(struct platform_device *pdev)
  	if (ret)
  		return dev_err_probe(dev, ret, "Failed to wake PMP");
  
@@ -113,21 +132,25 @@ index 8b7983ba5..3519fc3a0 100644
  }
  
 +/*
-+ * For a kexec, stop the PMP firmware: the next kernel uploads it again and
-+ * wakes the coprocessor from the stopped state (x-droid's kexec loop).
++ * For a kexec, put the PMP firmware to sleep and stop the PMP's CPU (iOS's
++ * AppleA7IOP stop path: control register 0): the next kernel uploads the
++ * firmware again and starts the CPU afresh (x-droid's kexec loop).
 + */
 +static void apple_pmp_shutdown(struct platform_device *pdev)
 +{
 +	struct apple_pmp *pmp = platform_get_drvdata(pdev);
 +
-+	if (kexec_in_progress && pmp && apple_rtkit_is_running(pmp->rtk))
++	if (!kexec_in_progress || !pmp)
++		return;
++	if (apple_rtkit_is_running(pmp->rtk))
 +		apple_rtkit_shutdown(pmp->rtk);
++	writel(0, pmp->ctl_base);
 +}
 +
  static const struct of_device_id apple_pmp_of_match[] = {
  	{ .compatible = "apple,t8015-pmp-v1" },
  	{}
-@@ -155,6 +169,7 @@ static struct platform_driver apple_pmp_driver = {
+@@ -155,6 +182,7 @@ static struct platform_driver apple_pmp_driver = {
  		.of_match_table = apple_pmp_of_match,
  	},
  	.probe = apple_pmp_probe,
