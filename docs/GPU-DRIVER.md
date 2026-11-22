@@ -938,6 +938,59 @@ iBoot's own 'b3a8': 30-bit RGB in plane 0 plus an 8-bit alpha plane.
 cold-start sequence above), and runtime power management of the pipe's
 power domains.
 
+### K3e: a second layer (derivation, 2026-11-22)
+
+Why: SurfaceFlinger composes every frame on the CPU (SwiftShader, about
+32 ms per frame on the full panel). With a second hardware layer,
+drm_hwcomposer can put the app's buffer on one layer and SurfaceFlinger's
+composition of the rest (status and navigation bars, cached while they do
+not change) on the other. Most frames then need no composition at all, and
+later, with a GPU, they still save power.
+
+**From the kext** (iOS 16.7.16, `AppleMobileDispH10P`, read from the
+kernelcache file):
+
+- **Two GenPipes.** `UPPipe_H10P::init` (`0xfffffff005c73c4c`) builds two
+  `UPBlock_GenPipe_v2` (index at object `+0x38`, kept at pipe `+0x1b90` and
+  `+0x1b98`), and every GenPipe register is `0x50000 + 0x8000 * index +
+  reg`. GenPipe 1 is at `disp0` + `0x58000`, with the same layout.
+- **GenPipe registers** (surface programming, `0xfffffff005c6ae60` and the
+  helpers after it):
+
+| Register | Value |
+| --- | --- |
+| `+0x04` | control: bit 31 enabled (written last in a swap; 0 = no surface) |
+| `+0x0c`, `+0x10` | written 0 |
+| `+0x1c` | format word (K3d) |
+| `+0x20 + 4i`, `+0x28 + 4i` | plane i base (64-byte aligned bus address) and stride |
+| `+0x30 + 4i`, `+0x38 + 4i` | plane i source rectangle: `x << 16 \| y`, `w << 16 \| h` (chroma planes divided by their subsampling) |
+| `+0x40` | source `w << 16 \| x` |
+| `+0x44`, `+0x48` | destination rectangle on the screen: `x << 16 \| y`, `w << 16 \| h` (`0xfffffff005c6b460`, the layer's second rectangle) |
+| `+0x5c` | `0x100 \| ` mask of the planes programmed below |
+| `+0x60 + 4i`, `+0x70 + 4i` | per plane: origin and size again, adjusted for horizontal (flag bit 2) and vertical (bit 1) flips (`0xfffffff005c6b3c4`) |
+| `+0xb0`-`+0x130` | the scaler (source size different from destination size), not used yet |
+
+- **The Blend block** (`UPBlock_Blend_v1`, vtable `0xfffffff006dfd2d0`, at
+  pipe `+0x1ba0`) is at `disp0` + `0x60000`. Its reset (`0xfffffff005c6d1e0`)
+  writes `0x60008`-`0x60010` = 0, `0x60004` = 0, `0x60014` = `0x3ffffc00`,
+  `0x60018` = `0x3ffffc01`. Per swap (`0xfffffff005c6d270`):
+  - `0x60014 + 4k`: layer slot k's control word, `0x3ffffc00 | k` with the
+    blend mode in bits 5:4: `0x30` for RGB without alpha, `0x20` for RGB
+    with premultiplied alpha, `0x10` for everything else (YUV, alpha not
+    premultiplied, or the single-layer case below). Read as: bit 4 =
+    ignore alpha (opaque), bit 5 = premultiplied blending. Bits 29:10 stay
+    all ones (most likely the layer's opacity).
+  - `0x60004`: 1 when there is a single opaque layer (blending bypassed),
+    else 0.
+  - `0x60008`-`0x60010`: three 24-bit values (most likely the background
+    colour), `0x6001c`: a flag.
+
+**Plan:** develop the second plane in phase 1 (kexec loop, `regread` to
+compare the live registers with the above): GenPipe 1 as an overlay plane
+above GenPipe 0, destination position without scaling, ARGB/ABGR blended
+as premultiplied alpha, then the same in Android patch 0007 for
+drm_hwcomposer.
+
 ## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A
