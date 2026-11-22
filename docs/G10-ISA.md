@@ -71,13 +71,42 @@ same instruction (applegpu names them), so most of the fragment pipeline
 (varyings, textures, tile stores, pixel ordering) is G13-compatible already;
 the ALU, move and memory encodings are the A11's own.
 
-## Header
+## Operand fields
 
-The first 16-bit word (little-endian) of an ALU instruction: operation
-class in bits 3:0 (`a` fp32, `6` fp16, `e` integer), the operation in bits
-7:4, the destination type in bits 9:8 (`3` for fp32, `2` for integer
-results) and the destination register in bits 15:10, counted in 16-bit
-halves (`0a 0b` writes r1, `8a 13` r2).
+`tools/re/g10fields.py` pairs A11 and A12 instructions (A12 fields decoded
+by applegpu; pairs matched by opcode and, where the two compilers schedule
+differently, by destination register) and searches the A11 bits for each
+A12 field. Bit 0 is the first byte's lowest bit.
+
+**Header** (first 16 bits): operation class in bits 3:0 (`a` fp32, `6`
+fp16, `e` integer), the operation in bits 7:4, the destination type in bits
+9:8 (3 = 32-bit result, 2 = 16-bit), the destination register **D in bits
+15:10**, counted in 16-bit halves (`0a 0b` writes r1, `8a 13` r2).
+
+**Source operands are one byte each:** register in bits 5:0 (16-bit
+halves), operand type in bits 7:6 (the A12's type field's low two bits; 0 =
+immediate):
+
+| Byte | Bits | Operand |
+|---|---|---|
+| 2 | 21:16, type 23:22 | A |
+| 3 | 29:24, type 31:30 | B |
+| 5 | 45:40, type 47:46 | X: third source (8-byte forms) |
+| 6 | 53:48, type 55:54 | Y: fourth source (8-byte forms; imadd's C) |
+
+So a register field addresses 64 halves, 32 full-width registers (the M1
+encodes more). **Byte 4** holds modifiers: for fp32 add/multiply bit 32 =
+A abs, bit 36 = B negate (35:36 the B modifier pair), bit 38 = saturate,
+bits 34 and 37 set for 32-bit A and B registers; for compare-select the
+condition in bits 37:35 (umin `0f` -> 1, umax `17` -> 2, imin `2f` -> 5).
+An 8-bit immediate (fp: Apple's 8-bit float, 3.5 = `0x4c`) keeps its low 6
+bits in the operand byte and bits 7:6 in bits 45:44.
+
+Confirmed per instruction (all pairs agree): fadd32/fmul32 D, A and B
+types, B, Am, Bm; isub D, A; imadd C; icmpsel D, B, X, Y and their types,
+cc; convert D, src, mode (bits 19:16), rounding (bit 17). Not yet: fmadd32's
+sources (4 pairs only), get_sr's special-register number, memory
+operands.
 
 ## Examples (A12 decoded by applegpu, A11 below)
 
@@ -107,8 +136,7 @@ compare-select conditions (umin `0f`, umax `17`, imin `2f`).
 
 ## Next
 
-1. Operand fields: register numbers, uniforms, immediates and modifiers
-   (negate, abs, saturate, discard/cache hints), by varying one operand at a
-   time.
+1. The remaining operand fields (memory: base, offset, mask; get_sr;
+   fma; uniforms as sources), with corpus kernels that vary one operand.
 2. A G10 disassembler (applegpu-style descriptor table), then an encoder in
    Mesa (starting from the AGX backend, `src/asahi/compiler`).
