@@ -57,6 +57,18 @@ HEAP_RING = 0x20000  # mapping-ring control (init+0x20)
 HEAP_SEQ = 0x21000   # empty sequence program (init+0x08)
 HEAP_PAGES = 0x30000  # from here: zeroed pages handed out by layout_g10p
 HEAP_SCRATCH = 0x80000   # 0x80000-0xe0000: zeroed, mapped, free for experiments
+# Work rings have 256 entries of 0x20 bytes (8 KiB; Orchard: fw consumer
+# +1 & 0xff); layout_g10p hands each ring one 4 KiB page, so rings 0 (TA) and
+# 1 (3D) get 8 KiB of their own in free scratch heap (between the TA job's
+# area, up to ~0x92900, and the 3D job's at 0xb0000).
+RING_ENT_BIG = {0: 0x94000, 1: 0x96000}
+RING_ENTRIES = 256
+EVENT_IDX = HEAP_PAGES + 0x2000 + 0x40 * 13   # event ring (X+0x68): fw producer +0x20, host consumer +0
+
+
+def ring_ent(ring):
+    """Heap offset of work ring `ring`'s entries."""
+    return RING_ENT_BIG.get(ring, HEAP_PAGES + 0x3000 + 0x1000 * ring)
 
 
 def render_size():
@@ -249,7 +261,8 @@ def layout_g10p(win_pa, heap_pa):
     idx_page = next(pages)
     for k in range(13):
         m.w32("heap", HEAP_X + 8 * k, fw_va(idx_page + 0x40 * k))
-        m.w32("heap", HEAP_X + 8 * k + 4, fw_va(next(pages)))
+        page = next(pages)
+        m.w32("heap", HEAP_X + 8 * k + 4, fw_va(RING_ENT_BIG.get(k, page)))
     # X+0x68/+0x6c: the firmware's event ring towards the host (index block,
     # firmware producer at +0x20; entries): posted after a command completes
     # (0x6b36). The A10 had its event ring at X+0xdc/+0xe0.
@@ -348,7 +361,7 @@ def job_wait0(ring=0):
     to reach 0: satisfied at once). The firmware binds the queue to scheduler
     slot 0 and completes the command without touching the GPU core."""
     ring0_idx = HEAP_PAGES + 0x2000 + 0x40 * ring    # the ring's index block
-    ring0_ent = HEAP_PAGES + 0x3000 + 0x1000 * ring  # the ring's entries
+    ring0_ent = ring_ent(ring)                       # the ring's entries
     q, status, qstate, cmdring, cmd, stamp = (HEAP_SCRATCH + 0x1000 * i for i in range(6))
     w = [
         (ring0_ent + 0x04, fw_va(q)),        # entry: queue
@@ -955,7 +968,8 @@ def cube_mvp(t):
     proj = [[sx, 0, 0, 0], [0, sx * W / H, 0, 0],
             [0, 0, far / (near - far), near * far / (near - far)], [0, 0, -1, 0]]
     view = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, -4.5], [0, 0, 0, 1]]
-    cy, sy, cx, sx = math.cos(t), math.sin(t), math.cos(0.7 * t), math.sin(0.7 * t)
+    xr = float(os.environ.get("XD_CUBE_XRATE", "0.7"))     # 1: periodic in 2 pi (anim --loop)
+    cy, sy, cx, sx = math.cos(t), math.sin(t), math.cos(xr * t), math.sin(xr * t)
     ry = [[cy, 0, sy, 0], [0, 1, 0, 0], [-sy, 0, cy, 0], [0, 0, 0, 1]]
     rx = [[1, 0, 0, 0], [0, cx, -sx, 0], [0, sx, cx, 0], [0, 0, 0, 1]]
     return mat_mul(proj, mat_mul(view, mat_mul(ry, rx)))
@@ -1148,7 +1162,7 @@ def job_ta(heap_pa):
     +0x294/+0x298). XD_TA=stub runs op 34 with everything zero except what
     its handler dereferences; the shape grows from the firmware's crashes."""
     ring = 0
-    ent = HEAP_PAGES + 0x3000 + 0x1000 * ring
+    ent = ring_ent(ring)
     idxb = HEAP_PAGES + 0x2000 + 0x40 * ring
     q, status, qstate, cmdring, cmd = (HEAP_SCRATCH + 0x1000 * i for i in range(5))
     ctx = HEAP_SCRATCH + 0x8000
@@ -1452,7 +1466,7 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None, slot_blk=None, defer=False):
     Shape grows from the firmware's crashes, like job_ta."""
     ring = 1
     S = HEAP_SCRATCH + base                  # scratch area (job_ta3d: TA at 0, 3D at +0x30000)
-    ent = HEAP_PAGES + 0x3000 + 0x1000 * ring
+    ent = ring_ent(ring)
     idxb = HEAP_PAGES + 0x2000 + 0x40 * ring
     q, status, qstate, cmdring, cmd = (S + 0x1000 * i for i in range(5))
     ctx = S + 0x8000
@@ -1877,10 +1891,10 @@ def anim_frame(k, t):
     """(TA commands, TA wait, 3D commands, 3D wait) for frame k >= 1: lab
     command lines and (heap offset, value) to wait for."""
     misc, pb = HEAP_SCRATCH + 0x10000, HEAP_SCRATCH + 0x12000
-    ta = {"ent": HEAP_PAGES + 0x3000, "idx": HEAP_PAGES + 0x2000, "q": HEAP_SCRATCH,
+    ta = {"ent": ring_ent(0), "idx": HEAP_PAGES + 0x2000, "q": HEAP_SCRATCH,
           "ring": HEAP_SCRATCH + 0x3000, "cmd": HEAP_SCRATCH + 0x4000}
     S = HEAP_SCRATCH + 0x30000
-    d3 = {"ent": HEAP_PAGES + 0x4000, "idx": HEAP_PAGES + 0x2040, "q": S,
+    d3 = {"ent": ring_ent(1), "idx": HEAP_PAGES + 0x2040, "q": S,
           "ring": S + 0x3000, "cmd": S + 0x4000}
     poke = lambda lines: ["poke " + l for l in lines]
     m = cube_mvp(t)
@@ -1895,17 +1909,82 @@ def anim_frame(k, t):
                + poke(["heap %#x %#x" % (misc + 0x460, fw_va(misc + 0x500)),
                        "heap %#x 0xffffffff" % (pb + 0xc),
                        "heap %#x %#x" % (ta["cmd"] + 0x550, tok_ta),
-                       "heap %#x %#x" % (ta["ring"] + 4 * k, fw_va(ta["cmd"])),
-                       "heap %#x 0x0 %#x %#x 0x0" % (ta["ent"] + 0x20 * k, fw_va(ta["q"]), k + 1),
-                       "heap %#x %#x" % (ta["idx"] + 0x20, k + 1)])
+                       "heap %#x %#x" % (ta["ring"] + 4 * (k % RING_ENTRIES), fw_va(ta["cmd"])),
+                       "heap %#x 0x0 %#x %#x 0x0" % (ta["ent"] + 0x20 * (k % RING_ENTRIES), fw_va(ta["q"]),
+                                                     (k + 1) % RING_ENTRIES),
+                       "heap %#x %#x" % (ta["idx"] + 0x20, (k + 1) % RING_ENTRIES)])
                + [DOORBELL])
     d3_cmds = (poke(["heap %#x %#x" % (d3["cmd"] + 0x8a4, tok_3d),
-                     "heap %#x %#x" % (d3["ring"] + 4 * k, fw_va(d3["cmd"])),
-                     "heap %#x 0x1 %#x %#x %#x" % (d3["ent"] + 0x20 * k, fw_va(d3["q"]), k + 1,
+                     "heap %#x %#x" % (d3["ring"] + 4 * (k % RING_ENTRIES), fw_va(d3["cmd"])),
+                     "heap %#x 0x1 %#x %#x %#x" % (d3["ent"] + 0x20 * (k % RING_ENTRIES), fw_va(d3["q"]),
+                                                   (k + 1) % RING_ENTRIES,
                                                    int(os.environ.get("XD_3D_SCHED_SLOT", "0"), 0)),
-                     "heap %#x %#x" % (d3["idx"] + 0x20, k + 1)])
+                     "heap %#x %#x" % (d3["idx"] + 0x20, (k + 1) % RING_ENTRIES)])
                + [DOORBELL])
     return ta_cmds, (ANIM_TA_DONE, 0x22222222), d3_cmds, (ANIM_3D_DONE, tok_3d)
+
+
+def anim_loop(n, t0, fps):
+    """Endless cube animation from a shell script on the phone: one turn of
+    n matrices (XD_CUBE_XRATE=1 makes the rotation periodic) read from
+    /tmp/cube.mats in a loop, all ring indices wrapped (mod 256; tokens mod
+    128), the event ring acknowledged every frame, the sleep adjusted every
+    60 frames toward `fps` (logged to /tmp/anim.fps). Stop: kill the script
+    (`pkill -f cube.sh`)."""
+    if os.environ.get("XD_CUBE_XRATE") != "1":
+        sys.exit("ERROR: run frame 0 and the loop with XD_CUBE_XRATE=1 (a periodic rotation)")
+    f1 = anim_frame(1, t0)                     # its frame-independent lines are reused below
+    mats = []
+    for i in range(n):
+        m = cube_mvp(t0 + 2 * math.pi * (i + 1) / n)
+        mat = [m[r][c] for c in range(4) for r in range(4)]
+        mats += ["poke " + l for l in poke_blob(GPU_STREAM + VERTS_OFF, struct.pack("<16f", *mat))]
+    misc, pb = HEAP_SCRATCH + 0x10000, HEAP_SCRATCH + 0x12000
+    S = HEAP_SCRATCH + 0x30000
+    ta_cmd, ta_ring, ta_ent, ta_idx = HEAP_SCRATCH + 0x4000, HEAP_SCRATCH + 0x3000, ring_ent(0), HEAP_PAGES + 0x2000
+    d_cmd, d_ring, d_ent, d_idx = S + 0x4000, S + 0x3000, ring_ent(1), HEAP_PAGES + 0x2040
+    fixed = [c for c in f1[0] if c.startswith("zero ")] + [
+        c for c in f1[0] if c.startswith("poke heap %#x " % (misc + 0x400)) or
+        c.startswith("poke heap %#x " % (misc + 0x460)) or c.startswith("poke heap %#x " % (pb + 0xc))]
+    q = lambda c: "'%s'" % c
+    slot = int(os.environ.get("XD_3D_SCHED_SLOT", "0"), 0)
+    lines = [
+        "#!/bin/sh",
+        "D=%s; H=$D/heap" % DBG,
+        "r() { dd if=$H bs=4 skip=$1 count=1 2>/dev/null | od -An -tx4 | tr -d ' '; }",
+        "w() { while [ \"$(r $1)\" != $2 ]; do :; done; }",
+        "k=1; S=%d; last=$(cut -d' ' -f1 /proc/uptime | tr -d .)" % max(0, int(1e6 / fps) - 4000),
+        "while :; do",
+        " while read M; do",
+        "  e=$((k % 256)); n=$(((k + 1) % 256))",
+        "  printf '%%s\\n' %s \"$M\" \"poke heap %#x $((0x33000033 | (k %% 128) << 8))\" "
+        "\"poke heap $((%d + 4 * e)) %d\" \"poke heap $((%d + 32 * e)) 0 %d $n 0\" \"poke heap %d $n\" %s > $D/cmd"
+        % (" ".join(q(c) for c in fixed), ta_cmd + 0x550, ta_ring, fw_va(ta_cmd), ta_ent, fw_va(HEAP_SCRATCH),
+           ta_idx + 0x20, q(DOORBELL)),
+        "  w %d 22222222" % (ANIM_TA_DONE // 4),
+        "  t3=$((0x33000033 | ((k + 1) % 128) << 8))",
+        "  printf '%%s\\n' \"poke heap %#x $t3\" \"poke heap $((%d + 4 * e)) %d\" "
+        "\"poke heap $((%d + 32 * e)) 1 %d $n %d\" \"poke heap %d $n\" %s > $D/cmd"
+        % (d_cmd + 0x8a4, d_ring, fw_va(d_cmd), d_ent, fw_va(S), slot, d_idx + 0x20, q(DOORBELL)),
+        "  w %d $(printf %%08x $t3)" % (ANIM_3D_DONE // 4),
+        "  printf 'poke heap %d 0x%%s\\n' $(r %d) > $D/cmd" % (EVENT_IDX, (EVENT_IDX + 0x20) // 4),
+        "  usleep $S",
+        "  if [ $((k % 60)) -eq 0 ]; then",
+        "   now=$(cut -d' ' -f1 /proc/uptime | tr -d .); d=$((now - last)); last=$now",
+        "   S=$((S + (100 - d) * 10000 / 60)); [ $S -lt 0 ] && S=0",
+        "   echo \"frame $k: $((6000 / d)) fps, sleep $S us\" > /tmp/anim.fps",
+        "  fi",
+        "  k=$((k + 1))",
+        " done < /tmp/cube.mats",
+        "done",
+    ]
+    for name, text in (("cube.mats", "\n".join(mats) + "\n"), ("cube.sh", "\n".join(lines) + "\n")):
+        path = os.path.join(REPO, ".cache", name)
+        open(path, "w").write(text)
+        subprocess.run(["python3", os.path.join(REPO, "scripts", "host", "push-file.py"), path,
+                        "/tmp/" + name, "--mode", "755"], check=True)
+    run("(setsid /tmp/cube.sh > /tmp/cube.log 2>&1 &)", quiet=True)
+    print("endless cube running on the phone (/tmp/anim.fps; stop: pkill -f cube.sh)")
 
 
 # what to show after a job (region, offset, length)
@@ -2184,6 +2263,8 @@ def main():
     an.add_argument("--t0", type=float, default=0.6, help="frame 0's XD_CUBE_T")
     an.add_argument("--dt", type=float, default=0.05, help="rotation per frame (radians)")
     an.add_argument("--fps", type=float, default=0, help="--phone: pace to this rate (0: as fast as possible)")
+    an.add_argument("--loop", type=int, default=0, metavar="N",
+                    help="endless loop on the phone, N frames per turn (needs XD_CUBE_XRATE=1 for frame 0 too)")
     an.add_argument("--phone", action="store_true",
                     help="run the frames from a shell script on the phone instead of from here")
     lg = sub.add_parser("log")
@@ -2223,9 +2304,9 @@ def main():
     elif args.what == "fetch":
         with open(args.file, "wb") as f:
             f.write(fetch(args.region, args.off, args.length))
+    elif args.what == "anim" and args.loop:
+        anim_loop(args.loop, args.t0, args.fps or 60)
     elif args.what == "anim":
-        if args.frames > 120:
-            sys.exit("ERROR: at most 120 frames per firmware boot (one 4 KiB page of ring entries)")
         frames = [anim_frame(k, args.t0 + args.dt * k) for k in range(1, args.frames + 1)]
         if not args.phone:
             for k, (ta_c, ta_w, d_c, d_w) in enumerate(frames, 1):
@@ -2238,11 +2319,17 @@ def main():
                             break
                     else:
                         sys.exit("frame %d: %s did not finish (%#x != %#x)" % (k, what, off, val))
-                say("frame %d done" % k)
+                    # acknowledge the firmware's completion events (Orchard: with the
+                    # event ring full the firmware stops taking work)
+                    _, out = run("dd if=%s/heap bs=4 skip=%d count=1 2>/dev/null | od -An -tx4"
+                                 % (DBG, (EVENT_IDX + 0x20) // 4), quiet=True)
+                    lab_many(["poke heap %#x 0x%s" % (EVENT_IDX, out.split()[-1])])
+                print("frame %d done" % k)
         else:
             # one shell script: per frame the lab commands, then busy-wait on the stamps
             lines = ["#!/bin/sh", "D=%s; H=$D/heap" % DBG,
-                     "w() { while [ \"$(dd if=$H bs=4 skip=$1 count=1 2>/dev/null | od -An -tx4 | tr -d ' ')\" != $2 ]; do :; done; }",
+                     "r() { dd if=$H bs=4 skip=$1 count=1 2>/dev/null | od -An -tx4 | tr -d ' '; }",
+                     "w() { while [ \"$(r $1)\" != $2 ]; do :; done; }",
                      "t0=$(cut -d' ' -f1 /proc/uptime)"]
             q = lambda c: "'%s'" % c
             for ta_c, ta_w, d_c, d_w in frames:
@@ -2250,6 +2337,7 @@ def main():
                 lines.append("w %d %08x" % (ta_w[0] // 4, ta_w[1]))
                 lines.append("printf '%%s\\n' %s > $D/cmd" % " ".join(q(c) for c in d_c))
                 lines.append("w %d %08x" % (d_w[0] // 4, d_w[1]))
+                lines.append("printf 'poke heap %#x 0x%%s\\n' $(r %d) > $D/cmd" % (EVENT_IDX, (EVENT_IDX + 0x20) // 4))
                 if args.fps:
                     lines.append("usleep %d" % max(0, int(1e6 / args.fps) - 3000))   # the frame itself: ~3 ms
             lines.append("echo frames %d from $t0 to $(cut -d' ' -f1 /proc/uptime)" % len(frames))

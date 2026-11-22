@@ -2467,11 +2467,26 @@ culls the back faces, interpolates and fills the full 1125x2436 panel.
 - **Speed**: unpaced, the phone's shell loop runs 100 frames in 0.31 s,
   about 3 ms per frame (some 320 fps) including the shell's polling;
   `--fps 30` paces with `usleep`.
-- **Limit: 120 frames per firmware boot.** The work rings have 256 entries
-  of 0x20 bytes (8 KiB), but the lab gives each ring one 4 KiB page, so
-  ring 0's entry 128 would land on ring 1; the queues' command rings have 256
-  entries too. Continuous animation needs 8 KiB rings and index wrap-around
-  (not tried yet).
+- **Endless, at 60 fps** (`gpu-cube-demo.sh loop [FPS]`, `gpu-lab.py anim
+  --loop N` with `XD_CUBE_XRATE=1`): a shell loop on the phone reads one turn
+  of 360 precomputed matrices from `/tmp/cube.mats` over and over and paces
+  itself to 60 fps (the sleep is corrected every 60 frames from
+  `/proc/uptime`, logged to `/tmp/anim.fps`). Ran past frame 3480 at a steady
+  60 fps with no firmware crash: the work rings and command rings wrapped
+  about 13 times, the event ring about 27 times. What it needed (Orchard's
+  A10 driver notes, same firmware family):
+  - **Work rings of 256 entries** (8 KiB): the lab's one 4 KiB page per ring
+    would have let ring 0's entry 128 land on ring 1. Rings 0 and 1 now get
+    8 KiB of their own (`RING_ENT_BIG`, heap `0x94000` / `0x96000`, pointed
+    at from X+0x04 / +0x0c).
+  - **Indices mod 256**: ring entry slot, the entry's command write index,
+    the producer index and the `cmdring` slot (the firmware advances its
+    consumer `+1 & 0xff`); token scheduling entries mod 128.
+  - **The event ring acknowledged every frame** (consumer = producer, index
+    block `HEAP_PAGES + 0x2340`): the firmware posts an event per completed
+    command and stops taking work once its 256-entry ring is full (Orchard
+    hung at job 256; the lab's 120-frame runs stayed just under that with
+    241 events).
 - The vertex launch's bit 36 (AGXMetalA11 start-word encoder
   `0x209ec8264`: bits 36-37 = min(program field `+0x348` >> 6, 3), a size
   in 64-byte units) does not change the result for these shaders (the star
