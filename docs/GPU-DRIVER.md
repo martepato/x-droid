@@ -777,7 +777,13 @@ running Linux can boot the next kernel itself:
 - The device tree stays the running kernel's (m1n1's): a change to the
   device tree or to m1n1 still needs `boot.sh` (DFU).
 
-Checked so far: everything up to the jump on a kernel without kexec (the
-loader then reports `kexec_file_load` -38, ENOSYS). The first real kexec
-needs one more DFU boot of a kernel with patch 0020 and `nr_cpus=1`.
+**First kexec (2026-11-22, patches 0001-0020, booted by DFU with
+`nr_cpus=1`, then `scripts/host/kexec.sh` with the same build):** the new
+kernel is up 18 s after the script starts the jump, no buttons. powervr
+boots the GPU firmware again and its self-test passes (`pixels e66337ff`),
+NVMe and the USB network work. Two coprocessors did not come back: the SMC
+("Failed to wake up SMC": `macsmc-reboot` had told it `MBSE = rest`, a reset
+that never came) and the PMP ("Failed to wake PMP": left running while the
+next kernel uploads its firmware again). Patch 0021 fixes both, only during
+a kexec. The `g_multi` gadget error is the same on every boot.
 
