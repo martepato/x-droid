@@ -2232,18 +2232,78 @@ The background program's marker is not written yet.
   `+0x8a4`). Both were `0x33000033` (entry 0); the 3D token is now
   `0x33000133` (`XD_3D_TOKEN`). Only scheduler slot 0 is set up (ring entry
   `+0x0c` = 1 crashes at bind).
-- **The real limit is parameter (PM) memory.** With 1 MiB of PM pages (64 x
-  16 KiB) the tiler runs out between 512 and 768 px with the triangle:
-  the firmware then reports out-of-order completions (op 43, op 0x18) as the
-  TA stalls and a partial render runs. Confirmed the other way round:
-  `XD_TA_HEAP_SIZE=0x40000` (16 pages) makes a 512 px render stall the TA
-  (no TA stamps) while the 3D pass still runs. A render without geometry
-  needs no PM pages and completes at 1024. The lab heap is a fixed 4 MiB
-  (`HEAP_SIZE SZ_4M` in the gfx-kf patch, I/O RAM up to `0x3e0000`), so
-  full-screen renders (36 x 77 tiles) need a larger heap or PM growth.
+- ~~The real limit is parameter (PM) memory~~ (wrong, see "Full-screen
+  renders" below: with 48 MiB of PM pages 768 px still failed; the cause
+  was the 3D command overtaking the TA). Shrinking the PM heap to 16 pages
+  does stall the TA at 512 px, which is what misled.
 - **Larger lab heap**: the gfx-kf patch (0003) now allocates 64 MiB
   (`HEAP_SIZE SZ_64M`, from CMA: boot with `cma=160M`; the default 32 MiB
   CMA cannot hold it). The lab places the PM heap with `XD_TA_HEAP` /
   `XD_TA_HEAP_SIZE` and maps it with one L2 table per 2 MiB (written whole;
   extra tables from heap `0x1d0000`). With the new kernel: e.g.
   `XD_TA_HEAP=0x400000 XD_TA_HEAP_SIZE=0x3000000` (48 MiB, 3072 PM pages).
+
+**Full-screen renders** (2026-11-22, kernel with the 64 MiB lab heap;
+`out/` payload rebuilt on the Mac with `build-payload.py` so the ramdisk
+carries `firmware/apple/gfx-t8015.bin` again):
+
+The triangle now renders at 512, 768, 1024 and 1120x2336 (the whole
+screen on whole tiles), exact by readback: full-screen neon pink
+`fff0f7c2` on black `c0000000`.
+
+```
+XD_TA_HEAP=0x400000 XD_TA_HEAP_SIZE=0x3000000 XD_SIZE=1120x2336 \
+  XD_3D_FMT=bgr10a2 XD_DRAW_COLOR=1,0.06,0.94,1 XD_3D_CLEAR=0,0,0,1 \
+  XD_TA_DRAW=1 XD_3D_BG=clear XD_3D_PBE_FB=0,0 XD_SCREEN=0 \
+  scripts/host/gpu-lab.py try --job ta3d --settle 3
+```
+
+(First `echo 0 > /sys/class/vtconsole/vtcon1/bind` on the phone: the text
+console otherwise scrolls the lab's kernel messages over the image, and
+`dmesg -n 1` keeps printk off the serial line the lab reads.)
+
+What it took, each from an existing source:
+
+- **The 3D command must not start before the TA has retired.** Orchard
+  (RENDER.md, "the fragment job overtook its geometry job"): the firmware
+  does not order a TA/3D pair; their driver makes each fragment job depend
+  on the last geometry job. The lab queued both rings at once; once the
+  tiler took longer (a big triangle above 512 px, about more than 16 tiles
+  of one macrotile touched) the 3D job ran early, the firmware's recovery
+  path retired the TA and its op 0x18 then panicked "OoO SKU completions".
+  `job_ta3d` now holds ring 1's producer index back (`XD_3D_AFTER_TA=1`);
+  `try` waits for the TA's retirement stamp (`0x22222222`), then writes it
+  and rings the doorbell (`send 0x21 0x83000000000000`).
+- **iOS's TA program tail** (encoder `0xfffffff006b953c8`): op 0x23 with
+  `+0x28/+0x2c` = TA command `+0x54c/+0x550` (stamp address, value) and
+  `+0x30` = the address after the op, then op 0x18 (`0xfffffff006ba9b34`),
+  no op 43 (`XD_TA_END=ios`, default).
+- **iOS's tiling setup, found** (`0xfffffff006b94f60`, Orchard's lead: the
+  counterpart of Mesa's `pvr_hwrt.c`, "(w + 0x1f) >> 5"): from the render
+  size at obj `+0x40` it computes mt = `(3 + ceil(tiles / 4)) & ~3` per
+  axis, `+0x100` PPP_SCREEN, `+0x104` TE_SCREEN, `+0x108` TE_MTILE1/2 =
+  `3m | m << 10 | m << 18` (shift table `0xfffffff00554c250`), `+0x110`
+  TE_MTILE = mt_x * mt_y, `+0x20` = 5 * mt_x * mt_y (region bytes per
+  macrotile; `0x16048` = that >> 2, the plain rgn_size the lab uses, not
+  `<< 24`), `+0x10` region headers = 80 * tiles per macrotile, `+0x138` TPC
+  = 128 * tiles per macrotile, `+0xf0/+0xf8` utile_config / multisample.
+  It then calls `0xfffffff006b94c88` with (mt_x, mt_y, W, H), which fills
+  `+0xbc` -> **`0x16038` = mt_x << 16 | mt_y** (the lab had x | y << 16:
+  identical for squares, gaps in non-square renders) and `+0xc0..+0xd4` ->
+  **`0x15120..0x15148` = tan 15 deg / W, / H, tan 60 deg / W, / H, 16 W,
+  16 H** (the lab had iOS's W = 0 constants in four of them).
+- **Image descriptor size** (AGXMetalA11 `PBEStateEncoderGen4<kAGXRevG10>`,
+  `0x209df51b0`): width - 1 at bits 23-36, height - 1 at bits 37-50, flags
+  from bit 51. The lab's placement (27 / 41) put 16x the size there, which
+  worked up to 2048 rows; at 2336 the height reached bit 52 and every
+  channel read 1/16 with alpha 0 (a 16-sample resolve). iOS's captured
+  1024 px descriptor holds about 16370 in both fields, i.e. iOS sets the
+  store extent near its maximum. `XD_3D_PBE_DIM=old` keeps the old form.
+- **Whole tiles inside the framebuffer**: the PBE stores whole 32x32
+  tiles, so a 2346-row render (74 tile rows) wrote past the framebuffer
+  (GPU MMU fault, unit 0x12, at `FB_VA + 0xa31c4a`). 1120x2336 leaves the
+  right 5 and bottom 10 pixels; covering them needs a padded render target.
+- `XD_SIZE=WxH` for non-square renders (`render_size`, `mtile_dims`,
+  `rgn_words`); the TPC and region headers moved to 128 KiB each
+  (`XD_TA_BIG`, pages 40-55, heap `0x3800000`; full screen needs 30 / 19
+  KiB); `XD_DRAW_VP_SCALE` shrinks the triangle about the centre.

@@ -55,6 +55,25 @@ HEAP_RING = 0x20000  # mapping-ring control (init+0x20)
 HEAP_SEQ = 0x21000   # empty sequence program (init+0x08)
 HEAP_PAGES = 0x30000  # from here: zeroed pages handed out by layout_g10p
 HEAP_SCRATCH = 0x80000   # 0x80000-0xe0000: zeroed, mapped, free for experiments
+
+
+def render_size():
+    """(W, H) of TA/3D renders: XD_SIZE=N (square) or WxH."""
+    v = os.environ.get("XD_SIZE", "64").lower()
+    w, _, h = v.partition("x")
+    return int(w, 0), int(h or w, 0)
+
+
+def mtile_dims():
+    """Tiles per macrotile (x, y), Asahi/Orchard: round_up(ceil(tiles / 4), 4), 32x32 tiles."""
+    W, H = render_size()
+    return tuple(-(-(-(-(-(-n // 32)) // 4)) // 4) * 4 for n in (W, H))
+
+
+def rgn_words():
+    """rgn_size: one macrotile's 5-byte region headers, in words (TA layout, 3D ISP_RGN 0x16048)."""
+    mx, my = mtile_dims()
+    return -(-(5 * mx * my) // 4) * 4 // 4
 HEAP_EVENTS = 0xd0000    # firmware -> host event ring entries (X+0x6c)
 HEAP_FWRINGS = 0xd8000   # entries of the rings at X+0x74/+0x7c/+0x84 (3 pages)
 HEAP_IO_RAM = 0x300000   # RAM behind I/O entries we do not know yet
@@ -756,6 +775,7 @@ def vdm_base(addr):
 TA_SLOT = int(os.environ.get("XD_TA_SLOT", "1"), 0)
 PREEMPT1, PREEMPT2 = 20, 28        # data-window page indices of the two preempt buffers
 MTILE_PAGE, VHEAP_PAGE, MTILE_HEAP = 36, 38, 0x1c0000   # PB macro-tile array (32 KiB) + VHEAP
+TA_BIG_TPC, TA_BIG_RGN, TA_BIG_PAGES, TA_BIG_HEAP = 40, 48, 8, 0x3800000   # XD_TA_BIG
 
 
 def pm_slot_block(heap_va, pages, pl_va):
@@ -804,12 +824,13 @@ def ta_draw_stream(W, H, tx, ty):
     (02000000, clip right/bottom in tiles) and STREAM_TERMINATE."""
     va0 = GPU_DATA_VA                                   # stream page (GPU_STREAM)
     f = fbits
+    vk = float(os.environ.get("XD_DRAW_VP_SCALE", "1"))   # viewport scale (a0, m0 pairs): shrink about the centre
     chunks = [
         [0x000c0000, 0, 0],
         [0x000000c0, 0xffff8002, DRAW_FS_PROG | 1 << 2, 0, 0],
         [0x00020000, 0x04010000],
         [0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000],
-        [0x00000c00, 0x80000000 | (tx - 1), ty - 1, f(W / 2), f(W / 2), f(H / 2), f(-H / 2), 0, f(1.0)],
+        [0x00000c00, 0x80000000 | (tx - 1), ty - 1, f(W / 2), f(W / 2 * vk), f(H / 2), f(-H / 2 * vk), 0, f(1.0)],
         [0x00210000, 0x1e3ce508, 0x000004a0],
         [0x00000020, 0],
     ]
@@ -924,20 +945,32 @@ def job_ta(heap_pa):
     # not set it and it reads its default 8
     tpc_regs = int(os.environ.get("XD_TE_TPC", "-1"), 0)
     if tpc_regs != 0:
-        size = int(os.environ.get("XD_SIZE", "64"), 0)
-        t = -(-size // 32)
-        tpm_ = (-(-(-(-t // 4)) // 4) * 4) ** 2
+        tpm_ = mtile_dims()[0] * mtile_dims()[1]
         pre += wr32(0x14ca8, tpc_regs if tpc_regs > 0 else 8 * tpm_ // 4)
     body = pre + op34 + st(0x10, 0x34343434) + (op35 + st(0x14, 0x35353535) + wait if order == "end-first"
                                           else wait + st(0x18, 0x01010101) + op35 if order == "wait-first"
                                           else wait)
     prog = ([0x2000000e, fw_va(stamp + 0xc), 0x11111111] if os.environ.get("XD_TA_PRESTAMP") else []) \
-        + body \
-        + [0x2000000e, fw_va(stamp), 0x44444444] \
-        + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
+        + pre + op34 + st(0x10, 0x34343434)
+    if os.environ.get("XD_TA_END", "ios") == "ios" and order == "wait-first":
+        # iOS's TA program (16.7.16 encoder 0xfffffff006b953c8): op 0x22,
+        # wait 0x801, op 0x23, then op 0x18 (0xfffffff006ba9b34: end of
+        # program, retires the command). Op 0x23 +0x28/+0x2c = TA command
+        # +0x54c/+0x550: the stamp address and value op 0x18 writes (the
+        # token sits at +0x550); +0x30 = the address after the op. Replaces
+        # the lab's op 43 (XD_TA_END=op43).
+        prog += wait + st(0x18, 0x01010101) + st(0, 0x44444444)
+        off35 = 4 * len(prog)
+        op35_ios = list(op35)
+        op35_ios[10:13] = [fw_va(stamp + 4), 0x22222222, fw_va(useq + off35 + 0x34)]
+        prog += op35_ios + [0x40000018]
+    else:
+        prog += body[len(pre) + len(op34) + 3:] \
+            + [0x2000000e, fw_va(stamp), 0x44444444] \
+            + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
     # --- register blocks (names from Asahi's M1 driver, queue/render.rs;
     # G10 keeps the 0x101xx registers, its tiling engine sits at G14 - 0x7400)
-    W = H = int(os.environ.get("XD_SIZE", "64"), 0)
+    W, H = render_size()
     TILE = 32
     tx, ty = -(-W // TILE), -(-H // TILE)
     tpm_x = -(-(-(-tx // 4)) // 4) * 4
@@ -946,6 +979,12 @@ def job_ta(heap_pa):
     rgn_size = -(-(5 * tpm) // 4) * 4 // 4
     tpc_stride = 8 * tpm // 4
     va = lambda page: GPU_DATA_VA + GPU_PAGE * page
+    # XD_TA_BIG=1 (default): the TPC (0x14ca0, iOS size obj +0x138 = 128 x
+    # tiles per macrotile) and the region headers (0x14c98, iOS obj +0x10 =
+    # 80 x tiles per macrotile) get 128 KiB each (GPU data pages 40-47 /
+    # 48-55, heap TA_BIG_HEAP) instead of one 16 KiB page: a full-screen
+    # render (12x20-tile macrotiles) needs 30 / 19 KiB.
+    TA_BIG = os.environ.get("XD_TA_BIG", "1") != "0"
     TA_PAGES = {"stream": (0, GPU_STREAM), "tilemap": (2, 0x124000), "tpc": (3, 0x128000),
                 "heapmeta": (4, 0x12c000), "preempt1": (5, 0x130000), "preempt2": (6, 0x134000),
                 "pbheap": (7, 0x138000), "x14c98": (8, 0x13c000), "x14c20": (9, 0x140000),
@@ -966,8 +1005,9 @@ def job_ta(heap_pa):
     utile_config = 0x2000 | 0x8000 | int(os.environ.get("XD_TA_SAMPLES_CODE", "0"), 0)
     blk_b = [0x200,                                     # 0x10140 unk_0
              int(os.environ.get("XD_TA_14820", "0x1e3ce5081e3ce508"), 0),  # 0x14820: iOS constant
-             int(os.environ.get("XD_TA_14C98", "0"), 0) if "XD_TA_14C98" in os.environ else va(8),  # 0x14c98 ?
-             va(3),                                     # 0x14ca0 TE_TPC_ADDR
+             int(os.environ.get("XD_TA_14C98", "0"), 0) if "XD_TA_14C98" in os.environ
+             else va(TA_BIG_RGN if TA_BIG else 8),      # 0x14c98 (region headers?)
+             va(TA_BIG_TPC if TA_BIG else 3),           # 0x14ca0 TE_TPC_ADDR
              utile_config,                              # 0x10148 utile_config
              0,                                         # 0x10138 PPP_MULTISAMPLECTL
              va(PREEMPT1), va(PREEMPT2),                # 0x10110/0x10118 preempt buffers (128 KiB each)
@@ -1056,6 +1096,11 @@ def job_ta(heap_pa):
     leaf = int(os.environ.get("XD_PTE", "1"), 0)
     for name, (page, off) in TA_PAGES.items():
         w += gpu_map(heap_pa, va(page), off, GPU_L1B, GPU_L2B, leaf)
+    if TA_BIG:
+        for i in range(TA_BIG_PAGES):
+            w += gpu_map(heap_pa, va(TA_BIG_TPC + i), TA_BIG_HEAP + GPU_PAGE * i, GPU_L1B, GPU_L2B, leaf)
+            w += gpu_map(heap_pa, va(TA_BIG_RGN + i), TA_BIG_HEAP + GPU_PAGE * (TA_BIG_PAGES + i),
+                         GPU_L1B, GPU_L2B, leaf)
     for i in range(3):                                  # macro-tile array (2 pages) + VHEAP
         w += gpu_map(heap_pa, va(MTILE_PAGE + i), MTILE_HEAP + GPU_PAGE * i, GPU_L1B, GPU_L2B, leaf)
     for i in range(8):                                  # preempt buffers: 2 x 128 KiB
@@ -1114,7 +1159,16 @@ def job_ta(heap_pa):
 MARK_3D = 0x3d3d3d3d
 
 
-def job_3d(heap_pa, base=0, pb_off=None, slot=None, slot_blk=None):
+# Lab commands held back until the TA has retired (job_ta3d): the firmware
+# does not order a TA/3D pair itself (Orchard RENDER.md: "the fragment job
+# overtook its geometry job"; their driver makes each fragment job depend
+# on the last geometry job). `try` releases them after the TA's retirement
+# stamp, then rings the doorbell.
+DEFERRED = []
+DOORBELL = "send 0x21 0x83000000000000"   # lab session 4: wakes the ring scan
+
+
+def job_3d(heap_pa, base=0, pb_off=None, slot=None, slot_blk=None, defer=False):
     """A 3D (fragment) command, type 1 (0x900 bytes), on work ring 1 (data
     master 1, handler 0x28fc, case 1 at 0x2960): microsequence +0x14/+0x18
     (first op 0x24, 3D start), context state +0x1c, context-chain value
@@ -1138,7 +1192,7 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None, slot_blk=None):
     # (0x26, handler 0xebba -> 0xf436). Block A at +0x360, block B at +0x18.
     v2 = os.environ.get("XD_3D_V2", "0") == "1"
     blka, blkb = (cmd + 0x360, cmd + 0x18) if v2 else (cmd + 0x3b0, cmd + 0x68)
-    W = H = int(os.environ.get("XD_SIZE", "64"), 0)     # same render size as job_ta
+    W, H = render_size()                                # same render size as job_ta
     TILE = 32
     tx, ty = -(-W // TILE), -(-H // TILE)
     va = lambda page: GPU_DATA_VA + GPU_PAGE * page
@@ -1220,9 +1274,19 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None, slot_blk=None):
             "XD_3D_PBE_ADDR", "%#x,%#x" % ((pbe_va >> 4) & 0xffffffff, (pbe_va >> 36) | pbe_pitch)).split(","))
         rgba = [float(v) for v in os.environ.get("XD_3D_CLEAR", "0.25,0.5,0.75,1.0").split(",")]
         blk = bytearray(0x700)
-        # image descriptor: w0 bits 27-31 = (w - 1) & 0x1f, w1 = (w - 1) >> 5 | (h - 1) << 9
-        pbe_w0 = (pbe_w0 & 0x07ffffff) | ((W - 1) & 0x1f) << 27
-        struct.pack_into("<6I", blk, 0x00, pbe_w0, (W - 1) >> 5 | (H - 1) << 9, aw2, aw3, 0, pbe_w5)
+        # image descriptor size, as AGXMetalA11's PBEStateEncoderGen4<kAGXRevG10>
+        # (0x209df51b0) packs it: bits 23-36 = width - 1, bits 37-50 = height - 1
+        # (14 bits each), flags from bit 51 (51 = more than one sample, 52..57).
+        # The old placement (bits 27 / 41, XD_3D_PBE_DIM=old) put 16x the size
+        # into those fields: harmless up to 2048 rows, beyond that the height
+        # reached bit 52 and every channel came out at 1/16 (a 16-sample resolve).
+        if os.environ.get("XD_3D_PBE_DIM", "enc") == "old":
+            pbe_w0 = (pbe_w0 & 0x07ffffff) | ((W - 1) & 0x1f) << 27
+            pbe_w1 = (W - 1) >> 5 | (H - 1) << 9
+        else:
+            pbe_w0 = (pbe_w0 & 0x007fffff) | ((W - 1) & 0x1ff) << 23
+            pbe_w1 = ((W - 1) >> 9) & 0x1f | ((H - 1) & 0x3fff) << 5
+        struct.pack_into("<6I", blk, 0x00, pbe_w0, pbe_w1, aw2, aw3, 0, pbe_w5)
         struct.pack_into("<IIQ", blk, 0xc0, 0x000e0000, 0x340, D + 0xd0)
         sel = [int(v, 0) for v in os.environ.get("XD_3D_PBE_SEL", "0,1").split(",")]   # byte offset in the tile pixel
         struct.pack_into("<II4f", blk, 0xd0, sel[0], sel[1], *rgba)
@@ -1270,12 +1334,18 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None, slot_blk=None):
     bg_pair = (hdr, int(os.environ.get("XD_3D_BG_WORD", "0"), 0) or prog_word(bg_off))
     a_pair, b_pair = (bg_pair, eot_pair) if swap else (eot_pair, bg_pair)
     blk_a = [a_pair[0], a_pair[1],                     # 0x15378/0x15380 (G10: background)
+             # iOS's render-target geometry (16.7.16 kernel 0xfffffff006b94c88,
+             # obj +0xc0..+0xd4 -> desc +0x7d0..+0x7e4): tan 15 deg / W, / H,
+             # tan 60 deg / W, / H, 16 W, 16 H (the constants it uses for W = 0
+             # are the 16384-pixel values 0x378930a3 / 0x38ddb3d7 / 0x48800000)
              *([8, 0, 0, 0, 0, 0] if ios_rt else
-               [int(os.environ.get("XD_3D_15120", "0x378930a3"), 0)] * 2   # 0x15120/0x15128 (power-up)
-               + [fbits(1.732051 / W), fbits(1.732051 / H)]                # 0x15130/0x15138 merge floats
-               + [int(os.environ.get("XD_3D_15140", "0x48800000"), 0)] * 2),  # 0x15140/0x15148 (power-up)
-             8 if ios_rt else int(os.environ.get("XD_3D_16038", "0"), 0) or (mt_x | mt_y << 16),  # 0x16038
-                                                        # (tiles per macrotile side, x | y << 16)
+               [fbits(0.267949 / W), fbits(0.267949 / H),        # 0x15120/0x15128
+                fbits(1.732051 / W), fbits(1.732051 / H),        # 0x15130/0x15138 (Mesa: isp_merge_upper)
+                fbits(16.0 * W), fbits(16.0 * H)]),              # 0x15140/0x15148
+             # 0x16038 = obj +0xbc, filled by 0xfffffff006b94c88 with the tiles
+             # per macrotile from the tiling setup 0xfffffff006b94f60:
+             # mt_x << 16 | mt_y (10 bits each; Asahi's ISP_MTILE_SIZE order)
+             8 if ios_rt else int(os.environ.get("XD_3D_16038", "0"), 0) or ((mt_x & 0x3ff) << 16 | (mt_y & 0x3ff)),
              int(os.environ.get("XD_3D_11F70", "0"), 0),  # 0x11f70 (iOS record +0x388 = 4)
              int(os.environ.get("XD_3D_BGDEPTH", "0x3f800000"), 0),  # 0x15300 ISP_BGOBJDEPTH: 1.0f
                                                         # (Orchard's A10: 1.0f with BGOBJVALS 0x300)
@@ -1328,10 +1398,8 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None, slot_blk=None):
     prog = op36 + st(0x10, 0x36363636) + [0x201] + st(0, 0x44444444)
     if os.environ.get("XD_3D_END", "ios") == "ios":
         # iOS's tail (16.7.16 kernel encoder 0xfffffff006b91308): op 0x25 (3D
-        # end, 0x48 bytes) then op 0x18 (end of program, retires once). Op 43
-        # retired the command a second time, which the firmware reports as
-        # "OoO SKU completions" once the render is big enough for its own 3D
-        # retirement to finish first (768 px and up).
+        # end, 0x48 bytes) then op 0x18 (end of program, retires the
+        # command). Replaces the lab's op 43 (XD_3D_END=op43).
         off25 = 4 * len(prog)
         op25 = [0x25,
                 0,                                      # +0x04 command +0x8b4 (chain value)
@@ -1478,8 +1546,12 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None, slot_blk=None):
         "heap %#x %#x 0x0 %#x 0x0" % (cmd + (0x5b8 if v2 else 0x89c), fw_va(stamp + 8),
                                       int(os.environ.get("XD_3D_TOKEN", "0x33000133"), 0)),
         "heap %#x 0x1 0x0" % misc,
-        "heap %#x 0x1" % (idxb + 0x20),                    # ring 1 producer index
     ] + poke_blob(useq, struct.pack("<%dI" % len(prog), *prog))
+    producer = "heap %#x 0x1" % (idxb + 0x20)              # ring 1 producer index
+    if defer:
+        DEFERRED.append(producer)
+    else:
+        w.append(producer)
     return w
 
 
@@ -1499,12 +1571,10 @@ def job_ta3d(heap_pa):
     os.environ.setdefault("XD_3D_16040", hex(mtile))
     # 0x16048 = rgn_size: 5-byte region headers of one macrotile, in words
     # (20 up to 16 tiles a side, then the macrotiles grow, Orchard)
-    _w = int(os.environ.get("XD_SIZE", "64"), 0)
-    _t = -(-_w // 32)
-    _m = -(-(-(-_t // 4)) // 4) * 4
-    os.environ.setdefault("XD_3D_16048", str(-(-(5 * _m * _m) // 4) * 4 // 4))
+    os.environ.setdefault("XD_3D_16048", str(rgn_words()))
     cmd3d = HEAP_SCRATCH + 0x30000 + 0x4000
-    return job_ta(heap_pa) + job_3d(heap_pa, base=0x30000, pb_off=pb, slot=TA_SLOT,
+    defer = os.environ.get("XD_3D_AFTER_TA", "1") != "0"
+    return job_ta(heap_pa) + job_3d(heap_pa, base=0x30000, pb_off=pb, slot=TA_SLOT, defer=defer,
                                     slot_blk=HEAP_SCRATCH + 0x10400) + [
         "heap %#x %#x %#x" % (cmd3d + 0x20, fw_va(HEAP_SCRATCH + 0x10400), fw_va(pb)),
         "heap %#x %#x" % (pb + 0xbc, fw_va(pb + 0x800)),
@@ -1843,6 +1913,22 @@ def main():
             code, _ = run("echo '%s' > %s/cmd" % (line, DBG), quiet=True)
             if code:
                 print("(%s failed: firmware already crashed?)" % line)
+        if DEFERRED:
+            # 3D after the TA: wait for the TA's retirement stamp (op 0x18
+            # writes 0x22222222 to TA stamp + 4), then queue ring 1.
+            ta_done = HEAP_SCRATCH + 0xd004
+            for _ in range(20):
+                _, out = run("dd if=%s/heap bs=4 skip=%d count=1 2>/dev/null | od -An -tx4"
+                             % (DBG, ta_done // 4), quiet=True)
+                if out.split() and int(out.split()[0], 16) == 0x22222222:
+                    break
+                run("sleep 0.25", quiet=True)
+            else:
+                print("(TA did not retire: 3D not queued)")
+                DEFERRED.clear()
+            if DEFERRED:
+                say("TA retired; queueing the 3D pass")
+                lab_many(["poke " + d for d in DEFERRED] + [DOORBELL])
         run("sleep %d" % args.settle, quiet=True)
         _, out = run("dmesg | sed -n '/%s/,$p' | grep -E 'gfx-kf|RTKit'" % mark, quiet=True)
         if "firmware crashed" in out:
