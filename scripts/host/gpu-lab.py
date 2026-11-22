@@ -44,7 +44,7 @@ WIN_FW_INIT_COPY = 0x8e158   # the firmware's copy of the init page (0x98 bytes)
 
 # Heap: mapped by descriptor 0 at firmware VA 0x100000 (the A10's choice)
 FW_VA_HEAP = 0x100000
-HEAP_SIZE = 0x400000
+HEAP_SIZE = 0x4000000   # gfx-kf HEAP_SIZE (64 MiB since 2026-11-22; 4 MiB before)
 # Firmware VA 0x1f0000 maps the firmware's own page table (page table at
 # image 0x38000): a heap mapping across it hangs the descriptor loop.
 HEAP_MAPPED = 0xe0000    # 0x100000-0x1e0000
@@ -88,7 +88,16 @@ GPU_SPARE = 0x11c000     # zeroed page behind every other GPU page we map
 # 0x17_0001_0400); the firmware's power-up path writes the 0x17 into
 # GPU+0x11874. The layout maps STATE_BASE to the output page.
 STATE_BASE = 0x1700000000
-TA_HEAP_VA, TA_HEAP, TA_HEAP_SIZE = 0x1600000000, 0x200000, int(os.environ.get("XD_TA_HEAP_SIZE", "0x100000"), 0)   # TVB heap (heap 0x200000..)
+# TVB / parameter-manager heap: XD_TA_HEAP (heap offset) and XD_TA_HEAP_SIZE.
+# The PM needs a page per touched tile's control stream, so big renders need
+# far more than the default 1 MiB (it runs out between 512 and 768 px); a
+# larger lab heap (gfx-kf HEAP_SIZE) allows e.g. XD_TA_HEAP=0x400000
+# XD_TA_HEAP_SIZE=0x3000000.
+TA_HEAP_VA = 0x1600000000
+TA_HEAP = int(os.environ.get("XD_TA_HEAP", "0x200000"), 0)
+TA_HEAP_SIZE = int(os.environ.get("XD_TA_HEAP_SIZE", "0x100000"), 0)
+TA_L2_BASE = int(os.environ.get("XD_TA_L2", "0x1d0000"), 0)   # heap offset of the TVB L2 tables
+                                                              # (1 KiB per 2 MiB) beyond the first
 GPU_L1D, GPU_L2D = 0x148000, 0x10cc00
 GPU_L1C, GPU_L2C = 0x120000, 0x10c800
 
@@ -1059,8 +1068,14 @@ def job_ta(heap_pa):
     pm_leaf = leaf | 1 << 62 if os.environ.get("XD_PM_BIT62", "1") != "0" else leaf
     if os.environ.get("XD_MAP_ZERO", "1") != "0":       # GPU VA 0 -> zeroed page 0x158000 (a PM
         w += gpu_map(heap_pa, 0, 0x158000, 0x15c000, 0x10d000, pm_leaf)  # client touched 0x3f80)
-    for i in range(TA_HEAP_SIZE // GPU_PAGE):            # the TVB heap
-        w += gpu_map(heap_pa, TA_HEAP_VA + GPU_PAGE * i, TA_HEAP + GPU_PAGE * i, GPU_L1D, GPU_L2D, pm_leaf)
+    # the TVB heap: one L2 table (128 x 16 KiB) per 2 MiB, written whole
+    for c in range(-(-TA_HEAP_SIZE // 0x200000)):
+        va = TA_HEAP_VA + 0x200000 * c
+        l2 = GPU_L2D if c == 0 else TA_L2_BASE + 0x400 * (c - 1)
+        n = min(128, (TA_HEAP_SIZE - 0x200000 * c) // GPU_PAGE)
+        w += gpu_map(heap_pa, va, TA_HEAP + 0x200000 * c, GPU_L1D, l2, pm_leaf)[:2]
+        ents = [(heap_pa + TA_HEAP + 0x200000 * c + GPU_PAGE * k) | pm_leaf for k in range(n)]
+        w += poke_blob(l2, struct.pack("<%dQ" % n, *ents))
     w += [
         "heap %#x 0x0 %#x 0x1 0x0" % (ent, fw_va(q)),      # entry: data master 0, queue, index 1
         "heap %#x %#x %#x" % (q, fw_va(qstate), fw_va(cmdring)),

@@ -2241,3 +2241,9 @@ The background program's marker is not written yet.
   needs no PM pages and completes at 1024. The lab heap is a fixed 4 MiB
   (`HEAP_SIZE SZ_4M` in the gfx-kf patch, I/O RAM up to `0x3e0000`), so
   full-screen renders (36 x 77 tiles) need a larger heap or PM growth.
+- **Larger lab heap**: the gfx-kf patch (0003) now allocates 64 MiB
+  (`HEAP_SIZE SZ_64M`, from CMA: boot with `cma=160M`; the default 32 MiB
+  CMA cannot hold it). The lab places the PM heap with `XD_TA_HEAP` /
+  `XD_TA_HEAP_SIZE` and maps it with one L2 table per 2 MiB (written whole;
+  extra tables from heap `0x1d0000`). With the new kernel: e.g.
+  `XD_TA_HEAP=0x400000 XD_TA_HEAP_SIZE=0x3000000` (48 MiB, 3072 PM pages).

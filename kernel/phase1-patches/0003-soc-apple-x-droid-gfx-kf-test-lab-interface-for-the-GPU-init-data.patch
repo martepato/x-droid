@@ -4,7 +4,7 @@ Date: Wed, 18 Nov 2026 16:49:04 +0100
 Subject: [PATCH] soc: apple: x-droid gfx-kf test: lab interface for the GPU
  init data
 
-Give the GPU coprocessor test driver a 4 MiB heap next to its window and
+Give the GPU coprocessor test driver a 64 MiB heap next to its window and
 a debugfs interface (/sys/kernel/debug/gfx-kf/: info, window, heap, cmd)
 for working out the A11 GPU's init data by hand: poke and zero words in
 the window and the heap, send raw RTKit messages, request Fender power
@@ -29,7 +29,7 @@ index 694720e..e4213ae 100644
   * pvr_apple_request_power_state() on the A10) and, only if the state is
   * reached, reads the first GPU core (RGX) registers.
 + *
-+ * Lab interface, for working out the GPU's init data by hand: a 4 MiB heap
++ * Lab interface, for working out the GPU's init data by hand: a 64 MiB heap
 + * next to the window, and debugfs files under /sys/kernel/debug/gfx-kf/:
 + *
 + *   info     window and heap physical addresses, Fender and RTKit state
@@ -72,7 +72,7 @@ index 694720e..e4213ae 100644
  #define WINDOW_SIZE		SZ_1M
  #define FW_RUNTIME		0x8f000	/* image + firmware runtime data */
 +#define WIN_HOST		0x98000	/* host part of the window, kept by restart */
-+#define HEAP_SIZE		SZ_4M
++#define HEAP_SIZE		SZ_64M
  
  static bool enable;
  module_param(enable, bool, 0444);
