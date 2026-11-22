@@ -2323,8 +2323,8 @@ What it took, each from an existing source:
 
 `XD_DRAW_VERTS=1` (or `XD_DRAW_VERTS="x,y,x,y,..."`, NDC, triangle list)
 draws a six-pointed star (two triangles) in the middle of the panel and a
-200x200 px square at (60, 60) (two triangles) from a vertex buffer. Read
-back exact: the square fills rows and columns 60-259; the star is
+200x200 px square at (60, 60) (two triangles) from a vertex buffer
+(confirmed on the screen). Read back exact: the square fills rows and columns 60-259; the star is
 symmetric about x = 562.5, 1 px at both apexes (rows 914, 1521), full
 width (525 / 527 px) at the two triangles' horizontal edges (rows 1067,
 1369), 353 px at the centre row.
