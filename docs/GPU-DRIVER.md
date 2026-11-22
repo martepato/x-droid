@@ -511,3 +511,16 @@ colours, the clear colour (11654 px), a cyan face (4621 px) and the green
 neighbouring face nearly edge-on (109 px, the thin strip on the cube's right
 edge).
 
+**Checked against the lab's reference renderer** (`scripts/host/cube-ref.py`,
+double precision, nearest triangle per pixel), on every second pixel of the
+256x256 dumps (16384 samples):
+
+| Angle | Reference (bg / cyan / green / blue) | GPU | Mismatches |
+| --- | --- | --- | --- |
+| 75 | 11653 / 4621 / 110 / 0 | 11654 / 4620 / 110 / 0 | 1 (an edge pixel) |
+| 45 | 11204 / 2591 / 1278 / 1311 | 11204 / 2591 / 1278 / 1311 | 0 |
+
+At 75 degrees the green face is genuinely a 3-4 pixel strip (about 0.2 mm
+on the panel), too thin to see; `pvr-cube show at 45` shows three nearly
+equal faces (confirmed on the screen, 2026-11-22).
+
