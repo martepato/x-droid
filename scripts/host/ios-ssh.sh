@@ -21,13 +21,13 @@ if ! nc -z 127.0.0.1 $PORT 2>/dev/null; then
 fi
 SSH_OPTS=(-p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
+ASK=""
+trap '[ -z "$ASK" ] || rm -f "$ASK"' EXIT
 with_password() {
-  local ask
-  ask=$(mktemp)
-  printf '#!/bin/sh\necho "%s"\n' "${XD_IOS_PW:-alpine}" > "$ask"
-  chmod 700 "$ask"
-  trap 'rm -f "$ask"' EXIT
-  SSH_ASKPASS="$ask" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
+  ASK=$(mktemp)
+  printf '#!/bin/sh\necho "%s"\n' "${XD_IOS_PW:-alpine}" > "$ASK"
+  chmod 700 "$ASK"
+  SSH_ASKPASS="$ASK" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
     ssh "${SSH_OPTS[@]}" -o PubkeyAuthentication=no root@127.0.0.1 "$@"
 }
 
