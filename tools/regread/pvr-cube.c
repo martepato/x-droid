@@ -5,6 +5,7 @@
  *
  *   pvr-cube [show | dump FILE] [at DEG] [W H]    default 75 degrees, 256 x 256
  *   pvr-cube queue [W H]
+ *   pvr-cube kms [SECONDS]                       default 10 s, /dev/dri/card1
  *
  * Creates a VM and three buffers in it: the VDM stream with its PPP state
  * and vertices (general heap), the shaders (USC code heap) and the render
@@ -25,6 +26,14 @@
  * jobs queued at once, the second waiting for the first's syncobj and
  * signalling another, which the tool then waits for; both targets checked.
  *
+ * "kms" (K3d): the cube spinning on the whole screen through the display's
+ * KMS driver (drivers/gpu/drm/h10p). Two XRGB8888 dumb buffers of the
+ * display are exported (PRIME) into powervr and mapped into the VM; every
+ * frame the GPU renders the cube at the next angle (one degree per frame)
+ * straight into the buffer not being scanned out (render format 1,
+ * xrgb8888), then the tool flips to it and waits for the flip's event. No
+ * copies. Prints frames per second and the average render time.
+ *
  * Needs a kernel booted with powervr.apple_selftest=1 (the kernel's job
  * must have run once; a running cube, selftest 2, makes submissions -EBUSY).
  *
@@ -38,7 +47,6 @@
 /* the render library, built in (it needs memset and memcpy) */
 #include "../../kernel/gfx/xdroid-gfx-render.c"
 
-#define SYS_read	63
 #define SYS_ioctl	29
 #define SYS_clock_gettime	113
 #define CLOCK_MONOTONIC	1
@@ -83,6 +91,13 @@ static long xioctl(unsigned long req, void *arg)
 {
 	return sys6(SYS_ioctl, fd, (long)req, (long)arg, 0, 0, 0);
 }
+
+static long kms_ioctl(int kfd, unsigned long req, void *arg)
+{
+	return sys6(SYS_ioctl, kfd, (long)req, (long)arg, 0, 0, 0);
+}
+
+#include "kms.h"
 
 static void put_hex(const char *label, u64 v, int width)
 {
@@ -144,6 +159,7 @@ static long submit(x_u32 vm, x_u32 ctx, x_u64 stream_va, x_u64 target_va, const 
 	r.width = t->width;
 	r.height = t->height;
 	r.stride_px = t->stride_px;
+	r.format = t->format;
 	r.clear_rgba[0] = gfx_f32_ratio(6, 10);
 	r.clear_rgba[1] = gfx_f32_ratio(2, 10);
 	r.clear_rgba[2] = gfx_f32_ratio(1, 1);
@@ -385,6 +401,100 @@ static void dump(volatile u32 *img, const struct gfx_target *t, const char *path
 	out(1, "  dumped (x2r10g10b10, no row padding)\n");
 }
 
+/* K3d: the cube on the whole screen through KMS, rendered into the scanout buffers */
+static int kms_cube(u64 seconds)
+{
+	const x_u64 stream_va = 0x2000000000ULL, usc_va = 0x1180000000ULL;
+	const x_u64 target_va[2] = { 0x2000100000ULL, 0x2000100000ULL + 0x1000000ULL };
+	struct x_pvr_vm_context_args vm = { 0 };
+	struct gfx_target t = { 0 };
+	struct kms k;
+	struct kms_buf b[2];
+	struct kms_event_vblank ev;
+	volatile u32 *stream, *usc;
+	x_u32 h_stream, h_usc, h_target[2], mvp[16], i, frames;
+	long long t0, t_render = 0, ts;
+	long err;
+
+	must("open /dev/dri/card1", kms_open(&k, "/dev/dri/card1"));
+	must("CREATE_VM_CONTEXT", xioctl(X_IOCTL_PVR_CREATE_VM_CONTEXT, &vm));
+	for (i = 0; i < 2; i++) {
+		struct kms_prime_handle ex = { 0, 0x80000 | O_RDWR, -1 }, im = { 0, 0, -1 };
+		struct x_pvr_vm_map_args m = { 0 };
+
+		must("dumb buffer", kms_new_buf(&k, &b[i]));
+		ex.handle = b[i].handle;
+		must("PRIME_HANDLE_TO_FD", kms_ioctl(k.fd, KMS_IOCTL_PRIME_HANDLE_TO_FD, &ex));
+		im.fd = ex.fd;
+		must("PRIME_FD_TO_HANDLE (powervr)", xioctl(KMS_IOCTL_PRIME_FD_TO_HANDLE, &im));
+		sys6(SYS_close, ex.fd, 0, 0, 0, 0, 0);
+		m.vm_context_handle = vm.handle;
+		m.device_addr = target_va[i];
+		m.handle = im.handle;
+		m.size = (b[i].size + 0x3fff) & ~0x3fffULL;
+		must("VM_MAP (scanout buffer)", xioctl(X_IOCTL_PVR_VM_MAP, &m));
+		h_target[i] = im.handle;
+	}
+	t.width = k.width;
+	t.height = k.height;
+	t.stride_px = b[0].pitch / 4;
+	t.rows = k.height;
+	t.format = GFX_FMT_XRGB8888;
+	if (t.width > 1152 || t.height > 2464 || b[0].pitch % 16)
+		fail("kms: mode too large for the render library");
+	stream = new_bo(vm.handle, 0x4000, stream_va, &h_stream);
+	usc = new_bo(vm.handle, 0x4000, usc_va, &h_usc);
+	put_hex("pvr-cube: kms ", t.width, 4);
+	put_hex(" x ", t.height, 4);
+	put_hex(", pitch ", b[0].pitch, 4);
+	out(1, ", two scanout buffers in the GPU's VM\n");
+
+	frames = (u32)seconds * 60;
+	t0 = now_ns();
+	for (i = 0; i <= frames; i++) {
+		x_u32 back = i & 1;
+
+		memset((void *)stream, 0, 0x4000);
+		memset((void *)usc, 0, 0x4000);
+		gfx_cube_mvp(i % 360, t.width, t.height, mvp);
+		gfx_cube_draw((u8 *)stream, stream_va, (u8 *)usc, (u32)(usc_va - GFX_USC_BASE), &t, mvp);
+		ts = now_ns();
+		err = render(vm.handle, stream_va, target_va[back], &t);
+		t_render += now_ns() - ts;
+		must("SUBMIT_JOBS", err);
+		if (i == 0) {
+			must("SETCRTC", kms_set(&k, &b[back]));
+			t0 = now_ns();
+			t_render = 0;
+			continue;
+		}
+		must("PAGE_FLIP", kms_flip(&k, &b[back], i));
+		must("flip event", kms_wait_flip(&k, &ev));
+	}
+	{
+		u64 ns = (u64)(now_ns() - t0), fps100 = (u64)frames * 100000000000ULL / (ns ? ns : 1);
+
+		put_hex("pvr-cube: kms: frames ", frames, 5);
+		put_hex(", frames/s x100 ", fps100, 5);
+		put_hex(", average render us ", (u64)t_render / 1000 / (frames ? frames : 1), 5);
+		out(1, " (hex)\n");
+	}
+	{
+		struct x_gem_close cl = { 0 };
+
+		cl.handle = h_stream;
+		xioctl(X_IOCTL_GEM_CLOSE, &cl);
+		cl.handle = h_usc;
+		xioctl(X_IOCTL_GEM_CLOSE, &cl);
+		for (i = 0; i < 2; i++) {
+			cl.handle = h_target[i];
+			xioctl(X_IOCTL_GEM_CLOSE, &cl);
+		}
+		xioctl(X_IOCTL_PVR_DESTROY_VM_CONTEXT, &vm);
+	}
+	return 0;
+}
+
 static void run(int argc, char **argv)
 {
 	struct gfx_target t = { 0, 256, 256, 256, 256 };
@@ -399,6 +509,16 @@ static void run(int argc, char **argv)
 	u64 deg2 = 75;			/* the second render's angle */
 	u64 w, h;
 
+	if (argc > a && seq(argv[a], "kms")) {
+		u64 seconds = 10;
+
+		if (argc > a + 1 && (!parse(argv[a + 1], &seconds) || !seconds || seconds > 3600))
+			fail("usage: pvr-cube kms [SECONDS]");
+		fd = sys6(SYS_openat, AT_FDCWD, (long)"/dev/dri/renderD128", O_RDWR, 0, 0, 0);
+		if (fd < 0)
+			fail("cannot open /dev/dri/renderD128");
+		quit(kms_cube(seconds));
+	}
 	if (argc > a && seq(argv[a], "queue")) {
 		do_queue = 1;
 		a++;

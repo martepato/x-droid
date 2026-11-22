@@ -29,7 +29,12 @@ struct gfx_target {
 	u32 stride_px;		/* row pitch in pixels (4 bytes each) */
 	u32 rows;		/* rows mapped for the GPU */
 	u32 width, height;	/* render size in pixels */
+	u32 format;		/* GFX_FMT_*: how the pixels are stored */
 };
+
+#define GFX_FMT_X2R10G10B10	0	/* B in bits 0-9 (BGR10A2): iBoot's scanout */
+#define GFX_FMT_XRGB8888	1	/* bytes B, G, R, X (BGRA8) */
+#define GFX_FMT_COUNT		2
 
 /* IEEE single-precision bits of num / den (num, den > 0), round to nearest even */
 u32 gfx_f32_ratio(u64 num, u64 den);

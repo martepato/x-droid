@@ -103,7 +103,7 @@ int main(int argc, char **argv)
 	if (f) {
 		unsigned char *want = calloc(1, GFX_HEAP_JOB_SPAN), *got = calloc(1, GFX_HEAP_JOB_SPAN);
 		unsigned long long off, val;
-		const struct gfx_target t = { 0x8b1624000ULL, 1136, 2436, 1125, 2436 };
+		const struct gfx_target t = { 0x8b1624000ULL, 1136, 2436, 1125, 2436, GFX_FMT_X2R10G10B10 };
 		const u32 rgba[4] = { gfx_f32_ratio(6, 10), gfx_f32_ratio(2, 10), gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
 		int jbad, nwords = 0;
 
@@ -125,7 +125,7 @@ int main(int argc, char **argv)
 	if (f) {
 		unsigned char *want = calloc(1, GFX_HEAP_JOB_SPAN), *got = calloc(1, GFX_HEAP_JOB_SPAN);
 		unsigned long long off, val;
-		const struct gfx_target t = { 0x8b1624000ULL, 1136, 2436, 1125, 2436 };
+		const struct gfx_target t = { 0x8b1624000ULL, 1136, 2436, 1125, 2436, GFX_FMT_X2R10G10B10 };
 		const u32 rgba[4] = { gfx_f32_ratio(1, 10), gfx_f32_ratio(1, 10), gfx_f32_ratio(15, 100), gfx_f32_ratio(1, 1) };
 		u32 mvp[16];
 		int cbad;
@@ -237,7 +237,7 @@ int main(int argc, char **argv)
 			/* a client frame with the kernel's own stream and target = the proven frame path */
 			{
 				unsigned char *fa = calloc(1, GFX_HEAP_JOB_SPAN), *fb = calloc(1, GFX_HEAP_JOB_SPAN);
-				const struct gfx_target small = { 0, 256, 128, 250, 120 };
+				const struct gfx_target small = { 0, 256, 128, 250, 120, GFX_FMT_X2R10G10B10 };
 				int fbad;
 				u32 ppp;
 
@@ -252,6 +252,43 @@ int main(int argc, char **argv)
 				fbad += ppp != (249 | 119 << 16);
 				printf("client frame: %s\n", fbad ? "WRONG" : "identical to the frame path for the kernel's target; follows another target");
 				bad += fbad != 0;
+
+				/*
+				 * The same frame for an XRGB8888 target: only the format words
+				 * change (PBE descriptor word 0 at EOT+0, the clear's tile store
+				 * at SHADER+0x418, PBE/background state at EOT+0x238/0x498/
+				 * 0x4c0/0x64c), with the lab's BGRA8 values; then back.
+				 */
+				{
+					struct gfx_target t8 = small;
+					static const unsigned off[] = { 0x1b0000, 0x110418, 0x11041c, 0x1b0238,
+									0x1b0498, 0x1b04c0, 0x1b064c };
+					static const u32 want[] = { 0, 0x00000209, 0xfff20000, 0x83, 0x83,
+								    0x1fe3050a, 0x10020300 };
+					unsigned char *f8 = malloc(GFX_HEAP_JOB_SPAN);
+					int n8 = 0, i8, ok8 = 1;
+					u32 w;
+
+					t8.format = GFX_FMT_XRGB8888;
+					memcpy(f8, fb, GFX_HEAP_JOB_SPAN);
+					gfx_client_frame(f8, 2, &t8, crgba, 0x2000004000ULL, 0x2000100000ULL);
+					for (size_t o = 0; o < GFX_HEAP_JOB_SPAN; o += 4)
+						n8 += memcmp(f8 + o, fb + o, 4) != 0;
+					for (i8 = 0; i8 < 7; i8++) {
+						memcpy(&w, f8 + off[i8], 4);
+						if (i8 == 0)
+							ok8 &= (w & 0x7ffff) == (0xfb63050a & 0x7ffc0) + 0x02;
+						else
+							ok8 &= w == want[i8];
+					}
+					ok8 &= n8 <= 7;
+					gfx_client_frame(f8, 2, &small, crgba, 0x2000004000ULL, 0x2000100000ULL);
+					ok8 &= !memcmp(f8, fb, GFX_HEAP_JOB_SPAN);
+					printf("client frame, XRGB8888: %s (%d words differ)\n",
+					       ok8 ? "the lab's BGRA8 words, back to identical" : "WRONG", n8);
+					bad += !ok8;
+					free(f8);
+				}
 				free(fa); free(fb);
 			}
 			free(cl); free(cj);

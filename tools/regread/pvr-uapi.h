@@ -131,7 +131,7 @@ struct x_pvr_apple_render {
 	x_u64 target_va;
 	x_u32 width, height;
 	x_u32 stride_px;
-	x_u32 format;			/* 0: x2r10g10b10 */
+	x_u32 format;			/* 0: x2r10g10b10, 1: xrgb8888 */
 	x_u32 clear_rgba[4];		/* IEEE single bits */
 	x_u64 _reserved;
 };

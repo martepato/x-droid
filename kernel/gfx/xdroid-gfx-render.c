@@ -52,12 +52,31 @@
 #define TA_SLOT		1	/* parameter-manager slot of the pair */
 #define PM_LEAF		(1 | 1ULL << 62)	/* PTE bit 62: parameter-manager page */
 
-/* the lab's PBE format table entry for BGR10A2 (the scanout's x2r10g10b10) */
-#define FMT_W0		0xfb6304ca
-#define FMT_PBE		0x93
-#define FMT_BGSTATE	0x10021300
-#define FMT_BGDESC	0x1fe304ca
-static const u8 STORE_F32_10[8] = { 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf3, 0xff };
+/*
+ * Per render-target format, from iOS captures (the lab's PBE_FMT table,
+ * scripts/host/gpu-lab.py): the PBE image descriptor's word 0, the PBE and
+ * background state words of the end-of-tile data block, the background's
+ * descriptor word 0, and the tile stores of the clear (f32 source) and of
+ * the cube's fragment shader (f16 source).
+ */
+struct gfx_fmt {
+	u32 w0, pbe, bgstate, bgdesc;
+	u8 store_f32[8], store_f16[8];
+};
+
+static const struct gfx_fmt FMTS[GFX_FMT_COUNT] = {
+	[GFX_FMT_X2R10G10B10] = { 0xfb6304ca, 0x93, 0x10021300, 0x1fe304ca,
+				  { 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf3, 0xff },
+				  { 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf1, 0xff } },
+	[GFX_FMT_XRGB8888] = { 0xfb63050a, 0x83, 0x10020300, 0x1fe3050a,
+			       { 0x09, 0x02, 0x00, 0x00, 0x00, 0x00, 0xf2, 0xff },
+			       { 0x09, 0x02, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xff } },
+};
+
+static const struct gfx_fmt *fmt_of(const struct gfx_target *t)
+{
+	return &FMTS[t->format < GFX_FMT_COUNT ? t->format : GFX_FMT_X2R10G10B10];
+}
 static const u8 AGC_EOT[12] = { 0x02, 0x00, 0x04, 0x00, 0x71, 0x01, 0x00, 0x41, 0x00, 0x74, 0x08, 0x01 };
 static const u8 G10_STOP[2] = { 0x08, 0x01 };
 static const u8 G10_WAIT[2] = { 0x38, 0x00 };
@@ -88,7 +107,6 @@ static const u8 VCUBE[214] = {
 };
 static const u8 FCOL_ITERATE[8] = { 0x51, 0x00, 0x01, 0x80, 0x00, 0x00, 0x10, 0x00 };
 static const u8 PACK_F16[8] = { 0x48, 0x00, 0xc2, 0x00, 0x48, 0x0c, 0x00, 0x00 };
-static const u8 STORE_F16_10[8] = { 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf1, 0xff };
 static const u8 FS58[4] = { 0x58, 0xf3, 0x02, 0x00 };
 /* iOS's varying block for one vec4 varying (capture v-vary64) */
 static const u8 VARYING_VEC4[12] = { 0x05, 0x05, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1f, 0x01, 0x01, 0x00 };
@@ -544,6 +562,22 @@ static u64 frag_launch(u32 off, u32 chunks)
 }
 
 /*
+ * The words that depend on the target's format: the clear's tile store and
+ * the end-of-tile block's PBE and background state (job_3d() writes the
+ * same at build time; a client frame may change the format).
+ */
+static void fmt_regs(u8 *heap, const struct gfx_target *t)
+{
+	const struct gfx_fmt *f = fmt_of(t);
+
+	memcpy(heap + SHADER + 0x418, f->store_f32, 8);
+	put32(heap + EOT_HEAP, 0x238, f->pbe);
+	put32(heap + EOT_HEAP, 0x498, f->pbe);
+	put32(heap + EOT_HEAP, 0x4c0, f->bgdesc);
+	put32(heap + EOT_HEAP, 0x64c, f->bgstate);
+}
+
+/*
  * The 3D command's per-render part: its register blocks (sizes for the
  * target), the PBE image descriptor (the target's address, size and
  * pitch) and the clear colour in the background pixel shader. Written by
@@ -602,13 +636,14 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
 
 	pbe_va = jp->target_va ? jp->target_va : GFX_FB_VA + (t->fb_pa & (GFX_GPU_PAGE - 1));
 	pitch = (u64)(t->stride_px * 4 / 16 - 1) << 12;
-	w0 = (((FMT_W0 & ~0x3fULL) | 0x02) & 0x007fffff) | (u64)((t->width - 1) & 0x1ff) << 23;
+	w0 = (((fmt_of(t)->w0 & ~0x3fULL) | 0x02) & 0x007fffff) | (u64)((t->width - 1) & 0x1ff) << 23;
 	w1 = ((t->width - 1) >> 9 & 0x1f) | ((t->height - 1) & 0x3fff) << 5;
 	p = heap + EOT_HEAP;
 	put32(p, 0x00, (u32)w0);
 	put32(p, 0x04, (u32)w1);
 	put32(p, 0x08, (u32)(pbe_va >> 4));
 	put32(p, 0x0c, (u32)((pbe_va >> 36) | pitch));
+	fmt_regs(heap, t);
 }
 
 static void job_3d(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4],
@@ -663,7 +698,7 @@ static void job_3d(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 
 	p[0x322] = 0x40;			/* jump to 0x580 */
 	p[0x323] = 0xc0;
 	put32(p, 0x324, 0x580);
-	memcpy(p + 0x418, STORE_F32_10, 8);
+	memcpy(p + 0x418, fmt_of(t)->store_f32, 8);
 	memcpy(p + 0x420, G10_STOP, 2);
 	memcpy(p + 0x500, AGC_EOT, sizeof(AGC_EOT));
 	memcpy(p + 0x580, G10_STOP, 2);
@@ -680,16 +715,16 @@ static void job_3d(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 
 		put32(p, 0xd8 + 4 * i, rgba[i]);
 	put32(p, 0x158, 0x3f800000);
 	put32(p, 0x164, 0x3f800000);
-	put32(p, 0x238, FMT_PBE);
-	put32(p, 0x498, FMT_PBE);
+	put32(p, 0x238, fmt_of(t)->pbe);
+	put32(p, 0x498, fmt_of(t)->pbe);
 	put32(p, 0x258, 0x81101);
-	put32(p, 0x4c0, FMT_BGDESC);
+	put32(p, 0x4c0, fmt_of(t)->bgdesc);
 	put32(p, 0x4c4, 0x000007e0);
 	put32(p, 0x4c8, 0x50000000);
 	put32(p, 0x4cc, 0x00000201);
 	put64(p, 0x640, D + 0x648);
 	put32(p, 0x648, 0);
-	put32(p, 0x64c, FMT_BGSTATE);
+	put32(p, 0x64c, fmt_of(t)->bgstate);
 	put32(p, 0x694, 1);
 	put32(p, 0x698, 0x00400081);
 	put32(p, 0x6dc, 0xffffffff);
@@ -809,7 +844,7 @@ void gfx_cube_draw(u8 *stream, u64 stream_va, u8 *usc, u32 usc_off, const struct
 	memcpy(p + DRAW_VMAIN, VCUBE, sizeof(VCUBE));
 	memcpy(p + DRAW_FMAIN, FCOL_ITERATE, 8);
 	memcpy(p + DRAW_FMAIN + 8, PACK_F16, 8);
-	memcpy(p + DRAW_FMAIN + 16, STORE_F16_10, 8);
+	memcpy(p + DRAW_FMAIN + 16, fmt_of(t)->store_f16, 8);
 	memcpy(p + DRAW_FMAIN + 24, G10_STOP, 2);
 	memcpy(p + DRAW_VARYING, VARYING_VEC4, 12);
 	memcpy(p + DRAW_VARYING + 12, VARYING_VEC4, 12);
