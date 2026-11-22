@@ -2374,7 +2374,7 @@ iOS's driver writes for them, word for word.
   centre (0.67, 0.67, 0.67) = the down triangle's average.
 - **Texture** (`XD_DRAW_TEX=1 XD_DRAW_VERTS=1`, x y u v per vertex): a
   900x900 px square sampling a 4x4 RGBA8 texture with nearest filtering:
-  all 16 texel blocks read back exact, both with iOS's capture texture
+  all 16 texel blocks read back exact (and show on the screen), both with iOS's capture texture
   (`XD_TEX_PATTERN=ios`: texel (x, y) = 0x10 (x + 1), 0x20 (y + 1), 0x5a,
   0xff; too low in contrast to see the blocks on the screen, it looks like
   one green rectangle) and with 16 saturated colours (default `vivid`: red,
