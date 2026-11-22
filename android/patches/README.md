@@ -9,6 +9,7 @@ are ours.
 | --- | --- | --- | --- |
 | `device/apple/snowcastle` | 0001 D22/D221, extractor arguments, 7.2 config | D221 itself, see `docs/ANDROID-BUILD.md` | ours |
 | `device/apple/snowcastle` | 0002 performance cores on D221 | Speed: snowcastle limits every cpuset to CPUs 0-3, which on the A11 are the slow cores. Opens the foreground cpusets to 0-5 when `ro.boot.x_droid_board=d221`, which our payload sets | ours |
+| `device/apple/snowcastle` | 0003 optional DRM display | Display: `SNOWCASTLE_DISPLAY=drm` (set by the build script) builds minigbm and drm_hwcomposer instead of the framebuffer HALs, for x-droid's A11 display driver; on D221 both get `/dev/dri/card1` | ours |
 | `hardware/libhardware` | framebuffer copy, row by row | D221 display: the stock software framebuffer path assumes an even panel width; at 1125 px every row shifts by one pixel and the picture is skewed diagonally | ours |
 | `external/boringssl` | `//device` may use `libcrypto_static` | **Build.** Without it Soong stops at `generic_init_first_stage ... not visible to this module` | `device/mainline/generic`, `.patches/external/boringssl` |
 | `system/core` | 0001 zram `max_comp_streams` | Runtime: zram swap fails to set up on kernels 6.15+, where that sysfs file is gone | LineageOS Gerrit 442536 |
