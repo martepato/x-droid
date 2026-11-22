@@ -634,8 +634,43 @@ and the GPU renders straight into the buffer being scanned out (GPU.md
 
 | | What | Status |
 | --- | --- | --- |
-| K3a | From the kext: each block's offset in `disp0`, the GenPipe layer's base and stride registers, the VFTG's frame/vblank status. Confirmed read-only on the phone: the live layer base reads the scanout address, its stride 4544 | |
+| K3a | From the kext: each block's offset in `disp0`, the GenPipe layer's base and stride registers, the VFTG's frame/vblank status. Confirmed read-only on the phone: the live layer base reads the scanout address, its stride 4544 | **done** (2026-11-22): GenPipe 0 at `disp0` + `0x50000`, base `0x50020` = scanout - `0x800000000`, stride `0x50028` = 4544 |
 | K3b | Vblank: the frame counter or interrupt at 60 Hz, read-only first | |
 | K3c | A page flip from the kernel: the layer base switched between two buffers at the frame boundary (directly at vblank, or through PIODMA as iOS does); the cube without tearing | |
 | K3d | A KMS driver that adopts iBoot's mode (as Orchard's `adbe`), its planes scanning out the GPU's buffers, vblank events | |
+
+### K3a: the layer registers (2026-11-22)
+
+**Method.** The kext has no RTTI; its blocks are found through their
+kalloc_type allocation sites: the string `site.UPBlock_GenPipe_v2` is the name
+of a kalloc type view, the code that passes that view to the allocator is in
+`UPPipe_H10P::init` (`0xfffffff005c73c50`), and the constructor right after
+stores the vtable (GenPipe: `0xfffffff006dfcfb0`, two instances, index at
+object `+0x38`, kept at pipe `+0x1b90`; VFTG: `0xfffffff006e01260`, at pipe
+`+0x1be0`). Register accesses go through small helpers on the register
+stream: read `0xfffffff005c6752c` (`mmio[(stream->off + reg) & ~3]`), write
+`0xfffffff005c6755c(stream, reg, value)`.
+
+**GenPipe (the layer).** GenPipe method 27 (`0xfffffff005c6ab3c`) reads the
+live surface back (iBoot's boot surface) from absolute offsets in `disp0`'s
+first window: `0x50004` bit 31, per plane `0x50020 + 4i` (base) and
+`0x50028 + 4i` (stride), `0x5001c` (format, decoded against a table at
+`0xfffffff004f7d8e0`). Read on the phone (`regread 0x218050000 16`):
+
+| Register | Value | Meaning |
+| --- | --- | --- |
+| `+0x50004` | `0x80000001` | bit 31: layer enabled |
+| `+0x5001c` | `0x03dc8001` | pixel format (x2r10g10b10 for iBoot's surface) |
+| `+0x50020` | `0xb1624000` | plane 0 base: the scanout `0x8b1624000` minus the DRAM base `0x800000000` (a 32-bit bus address, as Orchard found on the A9) |
+| `+0x50024` | `0xb20b4000` | plane 1 base, `0xa90000` above plane 0 (the plane size rounded to 16 KiB) |
+| `+0x50028` | `0x11c0` | plane 0 stride: 4544 bytes |
+| `+0x5002c` | `0x440` | plane 1 stride |
+| `+0x50038`, `+0x5003c` | `0x04650984` | 1125 x 2436 (source and destination size) |
+
+**VFTG (the timing generator)** at `disp0` + `0x48000`: iOS reads `0x48024`
+bit 30 (timing running; reads `0xe0004088`), polls `0x48050` until its upper
+half is non-zero (reads 0), and `0x4870c` (reads `0x100`). Nothing there
+counts frames in a second's read; the kext's M3 timing parameters
+(`vbi-advance-lines`, `m3_event_callback_gated`) suggest that vblank on the
+A11 is signalled through the M3 coprocessor's mailbox: K3b.
 
