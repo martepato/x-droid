@@ -636,7 +636,7 @@ and the GPU renders straight into the buffer being scanned out (GPU.md
 | --- | --- | --- |
 | K3a | From the kext: each block's offset in `disp0`, the GenPipe layer's base and stride registers, the VFTG's frame/vblank status. Confirmed read-only on the phone: the live layer base reads the scanout address, its stride 4544 | **done** (2026-11-22): GenPipe 0 at `disp0` + `0x50000`, base `0x50020` = scanout - `0x800000000`, stride `0x50028` = 4544 |
 | K3b | Vblank: the frame counter or interrupt at 60 Hz, read-only first | **done** (2026-11-22): status bits 20/21 of `+0x45818` at 60/s, interrupt on AIC 217 (disp0's third) with them enabled in `+0x4581c` |
-| K3c | A page flip from the kernel: the layer base switched between two buffers at the frame boundary (directly at vblank, or through PIODMA as iOS does); the cube without tearing | a plain write of `+0x50020` does not take (probe v2): the pipe takes new state another way |
+| K3c | A page flip from the kernel: the layer base switched between two buffers at the frame boundary (directly at vblank, or through PIODMA as iOS does); the cube without tearing | **flip works** (2026-11-22, probe v3): the layer registers are double-buffered; `+0x4602c = 0x1000 \| tag << 8` commits them at the next frame, `+0x46030` bits 11:8 report the tag. The cube through it: with K3d |
 | K3d | A KMS driver that adopts iBoot's mode (as Orchard's `adbe`), its planes scanning out the GPU's buffers, vblank events | |
 
 ### K3a: the layer registers (2026-11-22)
@@ -754,6 +754,61 @@ disp0: flip back: layer base reads 0xb1624000
   commit, or iOS's register streams through the PIODMA engine. K3c reads
   that from the kext (GenPipe's swap programming, `program_swap`,
   `swap_flush_stream`).
+
+### K3c: the swap commit (2026-11-22)
+
+**From the kext** (iOS 16.7.16, `AppleMobileDispH10P`):
+
+- **Register streams.** Every block writes through `AppleRegisterStream`
+  (write `0xfffffff005c6755c` -> `0xfffffff005c6758c`): the address is the
+  stream's base (`+8`) plus the register. With the stream in direct mode
+  (`+0x28`) that is an MMIO write into disp0, otherwise it is queued for the
+  PIODMA engine (`+0x10`), which replays it in order. During normal
+  operation the base is `0x200000` (`push_black_frame`,
+  `0xfffffff005c766d0`, sets it back after writing with base 0). Read on the
+  phone, disp0 + `0x200000` mirrors the live registers (the same layer
+  values, frame counters that keep moving), so the second window looks
+  like an alias of the same registers (probably the address PIODMA
+  uses), not a separate pending copy.
+- **`UPPipe_H10P::program_swap`** (`0xfffffff005c7698c`, vtable slot
+  `0x1c8`) asks each block to program its part of the swap. For a GenPipe
+  that is `0xfffffff005c6c6d4`: its registers sit at `0x50000 + 0x8000 *
+  index`, and the enable word `+0x04` is written last.
+- **The commit.** `program_swap` ends with
+  `UPPipe_H10P::swap_flush_stream` (`0xfffffff005c76f78`, slot `0xa18`).
+  When the pipe's run state (`+0x1c60`) is at least 2, it writes disp0 +
+  `0x4602c` = `0x1000 | (tag & 0xf) << 8`, then flushes the stream.
+  - The tag is a 4-bit swap number: `UnifiedPipeline` takes it from `+0x16ac`
+    and counts it up mod 16 per swap (`0xfffffff005cd3074`).
+  - In run states 3 and 4, the swap is also queued for the M3 coprocessor.
+  - `push_black_frame` clears `0x4602c` (and `0x46140`).
+- **Done.** The swap-done path reads the last applied tag from `0x46030`
+  bits 11:8 (`0xfffffff005c77e18`). Run mode is `0x46020`: iOS checks for
+  `0x41`/`0x42`. Frames are counted at `0x46038`.
+
+**Probe v3** (patch 0022, `xdroid_disp_probe.enable=1
+xdroid_disp_probe.flip=1`) flips with that commit:
+
+```
+disp0: flip: run mode 0x42, done 0x0, commit reg 0x0, frame 53000; buffer 0x0000000812400000
+disp0: flip: base 0x12400000 (reads 0xb1624000 before the commit), commit 0x1100: tag reported after 20095 us, done 0x100, commit reg 0x1100, 1 frames, base reads 0x12400000
+disp0: flip: base reads 0x12400000 a frame later
+disp0: flip back: base 0xb1624000 (reads 0x12400000 before the commit), commit 0x1200: tag reported after 24005 us, done 0x200, commit reg 0x1200, 1 frames, base reads 0xb1624000
+```
+
+- **The layer registers are double-buffered.** A write goes to a pending
+  copy, and readback shows the live value until a commit. Without a commit,
+  the pending copy is dropped (probe v2: the base "reverted").
+- **A commit takes effect at the next frame boundary.** One frame later the
+  live base is the new buffer, `0x46030` shows the tag, and the base stays
+  there. The flip back works the same way. A flip from the kernel is
+  therefore: write the plane registers, write `0x4602c`, wait for the tag
+  in `0x46030` (or the vblank interrupt, AIC 217).
+- **Not yet checked on the screen.** The probe runs about 4 s after the kernel
+  starts, and nobody was watching for the green band. The registers say the
+  pipe took the buffer.
+- **Frame counter.** It read 53000 at 4 s into this kernel: the display has
+  been running since iBoot, through the kexecs.
 
 ## The development loop: kexec instead of DFU (2026-11-22)
 

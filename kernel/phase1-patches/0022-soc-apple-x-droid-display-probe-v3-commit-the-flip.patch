@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 16:00:05 +0100
+Subject: [PATCH] soc: apple: x-droid: display probe v3: commit the flip as iOS
+ commits a swap
+
+Probe v2 showed that a write of the layer base (disp0 + 0x50020) alone
+does not take: the base reads iBoot's again after the next frame. iOS's
+A11 display driver (AppleMobileDispH10P) ends every swap with
+UPPipe_H10P::swap_flush_stream (fw 0xfffffff005c76f78): after the layer
+registers it writes disp0 + 0x4602c = 0x1000 | tag << 8, the tag a 4-bit
+swap number UnifiedPipeline counts up per swap (fw 0xfffffff005cd3074);
+the swap-done path reads the last applied tag from bits 11:8 of 0x46030
+(fw 0xfffffff005c77e18).
+
+The probe's flip now commits that way, both ways, and logs the run mode
+(0x46020), the frame counter (0x46038), the base before and after the
+commit and how long the tag took to come back.
+
+Bring-up code for x-droid, not for upstream.
+---
+ drivers/soc/apple/xdroid-disp-probe.c | 63 +++++++++++++++++++++------
+ 1 file changed, 50 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/soc/apple/xdroid-disp-probe.c b/drivers/soc/apple/xdroid-disp-probe.c
+index edd1b4243..af0300f90 100644
+--- a/drivers/soc/apple/xdroid-disp-probe.c
++++ b/drivers/soc/apple/xdroid-disp-probe.c
+@@ -28,6 +28,16 @@
+  *     address - 0x800000000, the scanout's convention) into the layer base
+  *     0x50020, keeps it three seconds and flips back the same way. Whether
+  *     the band shows says whether a base write takes effect by itself.
++ *     Probe v2 (2026-11-22): it does not; the base reads iBoot's again after
++ *     the next frame;
++ *  5. probe v3: the flips are committed as iOS commits a swap
++ *     (UPPipe_H10P::swap_flush_stream, fw 0xfffffff005c76f78): after the
++ *     layer registers, disp0 + 0x4602c = 0x1000 | tag << 8, the tag a 4-bit
++ *     swap number that UnifiedPipeline counts up per swap (fw
++ *     0xfffffff005cd3074); 0x46030 bits 11:8 report the last applied tag
++ *     (fw 0xfffffff005c77e18). Logs the run mode 0x46020 (iOS expects 0x41
++ *     or 0x42), the frame counter 0x46038, the base right after the write
++ *     and after the commit took, and how long that took.
+  *
+  * Everything is logged with the prefix "disp0".
+  */
+@@ -56,6 +66,13 @@
+ #define DISP_LAYER_SIZE		0x50038		/* width << 16 | height */
+ #define DISP_DRAM_BASE		0x800000000ULL
+ 
++/* the swap commit (probe v3) */
++#define DISP_RUN_MODE		0x46020		/* iOS expects 0x41 or 0x42 */
++#define DISP_SWAP_COMMIT	0x4602c		/* 0x1000 | tag << 8 */
++#define DISP_SWAP_GO		0x1000u
++#define DISP_SWAP_DONE		0x46030		/* bits 11:8: the last applied tag */
++#define DISP_FRAME		0x46038		/* counts frames */
++
+ static bool enable;
+ module_param(enable, bool, 0444);
+ MODULE_PARM_DESC(enable, "probe the A11 display pipe's interrupt status at boot");
+@@ -125,12 +142,37 @@ static int disp_probe_wait_vbi(struct disp_probe *d)
+ 	return readl_poll_timeout(d->regs + DISP_IRQ_STATUS, st, st & DISP_VBI, 100, 100000);
+ }
+ 
++/*
++ * Put @base on the layer and commit it as iOS does; wait up to 100 ms for the
++ * pipe to report the tag. Returns the base read back after the commit.
++ */
++static u32 disp_probe_commit(struct disp_probe *d, const char *what, u32 base)
++{
++	u32 tag = ((readl(d->regs + DISP_SWAP_DONE) >> 8) + 1) & 0xf, done, now;
++	u32 frame0 = readl(d->regs + DISP_FRAME);
++	ktime_t t0;
++	int err;
++
++	writel(base, d->regs + DISP_LAYER_BASE);
++	now = readl(d->regs + DISP_LAYER_BASE);
++	t0 = ktime_get();
++	writel(DISP_SWAP_GO | tag << 8, d->regs + DISP_SWAP_COMMIT);
++	err = readl_poll_timeout(d->regs + DISP_SWAP_DONE, done, ((done >> 8) & 0xf) == tag, 50,
++				 100000);
++	dev_info(d->dev,
++		 "disp0: %s: base %#x (reads %#x before the commit), commit %#x: %s after %lld us, done %#x, commit reg %#x, %u frames, base reads %#x\n",
++		 what, base, now, DISP_SWAP_GO | tag << 8, err ? "tag NOT reported" : "tag reported",
++		 ktime_us_delta(ktime_get(), t0), done, readl(d->regs + DISP_SWAP_COMMIT),
++		 readl(d->regs + DISP_FRAME) - frame0, readl(d->regs + DISP_LAYER_BASE));
++	return readl(d->regs + DISP_LAYER_BASE);
++}
++
+ /* The first page flip: a copy of the scanout with a green band, three seconds. */
+ static void disp_probe_flip(struct disp_probe *d)
+ {
+ 	u32 base0 = readl(d->regs + DISP_LAYER_BASE), stride = readl(d->regs + DISP_LAYER_STRIDE);
+ 	u64 pa0 = DISP_DRAM_BASE + base0, size;
+-	u32 rows = readl(d->regs + DISP_LAYER_SIZE) & 0xffff, after_flip, after_back, x, y;
++	u32 rows = readl(d->regs + DISP_LAYER_SIZE) & 0xffff, after_back, x, y;
+ 	dma_addr_t pa;
+ 	void *buf, *old;
+ 	int err;
+@@ -161,20 +203,15 @@ static void disp_probe_flip(struct disp_probe *d)
+ 			((u32 *)buf)[y * (stride / 4) + x] = 0xc00ffc00;
+ 	wmb();
+ 
++	dev_info(d->dev, "disp0: flip: run mode %#x, done %#x, commit reg %#x, frame %u; buffer %pad\n",
++		 readl(d->regs + DISP_RUN_MODE), readl(d->regs + DISP_SWAP_DONE),
++		 readl(d->regs + DISP_SWAP_COMMIT), readl(d->regs + DISP_FRAME), &pa);
++	disp_probe_commit(d, "flip", (u32)(pa - DISP_DRAM_BASE));
+ 	err = disp_probe_wait_vbi(d);
+-	writel((u32)(pa - DISP_DRAM_BASE), d->regs + DISP_LAYER_BASE);
+-	if (!err)
+-		err = disp_probe_wait_vbi(d);
+-	after_flip = readl(d->regs + DISP_LAYER_BASE);
+-	dev_info(d->dev, "disp0: flip: layer base %#x -> %#x (buffer %pad), reads %#x after the next frame%s\n",
+-		 base0, (u32)(pa - DISP_DRAM_BASE), &pa, after_flip, err ? " (no frame boundary seen)" : "");
++	dev_info(d->dev, "disp0: flip: base reads %#x a frame later%s\n", readl(d->regs + DISP_LAYER_BASE),
++		 err ? " (no frame boundary seen)" : "");
+ 	msleep(3000);
+-	err = disp_probe_wait_vbi(d);
+-	writel(base0, d->regs + DISP_LAYER_BASE);
+-	if (!err)
+-		err = disp_probe_wait_vbi(d);
+-	after_back = readl(d->regs + DISP_LAYER_BASE);
+-	dev_info(d->dev, "disp0: flip back: layer base reads %#x\n", after_back);
++	after_back = disp_probe_commit(d, "flip back", base0);
+ 	msleep(100);
+ 	if (after_back != base0)
+ 		return;		/* the pipe may still scan the buffer out: keep it */
