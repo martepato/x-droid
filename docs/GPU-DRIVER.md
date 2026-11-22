@@ -637,7 +637,7 @@ and the GPU renders straight into the buffer being scanned out (GPU.md
 | K3a | From the kext: each block's offset in `disp0`, the GenPipe layer's base and stride registers, the VFTG's frame/vblank status. Confirmed read-only on the phone: the live layer base reads the scanout address, its stride 4544 | **done** (2026-11-22): GenPipe 0 at `disp0` + `0x50000`, base `0x50020` = scanout - `0x800000000`, stride `0x50028` = 4544 |
 | K3b | Vblank: the frame counter or interrupt at 60 Hz, read-only first | **done** (2026-11-22): status bits 20/21 of `+0x45818` at 60/s, interrupt on AIC 217 (disp0's third) with them enabled in `+0x4581c` |
 | K3c | A page flip from the kernel: the layer base switched between two buffers at the frame boundary (directly at vblank, or through PIODMA as iOS does); the cube without tearing | **flip works** (2026-11-22, probe v3): the layer registers are double-buffered; `+0x4602c = 0x1000 \| tag << 8` commits them at the next frame, `+0x46030` bits 11:8 report the tag. The cube through it: with K3d |
-| K3d | A KMS driver that adopts iBoot's mode (as Orchard's `adbe`), its planes scanning out the GPU's buffers, vblank events | |
+| K3d | A KMS driver that adopts iBoot's mode (as Orchard's `adbe`), its planes scanning out the GPU's buffers, vblank events | **done** (2026-11-22): `drivers/gpu/drm/h10p` (patch 0024) replaces simpledrm, one XRGB8888 plane, flips at 60 Hz with events; the cube full screen at 60 fps, rendered by the GPU straight into the scanout buffers (patch 0025, `pvr-cube kms`) |
 
 ### K3a: the layer registers (2026-11-22)
 
@@ -811,6 +811,81 @@ disp0: flip back: base 0xb1624000 (reads 0x12400000 before the commit), commit 0
   `0x46030`, not from 0.
 - **Frame counter.** It read 53000 at 4 s into this kernel: the display has
   been running since iBoot, through the kexecs.
+
+### K3d: the KMS driver (2026-11-22)
+
+**XRGB8888 on the layer.** iOS builds the GenPipe format word (`0x5001c`)
+from its pixel descriptor (table at `0xfffffff004f86e30`: fourcc, type 3
+= RGB, class, bytes per pixel, component order). The function is
+`0xfffffff005c6ae60`; the fields are:
+- bits 25:24 from `0xfffffff005c6ac78` (BGRA: 1)
+- bits 27:26 from `0xfffffff005c6ad24` (BGRA: 1)
+- bits 22 and 21 set for every RGB surface
+- bit 23 for two planes
+- channel order (bits 13-20) and low bits as iBoot left them (`0x1c8001`)
+
+That gives `0x057c8001` for 'BGRA' (DRM XRGB8888). The same rules
+reproduce iBoot's two-plane 'b3a8' (`0x03dc8001`, the surface m1n1 hands
+Linux as x2r10g10b10) except bit 21. Probe v4 (patch 0023) showed it on the
+screen:
+- A first word with bits 22:21 clear showed red for violet; the top byte
+  is not alpha.
+- `0x057c8001` and `0x055c8001` both showed a red/green/blue/white test
+  pattern correctly.
+
+**The driver** (`drivers/gpu/drm/h10p`, `CONFIG_DRM_APPLE_H10P`, patch 0024,
+modelled on Orchard's `adbe`):
+- **Adopting iBoot's mode.** It checks the run mode (`0x46020`), the layer
+  enable, iBoot's format, a moving frame counter, and that m1n1's
+  framebuffer lies inside the live layer. It never touches timings, the
+  DSI link or the panel, and replaces simpledrm through the aperture
+  helpers. The mode is the layer's size (1125x2436, 60 Hz, 62 x 135 mm).
+  fbdev runs on the plane (140x152 characters, the full panel; simpledrm's
+  window was 2346 rows).
+- **Bus addresses** are physical minus DRAM's base `0x800000000`. That is
+  the upper half of the boot framebuffer's address, not the memory node's
+  start, which m1n1 moves to `0x800dc0000`; the first boot failed on that.
+  Buffers are plain DMA allocations (the DART stays in bypass), 64-byte
+  aligned.
+- **Flips.** Format, stride and base, then the swap commit (`0x4602c`).
+  Vblank is bit 20 on AIC 217. A flip completes at **bit 10 on AIC 220**,
+  the frame boundary, where iOS completes swaps (its interrupt action
+  `0xfffffff005c751e8` calls the swap-done path on bit 10 when `0x45004 &
+  0x70` is 0).
+- **Measured** with a trace of the first flips:
+  - A swap committed in frame N is latched at the boundary to N + 1: the
+    live base and format read the new values at that bit 10.
+  - `0x46030` reports the tag only later in N + 1.
+  - So the flip completes at the first bit 10 where the live base and
+    format are the committed ones. The tag, three frames and 100 ms are
+    fallbacks.
+  - Completing on the tag instead halved the rate to 30 flips/s.
+- **Commit tail:** `drm_atomic_helper_commit_tail_rpm()` with
+  `wait_for_flip_done` in place of `wait_for_vblanks`. Old buffers are
+  released only after the pipe has moved off them. With the stock tail, a
+  page flip right after `SETCRTC` got `-EBUSY`.
+- **Disable and shutdown** put iBoot's surface back (cleared to black, in
+  iBoot's format), so a kexec'd kernel adopts the pipe as iBoot left it.
+  Kexec from a kernel running the driver works.
+- **Device tree:** the display-pipe node gets `apple,t8015-display-pipe`
+  (the probe's compatible second) and the four display power domains the
+  boot framebuffer holds. That needed one full boot; the probe now needs
+  `apple_h10p.enable=0`.
+
+**Checks on the phone:**
+- `kms-flip` (two dumb buffers, a bar moving 64 rows per frame): 300 flips
+  at 59.96 flips/s, no vblank sequence skipped, no tearing seen.
+- `pvr-cube kms`, the cube on the whole screen:
+  - Two scanout buffers exported (PRIME) into powervr and mapped into the
+    GPU's VM; every frame the GPU renders straight into the back buffer.
+  - Render format 1: the library's target format, patch 0025, with the
+    lab's BGRA8 descriptor, state words and tile stores from iOS captures.
+  - Result: 600 frames at 59.96 fps, 1.4 ms of GPU time per frame. The
+    screen showed the cube spinning correctly.
+
+**Open:** XRGB2101010 on the plane (iOS's 'w30r' word would be
+`0x017c8001`, unchecked), Mesa on top (K4), and runtime power management
+of the display.
 
 ## The development loop: kexec instead of DFU (2026-11-22)
 
