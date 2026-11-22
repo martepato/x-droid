@@ -13,12 +13,12 @@ Subject: [PATCH] snowcastle: Add iPhone X (D22/D221), fix up for newer kernels
   MFD_SIMPLE_MFD_SPMI either, so the SPMI PMIC of A11 devices never
   probes its RTC and nvmem children, and NVMEM_SIMPLE_MFD is dropped.
 * kernel: enable OrchardLinux's iPhone X touchscreen and OLED brightness
-  drivers.
+  drivers, and x-droid's KMS driver for the A11 display pipe.
 ---
  BoardConfig.mk                    |  1 +
- configs/kernel/x-droid.config     | 17 +++++++++++++++++
+ configs/kernel/x-droid.config     | 21 +++++++++++++++++++++
  configs/scripts/generate_firmware | 11 ++++++++++-
- 3 files changed, 28 insertions(+), 1 deletion(-)
+ 3 files changed, 32 insertions(+), 1 deletion(-)
  create mode 100644 configs/kernel/x-droid.config
 
 diff --git a/BoardConfig.mk b/BoardConfig.mk
@@ -38,7 +38,7 @@ new file mode 100644
 index 0000000..2940a80
 --- /dev/null
 +++ b/configs/kernel/x-droid.config
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,21 @@
 +# Additions for kernels based on HoolockLinux 7.2 or later (OrchardLinux).
 +
 +# The DA2XXX names in apple.config were renamed to APPLE_PMIC in 7.2.
@@ -56,6 +56,10 @@ index 0000000..2940a80
 +# (apple/d221-touch-<variant>.bin) to the controller at probe time.
 +CONFIG_TOUCHSCREEN_APPLE_HIDSPI=m
 +CONFIG_BACKLIGHT_APPLE_DSI=y
++
++# x-droid's KMS driver for the A11 display pipe (kernel/android-patches
++# 0007): replaces simpledrm; Android's framebuffer path runs on its fbdev.
++CONFIG_DRM_APPLE_H10P=y
 diff --git a/configs/scripts/generate_firmware b/configs/scripts/generate_firmware
 index c09afc9..458d287 100644
 --- a/configs/scripts/generate_firmware
