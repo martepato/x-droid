@@ -125,6 +125,12 @@ operands.
   - moves: source in byte 2 (type 0 = uniform: `c2 00 04 00` = mov r0,
     u2); bit 4 of byte 3 set = the destination is a uniform
     (`42 08 40 10` = u4 <- r0).
+- **Source types** are the M1's hint field: 1 register, 2 cache, 3
+  discard, 0 immediate (counted over all ALU code: type 1 is the most
+  common). No uniform type occurs in ALU sources: uniforms always go
+  through a move first. An A11 source byte is the low 8 bits of a G13
+  source; the G13 size bits live in byte 4, the G13 extension bits (for
+  halves above 63) do not exist.
 - **fp destination:** bit 8 = 32-bit result, bit 9 = cache hint
   (`4a 01` writes r0 without the hint, `8a 02` a 16-bit result). For
   integer results the size is not in bits 9:8 (not yet found).
