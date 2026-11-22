@@ -2417,7 +2417,8 @@ vec2 uv):
 
 **Clears without geometry** (2026-11-22, step 4):
 
-A render pass with no draw now clears every tile of the panel (read back:
+A render pass with no draw now clears every tile of the panel (confirmed
+on the screen, edges and notch area included; read back:
 rows 0-2435, all 1125 pixels, the clear colour; nothing of the previous
 image left).
 
