@@ -25,8 +25,89 @@ userspace (the compiler), not for the kernel.
 | K1a | Init layout in C (`kernel/gfx/xdroid-gfx-layout.c`), byte for byte the lab's (`tools/gfx-layout-test/run.sh` against `gpu-lab.py golden`) | **done** (identical, 2026-11-22) |
 | K1b | Render job in C (`kernel/gfx/xdroid-gfx-render.c`): TA + 3D for a full-panel clear, checked word for word against `gpu-lab.py golden --job ta3d` (15,438 words, float register values from integer arithmetic) | **done** (identical, 2026-11-22) |
 | K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube + whole panel: **runs on the phone** (patches 0006-0007 + `m1n1-patches/0001`, 2026-11-22) |
-| K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands | |
+| K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands; steps K2a-K2d below | K2a written, compile-checked (2026-11-22) |
 | K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches") | |
+
+## K2: the DRM interface
+
+### Design
+
+Mainline's powervr driver (`drivers/gpu/drm/imagination`, in our pinned
+Hoolock 7.2 tree) gives the DRM device, the powervr UAPI, GEM objects
+(shmem), `drm_gpuvm` and the Rogue MMU code. Its firmware side (KCCB,
+firmware objects, firmware memory contexts) talks to Imagination's
+firmware, which the A11 does not run. As Orchard did for the A10
+(`gpu/tools/a10/kernel/0002-drm-imagination-apple-t8010.patch`), an Apple
+variant keeps the first part and replaces the second:
+
+- **Probe and power.** `apple,t8015-gpu` selects `pvr_device_data_apple`:
+  its power sequence (`pvr_power_sequence_ops_apple`) allocates the window
+  and heap, loads the firmware and boots it with the gfx-kf sequence (window,
+  timebase sync, run bit, RTKit, endpoints, Fender state 1). No interrupt
+  (the GPU's goes to the firmware's coprocessor), no core clock.
+  `pvr_device_gpu_init` takes an Apple branch: static device information,
+  the kernel VM context, then `pvr_apple_fw_init` (init data, init message)
+  instead of `pvr_fw_init`.
+- **Shared code.** The init data and render jobs stay in `kernel/gfx/`,
+  checked against the lab on the Mac; patch 0008 builds the kernel copies
+  once (`CONFIG_XDROID_GFX`) for both the gfx-kf test driver and powervr.
+- **GPU page tables: powervr's MMU fits as is.** Checked against
+  `pvr_mmu.c` with our 16 KiB kernel pages (`PVR_DEVICE_PAGE_SIZE =
+  PAGE_SIZE`): PC entries `((PD PA >> 12) << 4) | 1` (32-bit), PD entries
+  `PT PA | page size 16 KiB << 1 | 1` = `| 3`, PT entries `PA | 1` plus
+  flags, 40-bit VAs split 10/9/7 bits: exactly the format the lab proved
+  (`gpu_map()`, iOS's `AGXGartG10`). PT bit 62 (powervr's PM/FW protect) is
+  the bit the lab sets on parameter-manager pages. The firmware takes a
+  context's root by physical address at `T+0x914c` (per context), so
+  `pvr_vm_get_page_table_root_addr()` goes there and the generation word at
+  `T+0x9148` is bumped for a TLB invalidation (Orchard's
+  `pvr_apple_switch_vm()`).
+- **What is refused for now.** `CREATE_CONTEXT`, `CREATE_FREE_LIST`,
+  `CREATE_HWRT_DATASET`, `CREATE_VM_CONTEXT` (a user VM gets an Imagination
+  firmware memory context) and `SUBMIT_JOBS` return `-EOPNOTSUPP`, and the
+  firmware-trace debugfs files are not created. `DEV_QUERY`, `CREATE_BO`
+  and mmap work. powervr's watchdog and MMU flush already skip work while
+  `fw_dev.initialised` is false, which it stays.
+- **Power.** Powering Apple's firmware down and back up is not
+  implemented, so after init the driver holds a runtime PM reference (the
+  GFX power domain would otherwise go off under a running firmware).
+
+### Steps
+
+| | What | Status |
+| --- | --- | --- |
+| K2a | powervr probes the A11, boots the firmware, sends the init data; the gfx-kf self-tests (clear, endless cube) run from powervr (patches 0008-0009, `CONFIG_DRM_POWERVR_APPLE`) | written and compile-checked on the Mac (2026-11-22) |
+| K2b | Jobs on powervr's VM: the kernel VM context's root at `T+0x914c`, the self-test's buffers as GEM objects mapped through `pvr_vm_map()` instead of the heap's own page tables | |
+| K2c | `CREATE_VM_CONTEXT`, `CREATE_CONTEXT` and `SUBMIT_JOBS` (geometry + fragment) translated into Apple TA/3D commands, completion through the firmware's stamps and `drm_sched` fences | |
+| K2d | A userspace test: allocate, map, submit a clear and the cube through the UAPI | |
+
+### Compile check on the Mac
+
+The pinned kernel builds far enough on macOS to compile single drivers
+(`make ... drivers/gpu/drm/imagination/` with Homebrew's LLVM and GNU make),
+given glibc's `elf.h`, small `byteswap.h`/`endian.h` shims, `HOSTCFLAGS=-D_UUID_T
+-D__GETHOSTUUID_H` and `arch/arm64/include/generated/asm/kernel-hwcap.h`
+regenerated with `sed -E` (its generator uses GNU sed's `\+`). Patches
+0008-0009 compile there without warnings at `W=1`, with the Apple option on
+and off, the D221 device tree compiles, and the whole series applies with
+`git am` on the pinned commit.
+
+### Running K2a
+
+The kernel with patches 0001-0009 (`CONFIG_DRM_POWERVR_APPLE=y` comes from
+`kernel/d221.config`), booted without `xdroid_gfx_kf.enable` (the test
+driver drives the same hardware) and with:
+
+```
+powervr.apple_enable=1 powervr.apple_selftest=2 cma=160M
+```
+
+Expected in `dmesg`: `powervr 204000000.gpu: GFX firmware running, Fender
+power state 1`, `Apple GPU: CORE_ID 0x7e1, ...`, `GFX firmware initialized`,
+`self-test: cube frame 0: ...`, the cube turning on the whole panel, a
+status line every minute, and `/dev/dri/renderD128`. With
+`powervr.apple_selftest=1`: the panel violet and `self-test passed: ...
+pixels e66337ff e66337ff e66337ff`.
 
 ## Method
 

@@ -1,0 +1,1032 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 13:10:27 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11 (T8015) GPU through
+ Apple's firmware
+
+The A11's GPU runs Apple's GFX firmware on an RTKit coprocessor instead of
+Imagination's firmware, but uses Rogue page tables (16 KiB pages) and
+Rogue-style tiler and 3D state. Following OrchardLinux's A10 variant of
+this driver, add an Apple variant: the protocol-free parts (DRM device,
+GEM, VM, Rogue MMU) stay powervr's, pvr_apple.c replaces the firmware
+side.
+
+Milestone K2a of x-droid's driver plan (docs/GPU-DRIVER.md):
+
+ - "apple,t8015-gpu" probes with powervr.apple_enable=1; its power
+   sequence boots the firmware exactly as x-droid's gfx-kf test driver
+   does (window, timebase sync, run bit, RTKit, endpoints 0x20/0x21,
+   Fender power state 1) and keeps it on (runtime PM reference);
+ - the init data comes from the shared x-droid GPU library
+   (CONFIG_XDROID_GFX); the firmware reports taking it at T+0xb188;
+ - powervr.apple_selftest=1 clears the screen and checks the pixels,
+   2 keeps a cube turning at 60 frames/s (the gfx-kf self-tests);
+ - static device information (3 clusters, 32x32 tiles, 40-bit
+   addresses); the ID registers are only logged, with 32-bit reads;
+ - no interrupt (it goes to the firmware's coprocessor), optional core
+   clock; the ioctls and debugfs files that need Imagination firmware
+   objects are refused until they are translated into Apple commands.
+
+Adds the GPU node to t8015.dtsi (the same hardware as the gfx-kf test
+node: enable one of the two drivers).
+
+Bring-up code for x-droid, not for upstream.
+---
+ arch/arm64/boot/dts/apple/t8015.dtsi      |  17 +
+ drivers/gpu/drm/imagination/Kconfig       |  15 +
+ drivers/gpu/drm/imagination/Makefile      |   6 +
+ drivers/gpu/drm/imagination/pvr_apple.c   | 610 ++++++++++++++++++++++
+ drivers/gpu/drm/imagination/pvr_apple.h   |  24 +
+ drivers/gpu/drm/imagination/pvr_debugfs.c |   4 +
+ drivers/gpu/drm/imagination/pvr_device.c  |  72 ++-
+ drivers/gpu/drm/imagination/pvr_device.h  |  15 +
+ drivers/gpu/drm/imagination/pvr_drv.c     |  34 ++
+ 9 files changed, 792 insertions(+), 5 deletions(-)
+ create mode 100644 drivers/gpu/drm/imagination/pvr_apple.c
+ create mode 100644 drivers/gpu/drm/imagination/pvr_apple.h
+
+diff --git a/arch/arm64/boot/dts/apple/t8015.dtsi b/arch/arm64/boot/dts/apple/t8015.dtsi
+index bb56ccd4c..44b9b2efb 100644
+--- a/arch/arm64/boot/dts/apple/t8015.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015.dtsi
+@@ -485,6 +485,23 @@ gfx_kf: gfx-kf@204d20000 {
+ 			firmware-name = "apple/gfx-t8015.bin";
+ 		};
+ 
++		/*
++		 * x-droid: the GPU, driven through Apple's firmware by powervr's
++		 * Apple variant (drivers/gpu/drm/imagination/pvr_apple.c); the
++		 * same hardware as gfx-kf above, whose test driver must then stay
++		 * off. Idle unless booted with powervr.apple_enable=1.
++		 */
++		gpu: gpu@204000000 {
++			compatible = "apple,t8015-gpu";
++			reg = <0x2 0x04000000 0x0 0x100000>,
++			      <0x2 0x04d00000 0x0 0x20000>,
++			      <0x2 0x04d20000 0x0 0x20000>;
++			reg-names = "rgx", "fender", "iop";
++			mboxes = <&gfx_kf_mbox>;
++			power-domains = <&ps_gfx>;
++			firmware-name = "apple/gfx-t8015.bin";
++		};
++
+ 
+ 		pinctrl_ap: pinctrl@233100000 {
+ 			compatible = "apple,t8015-pinctrl", "apple,pinctrl";
+diff --git a/drivers/gpu/drm/imagination/Kconfig b/drivers/gpu/drm/imagination/Kconfig
+index 1fd4c635c..ceadaf81d 100644
+--- a/drivers/gpu/drm/imagination/Kconfig
++++ b/drivers/gpu/drm/imagination/Kconfig
+@@ -19,6 +19,21 @@ config DRM_POWERVR
+ 
+ 	  If "M" is selected, the module will be called powervr.
+ 
++config DRM_POWERVR_APPLE
++	bool "Apple A11 (T8015) GPU support (x-droid bring-up)"
++	depends on DRM_POWERVR
++	depends on APPLE_RTKIT && ARM64 && (ARCH_APPLE || COMPILE_TEST)
++	depends on DRM_POWERVR=m || APPLE_RTKIT=y
++	select XDROID_GFX
++	help
++	  Support the GPU of the Apple A11 (T8015), which runs Apple's GFX
++	  firmware on an RTKit coprocessor instead of Imagination's firmware.
++	  Bring-up code from x-droid: the firmware is started and initialized
++	  and can run a self-test render; userspace jobs are not supported
++	  yet. Idle unless the kernel command line has powervr.apple_enable=1.
++
++	  If in doubt, say "N".
++
+ config DRM_POWERVR_KUNIT_TEST
+ 	tristate "KUnit tests for the drm powervr driver" if !KUNIT_ALL_TESTS
+ 	depends on DRM_POWERVR && KUNIT
+diff --git a/drivers/gpu/drm/imagination/Makefile b/drivers/gpu/drm/imagination/Makefile
+index a5c5e386f..dbacc9f73 100644
+--- a/drivers/gpu/drm/imagination/Makefile
++++ b/drivers/gpu/drm/imagination/Makefile
+@@ -29,6 +29,12 @@ powervr-y := \
+ 	pvr_vm.o \
+ 	pvr_vm_mips.o
+ 
++powervr-$(CONFIG_DRM_POWERVR_APPLE) += \
++	pvr_apple.o
++
++# the A11 GPU's init data and render jobs (CONFIG_XDROID_GFX)
++CFLAGS_pvr_apple.o += -I$(srctree)/drivers/soc/apple
++
+ powervr-$(CONFIG_DEBUG_FS) += \
+ 	pvr_debugfs.o
+ 
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+new file mode 100644
+index 000000000..670b93184
+--- /dev/null
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -0,0 +1,610 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++/*
++ * Apple A11 (T8015) support: the A11's GPU ("G10") runs Apple's GFX firmware
++ * instead of Imagination's. Its page tables are Rogue's (16 KiB pages) and
++ * its tiler and 3D pipeline take Rogue-style state, but every job goes
++ * through Apple's firmware, so this file replaces pvr_fw.c and friends.
++ *
++ * The shape follows OrchardLinux's A10 (T8010) variant of this driver
++ * (pvr_apple.c there); the A11 specifics come from x-droid's bring-up
++ * (docs/GPU.md, docs/GPU-DRIVER.md) and its gfx-kf test driver, whose boot
++ * sequence and self-test this file runs unchanged:
++ *
++ *  - the firmware runs on "gfx-kf", an A7IOP V4 coprocessor, and speaks
++ *    RTKit through the V4 mailbox at coprocessor + 0x8000;
++ *  - it is copied into a 1 MiB DMA window at coprocessor address 0, which
++ *    is programmed in two copies (Fender and coprocessor); the coprocessor
++ *    gets the AP's timebase, then the Fender run bit starts it;
++ *  - after the RTKit handshake the GPU endpoints are started (init 0x20,
++ *    doorbell 0x21) and the Fender is asked for power state 1;
++ *  - the init data (xdroid-gfx-layout.c) goes into the window's host part
++ *    and a 64 MiB heap the firmware maps; the init message names it.
++ *
++ * Milestone K2a: the device probes as a DRM device and the firmware is
++ * initialized; with powervr.apple_selftest=1 it clears the screen, with 2
++ * it keeps a cube turning (x-droid's gfx-kf self-tests, xdroid-gfx-render.c).
++ * Jobs still use the heap's own GPU page tables; the ioctls that need
++ * firmware objects return -EOPNOTSUPP until they are translated into
++ * Apple commands (K2b/K2c).
++ *
++ * Nothing happens unless the kernel command line has powervr.apple_enable=1.
++ * The gfx-kf test driver (xdroid_gfx_kf.enable=1) drives the same hardware:
++ * enable one of the two.
++ */
++
++#include "pvr_apple.h"
++#include "pvr_device.h"
++#include "pvr_power.h"
++
++#include <drm/drm_print.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/firmware.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kthread.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/soc/apple/rtkit.h>
++
++#include <asm/arch_timer.h>
++
++#include "xdroid-gfx-layout.h"
++#include "xdroid-gfx-render.h"
++
++/* Coprocessor ("iop"): firmware window, timebase (iOS AppleA7IOPV4) */
++#define IOP_WINDOW		0x0008	/* 6 fields, 8-byte stride */
++#define IOP_WINDOW_ENABLE	0x0038
++#define IOP_TIMEBASE_CTRL	0x080c
++#define IOP_TIMEBASE_SYNC	BIT(1)
++#define IOP_TIMEBASE_LO		0x10030
++#define IOP_TIMEBASE_HI		0x10038
++
++/* Fender: power state, window copy, run bit (iOS AppleA7IOPV4GFX) */
++#define FENDER_POWER_STATE	0x1000
++#define FENDER_POWER_STATE_MASK	0x1f
++#define FENDER_POWER_REQUEST	0x10	/* | target state */
++#define FENDER_WINDOW		0x200c	/* 6 fields, 4-byte stride */
++#define FENDER_RUN		0x2048
++#define FENDER_RUN_ENABLE	BIT(0)
++
++/* GPU endpoints */
++#define EP_AGX_INIT		0x20
++#define EP_AGX_DOORBELL		0x21
++/* what the firmware sends on EP_AGX_INIT after completed commands */
++#define MSG_AGX_DONE		0x0042000000000000ULL
++
++#define APPLE_FW_RUNTIME	0x8f000		/* image + firmware runtime data */
++#define APPLE_HEAP_SIZE		SZ_64M
++
++/* T+0xb188: set to 1 by the firmware's main task once it took the init data */
++#define HEAP_T_INIT_DONE	(GFX_HEAP_T + 0xb188)
++
++struct pvr_apple {
++	struct pvr_device *pvr_dev;
++	struct device *dev;
++	void __iomem *iop;
++	void __iomem *fender;
++	struct apple_rtkit *rtk;
++
++	void *win;
++	dma_addr_t win_dma;
++	size_t win_next;	/* RTKit buffers are carved after the image */
++	void *heap;
++	dma_addr_t heap_dma;
++
++	bool booted;		/* firmware running, Fender state 1 */
++	bool initialized;	/* init data taken; holds a runtime PM reference */
++	atomic_t done_msgs;	/* MSG_AGX_DONE received */
++
++	struct gfx_target target;	/* self-test */
++	struct task_struct *cube;
++};
++
++static bool pvr_apple_enable;
++module_param_named(apple_enable, pvr_apple_enable, bool, 0400);
++MODULE_PARM_DESC(apple_enable, "Apple A11: start the GPU firmware at probe (x-droid bring-up)");
++
++static unsigned int pvr_apple_selftest;
++module_param_named(apple_selftest, pvr_apple_selftest, uint, 0400);
++MODULE_PARM_DESC(apple_selftest,
++		 "Apple A11 bring-up: after firmware init, 1 = clear the screen, 2 = endless rotating cube");
++
++static int pvr_apple_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
++{
++	struct pvr_apple *apple = cookie;
++	size_t size = ALIGN(bfr->size, SZ_16K);
++
++	if (bfr->iova) {
++		/* Firmware-chosen address: must lie inside the window */
++		if (bfr->iova + bfr->size > GFX_WIN_SIZE)
++			return -EINVAL;
++		bfr->buffer = apple->win + bfr->iova;
++		bfr->is_mapped = true;
++		return 0;
++	}
++	if (apple->win_next + size > GFX_WIN_INIT)
++		return -ENOMEM;
++	bfr->iova = apple->win_next;
++	bfr->buffer = apple->win + apple->win_next;
++	apple->win_next += size;
++	return 0;
++}
++
++static void pvr_apple_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
++{
++	/* Carved from the window, which lives as long as the device */
++}
++
++static void pvr_apple_recv_message(void *cookie, u8 endpoint, u64 message)
++{
++	struct pvr_apple *apple = cookie;
++
++	/* One per completed command (or several): counted, not logged */
++	if (endpoint == EP_AGX_INIT && message == MSG_AGX_DONE) {
++		atomic_inc(&apple->done_msgs);
++		return;
++	}
++	dev_info_ratelimited(apple->dev, "firmware endpoint %#x message %#018llx\n", endpoint,
++			     message);
++}
++
++static void pvr_apple_crashed(void *cookie, const void *crashlog, size_t size)
++{
++	struct pvr_apple *apple = cookie;
++
++	dev_err(apple->dev, "GFX firmware crashed (%zu byte crashlog)\n", size);
++	if (crashlog)
++		print_hex_dump(KERN_ERR, "crashlog: ", DUMP_PREFIX_OFFSET, 16, 4, crashlog,
++			       min_t(size_t, size, 1024), true);
++}
++
++static const struct apple_rtkit_ops pvr_apple_rtkit_ops = {
++	.crashed = pvr_apple_crashed,
++	.recv_message = pvr_apple_recv_message,
++	.shmem_setup = pvr_apple_shmem_setup,
++	.shmem_destroy = pvr_apple_shmem_destroy,
++};
++
++/* Both copies of the window: Fender with a 4-byte, coprocessor with an 8-byte stride. */
++static void pvr_apple_set_window(struct pvr_apple *apple)
++{
++	const u32 fields[] = {
++		lower_32_bits(apple->win_dma), upper_32_bits(apple->win_dma),
++		0, 0, GFX_WIN_SIZE, 0,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(fields); i++) {
++		writel(fields[i], apple->fender + FENDER_WINDOW + 4 * i);
++		writel(fields[i], apple->iop + IOP_WINDOW + 8 * i);
++	}
++	writel(1, apple->iop + IOP_WINDOW_ENABLE);
++}
++
++/* iOS AppleA7IOPV4 (force-timebase-sync): hand the coprocessor the AP's time. */
++static void pvr_apple_sync_timebase(struct pvr_apple *apple)
++{
++	u32 ctrl = readl(apple->iop + IOP_TIMEBASE_CTRL);
++	u64 now;
++
++	writel(ctrl & ~IOP_TIMEBASE_SYNC, apple->iop + IOP_TIMEBASE_CTRL);
++	now = __arch_counter_get_cntvct();
++	writel(lower_32_bits(now), apple->iop + IOP_TIMEBASE_LO);
++	writel(upper_32_bits(now), apple->iop + IOP_TIMEBASE_HI);
++	writel(ctrl | IOP_TIMEBASE_SYNC, apple->iop + IOP_TIMEBASE_CTRL);
++}
++
++static void pvr_apple_stop(struct pvr_apple *apple)
++{
++	writel(readl(apple->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE, apple->fender + FENDER_RUN);
++}
++
++static void pvr_apple_stop_action(void *data)
++{
++	pvr_apple_stop(data);
++}
++
++static int pvr_apple_request_power_state(struct pvr_apple *apple, u32 state)
++{
++	u32 val;
++	int err;
++
++	writel(FENDER_POWER_REQUEST | state, apple->fender + FENDER_POWER_STATE);
++	err = readl_poll_timeout(apple->fender + FENDER_POWER_STATE, val,
++				 (val & FENDER_POWER_STATE_MASK) == state, 100, 100000);
++	if (err)
++		dev_err(apple->dev, "Fender power state %u not reached (%#x)\n", state, val);
++	return err;
++}
++
++static int pvr_apple_power_init(struct pvr_device *pvr_dev)
++{
++	struct device *dev = from_pvr_device(pvr_dev)->dev;
++	struct platform_device *pdev = to_platform_device(dev);
++	const struct firmware *fw;
++	struct pvr_apple *apple;
++	struct resource *res;
++	const char *name;
++	int err;
++
++	if (!pvr_apple_enable) {
++		dev_info(dev, "Apple GPU not started (boot with powervr.apple_enable=1)\n");
++		return -ENODEV;
++	}
++
++	apple = devm_kzalloc(dev, sizeof(*apple), GFP_KERNEL);
++	if (!apple)
++		return -ENOMEM;
++	apple->pvr_dev = pvr_dev;
++	apple->dev = dev;
++	atomic_set(&apple->done_msgs, 0);
++	pvr_dev->apple = apple;
++
++	/* Mapped without claiming it: the mailbox claims its part (+0x8000). */
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "iop");
++	if (!res)
++		return dev_err_probe(dev, -EINVAL, "no iop registers\n");
++	apple->iop = devm_ioremap(dev, res->start, resource_size(res));
++	if (!apple->iop)
++		return -ENOMEM;
++	apple->fender = devm_platform_ioremap_resource_byname(pdev, "fender");
++	if (IS_ERR(apple->fender))
++		return PTR_ERR(apple->fender);
++
++	/* The firmware addresses host memory physically through its own MMU. */
++	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
++	if (err)
++		return dev_err_probe(dev, err, "no 40-bit DMA\n");
++	apple->win = dmam_alloc_coherent(dev, GFX_WIN_SIZE, &apple->win_dma, GFP_KERNEL);
++	apple->heap = dmam_alloc_coherent(dev, APPLE_HEAP_SIZE, &apple->heap_dma, GFP_KERNEL);
++	if (!apple->win || !apple->heap)
++		return dev_err_probe(dev, -ENOMEM, "no firmware window or heap (cma= too small?)\n");
++	if (!IS_ALIGNED(apple->win_dma, SZ_16K) || !IS_ALIGNED(apple->heap_dma, SZ_16K))
++		return dev_err_probe(dev, -EINVAL, "window %pad or heap %pad not 16 KiB aligned\n",
++				     &apple->win_dma, &apple->heap_dma);
++
++	err = of_property_read_string(dev->of_node, "firmware-name", &name);
++	if (err)
++		return dev_err_probe(dev, err, "no firmware-name\n");
++	err = request_firmware(&fw, name, dev);
++	if (err)
++		return dev_err_probe(dev, err, "cannot load %s\n", name);
++	if (fw->size > APPLE_FW_RUNTIME) {
++		release_firmware(fw);
++		return dev_err_probe(dev, -EINVAL, "%s too large (%zu bytes)\n", name, fw->size);
++	}
++	memset(apple->win, 0, GFX_WIN_SIZE);
++	memcpy(apple->win, fw->data, fw->size);
++	apple->win_next = ALIGN(APPLE_FW_RUNTIME, SZ_16K);
++	dev_info(dev, "%s (%zu bytes) in window %pad, heap %pad\n", name, fw->size,
++		 &apple->win_dma, &apple->heap_dma);
++	release_firmware(fw);
++
++	/* The mailbox first: the firmware talks as soon as it runs */
++	apple->rtk = devm_apple_rtkit_init(dev, apple, NULL, 0, &pvr_apple_rtkit_ops);
++	if (IS_ERR(apple->rtk))
++		return dev_err_probe(dev, PTR_ERR(apple->rtk), "RTKit init failed\n");
++
++	return devm_add_action(dev, pvr_apple_stop_action, apple);
++}
++
++static int pvr_apple_power_on(struct pvr_device *pvr_dev)
++{
++	struct pvr_apple *apple = pvr_dev->apple;
++	int err;
++
++	if (apple->booted)
++		return 0;
++
++	pvr_apple_set_window(apple);
++	pvr_apple_sync_timebase(apple);
++	writel(readl(apple->fender + FENDER_RUN) | FENDER_RUN_ENABLE, apple->fender + FENDER_RUN);
++
++	err = apple_rtkit_boot(apple->rtk);
++	if (err) {
++		dev_err(apple->dev, "GFX firmware boot failed: %d\n", err);
++		goto err_stop;
++	}
++	err = apple_rtkit_start_ep(apple->rtk, EP_AGX_INIT);
++	if (!err)
++		err = apple_rtkit_start_ep(apple->rtk, EP_AGX_DOORBELL);
++	if (!err)
++		err = pvr_apple_request_power_state(apple, 1);
++	if (err)
++		goto err_shutdown;
++
++	dev_info(apple->dev, "GFX firmware running, Fender power state 1\n");
++	apple->booted = true;
++	return 0;
++
++err_shutdown:
++	apple_rtkit_shutdown(apple->rtk);
++err_stop:
++	pvr_apple_stop(apple);
++	return err;
++}
++
++static int pvr_apple_power_off(struct pvr_device *pvr_dev)
++{
++	/*
++	 * Powering the firmware down and re-initializing it is not implemented:
++	 * the GPU stays on while the firmware is initialized (it holds a runtime
++	 * PM reference), and this is only reached before that or after
++	 * pvr_apple_fw_fini().
++	 */
++	return 0;
++}
++
++const struct pvr_power_sequence_ops pvr_power_sequence_ops_apple = {
++	.init = pvr_apple_power_init,
++	.power_on = pvr_apple_power_on,
++	.power_off = pvr_apple_power_off,
++};
++
++/* Poll a heap word (coherent memory the firmware writes) for a value. */
++static int pvr_apple_wait_word(struct pvr_apple *apple, u32 off, u32 val, s64 *us)
++{
++	ktime_t start = ktime_get();
++	u32 now;
++
++	while ((now = READ_ONCE(*(u32 *)(apple->heap + off))) != val) {
++		if (ktime_us_delta(ktime_get(), start) > USEC_PER_SEC) {
++			dev_err(apple->dev, "heap %#x = %#x, waited for %#x\n", off, now, val);
++			return -ETIMEDOUT;
++		}
++		usleep_range(20, 50);
++	}
++	rmb();
++	*us = ktime_us_delta(ktime_get(), start);
++	return 0;
++}
++
++static int pvr_apple_doorbell(struct pvr_apple *apple)
++{
++	wmb();
++	return apple_rtkit_send_message(apple->rtk, EP_AGX_DOORBELL, GFX_DOORBELL, NULL, false);
++}
++
++/* The self-test's target: the device tree's simple-framebuffer (m1n1's, x2r10g10b10). */
++static int pvr_apple_fb_target(struct pvr_apple *apple, struct gfx_target *t, size_t *size)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, "simple-framebuffer");
++	const char *format;
++	struct resource res;
++	u32 stride, hidden = 0;
++	int err;
++
++	if (!np)
++		return -ENODEV;
++	err = of_address_to_resource(np, 0, &res);
++	if (!err)
++		err = of_property_read_u32(np, "width", &t->width);
++	if (!err)
++		err = of_property_read_u32(np, "height", &t->height);
++	if (!err)
++		err = of_property_read_u32(np, "stride", &stride);
++	if (!err)
++		err = of_property_read_string(np, "format", &format);
++	/* x-droid's m1n1: the rows hidden above it (the notch); the display scans them out too */
++	if (!err && !of_property_read_u32(np, "x-droid,hidden-rows", &hidden) && hidden >= 1024)
++		hidden = 0;
++	of_node_put(np);
++	if (err)
++		return err;
++	if (strcmp(format, "x2r10g10b10") || stride % 16 || res.start % 16)
++		return -EINVAL;
++	t->fb_pa = res.start - (u64)hidden * stride;
++	t->stride_px = stride / 4;
++	t->height += hidden;
++	t->rows = t->height;
++	*size = resource_size(&res) + (size_t)hidden * stride;
++	return 0;
++}
++
++/*
++ * The endless cube: frame k (one degree further each frame) resubmitted
++ * without restarting the firmware, paced to 60 frames a second.
++ */
++static int pvr_apple_cube_thread(void *data)
++{
++	struct pvr_apple *apple = data;
++	const struct gfx_target *t = &apple->target;
++	ktime_t next = ktime_get(), mark = next;
++	s64 ta_us = 0, d3_us = 0;
++	u32 k, mvp[16];
++	int err = 0;
++
++	for (k = 1; !kthread_should_stop(); k++) {
++		gfx_cube_mvp(k % 360, t->width, t->height, mvp);
++		gfx_frame_ta(apple->heap, k, mvp);
++		err = pvr_apple_doorbell(apple);
++		if (!err)
++			err = pvr_apple_wait_word(apple, GFX_TA_DONE_OFF, GFX_TA_DONE_VAL, &ta_us);
++		if (!err) {
++			gfx_frame_3d(apple->heap, k);
++			err = pvr_apple_doorbell(apple);
++		}
++		if (!err)
++			err = pvr_apple_wait_word(apple, GFX_3D_DONE_OFF, gfx_frame_3d_done(k), &d3_us);
++		if (err)
++			break;
++		/* acknowledge the firmware's events: with its event ring full it takes no more work */
++		WRITE_ONCE(*(u32 *)(apple->heap + GFX_EVENT_IDX),
++			   READ_ONCE(*(u32 *)(apple->heap + GFX_EVENT_IDX + 0x20)));
++		if (k % 3600 == 0) {
++			dev_info(apple->dev,
++				 "self-test: cube frame %u, %lld frames/s (last: tiler %lld us, 3D %lld us), %d completion messages\n",
++				 k, 3600LL * USEC_PER_SEC / ktime_us_delta(ktime_get(), mark), ta_us,
++				 d3_us, atomic_read(&apple->done_msgs));
++			mark = ktime_get();
++		}
++		next = ktime_add_us(next, 16667);
++		if (ktime_after(next, ktime_get()))
++			usleep_range(ktime_us_delta(next, ktime_get()),
++				     ktime_us_delta(next, ktime_get()) + 100);
++		else
++			next = ktime_get();
++	}
++	if (err)
++		dev_err(apple->dev, "self-test: cube stopped at frame %u: %d\n", k, err);
++	while (!kthread_should_stop())
++		msleep(100);
++	return err;
++}
++
++/*
++ * The first job after the init message, already in work ring 0: tiler, then
++ * (only after the tiler retired) the 3D command, as x-droid's gfx-kf
++ * self-test. 1: a full-screen clear to (0.6, 0.2, 1, 1), read back as
++ * x2r10g10b10 0xe66337ff; 2: the cube's frame 0 on white, then the thread.
++ */
++static int pvr_apple_selftest_run(struct pvr_apple *apple, const struct gfx_target *t,
++				  size_t fb_size)
++{
++	const u32 want = 0xe66337ff;
++	s64 ta_us, d3_us;
++	u32 px[3], *fb;
++	int err, i;
++
++	err = pvr_apple_wait_word(apple, GFX_TA_DONE_OFF, GFX_TA_DONE_VAL, &ta_us);
++	if (err)
++		return err;
++	WRITE_ONCE(*(u32 *)(apple->heap + GFX_RING_IDX(1) + 0x20), 1);
++	err = pvr_apple_doorbell(apple);
++	if (!err)
++		err = pvr_apple_wait_word(apple, GFX_3D_DONE_OFF, GFX_3D_DONE_VAL, &d3_us);
++	if (err)
++		return err;
++
++	if (pvr_apple_selftest == 2) {
++		dev_info(apple->dev,
++			 "self-test: cube frame 0: tiler %lld us, 3D %lld us; turning at 60 frames/s\n",
++			 ta_us, d3_us);
++		apple->target = *t;
++		apple->cube = kthread_run(pvr_apple_cube_thread, apple, "pvr-apple-cube");
++		if (IS_ERR(apple->cube)) {
++			err = PTR_ERR(apple->cube);
++			apple->cube = NULL;
++		}
++		return err;
++	}
++
++	fb = memremap(t->fb_pa, fb_size, MEMREMAP_WC);
++	if (!fb)
++		return -ENOMEM;
++	px[0] = READ_ONCE(fb[0]);
++	px[1] = READ_ONCE(fb[t->stride_px * (t->height / 2) + t->width / 2]);
++	px[2] = READ_ONCE(fb[t->stride_px * (t->height - 1) + t->width - 1]);
++	memunmap(fb);
++	for (i = 0; i < 3; i++)
++		if (px[i] != want)
++			err = -EIO;
++	dev_info(apple->dev,
++		 "self-test %s: tiler %lld us, 3D %lld us after the doorbell; pixels %08x %08x %08x (want %08x)\n",
++		 err ? "FAILED" : "passed", ta_us, d3_us, px[0], px[1], px[2], want);
++	return err;
++}
++
++int pvr_apple_fw_init(struct pvr_device *pvr_dev)
++{
++	/* white for the cube: the panel's edges and the area beside the notch are easy to check */
++	const u32 cube_rgba[4] = { gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1),
++				   gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
++	const u32 clear_rgba[4] = { gfx_f32_ratio(6, 10), gfx_f32_ratio(2, 10),
++				    gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
++	struct pvr_apple *apple = pvr_dev->apple;
++	struct gfx_target t;
++	bool selftest = false;
++	size_t fb_size = 0;
++	u32 mvp[16];
++	s64 init_us;
++	u64 msg;
++	int err;
++
++	memset(apple->win + GFX_WIN_INIT, 0, GFX_WIN_SIZE - GFX_WIN_INIT);
++	memset(apple->heap, 0, APPLE_HEAP_SIZE);
++	msg = gfx_layout_init(apple->win, apple->heap, apple->win_dma, apple->heap_dma);
++
++	if (pvr_apple_selftest == 1 || pvr_apple_selftest == 2) {
++		err = pvr_apple_fb_target(apple, &t, &fb_size);
++		if (err) {
++			dev_err(apple->dev, "self-test: no usable simple-framebuffer: %d\n", err);
++		} else {
++			selftest = true;
++			dev_info(apple->dev, "self-test: %s %ux%u at %#llx (stride %u px)\n",
++				 pvr_apple_selftest == 2 ? "cube on" : "clearing", t.width,
++				 t.height, t.fb_pa, t.stride_px);
++			if (pvr_apple_selftest == 2) {
++				gfx_cube_mvp(0, t.width, t.height, mvp);
++				gfx_job_cube(apple->heap, apple->heap_dma, &t, cube_rgba, mvp);
++			} else {
++				gfx_job_clear(apple->heap, apple->heap_dma, &t, clear_rgba);
++			}
++		}
++	}
++	wmb();
++
++	err = apple_rtkit_send_message(apple->rtk, EP_AGX_INIT, msg, NULL, false);
++	if (err)
++		return dev_err_probe(apple->dev, err, "init message not sent\n");
++	if (pvr_apple_wait_word(apple, HEAP_T_INIT_DONE, 1, &init_us))
++		dev_warn(apple->dev, "GFX firmware did not report taking the init data\n");
++	else
++		dev_info(apple->dev, "GFX firmware initialized (%lld us)\n", init_us);
++
++	/* Powering the firmware down and back up is not implemented: keep it on. */
++	pm_runtime_get_noresume(apple->dev);
++	apple->initialized = true;
++
++	/* A failing self-test leaves the device registered, for inspection. */
++	if (selftest)
++		pvr_apple_selftest_run(apple, &t, fb_size);
++	return 0;
++}
++
++void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
++{
++	struct pvr_apple *apple = pvr_dev->apple;
++
++	if (apple->cube) {
++		kthread_stop(apple->cube);
++		apple->cube = NULL;
++	}
++	if (apple->initialized) {
++		pm_runtime_put_noidle(apple->dev);
++		apple->initialized = false;
++	}
++	if (!apple->booted)
++		return;
++	pvr_apple_request_power_state(apple, 0);
++	apple_rtkit_shutdown(apple->rtk);
++	pvr_apple_stop(apple);
++	apple->booted = false;
++}
++
++/*
++ * Static device information: Apple's firmware carries no IMG header. Three
++ * clusters (the A11's per-cluster units, docs/GPU.md), 32x32-pixel tiles,
++ * 40-bit GPU virtual and physical addresses (Rogue page tables, 16 KiB
++ * pages; the firmware's 40-bit DMA).
++ */
++void pvr_apple_device_info_init(struct pvr_device *pvr_dev)
++{
++	pvr_dev->features.has_num_clusters = true;
++	pvr_dev->features.num_clusters = 3;
++	pvr_dev->features.has_phys_bus_width = true;
++	pvr_dev->features.phys_bus_width = 40;
++	pvr_dev->features.has_virtual_address_space_bits = true;
++	pvr_dev->features.virtual_address_space_bits = 40;
++	pvr_dev->features.has_tile_size_x = true;
++	pvr_dev->features.tile_size_x = 32;
++	pvr_dev->features.has_tile_size_y = true;
++	pvr_dev->features.tile_size_y = 32;
++}
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.h b/drivers/gpu/drm/imagination/pvr_apple.h
+new file mode 100644
+index 000000000..4c0388b58
+--- /dev/null
++++ b/drivers/gpu/drm/imagination/pvr_apple.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
++/* Apple A11 (T8015): Rogue-style GPU behind Apple's GFX firmware (pvr_apple.c). */
++
++#ifndef PVR_APPLE_H
++#define PVR_APPLE_H
++
++#include <linux/errno.h>
++
++struct pvr_device;
++struct pvr_power_sequence_ops;
++
++extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_apple;
++
++#if IS_ENABLED(CONFIG_DRM_POWERVR_APPLE)
++int pvr_apple_fw_init(struct pvr_device *pvr_dev);
++void pvr_apple_fw_fini(struct pvr_device *pvr_dev);
++void pvr_apple_device_info_init(struct pvr_device *pvr_dev);
++#else
++static inline int pvr_apple_fw_init(struct pvr_device *pvr_dev) { return -ENODEV; }
++static inline void pvr_apple_fw_fini(struct pvr_device *pvr_dev) {}
++static inline void pvr_apple_device_info_init(struct pvr_device *pvr_dev) {}
++#endif
++
++#endif /* PVR_APPLE_H */
+diff --git a/drivers/gpu/drm/imagination/pvr_debugfs.c b/drivers/gpu/drm/imagination/pvr_debugfs.c
+index ebdb05de4..28f4fa602 100644
+--- a/drivers/gpu/drm/imagination/pvr_debugfs.c
++++ b/drivers/gpu/drm/imagination/pvr_debugfs.c
+@@ -27,6 +27,10 @@ pvr_debugfs_init(struct drm_minor *minor)
+ 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+ 	struct dentry *root = minor->debugfs_root;
+ 
++	/* Imagination's firmware trace: no such buffers with Apple's firmware */
++	if (pvr_device_is_apple(pvr_dev))
++		return;
++
+ 	for (size_t i = 0; i < ARRAY_SIZE(pvr_debugfs_entries); ++i) {
+ 		const struct pvr_debugfs_entry *entry = &pvr_debugfs_entries[i];
+ 		struct dentry *dir;
+diff --git a/drivers/gpu/drm/imagination/pvr_device.c b/drivers/gpu/drm/imagination/pvr_device.c
+index 2691ef9af..8d0f5baa0 100644
+--- a/drivers/gpu/drm/imagination/pvr_device.c
++++ b/drivers/gpu/drm/imagination/pvr_device.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only OR MIT
+ /* Copyright (c) 2023 Imagination Technologies Ltd. */
+ 
++#include "pvr_apple.h"
+ #include "pvr_device.h"
+ #include "pvr_device_info.h"
+ 
+@@ -101,7 +102,11 @@ static int pvr_device_clk_init(struct pvr_device *pvr_dev)
+ 	struct clk *sys_clk;
+ 	struct clk *mem_clk;
+ 
+-	core_clk = devm_clk_get(drm_dev->dev, "core");
++	/* Apple's GPU clocks follow its power domain and firmware: no core clock. */
++	if (pvr_device_is_apple(pvr_dev))
++		core_clk = devm_clk_get_optional(drm_dev->dev, "core");
++	else
++		core_clk = devm_clk_get(drm_dev->dev, "core");
+ 	if (IS_ERR(core_clk))
+ 		return dev_err_probe(drm_dev->dev, PTR_ERR(core_clk),
+ 				     "failed to get core clock\n");
+@@ -648,6 +653,49 @@ pvr_set_dma_info(struct pvr_device *pvr_dev)
+ 	return 0;
+ }
+ 
++/*
++ * Apple A11: Apple's firmware carries no IMG header, so the device
++ * information is static, and Apple's firmware init replaces pvr_fw_init().
++ * The ID registers are decoded (the older layout) and logged for reference
++ * only: before the firmware's init only CORE_ID (0x18) reads non-zero on
++ * the A11. 32-bit reads only, the accesses proven on the A11 so far.
++ */
++static int
++pvr_device_gpu_init_apple(struct pvr_device *pvr_dev)
++{
++	struct pvr_gpu_id *gpu_id = &pvr_dev->gpu_id;
++	u32 core_rev = pvr_cr_read32(pvr_dev, ROGUE_CR_CORE_REVISION);
++	u32 core_id = pvr_cr_read32(pvr_dev, ROGUE_CR_CORE_ID);
++	u16 core_id_config = PVR_CR_FIELD_GET(core_id, CORE_ID_CONFIG);
++	int err;
++
++	gpu_id->b = PVR_CR_FIELD_GET(core_rev, CORE_REVISION_MAJOR);
++	gpu_id->v = PVR_CR_FIELD_GET(core_rev, CORE_REVISION_MINOR);
++	gpu_id->n = FIELD_GET(0xFF00, core_id_config);
++	gpu_id->c = FIELD_GET(0x00FF, core_id_config);
++	drm_info(from_pvr_device(pvr_dev),
++		 "Apple GPU: CORE_ID %#x, CORE_REVISION %#x (ID %u.%u.%u.%u, not checked)\n",
++		 core_id, core_rev, gpu_id->b, gpu_id->v, gpu_id->n, gpu_id->c);
++
++	pvr_apple_device_info_init(pvr_dev);
++	pvr_stream_create_musthave_masks(pvr_dev);
++
++	err = pvr_set_dma_info(pvr_dev);
++	if (err)
++		return err;
++
++	pvr_dev->kernel_vm_ctx = pvr_vm_create_context(pvr_dev, false);
++	if (IS_ERR(pvr_dev->kernel_vm_ctx))
++		return PTR_ERR(pvr_dev->kernel_vm_ctx);
++
++	err = pvr_apple_fw_init(pvr_dev);
++	if (err) {
++		pvr_vm_context_put(pvr_dev->kernel_vm_ctx);
++		pvr_dev->kernel_vm_ctx = NULL;
++	}
++	return err;
++}
++
+ /**
+  * pvr_device_gpu_init() - GPU-specific initialization for a PowerVR device
+  * @pvr_dev: Target PowerVR device.
+@@ -672,6 +720,9 @@ pvr_device_gpu_init(struct pvr_device *pvr_dev)
+ {
+ 	int err;
+ 
++	if (pvr_device_is_apple(pvr_dev))
++		return pvr_device_gpu_init_apple(pvr_dev);
++
+ 	err = pvr_load_gpu_id(pvr_dev);
+ 	if (err)
+ 		return err;
+@@ -727,6 +778,13 @@ pvr_device_gpu_init(struct pvr_device *pvr_dev)
+ static void
+ pvr_device_gpu_fini(struct pvr_device *pvr_dev)
+ {
++	if (pvr_device_is_apple(pvr_dev)) {
++		pvr_apple_fw_fini(pvr_dev);
++		WARN_ON(!pvr_vm_context_put(pvr_dev->kernel_vm_ctx));
++		pvr_dev->kernel_vm_ctx = NULL;
++		return;
++	}
++
+ 	pvr_fw_fini(pvr_dev);
+ 
+ 	if (pvr_dev->fw_dev.processor_type != PVR_FW_PROCESSOR_TYPE_MIPS) {
+@@ -788,9 +846,12 @@ pvr_device_init(struct pvr_device *pvr_dev)
+ 	if (err)
+ 		goto err_pm_runtime_put;
+ 
+-	err = pvr_device_irq_init(pvr_dev);
+-	if (err)
+-		goto err_device_gpu_fini;
++	/* Apple's GPU interrupt goes to the firmware's coprocessor, not to us. */
++	if (!pvr_device_is_apple(pvr_dev)) {
++		err = pvr_device_irq_init(pvr_dev);
++		if (err)
++			goto err_device_gpu_fini;
++	}
+ 
+ 	pm_runtime_put(dev);
+ 
+@@ -816,7 +877,8 @@ pvr_device_fini(struct pvr_device *pvr_dev)
+ 	 * Deinitialization stages are performed in reverse order compared to
+ 	 * the initialization stages in pvr_device_init().
+ 	 */
+-	pvr_device_irq_fini(pvr_dev);
++	if (!pvr_device_is_apple(pvr_dev))
++		pvr_device_irq_fini(pvr_dev);
+ 	pvr_device_gpu_fini(pvr_dev);
+ }
+ 
+diff --git a/drivers/gpu/drm/imagination/pvr_device.h b/drivers/gpu/drm/imagination/pvr_device.h
+index d51c57cf9..0bf50447d 100644
+--- a/drivers/gpu/drm/imagination/pvr_device.h
++++ b/drivers/gpu/drm/imagination/pvr_device.h
+@@ -68,8 +68,13 @@ struct pvr_fw_version {
+  */
+ struct pvr_device_data {
+ 	const struct pvr_power_sequence_ops *pwr_ops;
++
++	/** @apple_fw: GPU driven by Apple's GFX firmware (see pvr_apple.c). */
++	bool apple_fw;
+ };
+ 
++struct pvr_apple;
++
+ /**
+  * struct pvr_device - powervr-specific wrapper for &struct drm_device
+  */
+@@ -114,6 +119,9 @@ struct pvr_device {
+ 	/** @device_data: Pointer to platform-specific data. */
+ 	const struct pvr_device_data *device_data;
+ 
++	/** @apple: Apple firmware state, if @device_data->apple_fw. */
++	struct pvr_apple *apple;
++
+ 	/** @regs_resource: Resource representing device control registers. */
+ 	struct resource *regs_resource;
+ 
+@@ -787,4 +795,11 @@ pvr_fw_irq_clear(struct pvr_device *pvr_dev)
+ 	pvr_dev->fw_dev.defs->irq_clear(pvr_dev);
+ }
+ 
++static inline bool
++pvr_device_is_apple(const struct pvr_device *pvr_dev)
++{
++	return IS_ENABLED(CONFIG_DRM_POWERVR_APPLE) && pvr_dev->device_data &&
++	       pvr_dev->device_data->apple_fw;
++}
++
+ #endif /* PVR_DEVICE_H */
+diff --git a/drivers/gpu/drm/imagination/pvr_drv.c b/drivers/gpu/drm/imagination/pvr_drv.c
+index 58087e851..8b9d62992 100644
+--- a/drivers/gpu/drm/imagination/pvr_drv.c
++++ b/drivers/gpu/drm/imagination/pvr_drv.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only OR MIT
+ /* Copyright (c) 2023 Imagination Technologies Ltd. */
+ 
++#include "pvr_apple.h"
+ #include "pvr_context.h"
+ #include "pvr_debugfs.h"
+ #include "pvr_device.h"
+@@ -688,6 +689,10 @@ pvr_ioctl_create_context(struct drm_device *drm_dev, void *raw_args,
+ 	int idx;
+ 	int ret;
+ 
++	/* Apple's firmware takes no Imagination firmware objects (pvr_apple.c). */
++	if (pvr_device_is_apple(to_pvr_device(drm_dev)))
++		return -EOPNOTSUPP;
++
+ 	if (!drm_dev_enter(drm_dev, &idx))
+ 		return -EIO;
+ 
+@@ -747,6 +752,10 @@ pvr_ioctl_create_free_list(struct drm_device *drm_dev, void *raw_args,
+ 	int idx;
+ 	int err;
+ 
++	/* Apple's firmware takes no Imagination firmware objects (pvr_apple.c). */
++	if (pvr_device_is_apple(to_pvr_device(drm_dev)))
++		return -EOPNOTSUPP;
++
+ 	if (!drm_dev_enter(drm_dev, &idx))
+ 		return -EIO;
+ 
+@@ -833,6 +842,10 @@ pvr_ioctl_create_hwrt_dataset(struct drm_device *drm_dev, void *raw_args,
+ 	int idx;
+ 	int err;
+ 
++	/* Apple's firmware takes no Imagination firmware objects (pvr_apple.c). */
++	if (pvr_device_is_apple(to_pvr_device(drm_dev)))
++		return -EOPNOTSUPP;
++
+ 	if (!drm_dev_enter(drm_dev, &idx))
+ 		return -EIO;
+ 
+@@ -919,6 +932,10 @@ pvr_ioctl_create_vm_context(struct drm_device *drm_dev, void *raw_args,
+ 	int idx;
+ 	int err;
+ 
++	/* Apple's firmware takes no Imagination firmware objects (pvr_apple.c). */
++	if (pvr_device_is_apple(to_pvr_device(drm_dev)))
++		return -EOPNOTSUPP;
++
+ 	if (!drm_dev_enter(drm_dev, &idx))
+ 		return -EIO;
+ 
+@@ -1152,6 +1169,10 @@ pvr_ioctl_submit_jobs(struct drm_device *drm_dev, void *raw_args,
+ 	int idx;
+ 	int err;
+ 
++	/* Apple's firmware takes no Imagination firmware objects (pvr_apple.c). */
++	if (pvr_device_is_apple(to_pvr_device(drm_dev)))
++		return -EOPNOTSUPP;
++
+ 	trace_pvr_job_submit_ioctl(pvr_dev, args->jobs.count);
+ 
+ 	if (!drm_dev_enter(drm_dev, &idx))
+@@ -1491,7 +1512,20 @@ static const struct pvr_device_data pvr_device_data_pwrseq = {
+ 	.pwr_ops = &pvr_power_sequence_ops_pwrseq,
+ };
+ 
++#if IS_ENABLED(CONFIG_DRM_POWERVR_APPLE)
++static const struct pvr_device_data pvr_device_data_apple = {
++	.pwr_ops = &pvr_power_sequence_ops_apple,
++	.apple_fw = true,
++};
++#endif
++
+ static const struct of_device_id dt_match[] = {
++#if IS_ENABLED(CONFIG_DRM_POWERVR_APPLE)
++	{
++		.compatible = "apple,t8015-gpu",
++		.data = &pvr_device_data_apple,
++	},
++#endif
+ 	{
+ 		.compatible = "thead,th1520-gpu",
+ 		.data = &pvr_device_data_pwrseq,
