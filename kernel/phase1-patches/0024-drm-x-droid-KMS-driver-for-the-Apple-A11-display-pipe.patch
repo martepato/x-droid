@@ -1,0 +1,940 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 16:23:19 +0100
+Subject: [PATCH] drm: x-droid: KMS driver for the Apple A11 display pipe
+
+drivers/gpu/drm/h10p: a KMS driver for disp0 of the A11 (T8015), modelled
+on Orchard's adbe driver for the A9 and from iOS 16.7.16's
+AppleMobileDispH10P (docs/GPU-DRIVER.md, K3a-K3d). It adopts the mode
+iBoot leaves running (timing generator, DSI link and panel untouched)
+and offers one XRGB8888 primary plane on GenPipe 0:
+
+ - plane registers: format 0x5001c (iOS's 'BGRA' word 0x057c8001),
+   base 0x50020 (physical - DRAM base), stride 0x50028; they are
+   double-buffered and taken at the next frame boundary after the swap
+   commit 0x4602c = 0x1000 | tag << 8;
+ - a flip completes at the vblank (status 0x45818 bit 20, disp0's third
+   interrupt) where 0x46030 reports the swap's tag, after three vblanks
+   or 100 ms at the latest;
+ - disabling the CRTC, and shutdown (so a kexec'd kernel adopts the pipe
+   again), scan out iBoot's surface cleared to black in iBoot's format;
+ - the boot framebuffer is retired from simpledrm with the aperture
+   helpers; fbdev emulation runs on the plane.
+
+Device tree: the display-pipe node gets the compatible
+"apple,t8015-display-pipe" (the probe's stays second) and the display
+power domains the boot framebuffer holds.
+
+Bring-up code for x-droid, not for upstream.
+---
+ arch/arm64/boot/dts/apple/t8015.dtsi |   3 +-
+ drivers/gpu/drm/Kconfig              |   1 +
+ drivers/gpu/drm/Makefile             |   1 +
+ drivers/gpu/drm/h10p/Kconfig         |  14 +
+ drivers/gpu/drm/h10p/Makefile        |   2 +
+ drivers/gpu/drm/h10p/h10p_drv.c      | 827 +++++++++++++++++++++++++++
+ 6 files changed, 847 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/gpu/drm/h10p/Kconfig
+ create mode 100644 drivers/gpu/drm/h10p/Makefile
+ create mode 100644 drivers/gpu/drm/h10p/h10p_drv.c
+
+diff --git a/arch/arm64/boot/dts/apple/t8015.dtsi b/arch/arm64/boot/dts/apple/t8015.dtsi
+index 98a77f0c0..49bfd186e 100644
+--- a/arch/arm64/boot/dts/apple/t8015.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015.dtsi
+@@ -498,8 +498,9 @@ gfx_kf: gfx-kf@204d20000 {
+ 		 * with xdroid_disp_probe.enable=1.
+ 		 */
+ 		disp0_probe: display-pipe@218000000 {
+-			compatible = "x-droid,t8015-disp0-probe";
++			compatible = "apple,t8015-display-pipe", "x-droid,t8015-disp0-probe";
+ 			reg = <0x2 0x18000000 0x0 0x2a6000>;
++			power-domains = <&ps_disp0_be &ps_mipi_dsi &ps_disp0_hilo &ps_disp0_ppp>;
+ 			interrupt-parent = <&aic>;
+ 			interrupts = <AIC_IRQ 220 IRQ_TYPE_LEVEL_HIGH>,
+ 				     <AIC_IRQ 226 IRQ_TYPE_LEVEL_HIGH>,
+diff --git a/drivers/gpu/drm/Kconfig b/drivers/gpu/drm/Kconfig
+index 323422861..8e08517e4 100644
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -300,6 +300,7 @@ config DRM_PRIVACY_SCREEN
+ 
+ # DRM driver Kconfig files, sorted
+ source "drivers/gpu/drm/adp/Kconfig"
++source "drivers/gpu/drm/h10p/Kconfig"
+ source "drivers/gpu/drm/amd/amdgpu/Kconfig"
+ source "drivers/gpu/drm/arm/Kconfig"
+ source "drivers/gpu/drm/armada/Kconfig"
+diff --git a/drivers/gpu/drm/Makefile b/drivers/gpu/drm/Makefile
+index e97faabcd..c0fc92491 100644
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -220,6 +220,7 @@ obj-y			+= tiny/
+ obj-$(CONFIG_DRM_PL111) += pl111/
+ obj-$(CONFIG_DRM_TVE200) += tve200/
+ obj-$(CONFIG_DRM_ADP) += adp/
++obj-$(CONFIG_DRM_APPLE_H10P) += h10p/
+ obj-$(CONFIG_DRM_XEN) += xen/
+ obj-$(CONFIG_DRM_VBOXVIDEO) += vboxvideo/
+ obj-$(CONFIG_DRM_LIMA)  += lima/
+diff --git a/drivers/gpu/drm/h10p/Kconfig b/drivers/gpu/drm/h10p/Kconfig
+new file mode 100644
+index 000000000..1b34985c3
+--- /dev/null
++++ b/drivers/gpu/drm/h10p/Kconfig
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config DRM_APPLE_H10P
++	tristate "DRM support for the Apple A11 display pipe"
++	depends on DRM && OF && ARM64
++	depends on ARCH_APPLE || COMPILE_TEST
++	select APERTURE_HELPERS
++	select DRM_CLIENT_SELECTION
++	select DRM_KMS_HELPER
++	select DRM_GEM_DMA_HELPER
++	help
++	  KMS driver for disp0 of the Apple A11 (T8015, iPhone 8 and X). It
++	  adopts the mode iBoot leaves running and scans out one XRGB8888
++	  plane, flipped at the frame boundary. Replaces simpledrm on the
++	  boot framebuffer.
+diff --git a/drivers/gpu/drm/h10p/Makefile b/drivers/gpu/drm/h10p/Makefile
+new file mode 100644
+index 000000000..b81b09b65
+--- /dev/null
++++ b/drivers/gpu/drm/h10p/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_DRM_APPLE_H10P) += h10p_drv.o
+diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
+new file mode 100644
+index 000000000..00e0fd763
+--- /dev/null
++++ b/drivers/gpu/drm/h10p/h10p_drv.c
+@@ -0,0 +1,827 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * DRM/KMS driver for the Apple A11 (T8015) display pipe, disp0.
++ *
++ * iBoot leaves the MIPI DSI link, the panel and the timing generator running.
++ * This driver adopts that mode and never programs timings, clocks or the
++ * link. It offers one XRGB8888 primary plane on the pipe's first GenPipe
++ * layer. The plane's registers are double-buffered: writes land in a pending
++ * copy, and a swap commit makes the pipe take them at the next frame
++ * boundary. A flip event therefore never arrives before the new buffer is
++ * being scanned out.
++ *
++ * Everything below is from iOS 16.7.16's driver for this pipe,
++ * com.apple.driver.AppleMobileDispH10P (firmware addresses in
++ * docs/GPU-DRIVER.md, K3a-K3d), and was checked on the phone with
++ * drivers/soc/apple/xdroid-disp-probe.c:
++ *
++ *  - GenPipe 0 at disp0 + 0x50000: format 0x5001c, plane 0 base 0x50020
++ *    (bus address = physical - DRAM base, 64-byte aligned), stride 0x50028,
++ *    size 0x50038 (width << 16 | height);
++ *  - the swap commit (UPPipe_H10P::swap_flush_stream): 0x4602c =
++ *    0x1000 | tag << 8, the tag a 4-bit swap number; 0x46030 bits 11:8
++ *    report the last applied tag; 0x46038 counts frames; 0x46020 is the run
++ *    mode (0x41 or 0x42 while the pipe runs);
++ *  - vblank: status 0x45818 (write one to clear, except bit 0), enable
++ *    0x4581c, bit 20 at every frame boundary, delivered on disp0's third
++ *    interrupt (AIC 217);
++ *  - XRGB8888 is iOS's 'BGRA' format word 0x057c8001. iBoot's own surface
++ *    is a two-plane 'b3a8' (0x03dc8001) whose first plane Linux sees as
++ *    x2r10g10b10.
++ *
++ * Disabling the CRTC scans out iBoot's surface again, cleared to black, in
++ * iBoot's format: the layer and the link are never switched off.
++ *
++ * The display DART is not used: iBoot leaves it in bypass and buffers are
++ * plain DMA allocations inside the pipe's 32-bit window above DRAM's base
++ * (the probe flipped to such buffers).
++ */
++
++#include <linux/aperture.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_platform.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_runtime.h>
++#include <linux/sizes.h>
++#include <linux/timer.h>
++
++#include <drm/clients/drm_client_setup.h>
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_dumb_buffers.h>
++#include <drm/drm_fb_dma_helper.h>
++#include <drm/drm_fbdev_dma.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_managed.h>
++#include <drm/drm_modeset_helper.h>
++#include <drm/drm_print.h>
++#include <drm/drm_probe_helper.h>
++#include <drm/drm_vblank.h>
++
++/* Interrupts */
++#define H10P_IRQ_STATUS		0x45818		/* W1C, except bit 0 */
++#define H10P_IRQ_ENABLE		0x4581c
++#define H10P_ST_VBI		BIT(20)
++#define H10P_IRQ_INDEX		2		/* AIC 217 */
++
++/* Swap commit */
++#define H10P_RUN_MODE		0x46020
++#define H10P_SWAP_COMMIT	0x4602c
++#define H10P_SWAP_GO		0x1000
++#define H10P_SWAP_DONE		0x46030		/* [11:8] last applied tag */
++#define H10P_FRAME		0x46038
++
++/* GenPipe 0 */
++#define H10P_LAYER_CTRL		0x50004		/* bit 31: enabled */
++#define H10P_LAYER_FORMAT	0x5001c
++#define H10P_LAYER_BASE		0x50020
++#define H10P_LAYER_STRIDE	0x50028
++#define H10P_LAYER_SIZE		0x50038		/* width << 16 | height */
++
++#define H10P_FMT_BOOT		0x03dc8001	/* iBoot's two-plane 'b3a8' */
++#define H10P_FMT_XRGB8888	0x057c8001	/* iOS's 'BGRA' */
++
++#define H10P_ALIGN		64		/* plane base and stride */
++#define H10P_BUS_LIMIT		SZ_4G
++#define H10P_WIDTH_MM		62
++#define H10P_HEIGHT_MM		135
++#define H10P_COMMIT_WAIT_US	(100 * USEC_PER_MSEC)
++#define H10P_FLIP_VBLANKS	3	/* complete anyway if the tag never comes */
++#define H10P_FLIP_TIMEOUT_MS	100	/* complete anyway without an interrupt */
++
++static bool enable = true;
++module_param(enable, bool, 0444);
++MODULE_PARM_DESC(enable, "drive the A11 display (0: leave it to simpledrm)");
++
++struct h10p {
++	struct drm_device drm;
++	struct drm_plane plane;
++	struct drm_crtc crtc;
++	struct drm_encoder encoder;
++	struct drm_connector connector;
++	struct drm_display_mode mode;
++	void __iomem *regs;
++	void __iomem *boot_va;
++	u64 dram_base;
++	u64 boot_size;
++	struct resource boot_fb;
++	u32 boot_base;
++	u32 boot_stride;
++	u32 boot_format;
++	u32 width;
++	u32 height;
++	u32 saved_enable;
++	bool vbl_enabled;
++
++	/* Staged by the plane update, committed by the CRTC flush. */
++	u32 next_base;
++	u32 next_stride;
++	bool next_dirty;
++	/* Commit tail only. */
++	u32 cur_base;
++	u32 cur_format;
++	u32 tag;
++	bool boot_black;
++
++	/* Protected by drm.event_lock. */
++	struct drm_pending_vblank_event *event;
++	u32 event_tag;
++	unsigned int event_vbls;
++	struct timer_list flip_timer;
++};
++
++static struct h10p *to_h10p(struct drm_device *drm)
++{
++	return container_of(drm, struct h10p, drm);
++}
++
++static u32 h10p_done_tag(struct h10p *h)
++{
++	return (readl(h->regs + H10P_SWAP_DONE) >> 8) & 0xf;
++}
++
++/* Bus address of [pa, pa + len); false if the pipe cannot reach it. */
++static bool h10p_pa_to_bus(struct h10p *h, u64 pa, u64 len, u32 *bus)
++{
++	if (!len || pa < h->dram_base || (pa & (H10P_ALIGN - 1)) ||
++	    pa - h->dram_base >= H10P_BUS_LIMIT ||
++	    len > H10P_BUS_LIMIT - (pa - h->dram_base))
++		return false;
++	*bus = pa - h->dram_base;
++	return true;
++}
++
++static void h10p_send_event(struct h10p *h, struct drm_pending_vblank_event *event)
++{
++	unsigned long flags;
++
++	if (!event)
++		return;
++	spin_lock_irqsave(&h->drm.event_lock, flags);
++	drm_crtc_send_vblank_event(&h->crtc, event);
++	spin_unlock_irqrestore(&h->drm.event_lock, flags);
++	drm_crtc_vblank_put(&h->crtc);
++}
++
++static irqreturn_t h10p_irq(int irq, void *data)
++{
++	struct h10p *h = data;
++	struct drm_pending_vblank_event *done = NULL;
++	u32 status;
++
++	spin_lock(&h->drm.event_lock);
++	status = readl(h->regs + H10P_IRQ_STATUS) & ~1u;
++	if (!status) {
++		spin_unlock(&h->drm.event_lock);
++		return IRQ_NONE;
++	}
++	writel(status, h->regs + H10P_IRQ_STATUS);
++	if (h->event && (status & H10P_ST_VBI)) {
++		if (h10p_done_tag(h) == h->event_tag) {
++			done = h->event;
++			h->event = NULL;
++		} else if (++h->event_vbls >= H10P_FLIP_VBLANKS) {
++			dev_warn_ratelimited(h->drm.dev, "swap %u not reported in %u frames\n",
++					     h->event_tag, H10P_FLIP_VBLANKS);
++			done = h->event;
++			h->event = NULL;
++		}
++	}
++	spin_unlock(&h->drm.event_lock);
++
++	/* The status latches while vblank is off: count it only while on. */
++	if ((status & H10P_ST_VBI) && READ_ONCE(h->vbl_enabled))
++		drm_crtc_handle_vblank(&h->crtc);
++	h10p_send_event(h, done);
++
++	return IRQ_HANDLED;
++}
++
++/* Safety net: never leave a flip pending if no interrupt completes it. */
++static void h10p_flip_timeout(struct timer_list *t)
++{
++	struct h10p *h = timer_container_of(h, t, flip_timer);
++	struct drm_pending_vblank_event *done;
++	unsigned long flags;
++
++	spin_lock_irqsave(&h->drm.event_lock, flags);
++	done = h->event;
++	h->event = NULL;
++	spin_unlock_irqrestore(&h->drm.event_lock, flags);
++	if (!done)
++		return;
++	dev_warn_ratelimited(h->drm.dev, "flip not completed in %u ms\n", H10P_FLIP_TIMEOUT_MS);
++	h10p_send_event(h, done);
++}
++
++/*
++ * Commit one layer state: format, stride and base, then the swap commit.
++ * If @event is given and vblank is available, it completes when the pipe
++ * reports the swap and *@event is cleared. Returns the swap's tag.
++ */
++static u32 h10p_commit(struct h10p *h, u32 format, u32 base, u32 stride,
++		       struct drm_pending_vblank_event **event)
++{
++	unsigned long flags;
++	bool armed = false;
++	u32 tag;
++
++	if (event && *event && !drm_crtc_vblank_get(&h->crtc))
++		armed = true;
++
++	spin_lock_irqsave(&h->drm.event_lock, flags);
++	writel(format, h->regs + H10P_LAYER_FORMAT);
++	writel(stride, h->regs + H10P_LAYER_STRIDE);
++	writel(base, h->regs + H10P_LAYER_BASE);
++	tag = h->tag = (h->tag + 1) & 0xf;
++	writel(H10P_SWAP_GO | tag << 8, h->regs + H10P_SWAP_COMMIT);
++	if (armed) {
++		h->event = *event;
++		h->event_tag = tag;
++		h->event_vbls = 0;
++		*event = NULL;
++	}
++	spin_unlock_irqrestore(&h->drm.event_lock, flags);
++	if (armed)
++		mod_timer(&h->flip_timer, jiffies + msecs_to_jiffies(H10P_FLIP_TIMEOUT_MS));
++
++	h->cur_base = base;
++	h->cur_format = format;
++	return tag;
++}
++
++/* Show iBoot's surface again, cleared to black, in iBoot's format. */
++static void h10p_park(struct h10p *h)
++{
++	u32 tag, done;
++
++	if (!h->boot_black) {
++		memset_io(h->boot_va, 0, h->boot_size);
++		wmb();	/* publish the write-combined stores before the swap */
++		h->boot_black = true;
++	}
++	if (h->cur_base == h->boot_base && h->cur_format == h->boot_format &&
++	    readl(h->regs + H10P_LAYER_BASE) == h->boot_base)
++		return;
++
++	tag = h10p_commit(h, h->boot_format, h->boot_base, h->boot_stride, NULL);
++	if (readl_poll_timeout(h->regs + H10P_SWAP_DONE, done, ((done >> 8) & 0xf) == tag,
++			       1000, H10P_COMMIT_WAIT_US))
++		dev_warn(h->drm.dev, "park swap %u not reported\n", tag);
++}
++
++static int h10p_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
++	struct h10p *h = to_h10p(plane->dev);
++	struct drm_crtc_state *crtc_state = NULL;
++	struct drm_framebuffer *fb = new_state->fb;
++	dma_addr_t addr;
++	u32 bus;
++	u64 len;
++	int ret;
++
++	if (new_state->crtc)
++		crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
++	ret = drm_atomic_helper_check_plane_state(new_state, crtc_state, DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING, false, false);
++	if (ret || !new_state->visible)
++		return ret;
++
++	if (fb->pitches[0] % H10P_ALIGN || fb->pitches[0] < h->width * 4 ||
++	    fb->pitches[0] > SZ_32K) {
++		drm_dbg_kms(plane->dev, "pitch %u unsupported\n", fb->pitches[0]);
++		return -EINVAL;
++	}
++	addr = drm_fb_dma_get_gem_addr(fb, new_state, 0);
++	len = (u64)fb->pitches[0] * (h->height - 1) + h->width * 4;
++	if (!h10p_pa_to_bus(h, addr, len, &bus)) {
++		drm_dbg_kms(plane->dev, "buffer %pad not reachable by the pipe\n", &addr);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static void h10p_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
++	struct h10p *h = to_h10p(plane->dev);
++	struct drm_framebuffer *fb = new_state->fb;
++	u32 bus;
++
++	if (!new_state->visible)
++		return;
++	/* Checked in atomic_check. */
++	if (!h10p_pa_to_bus(h, drm_fb_dma_get_gem_addr(fb, new_state, 0), H10P_ALIGN, &bus))
++		return;
++	h->next_base = bus;
++	h->next_stride = fb->pitches[0];
++	h->next_dirty = true;
++}
++
++static const struct drm_plane_helper_funcs h10p_plane_helper_funcs = {
++	.atomic_check = h10p_plane_atomic_check,
++	.atomic_update = h10p_plane_atomic_update,
++};
++
++static const struct drm_plane_funcs h10p_plane_funcs = {
++	.update_plane = drm_atomic_helper_update_plane,
++	.disable_plane = drm_atomic_helper_disable_plane,
++	.destroy = drm_plane_cleanup,
++	.reset = drm_atomic_helper_plane_reset,
++	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++};
++
++static const u32 h10p_formats[] = {
++	DRM_FORMAT_XRGB8888,
++};
++
++static const u64 h10p_modifiers[] = {
++	DRM_FORMAT_MOD_LINEAR,
++	DRM_FORMAT_MOD_INVALID,
++};
++
++static int h10p_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
++	struct h10p *h = to_h10p(crtc->dev);
++
++	if (!crtc_state->enable)
++		return 0;
++	if (crtc_state->mode.hdisplay != h->width || crtc_state->mode.vdisplay != h->height)
++		return -EINVAL;
++
++	return drm_atomic_helper_check_crtc_primary_plane(crtc_state);
++}
++
++static void h10p_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++	struct h10p *h = to_h10p(crtc->dev);
++	struct drm_pending_vblank_event *event = crtc->state->event;
++	unsigned long flags;
++
++	crtc->state->event = NULL;
++	if (h->next_dirty) {
++		h->next_dirty = false;
++		h10p_commit(h, H10P_FMT_XRGB8888, h->next_base, h->next_stride, &event);
++	}
++	if (!event)
++		return;
++
++	/* Nothing committed: complete at the next vblank, or now if it is off. */
++	spin_lock_irqsave(&crtc->dev->event_lock, flags);
++	if (!drm_crtc_vblank_get(crtc))
++		drm_crtc_arm_vblank_event(crtc, event);
++	else
++		drm_crtc_send_vblank_event(crtc, event);
++	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++}
++
++static void h10p_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++	drm_crtc_vblank_on(crtc);
++}
++
++static void h10p_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++	struct h10p *h = to_h10p(crtc->dev);
++	struct drm_pending_vblank_event *done;
++	unsigned long flags;
++
++	timer_delete_sync(&h->flip_timer);
++	spin_lock_irqsave(&crtc->dev->event_lock, flags);
++	done = h->event;
++	h->event = NULL;
++	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++	h10p_send_event(h, done);
++
++	drm_crtc_vblank_off(crtc);
++	h->next_dirty = false;
++	h10p_park(h);
++
++	spin_lock_irqsave(&crtc->dev->event_lock, flags);
++	if (crtc->state->event && !crtc->state->active) {
++		drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		crtc->state->event = NULL;
++	}
++	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++}
++
++static int h10p_enable_vblank(struct drm_crtc *crtc)
++{
++	struct h10p *h = to_h10p(crtc->dev);
++
++	/* The boundary bit latched while vblank was off: not a vblank now. */
++	writel(H10P_ST_VBI, h->regs + H10P_IRQ_STATUS);
++	WRITE_ONCE(h->vbl_enabled, true);
++	writel(h->saved_enable | H10P_ST_VBI, h->regs + H10P_IRQ_ENABLE);
++
++	return 0;
++}
++
++static void h10p_disable_vblank(struct drm_crtc *crtc)
++{
++	struct h10p *h = to_h10p(crtc->dev);
++
++	/* Restore the exact mask iBoot left. */
++	writel(h->saved_enable, h->regs + H10P_IRQ_ENABLE);
++	WRITE_ONCE(h->vbl_enabled, false);
++}
++
++static const struct drm_crtc_helper_funcs h10p_crtc_helper_funcs = {
++	.atomic_check = h10p_crtc_atomic_check,
++	.atomic_flush = h10p_crtc_atomic_flush,
++	.atomic_enable = h10p_crtc_atomic_enable,
++	.atomic_disable = h10p_crtc_atomic_disable,
++};
++
++static const struct drm_crtc_funcs h10p_crtc_funcs = {
++	.reset = drm_atomic_helper_crtc_reset,
++	.set_config = drm_atomic_helper_set_config,
++	.page_flip = drm_atomic_helper_page_flip,
++	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
++	.enable_vblank = h10p_enable_vblank,
++	.disable_vblank = h10p_disable_vblank,
++};
++
++static int h10p_connector_get_modes(struct drm_connector *connector)
++{
++	struct h10p *h = to_h10p(connector->dev);
++
++	return drm_connector_helper_get_modes_fixed(connector, &h->mode);
++}
++
++static const struct drm_connector_helper_funcs h10p_connector_helper_funcs = {
++	.get_modes = h10p_connector_get_modes,
++};
++
++static const struct drm_connector_funcs h10p_connector_funcs = {
++	.reset = drm_atomic_helper_connector_reset,
++	.fill_modes = drm_helper_probe_single_connector_modes,
++	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++};
++
++static const struct drm_mode_config_funcs h10p_mode_config_funcs = {
++	.fb_create = drm_gem_fb_create,
++	.atomic_check = drm_atomic_helper_check,
++	.atomic_commit = drm_atomic_helper_commit,
++};
++
++/* Enable the CRTC before the planes, so a flip always has vblank. */
++static const struct drm_mode_config_helper_funcs h10p_mode_config_helpers = {
++	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
++};
++
++static int h10p_dumb_create(struct drm_file *file, struct drm_device *drm,
++			    struct drm_mode_create_dumb *args)
++{
++	int ret;
++
++	ret = drm_mode_size_dumb(drm, args, H10P_ALIGN, 0);
++	if (ret)
++		return ret;
++
++	return drm_gem_dma_dumb_create_internal(file, drm, args);
++}
++
++DEFINE_DRM_GEM_DMA_FOPS(h10p_fops);
++
++static const struct drm_driver h10p_drm_driver = {
++	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
++	.fops = &h10p_fops,
++	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(h10p_dumb_create),
++	DRM_FBDEV_DMA_DRIVER_OPS,
++	.name = "apple-h10p",
++	.desc = "Apple A11 display pipe",
++	.major = 1,
++	.minor = 0,
++};
++
++/* The simple-framebuffer the bootloader describes; a reference is held. */
++static struct device_node *h10p_find_boot_fb(struct h10p *h)
++{
++	struct device_node *np;
++
++	for_each_child_of_node(of_chosen, np) {
++		if (!of_device_is_compatible(np, "simple-framebuffer") ||
++		    !of_device_is_available(np))
++			continue;
++		if (of_reserved_mem_region_to_resource(np, 0, &h->boot_fb) &&
++		    of_address_to_resource(np, 0, &h->boot_fb)) {
++			of_node_put(np);
++			return ERR_PTR(-EINVAL);
++		}
++		return np;
++	}
++
++	return ERR_PTR(-ENODEV);
++}
++
++/*
++ * Retire the firmware framebuffer: the aperture helpers unplug simpledrm if
++ * it is bound, and the simple-framebuffer device is destroyed so it cannot
++ * take the buffer back later.
++ */
++static int h10p_take_boot_fb(struct h10p *h, struct device_node *fb_np)
++{
++	struct platform_device *fb;
++	int ret;
++
++	ret = aperture_remove_conflicting_devices(h->boot_fb.start, resource_size(&h->boot_fb),
++						  h10p_drm_driver.name);
++	if (ret)
++		return ret;
++	fb = of_find_device_by_node(fb_np);
++	if (fb) {
++		of_platform_device_destroy(&fb->dev, NULL);
++		put_device(&fb->dev);
++	}
++
++	return 0;
++}
++
++static int h10p_dram_base(struct h10p *h)
++{
++	struct device_node *np = of_find_node_by_type(NULL, "memory");
++	struct resource res;
++	int ret;
++
++	if (!np)
++		return -ENODEV;
++	ret = of_address_to_resource(np, 0, &res);
++	of_node_put(np);
++	if (ret)
++		return ret;
++	h->dram_base = res.start;
++	return 0;
++}
++
++/* Check that the pipe runs as iBoot (or a parked earlier kernel) leaves it; reads only. */
++static int h10p_adopt(struct h10p *h)
++{
++	struct device *dev = h->drm.dev;
++	u32 run = readl(h->regs + H10P_RUN_MODE), size, frame;
++	u64 surface;
++	int ret;
++
++	h->boot_format = readl(h->regs + H10P_LAYER_FORMAT);
++	if ((run != 0x41 && run != 0x42) || !(readl(h->regs + H10P_LAYER_CTRL) & BIT(31)) ||
++	    h->boot_format != H10P_FMT_BOOT)
++		return dev_err_probe(dev, -ENODEV,
++				     "pipe is not running as iBoot leaves it (run mode %#x, format %#x)\n",
++				     run, h->boot_format);
++
++	frame = readl(h->regs + H10P_FRAME);
++	msleep(50);
++	if (readl(h->regs + H10P_FRAME) == frame)
++		return dev_err_probe(dev, -ENODEV, "frame counter is not advancing\n");
++
++	size = readl(h->regs + H10P_LAYER_SIZE);
++	h->width = size >> 16;
++	h->height = size & 0xffff;
++	h->boot_base = readl(h->regs + H10P_LAYER_BASE);
++	h->boot_stride = readl(h->regs + H10P_LAYER_STRIDE);
++	if (!h->width || !h->height || h->width > 4096 || h->height > 4096 ||
++	    h->boot_stride < h->width * 4 || h->boot_stride % H10P_ALIGN)
++		return dev_err_probe(dev, -ENODEV, "unexpected layer %ux%u, stride %u\n",
++				     h->width, h->height, h->boot_stride);
++
++	ret = h10p_dram_base(h);
++	if (ret)
++		return dev_err_probe(dev, ret, "no memory node\n");
++	surface = h->dram_base + h->boot_base;
++	h->boot_size = (u64)h->boot_stride * h->height;
++	/* m1n1's framebuffer is a window into the surface iBoot scans out. */
++	if (h->boot_fb.start < surface || h->boot_fb.end >= surface + h->boot_size + SZ_16K)
++		return dev_err_probe(dev, -ENODEV, "boot framebuffer %pR is not in the layer at %#llx\n",
++				     &h->boot_fb, surface);
++
++	h->cur_base = h->boot_base;
++	h->cur_format = h->boot_format;
++	h->tag = h10p_done_tag(h);
++	h->saved_enable = readl(h->regs + H10P_IRQ_ENABLE);
++	h->boot_va = devm_ioremap_wc(dev, surface, h->boot_size);
++	if (!h->boot_va)
++		return -ENOMEM;
++
++	return 0;
++}
++
++static int h10p_modeset_init(struct h10p *h)
++{
++	struct drm_device *drm = &h->drm;
++	struct drm_display_mode mode = {
++		DRM_MODE_INIT(60, h->width, h->height, H10P_WIDTH_MM, H10P_HEIGHT_MM),
++	};
++	int ret;
++
++	h->mode = mode;
++	ret = drmm_mode_config_init(drm);
++	if (ret)
++		return ret;
++	drm->mode_config.min_width = h->width;
++	drm->mode_config.min_height = h->height;
++	drm->mode_config.max_width = 4096;
++	drm->mode_config.max_height = 4096;
++	drm->mode_config.preferred_depth = 24;
++	/* Write-combined buffers: CPU readback is slow. */
++	drm->mode_config.prefer_shadow = 1;
++	drm->mode_config.funcs = &h10p_mode_config_funcs;
++	drm->mode_config.helper_private = &h10p_mode_config_helpers;
++
++	ret = drm_universal_plane_init(drm, &h->plane, BIT(0), &h10p_plane_funcs, h10p_formats,
++				       ARRAY_SIZE(h10p_formats), h10p_modifiers,
++				       DRM_PLANE_TYPE_PRIMARY, NULL);
++	if (ret)
++		return ret;
++	drm_plane_helper_add(&h->plane, &h10p_plane_helper_funcs);
++
++	ret = drmm_crtc_init_with_planes(drm, &h->crtc, &h->plane, NULL, &h10p_crtc_funcs, NULL);
++	if (ret)
++		return ret;
++	drm_crtc_helper_add(&h->crtc, &h10p_crtc_helper_funcs);
++
++	ret = drmm_encoder_init(drm, &h->encoder, NULL, DRM_MODE_ENCODER_DSI, NULL);
++	if (ret)
++		return ret;
++	h->encoder.possible_crtcs = drm_crtc_mask(&h->crtc);
++
++	ret = drmm_connector_init(drm, &h->connector, &h10p_connector_funcs,
++				  DRM_MODE_CONNECTOR_DSI, NULL);
++	if (ret)
++		return ret;
++	drm_connector_helper_add(&h->connector, &h10p_connector_helper_funcs);
++	ret = drm_connector_attach_encoder(&h->connector, &h->encoder);
++	if (ret)
++		return ret;
++
++	ret = drm_vblank_init(drm, 1);
++	if (ret)
++		return ret;
++	drm_mode_config_reset(drm);
++
++	return 0;
++}
++
++/*
++ * Powering the display domains off resets the pipe and the DSI link, which
++ * this driver cannot bring back: hold every listed domain while bound.
++ */
++static int h10p_power_init(struct device *dev)
++{
++	struct dev_pm_domain_list *pd_list;
++	int ret;
++
++	if (!dev->pm_domain) {
++		ret = devm_pm_domain_attach_list(dev, NULL, &pd_list);
++		if (ret < 0)
++			return ret;
++	}
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		return ret;
++
++	return pm_runtime_resume_and_get(dev);
++}
++
++static void h10p_power_put(void *data)
++{
++	pm_runtime_put_noidle(data);
++}
++
++static int h10p_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *fb_np;
++	struct h10p *h;
++	int irq, ret;
++
++	if (!enable)
++		return -ENODEV;
++
++	h = devm_drm_dev_alloc(dev, &h10p_drm_driver, struct h10p, drm);
++	if (IS_ERR(h))
++		return PTR_ERR(h);
++	platform_set_drvdata(pdev, h);
++	timer_setup(&h->flip_timer, h10p_flip_timeout, 0);
++
++	/* Not requested: the window is also mapped by the K3 probe driver. */
++	{
++		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++
++		if (!res)
++			return -EINVAL;
++		h->regs = devm_ioremap(dev, res->start, resource_size(res));
++		if (!h->regs)
++			return -ENOMEM;
++	}
++
++	ret = h10p_power_init(dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot hold the power domains\n");
++	ret = devm_add_action_or_reset(dev, h10p_power_put, dev);
++	if (ret)
++		return ret;
++
++	fb_np = h10p_find_boot_fb(h);
++	if (IS_ERR(fb_np))
++		return dev_err_probe(dev, PTR_ERR(fb_np), "no boot framebuffer\n");
++
++	ret = h10p_adopt(h);
++	if (ret)
++		goto put_fb;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(36));
++	if (ret)
++		goto put_fb;
++
++	ret = h10p_modeset_init(h);
++	if (ret)
++		goto put_fb;
++
++	irq = platform_get_irq(pdev, H10P_IRQ_INDEX);
++	if (irq < 0) {
++		ret = irq;
++		goto put_fb;
++	}
++	writel(H10P_ST_VBI, h->regs + H10P_IRQ_STATUS);
++	ret = devm_request_irq(dev, irq, h10p_irq, 0, dev_name(dev), h);
++	if (ret)
++		goto put_fb;
++
++	/* From here on simpledrm is gone; the pipe still shows its buffer. */
++	ret = h10p_take_boot_fb(h, fb_np);
++	of_node_put(fb_np);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot take over the boot framebuffer\n");
++
++	ret = drm_dev_register(&h->drm, 0);
++	if (ret)
++		return ret;
++
++	drm_info(&h->drm, "%ux%u, iBoot's layer at %#llx (stride %u), swap tag %u\n",
++		 h->width, h->height, h->dram_base + h->boot_base, h->boot_stride, h->tag);
++	drm_client_setup(&h->drm, NULL);
++
++	return 0;
++
++put_fb:
++	of_node_put(fb_np);
++	return ret;
++}
++
++static void h10p_remove(struct platform_device *pdev)
++{
++	struct h10p *h = platform_get_drvdata(pdev);
++
++	drm_dev_unplug(&h->drm);
++	drm_atomic_helper_shutdown(&h->drm);
++	timer_delete_sync(&h->flip_timer);
++	writel(h->saved_enable, h->regs + H10P_IRQ_ENABLE);
++}
++
++/* Park on iBoot's surface, so a kexec'd kernel adopts the pipe as iBoot left it. */
++static void h10p_shutdown(struct platform_device *pdev)
++{
++	struct h10p *h = platform_get_drvdata(pdev);
++
++	drm_atomic_helper_shutdown(&h->drm);
++	writel(h->saved_enable, h->regs + H10P_IRQ_ENABLE);
++}
++
++static const struct of_device_id h10p_of_match[] = {
++	{ .compatible = "apple,t8015-display-pipe" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, h10p_of_match);
++
++static struct platform_driver h10p_platform_driver = {
++	.probe = h10p_probe,
++	.remove = h10p_remove,
++	.shutdown = h10p_shutdown,
++	.driver = {
++		.name = "apple-h10p",
++		.of_match_table = h10p_of_match,
++	},
++};
++module_platform_driver(h10p_platform_driver);
++
++MODULE_DESCRIPTION("DRM driver for the Apple A11 display pipe");
++MODULE_LICENSE("GPL");
