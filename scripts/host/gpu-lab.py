@@ -852,12 +852,44 @@ def default_verts():
     return star + square
 
 
+# Step 3: per-vertex colour (XD_DRAW_VARY=1): 6 floats per vertex (x, y,
+# r, g, b, a) and Apple's compiled scripts/host/kernels/vcol.metal (vcol /
+# fcol: one vec4 varying). The draw state is iOS's for that shader pair,
+# word for word (capture v-vary64, `capture --vary`): VDM vertex output
+# count 8, varying chunk {0x000c0000, 4, 0}, PDS-state chunk {0xc0,
+# 0xffff8002, fragment state program, varying block USC offset, 2},
+# OUTPUT_SEL 0x08010000, vertex launch with bit 36 set, fragment launch with
+# bit 15 set, and the varying block below (G10's counterpart of the A10's
+# DOUTI program) in USC memory.
+DRAW_VARYING = 0x680                       # USC offset of the varying block
+VARYING_VEC4 = bytes.fromhex("050500000c0000001f010100") * 3   # iOS, one vec4 varying
+
+
+def vary_on():
+    return os.environ.get("XD_DRAW_VARY", "0") == "1"
+
+
+def default_cverts():
+    """default_verts() with a colour per vertex: the star's up triangle red,
+    green, blue, its down triangle cyan, magenta, yellow; the square white,
+    orange, violet and dark green at its corners (both triangles share them)."""
+    v = default_verts()
+    pos = [v[i:i + 2] for i in range(0, len(v), 2)]
+    R, G, B, C, M, Y = (1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 1, 1), (1, 0, 1), (1, 1, 0)
+    W, O, V, D = (1, 1, 1), (1, 0.5, 0), (0.5, 0, 1), (0, 0.4, 0)
+    cols = [R, G, B, C, M, Y, W, O, D, O, V, D]   # square: TL, TR, BL / TR, BR, BL
+    return [x for p, c in zip(pos, cols) for x in p + list(c) + [1.0]]
+
+
 def draw_verts():
-    """The vertex list (flat x, y floats) or None for iOS's built-in triangle."""
+    """The vertex data (flat floats: x, y per vertex, or x, y, r, g, b, a
+    with XD_DRAW_VARY=1) or None for iOS's built-in triangle."""
     v = os.environ.get("XD_DRAW_VERTS", "")
     if not v:
         return None
-    return default_verts() if v == "1" else [float(x) for x in v.split(",")]
+    if v == "1":
+        return default_cverts() if vary_on() else default_verts()
+    return [float(x) for x in v.split(",")]
 
 
 def ta_draw_stream(W, H, tx, ty):
@@ -874,9 +906,9 @@ def ta_draw_stream(W, H, tx, ty):
     f = fbits
     vk = float(os.environ.get("XD_DRAW_VP_SCALE", "1"))   # viewport scale (a0, m0 pairs): shrink about the centre
     chunks = [
-        [0x000c0000, 0, 0],
-        [0x000000c0, 0xffff8002, DRAW_FS_PROG | 1 << 2, 0, 0],
-        [0x00020000, 0x04010000],
+        [0x000c0000, 4 if vary_on() else 0, 0],         # VARYING0: f32 linear components
+        [0x000000c0, 0xffff8002, DRAW_FS_PROG | 1 << 2] + ([DRAW_VARYING, 2] if vary_on() else [0, 0]),
+        [0x00020000, 0x08010000 if vary_on() else 0x04010000],   # OUTPUT_SEL: vertex size
         [0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000],
         [0x00000c00, 0x80000000 | (tx - 1), ty - 1, f(W / 2), f(W / 2 * vk), f(H / 2), f(-H / 2 * vk), 0, f(1.0)],
         [0x00210000, 0x1e3ce508, 0x000004a0],
@@ -890,11 +922,11 @@ def ta_draw_stream(W, H, tx, ty):
         ptrs.append((len(c), va0 + base + len(data)))
         data += struct.pack("<%dI" % len(c), *c)
     pp = lambda n, a: [n << 8 | (a >> 32), a & 0xffffffff]
-    words = [0x20000160, 0x48004000, 2, DRAW_VS_PROG | 1 << 2, 4]
+    words = [0x20000160, 0x48004000, 2, DRAW_VS_PROG | 1 << 2, 8 if vary_on() else 4]   # vertex outputs
     for n, a in ptrs[:-1]:
         words += pp(n, a)
     verts = draw_verts()
-    count = len(verts) // 2 if verts else 3              # INDEX_LIST2: index count
+    count = len(verts) // (6 if vary_on() else 2) if verts else 3   # INDEX_LIST2: index count
     words += [0x6e440600, count, 0, 0, 0xaa] + pp(*ptrs[-1]) + [0xc0000000]
     s = struct.pack("<%dI" % len(words), *words)
     unif = [float(v) for v in os.environ.get("XD_DRAW_FS_UNIF", "").split(",") if v]
@@ -916,7 +948,7 @@ def draw_programs():
     the fragment main (XD_DRAW_FS: default r0 = halves (1.0, 0), r1 = 0,
     tile store f16, stop)."""
     vs = struct.pack("<Q", 0x1001f | 1 << 36 | (DRAW_VMAIN >> 6) << 38) + G10_STOP
-    fs = (struct.pack("<Q", 0x9051f | 1 << 32 | (DRAW_FMAIN >> 6) << 38)
+    fs = (struct.pack("<Q", 0x9051f | (0x8000 if vary_on() else 0) | 1 << 32 | (DRAW_FMAIN >> 6) << 38)
           + bytes.fromhex(os.environ.get("XD_DRAW_FS58", "58f30200")) + G10_STOP)
     # XD_DRAW_FS_U01=address: the fragment state program first loads u0:u1 =
     # that 64-bit value (a buffer address for compiled shaders that write
@@ -934,21 +966,28 @@ def draw_programs():
     fmain = bytes.fromhex(os.environ.get("XD_DRAW_FS", "")) or colour_pixel_shader(
         [float(v) for v in os.environ.get("XD_DRAW_COLOR", "1,0,0,1").split(",")])
     vmain = AGC_VMAIN
+    extra = []
     if draw_verts():
-        obj = os.path.join(REPO, ".cache", "frag", "vbuf.vertex.obj")
+        name, src, frag = ("vcol", "vcol.metal", "fcol") if vary_on() else ("vbuf", "vbuf.metal", "fmain")
+        obj = os.path.join(REPO, ".cache", "frag", "%s.vertex.obj" % name)
         if not os.path.exists(obj):
             sys.exit("ERROR: compile it first: scripts/host/g10-compile.py "
-                     "scripts/host/kernels/vbuf.metal fmain --vertex vbuf -o .cache/frag/vbuf")
+                     "scripts/host/kernels/%s %s --vertex %s -o .cache/frag/%s" % (src, frag, name, name))
         vmain = sections_of(open(obj, "rb").read())[("__TEXT", "__text")]
+        if vary_on():
+            fobj = os.path.join(REPO, ".cache", "frag", "vcol.fragment.obj")
+            fmain = sections_of(open(fobj, "rb").read())[("__TEXT", "__text")]
+            extra = [(DRAW_VARYING, VARYING_VEC4)]
         # iOS's vertex state program for this shader (capture v-vbuf64,
         # `capture --vbuf`): `03 00 40 90 ..` = load opcode 0x03, dest u0,
         # count 2, from the qword holding the buffer's address (iOS keeps it
         # just before the viewport chunk), then the launch with the mode
         # bit (36) clear: `1f 00 01 00 c0 00 00 00`, then stop.
         ua = GPU_DATA_VA + VERTS_PTR_OFF                 # u0:u1 = the vertex buffer's address
+        # launch bit 36: as iOS per shader (set for vcol and vmain, clear for vbuf and vtex)
         vs = (struct.pack("<QQ", 0x03 | 2 << 21 | (ua >> 2) << 26,
-                          0x1001f | (DRAW_VMAIN >> 6) << 38) + G10_STOP)
-    return [(DRAW_VS_PROG, vs), (DRAW_FS_PROG, fs), (DRAW_VMAIN, vmain), (DRAW_FMAIN, fmain)]
+                          0x1001f | (1 << 36 if vary_on() else 0) | (DRAW_VMAIN >> 6) << 38) + G10_STOP)
+    return [(DRAW_VS_PROG, vs), (DRAW_FS_PROG, fs), (DRAW_VMAIN, vmain), (DRAW_FMAIN, fmain)] + extra
 
 
 def job_ta(heap_pa):
