@@ -3,20 +3,47 @@
 # USB: palera1n's SSH server (port 44, root) through usbmux-forward.py.
 #
 #   scripts/host/ios-ssh.sh 'command'          (stdin/stdout pass through)
+#   scripts/host/ios-ssh.sh --install-key      (once: allow the repo's key)
 #
-# Password: XD_IOS_PW (default alpine).
+# Login: with the repo's key (.cache/ios-ssh/id_ed25519, created here, never
+# committed) once --install-key has put it into root's authorized_keys on
+# the phone; then key only, never the password, so a missing key fails
+# instead of falling back. Without the key file, and for --install-key: the
+# password XD_IOS_PW (default alpine, palera1n's).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 PORT=4444
+KEY=.cache/ios-ssh/id_ed25519
 if ! nc -z 127.0.0.1 $PORT 2>/dev/null; then
   mkdir -p .cache/ios-capture
   python3 scripts/host/usbmux-forward.py $PORT 44 > .cache/ios-capture/forward.log 2>&1 &
   sleep 1
 fi
-ASK=$(mktemp)
-printf '#!/bin/sh\necho "%s"\n' "${XD_IOS_PW:-alpine}" > "$ASK"
-chmod 700 "$ASK"
-trap 'rm -f "$ASK"' EXIT
-export SSH_ASKPASS="$ASK" SSH_ASKPASS_REQUIRE=force DISPLAY=:0
-ssh -p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-    root@127.0.0.1 "$@"
+SSH_OPTS=(-p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+
+with_password() {
+  local ask
+  ask=$(mktemp)
+  printf '#!/bin/sh\necho "%s"\n' "${XD_IOS_PW:-alpine}" > "$ask"
+  chmod 700 "$ask"
+  trap 'rm -f "$ask"' EXIT
+  SSH_ASKPASS="$ask" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
+    ssh "${SSH_OPTS[@]}" -o PubkeyAuthentication=no root@127.0.0.1 "$@"
+}
+
+if [ "${1:-}" = "--install-key" ]; then
+  if [ ! -f "$KEY" ]; then
+    mkdir -p "$(dirname "$KEY")"
+    ssh-keygen -q -t ed25519 -N "" -C "x-droid ios-ssh" -f "$KEY"
+  fi
+  with_password 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys &&
+    k=$(cat) && { grep -qxF "$k" ~/.ssh/authorized_keys || echo "$k" >> ~/.ssh/authorized_keys; } &&
+    chmod 600 ~/.ssh/authorized_keys && echo "key installed for $(whoami) in $HOME/.ssh"' < "$KEY.pub"
+  exit 0
+fi
+
+if [ -f "$KEY" ]; then
+  exec ssh "${SSH_OPTS[@]}" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes \
+    -o PreferredAuthentications=publickey root@127.0.0.1 "$@"
+fi
+with_password "$@"
