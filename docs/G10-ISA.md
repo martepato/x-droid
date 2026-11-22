@@ -2,8 +2,8 @@
 
 The groundwork for a Mesa compiler backend for the A11's GPU (Apple G10,
 `applegpu_g10p`). Phase 4 of `docs/GPU.md`. Status: **instruction lengths
-known (validated on all of Apple's precompiled A11 kernels); operand fields
-partly known.**
+known (validated on all of Apple's precompiled A11 kernels); the main
+operand fields known; a disassembler (`tools/re/g10dis.py`).**
 
 ## Method: Apple's compiler as the oracle
 
@@ -114,6 +114,49 @@ cc; convert D, src, mode (bits 19:16), rounding (bit 17). Not yet: fmadd32's
 sources (4 pairs only), get_sr's special-register number, memory
 operands.
 
+## More fields (2026-11-23)
+
+- **4-byte `x2` class:** bit 4 = immediate, bit 5 = special register, bits
+  7:6 = destination type (bit 6 = 32-bit, bit 7 = cache hint; for
+  immediates bit 6 also selects the 32-bit form). Destination in byte 1.
+  - `get_sr`: special register in byte 2 bits 5:0 plus bit 2 of byte 3
+    (sr80 `thread_position_in_grid.x` = `10 04`, sr48 = `30 00`), the M1's
+    numbering.
+  - moves: source in byte 2 (type 0 = uniform: `c2 00 04 00` = mov r0,
+    u2); bit 4 of byte 3 set = the destination is a uniform
+    (`42 08 40 10` = u4 <- r0).
+- **fp destination:** bit 8 = 32-bit result, bit 9 = cache hint
+  (`4a 01` writes r0 without the hint, `8a 02` a 16-bit result). For
+  integer results the size is not in bits 9:8 (not yet found).
+- **fp single-operand** (`0a`, 4 bytes): source in byte 2, the operation in
+  byte 3 bits 6:3: floor 0, rcp 8, rsqrt 9, sin_pt_1 a, log2 c, exp2 d,
+  sin_pt_2 e.
+- **fp immediates** are Apple's 8-bit floats, as on the M1 (sign bit 7,
+  exponent 6:4 with bias 3, mantissa 3:0: `0x30` = 1.0, `0x4c` = 3.5,
+  `0x50` = 4.0, `0x80` = -0).
+- **fma** (`ca`, 8 bytes): the third source in byte 5. **Compare-select**
+  (`xa` other selectors, `1e` types 1/3): X in byte 5, Y in byte 6; fp
+  conditions in the opcode's bits 7:4, integer ones in bits 37:35 (1 ult,
+  2 ugt, 5 slt, as on the M1).
+- **Integer:** bit operations' truth table in byte 4 bits 7:4 (and 8, xor 6,
+  or e); popcount/bitrev/ffs in the same place (8, 4, c); the shift of
+  iadd/isub's B in byte 5 bits 3:0 (`lsl 3` = `03`); imadd's addend in
+  byte 6 (long form); convert's mode in byte 2 (f->u32 8, u32->f a,
+  s32->f b), its rounding in bit 38.
+
+## Disassembler
+
+`tools/re/g10dis.py FILE [OFFSET]` / `--hex "..."` disassembles A11 code
+with the lengths and fields above. Instructions that are byte-identical to
+the A12's (varyings, textures, tile stores, pixel ordering, jumps) and the
+memory instructions (with bit 44 set) are decoded by applegpu.
+`--check` compares the decoded destination and register sources with
+applegpu's decoding of the A12 twin for every unambiguous corpus pair:
+**104 of 105 agree** (the exception: one get_sr where the two compilers
+allocate different registers). Apple's driver kernels decode cleanly, e.g.
+the progress marker (`ds.g10p` record 0): `mov_imm r0l, 0x1;
+device_store ...; stop`.
+
 ## Examples (A12 decoded by applegpu, A11 below)
 
 ```
@@ -142,7 +185,9 @@ compare-select conditions (umin `0f`, umax `17`, imin `2f`).
 
 ## Next
 
-1. The remaining operand fields (memory: base, offset, mask; get_sr;
-   fma; uniforms as sources), with corpus kernels that vary one operand.
-2. A G10 disassembler (applegpu-style descriptor table), then an encoder in
-   Mesa (starting from the AGX backend, `src/asahi/compiler`).
+1. The remaining fields: integer result size, the size flags in byte 4,
+   the fp compare conditions, the `x2` class's other members, the A11-only
+   instructions of the driver kernels (`41`, `71`, `11`, `c1`).
+2. An encoder in Mesa: the AGX backend (`src/asahi/compiler`) with the
+   A11's packing (the instruction selection and register allocation carry
+   over; the A11 has 32 full-width registers in this encoding).
