@@ -635,7 +635,7 @@ and the GPU renders straight into the buffer being scanned out (GPU.md
 | | What | Status |
 | --- | --- | --- |
 | K3a | From the kext: each block's offset in `disp0`, the GenPipe layer's base and stride registers, the VFTG's frame/vblank status. Confirmed read-only on the phone: the live layer base reads the scanout address, its stride 4544 | **done** (2026-11-22): GenPipe 0 at `disp0` + `0x50000`, base `0x50020` = scanout - `0x800000000`, stride `0x50028` = 4544 |
-| K3b | Vblank: the frame counter or interrupt at 60 Hz, read-only first | interrupt path found in the kext (status `+0x45818`, enable `+0x4581c`, bit 20); probe written (patch 0018) |
+| K3b | Vblank: the frame counter or interrupt at 60 Hz, read-only first | frame boundary **found on the phone** (2026-11-22): status bits 10, 20, 21 of `+0x45818` at 60/s; interrupt not yet delivered (probe v2, patch 0019) |
 | K3c | A page flip from the kernel: the layer base switched between two buffers at the frame boundary (directly at vblank, or through PIODMA as iOS does); the cube without tearing | |
 | K3d | A KMS driver that adopts iBoot's mode (as Orchard's `adbe`), its planes scanning out the GPU's buffers, vblank events | |
 
@@ -704,4 +704,33 @@ the frame boundary; the interrupt count shows whether AIC 220 delivers it.
 **Running K3b:** add `xdroid_disp_probe.enable=1` to the command line (any
 GPU settings), then `dmesg | grep disp0`. Expected: `bits back: ... bit 20:
 60` (or 59-61), and `bit 20 enabled for a second: ~60 interrupts`.
+
+**First probe run (2026-11-22, patch 0018):**
+
+```
+disp0: status 0x300600, enable 0x8 (layer base 0xb1624000, stride 4544)
+disp0: polled the status 1667 times in a second, bits back: bit 10: 60 bit 20: 60 bit 21: 60
+disp0: bit 20 enabled for a second: 0 interrupts, 0 with bit 20, bits seen 0x0
+```
+
+- **The frame boundary is in the status register:** bits 10, 20 and 21 each
+  come back exactly 60 times a second (the panel's 60 Hz). A vblank wait can
+  already poll bit 20 (acknowledge, then wait for it).
+- **No interrupt arrived** on AIC 220 with bit 20 enabled, not even for bits
+  10 and 21 (enabled by iBoot? bit 3 only), so something else gates the line,
+  or disp0's frame interrupt is one of its other four (226, 217, 218, 219).
+  The kext writes 1 to `0x4580c` and bit 0 of `0x45818` in a power or mode
+  sequence (`0xfffffff005c6074c`); its role is open.
+
+**Probe v2** (patch 0019) takes all five interrupts and counts each with
+iOS's enable bits and with `0x4581c` cleared, and with
+`xdroid_disp_probe.flip=1` tries a first page flip: a copy of the scanout
+with a green band across the middle, put on the layer at the frame
+boundary (`0x50020` = the copy's bus address), three seconds, then back.
+
+**Running probe v2:** command line with `xdroid_disp_probe.enable=1
+xdroid_disp_probe.flip=1` (`powervr.apple_selftest=1` makes the screen
+violet first), then `dmesg | grep disp0`. On the screen: a green band across
+the middle for three seconds about 4 s after the kernel starts, if the base
+write takes effect by itself.
 
