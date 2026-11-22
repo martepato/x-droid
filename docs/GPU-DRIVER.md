@@ -776,6 +776,21 @@ running Linux can boot the next kernel itself:
   shell.
 - The device tree stays the running kernel's (m1n1's): a change to the
   device tree or to m1n1 still needs `boot.sh` (DFU).
+- **The kernel builds on the Mac** (`scripts/host/build-kernel-mac.sh`, same
+  pins, patches and config fragments as the build machine; Homebrew's LLVM,
+  lld, GNU make, GNU sed and OpenSSL): a case-sensitive APFS image
+  (`.cache/kbuild.sparseimage` at `/Volumes/xdroid-kbuild`, the tree has
+  files that differ only in case), Hoolock's `config_16k` at its pin plus
+  `kernel/d221.config` (the merged config equals the build machine's except
+  toolchain symbols: Homebrew clang 23 here, Ubuntu clang 18 there), and
+  shims for the kernel's Linux-only host pieces (`elf.h`, `byteswap.h`,
+  `endian.h`, `copy_file_range`/`O_LARGEFILE` for `gen_init_cpio`, a `cp`
+  wrapper for GNU's `-T`; GNU sed because the build uses `sed -i` and
+  `\x00`). The tree and build stay on the image, so later builds are
+  incremental. Output: `out/Image.gz`, `out/dtbs/`, `out/kernel.config`, as
+  the build machine writes them. So a
+  kernel change is now: `scripts/host/build-kernel-mac.sh`, then
+  `scripts/host/kexec.sh`. The Linux machine stays for Android.
 
 **First kexec (2026-11-22, patches 0001-0020, booted by DFU with
 `nr_cpus=1`, then `scripts/host/kexec.sh` with the same build):** the new

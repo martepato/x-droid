@@ -1,6 +1,8 @@
 #!/bin/bash
 # Boot the freshly built kernel on the phone without DFU: the running Linux
-# loads it with kexec and jumps into it (no iBoot, pongoOS or m1n1).
+# loads it with kexec and jumps into it (no iBoot, pongoOS or m1n1). The
+# kernel comes from out/Image.gz: scripts/host/build-kernel-mac.sh builds it
+# on the Mac (or the Linux build machine does).
 #
 #   scripts/host/kexec.sh [--bootargs "COMMAND LINE"]
 #
