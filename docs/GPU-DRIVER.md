@@ -26,7 +26,7 @@ userspace (the compiler), not for the kernel.
 | K1b | Render job in C (`kernel/gfx/xdroid-gfx-render.c`): TA + 3D for a full-panel clear, checked word for word against `gpu-lab.py golden --job ta3d` (15,438 words, float register values from integer arithmetic) | **done** (identical, 2026-11-22) |
 | K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube + whole panel: **runs on the phone** (patches 0006-0007 + `m1n1-patches/0001`, 2026-11-22) |
 | K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands; steps K2a-K2d below | **done** (2026-11-22): K2a-K2d run on the phone; renders from userspace through contexts and syncobjs |
-| K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches") | |
+| K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches"); steps K3a-K3d below | started (2026-11-22): the A11's pipe is iOS's block-structured UP pipe, not the A9/A10's ADBE |
 
 ## K2: the DRM interface
 
@@ -589,4 +589,53 @@ pvr-cube: 0x0465 x 0x0984 targets, queued through a render context
   draws shared one shader block, whose vertex state program holds the
   address of its stream's vertex pointer, so the second draw redirected the
   first. Each draw now has its own block (a client rule, not a kernel bug).
+
+## K3: the display (page flip at vblank)
+
+Goal: the GPU renders into buffers the display scans out, and the driver
+switches the scanout address at the frame boundary (no tearing, real 60 Hz
+pacing). Today Linux has only m1n1's static framebuffer through simpledrm,
+and the GPU renders straight into the buffer being scanned out (GPU.md
+"Edge glitches").
+
+### What is known (2026-11-22)
+
+- **Hardware (the phone's Apple device tree, `.cache/ios/adt.bin`):** no
+  display coprocessor (DCP) on the A11; the AP drives `disp0`
+  (`disp0,t8015`): registers at arm-io + `0x18000000` (`0x2a6000` bytes),
+  `+0x18708000` (`0x1000`) and `+0x320b8000` (`0x1000`), interrupts 220,
+  226, 217, 218, 219; its IOMMU `dart-disp0` (`dart,t8015`) at
+  `+0x18700000` / `+0x18704000`; the panel link `mipi-dsim`
+  (`mipi-dsim-1,synopsys`) at `+0x18400000`; the display PMU
+  (`display-pmu,acorn`) on i2c3. The scanout buffer is at `0x8b1624000`
+  (1125 x 2436, stride 4544 bytes, x2r10g10b10; GPU.md).
+- **Orchard's A9/A10 display driver** (`drivers/gpu/drm/adbe/adbe_drv.c` in
+  OrchardLinux's kernel, the tree pinned for Android): a KMS driver that
+  adopts iBoot's mode and flips through the ADBE pipe's parameter FIFO
+  (FIFO port `0x10c0`, plane base `0x4030`, stride `0x4038`, "packet
+  applied" status bit 10 = flip done), at the same offsets as upstream's M1
+  Touch Bar driver (`drivers/gpu/drm/adp`, in our tree). **Not the A11's
+  layout:** read on the phone (read-only, `regread`), `disp0` + `0x1014`
+  is not the FIFO version `0x13`, the "plane base" `0x4030` is not the
+  scanout address, and the "frame counter" `0x1034` does not move.
+- **iOS's A11 display driver** is `com.apple.driver.AppleMobileDispH10P`
+  (`IOMobileFramebuffer`, `AppleCLCD`), Apple's block-structured "UP" pipe
+  (`UPPipe_H10P`) of about twenty blocks: `UPBlock_GenPipe_v2` (the kext
+  says "ADP is generic pipe": most likely the plane pipe), `UPBlock_VFTG_v1`
+  (the timing generator: vblank), `UPBlock_Blend_v1`, `UPBlock_DPB_v3`,
+  `UPBlock_Dither_v3`, `UPBlock_ColorManager_v1`, `UPBlock_AAP_v8`, ...
+  Register writes go to the hardware as streams (`AppleRegisterStream`,
+  "generic packets") through a PIODMA engine that applies them at frame
+  boundaries (the counterpart of the A9's parameter FIFO), and an M3
+  coprocessor is reached over a mailbox (`MailboxChannel`,
+  `init_m3_timing_parameters`, "M3 TimeBase").
+
+### Steps
+
+| | What | Status |
+| --- | --- | --- |
+| K3a | From the kext: each block's offset in `disp0`, the GenPipe layer's base and stride registers, the VFTG's frame/vblank status. Confirmed read-only on the phone: the live layer base reads the scanout address, its stride 4544 | |
+| K3b | Vblank: the frame counter or interrupt at 60 Hz, read-only first | |
+| K3c | A page flip from the kernel: the layer base switched between two buffers at the frame boundary (directly at vblank, or through PIODMA as iOS does); the cube without tearing | |
+| K3d | A KMS driver that adopts iBoot's mode (as Orchard's `adbe`), its planes scanning out the GPU's buffers, vblank events | |
 
