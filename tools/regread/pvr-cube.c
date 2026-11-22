@@ -3,7 +3,7 @@
  * pvr-cube: render the cube from userspace through powervr's UAPI on the A11
  * (x-droid GPU driver milestone K2c-3, docs/GPU-DRIVER.md).
  *
- *   pvr-cube [show] [W H]        default 256 x 256
+ *   pvr-cube [show | dump FILE] [W H]        default 256 x 256
  *
  * Creates a VM and three buffers in it: the VDM stream with its PPP state
  * and vertices (general heap), the shaders (USC code heap) and the render
@@ -13,8 +13,12 @@
  * two renders at different angles (SUBMIT_JOBS with an Apple render job)
  * and checks the pixels: the corners must hold the clear colour, the centre
  * a cube face, and no pixel may keep the poison the target was filled with.
- * "show" also copies the image to the middle of /dev/fb0 (stop the console
- * drawing over it first: echo 0 > /sys/class/vtconsole/vtcon1/bind).
+ * "show" also copies the image to the middle of /dev/fb0, converted from
+ * x2r10g10b10 to the framebuffer device's own format (simpledrm's fbdev
+ * emulation is XRGB8888, not the panel's format; stop the console drawing
+ * over it first: echo 0 > /sys/class/vtconsole/vtcon1/bind). "dump FILE"
+ * writes the second render's pixels (x2r10g10b10, width x height, no row
+ * padding) to FILE.
  *
  * Needs a kernel booted with powervr.apple_selftest=1 (the kernel's job
  * must have run once; a running cube, selftest 2, makes submissions -EBUSY).
@@ -31,6 +35,18 @@
 
 #define SYS_read	63
 #define SYS_ioctl	29
+#define O_WRONLY	1
+#define O_CREAT		0100
+#define O_TRUNC		01000
+
+/* linux/fb.h: FBIOGET_VSCREENINFO and the start of struct fb_var_screeninfo */
+#define FBIOGET_VSCREENINFO	0x4600
+struct fb_bitfield { u32 offset, length, msb_right; };
+struct fb_var {
+	u32 xres, yres, xres_virtual, yres_virtual, xoffset, yoffset, bits_per_pixel, grayscale;
+	struct fb_bitfield red, green, blue, transp;
+	u32 rest[24];		/* the remaining fields; 160 bytes in all */
+};
 
 #define POISON		0xdeadbeefu
 #define CLEAR		0xe66337ffu	/* (0.6, 0.2, 1, 1) as x2r10g10b10, as measured */
@@ -148,11 +164,22 @@ static u64 read_num(const char *path, int field)
 	return v;
 }
 
+/* one x2r10g10b10 channel (10 bits at shift) into a framebuffer bitfield */
+static u32 field(u32 c, int shift, const struct fb_bitfield *f)
+{
+	u32 v = (c >> shift) & 0x3ff;
+
+	if (!f->length || f->length > 10)
+		return 0;
+	return (v >> (10 - f->length)) << f->offset;
+}
+
 static void show(volatile u32 *img, const struct gfx_target *t)
 {
 	u64 fw = read_num("/sys/class/graphics/fb0/virtual_size", 0);
 	u64 fh = read_num("/sys/class/graphics/fb0/virtual_size", 1);
 	u64 stride = read_num("/sys/class/graphics/fb0/stride", 0), x0, y0, y, x;
+	struct fb_var var = { 0 };
 	long fb, map;
 
 	if (!fw || !fh || !stride || fw < t->width || fh < t->height) {
@@ -162,6 +189,18 @@ static void show(volatile u32 *img, const struct gfx_target *t)
 	fb = sys6(SYS_openat, AT_FDCWD, (long)"/dev/fb0", O_RDWR, 0, 0, 0);
 	if (fb < 0)
 		return;
+	if (sys6(SYS_ioctl, fb, FBIOGET_VSCREENINFO, (long)&var, 0, 0, 0) < 0 || var.bits_per_pixel != 32) {
+		out(1, "  show: /dev/fb0 is not 32 bits per pixel\n");
+		sys6(SYS_close, fb, 0, 0, 0, 0, 0);
+		return;
+	}
+	put_hex("  /dev/fb0: red ", var.red.offset, 2);
+	put_hex("/", var.red.length, 2);
+	put_hex(", green ", var.green.offset, 2);
+	put_hex("/", var.green.length, 2);
+	put_hex(", blue ", var.blue.offset, 2);
+	put_hex("/", var.blue.length, 2);
+	out(1, " (offset/bits)\n");
 	map = sys6(SYS_mmap, 0, (long)(stride * fh), PROT_READ | PROT_WRITE, MAP_SHARED, fb, 0);
 	sys6(SYS_close, fb, 0, 0, 0, 0, 0);
 	if (map < 0 && map > -4096)
@@ -169,10 +208,29 @@ static void show(volatile u32 *img, const struct gfx_target *t)
 	x0 = (fw - t->width) / 2;
 	y0 = (fh - t->height) / 2;
 	for (y = 0; y < t->height; y++)
-		for (x = 0; x < t->width; x++)
-			((volatile u32 *)(map + (y0 + y) * stride))[x0 + x] = img[y * t->stride_px + x];
+		for (x = 0; x < t->width; x++) {
+			u32 c = img[y * t->stride_px + x];
+
+			((volatile u32 *)(map + (y0 + y) * stride))[x0 + x] =
+				field(c, 20, &var.red) | field(c, 10, &var.green) | field(c, 0, &var.blue);
+		}
 	sys6(SYS_munmap, map, (long)(stride * fh), 0, 0, 0, 0);
 	out(1, "  shown in the middle of /dev/fb0\n");
+}
+
+static void dump(volatile u32 *img, const struct gfx_target *t, const char *path)
+{
+	long f = sys6(SYS_openat, AT_FDCWD, (long)path, O_WRONLY | O_CREAT | O_TRUNC, 0644, 0, 0);
+	u64 y;
+
+	if (f < 0) {
+		out(1, "  dump: cannot create the file\n");
+		return;
+	}
+	for (y = 0; y < t->height; y++)
+		sys6(SYS_write, f, (long)(img + y * t->stride_px), (long)(4 * t->width), 0, 0, 0);
+	sys6(SYS_close, f, 0, 0, 0, 0, 0);
+	out(1, "  dumped (x2r10g10b10, no row padding)\n");
 }
 
 static void run(int argc, char **argv)
@@ -184,17 +242,21 @@ static void run(int argc, char **argv)
 	volatile u32 *stream, *usc, *target;
 	x_u32 h_stream, h_usc, h_target, mvp[16];
 	x_u64 target_size;
+	const char *dump_path = 0;
 	int do_show = 0, a = 1, pass, bad = 0;
 	u64 w, h;
 
 	if (argc > a && seq(argv[a], "show")) {
 		do_show = 1;
 		a++;
+	} else if (argc > a + 1 && seq(argv[a], "dump")) {
+		dump_path = argv[a + 1];
+		a += 2;
 	}
 	if (argc > a + 1) {
 		if (!parse(argv[a], &w) || !parse(argv[a + 1], &h) || !w || !h ||
 		    w > 1152 || h > 2464)
-			fail("usage: pvr-cube [show] [W H], W <= 1152, H <= 2464");
+			fail("usage: pvr-cube [show | dump FILE] [W H], W <= 1152, H <= 2464");
 		t.width = w;
 		t.height = h;
 		t.stride_px = (w + 3) & ~3UL;
@@ -259,6 +321,8 @@ static void run(int argc, char **argv)
 		}
 		if (do_show && pass == 1)
 			show(target, &t);
+		if (dump_path && pass == 1)
+			dump(target, &t, dump_path);
 	}
 
 	{

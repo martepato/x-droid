@@ -499,3 +499,15 @@ into a client buffer (11 MB), and an odd 100x37. Each run creates a VM and
 three buffers and destroys them after (the reserved mappings come and go
 with the VM); the GPU stays on the last client VM until the next switch.
 
+**The first `show` was blue, not violet: a bug in the tool, not the GPU.**
+`/dev/fb0` is simpledrm's fbdev emulation, a shadow buffer in XRGB8888
+(`FBIOGET_VSCREENINFO`: red at bit 16, green 8, blue 0, 8 bits each; stride
+4500 = 1125 x 4, not the scanout's 4544) that simpledrm converts to the
+panel's x2r10g10b10. The tool copied the GPU's x2r10g10b10 pixels unchanged,
+so `0xe66337ff` read as R `0x63` G `0x37` B `0xff`: blue. `show` now converts
+to the framebuffer's reported bitfields. `pvr-cube dump FILE` writes the raw
+render; the 75-degree cube at 128x128, pulled to the Mac: exactly three
+colours, the clear colour (11654 px), a cyan face (4621 px) and the green
+neighbouring face nearly edge-on (109 px, the thin strip on the cube's right
+edge).
+
