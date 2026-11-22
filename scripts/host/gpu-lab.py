@@ -975,8 +975,13 @@ def draw_programs():
                      "scripts/host/kernels/%s %s --vertex %s -o .cache/frag/%s" % (src, frag, name, name))
         vmain = sections_of(open(obj, "rb").read())[("__TEXT", "__text")]
         if vary_on():
+            # Apple's fcol = iterate the colour (51 00 01 80 00 00 10 00), f16
+            # pack, tile store, stop; compiled for BGRA8, so its store is the
+            # 8-bit one: keep the iterate, take pack + store for the target
+            # format as colour_pixel_shader does
             fobj = os.path.join(REPO, ".cache", "frag", "vcol.fragment.obj")
-            fmain = sections_of(open(fobj, "rb").read())[("__TEXT", "__text")]
+            fcode = sections_of(open(fobj, "rb").read())[("__TEXT", "__text")]
+            fmain = fcode[:8] + G10_PACK_F16 + bytes.fromhex(PBE_FMT[fmt3d()][1]) + G10_STOP
             extra = [(DRAW_VARYING, VARYING_VEC4)]
         # iOS's vertex state program for this shader (capture v-vbuf64,
         # `capture --vbuf`): `03 00 40 90 ..` = load opcode 0x03, dest u0,
