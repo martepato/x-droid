@@ -25,7 +25,7 @@ Each phase ends with something checkable on the phone.
 | 1 | **Power** the GPU's coprocessor (done: only the GFX domain was needed) | Fender `+0x1008`/`+0x1020` read non-zero; the coprocessor's mailbox registers answer |
 | 2 | Boot the GPU firmware (**done 2026-11-17**) | RTKit HELLO from the GFX coprocessor (`pvr_apple` with iPhOmarchy's G10P additions; firmware from the phone's kernelcache, `AGXFirmwareKextG10PRTBuddy`) |
 | 3 | Kernel driver | Firmware initialised with the G10P layout; a first job completes (the A10 compute path as template) |
-| 4 | Shader compiler | Mesa backend for the G10P instruction set: the instruction set is decoded (`docs/G10-ISA.md`), the plan is `docs/MESA-G10.md` (Asahi's driver with a G10 packer). The largest piece by far |
+| 4 | Shader compiler and driver | Our own Mesa driver for the A11 (`docs/MESA-G10.md`): the instruction set is decoded (`docs/G10-ISA.md`). The largest piece by far |
 | 5 | Android | Mesa in the Android build, buffers shared with the display, SurfaceFlinger and apps on the GPU |
 
 ## How we work
