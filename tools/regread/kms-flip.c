@@ -6,6 +6,7 @@
  *   kms-flip [CARD] [FRAMES]     default /dev/dri/card1, 300 frames
  *   kms-flip grad [SECONDS]      10-bit gradient test, default 15 s
  *   kms-flip argb [CARD] [FRAMES]  the flips with ARGB8888 buffers (alpha 0)
+ *   kms-flip overlay [SECONDS]   the overlay plane over the primary, default 20 s
  *
  * Two XRGB8888 dumb buffers on a dark blue background; every frame draws a
  * white bar 64 rows further down into the buffer not being scanned out and
@@ -21,6 +22,13 @@
  * in 10 bits (1024 levels) and the same in 8-bit steps (256 levels). If
  * the 10 bits reach the panel, bands 1 and 3 look smoother (no visible
  * steps) than bands 2 and 4.
+ *
+ * "overlay": the primary plane shows dark blue with a white stripe every
+ * 200 rows. The overlay plane (GenPipe 1) shows a 512x512 ARGB8888 square
+ * that moves across the screen: its top half opaque red, its bottom-left
+ * quarter green at 50 % (premultiplied, the stripes dimmed behind it), its
+ * bottom-right quarter fully transparent (only the stripes). Prints the
+ * position updates per second.
  *
  * Holds DRM master while it runs: the console comes back when it exits.
  *
@@ -132,6 +140,61 @@ static void grad(u64 seconds)
 	quit(0);
 }
 
+#define OV	512
+
+static void overlay(u64 seconds)
+{
+	struct kms k;
+	struct kms_buf bg, ov;
+	u32 plane, x, y, i, n = 0, stride;
+	int px = 0, py = 0, dx = 7, dy = 9;
+	u64 t0, t1, end;
+
+	must("open", kms_open(&k, "/dev/dri/card1"));
+	must("find overlay plane", kms_find_overlay(&k, &plane));
+	must("background", kms_new_buf(&k, &bg));
+	stride = bg.pitch / 4;
+	for (y = 0; y < k.height; y++)
+		for (x = 0; x < k.width; x++)
+			bg.map[y * stride + x] = y % 200 < 40 ? 0x00ffffffu : BG;
+	must("ARGB8888 overlay buffer", kms_new_buf_size(&k, &ov, 0x34325241, OV, OV));
+	stride = ov.pitch / 4;
+	for (y = 0; y < OV; y++)
+		for (x = 0; x < OV; x++)
+			ov.map[y * stride + x] = y < OV / 2 ? 0xffff0000u :	/* opaque red */
+						 x < OV / 2 ? 0x80008000u :	/* 50 % green */
+						 0;				/* transparent */
+	__asm__ volatile("dsb st" ::: "memory");
+	must("SETCRTC", kms_set(&k, &bg));
+	put_dec(PROG ": overlay plane ", plane);
+	out(1, ", 512x512 ARGB8888 moving over the primary\n");
+	t0 = now_us();
+	end = t0 + seconds * 1000000;
+	do {
+		must("SETPLANE", kms_set_plane(&k, plane, &ov, px, py, OV, OV));
+		n++;
+		px += dx;
+		py += dy;
+		if (px < 0 || px > (int)(k.width - OV)) {
+			dx = -dx;
+			px += 2 * dx;
+		}
+		if (py < 0 || py > (int)(k.height - OV)) {
+			dy = -dy;
+			py += 2 * dy;
+		}
+		t1 = now_us();
+	} while (t1 < end);
+	must("SETPLANE off", kms_set_plane(&k, plane, 0, 0, 0, 0, 0));
+	i = (u32)((u64)n * 100000000 / (t1 - t0 ? t1 - t0 : 1));
+	put_dec(PROG ": ", n);
+	put_dec(" overlay updates, ", i / 100);
+	put_dec(".", i % 100 / 10);
+	put_dec("", i % 10);
+	out(1, " per s\n");
+	quit(0);
+}
+
 static void run(int argc, char **argv)
 {
 	u32 fourcc = KMS_FMT_XRGB8888;
@@ -150,6 +213,12 @@ static void run(int argc, char **argv)
 	struct kms_event_vblank ev;
 	u64 t0 = 0, t1 = 0, n;
 
+	if (argc > 1 && seq(argv[1], "overlay")) {
+		n = 20;
+		if (argc > 2 && (!parse(argv[2], &n) || !n || n > 3600))
+			fail("usage: kms-flip overlay [SECONDS]");
+		overlay(n);
+	}
 	if (argc > 1 && seq(argv[1], "grad")) {
 		n = 15;
 		if (argc > 2 && (!parse(argv[2], &n) || !n || n > 3600))

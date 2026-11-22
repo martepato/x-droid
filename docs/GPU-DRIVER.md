@@ -938,7 +938,7 @@ iBoot's own 'b3a8': 30-bit RGB in plane 0 plus an 8-bit alpha plane.
 cold-start sequence above), and runtime power management of the pipe's
 power domains.
 
-### K3e: a second layer (derivation, 2026-11-22)
+### K3e: a second layer (2026-11-22)
 
 Why: SurfaceFlinger composes every frame on the CPU (SwiftShader, about
 32 ms per frame on the full panel). With a second hardware layer,
@@ -985,11 +985,36 @@ kernelcache file):
   - `0x60008`-`0x60010`: three 24-bit values (most likely the background
     colour), `0x6001c`: a flag.
 
-**Plan:** develop the second plane in phase 1 (kexec loop, `regread` to
-compare the live registers with the above): GenPipe 1 as an overlay plane
-above GenPipe 0, destination position without scaling, ARGB/ABGR blended
-as premultiplied alpha, then the same in Android patch 0007 for
-drm_hwcomposer.
+**On the phone** (phase 1, `regread`, iBoot's state):
+- The blend block runs bypassed: `0x60004` = 1, slot 0 = `0x10`, slot 1 =
+  `0x01`. GenPipe 0 matches the table above (destination size at `+0x48`,
+  `+0x5c` = 1, sizes again at `+0x70`/`+0x74`).
+- GenPipe 1 is idle (control 0, format `0x001c8000`, `+0x5c` = `0x100`).
+  Its power domain `disp0_gp1` (pmgr `+0x80838`) is on, as is
+  `disp0_gp0`; Linux's device tree has both disabled, so they stay as
+  iBoot leaves them. (`disp0_gp`, `+0x802c8`, listed as their parent,
+  reads 0.)
+- iBoot's 1:1 scaler state on GenPipe 0: `+0x90`, `+0x94`, `+0xa8`, `+0xac`
+  = `0x00100000` (1.0 in 12.20), `+0xb0` = 1. GenPipe 1's reset values
+  there are 0 (and `+0xb0` = `0x1111`): the first overlay test showed the
+  buffer's top rows stretched into a wide rectangle until these were set.
+
+**The overlay plane** (patch 0031, Android 0007): GenPipe 1 as a DRM
+overlay above the primary, a source rectangle and a position, no scaling,
+XRGB/ARGB/XBGR/ABGR8888, premultiplied alpha (blend slot 1 `0x3ffffc21`,
+slot 0 `0x3ffffc30`, bypass 0); immutable zpos 0/1 and the pixel blend mode
+property for drm_hwcomposer. Off: control 0 and iBoot's blend values, also
+when parking for a kexec (read back after one: unchanged from iBoot's).
+
+**Seen on the panel** (`kms-flip overlay`, 2026-11-22): a 512x512 ARGB8888
+square moving over a striped background, its opaque red half, its 50 %
+green quarter with the stripes dimmed behind it and its transparent
+quarter all as drawn, so slot 1 is on top and blends premultiplied. 600
+position updates in 10 s (59.96/s); primary flips unchanged (59.96/s).
+
+**Next:** Android (drm_hwcomposer assigns layers to both planes), then
+the scaler (from iOS's code, `+0xb0`-`+0x134`) if drm_hwcomposer wants
+scaled layers.
 
 ## The development loop: kexec instead of DFU (2026-11-22)
 
