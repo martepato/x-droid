@@ -324,7 +324,7 @@ phone instead of guessing.
 | K2c-1 | VM switch probe (`powervr.apple_selftest=3`): which means make the GPU take a new root | **done** (2026-11-22): only the host's MMU register writes + TLB invalidation; model: one VM at a time |
 | K2c-2 | User VMs: `CREATE_VM_CONTEXT` without an Imagination memory context, A11 heaps, `pvr_apple_switch_vm()` (patch 0014); checked from userspace with `pvr-test` | **passes on the phone** (2026-11-22) |
 | K2c-3 | `SUBMIT_JOBS`: a client's render (its stream, target, colour) run through the kernel's TA/3D commands in its VM, synchronously (patches 0015-0016); checked with `pvr-cube` | **renders on the phone** (2026-11-22) |
-| K2c-4 | Render contexts, sync objects, `drm_sched`: queued renders, fences signalled after the firmware's retirement events (patch 0017); checked with `pvr-cube queue` | written, compile-checked (2026-11-22) |
+| K2c-4 | Render contexts, sync objects, `drm_sched`: queued renders, fences signalled after the firmware's retirement events (patch 0017); checked with `pvr-cube queue` | **runs on the phone** (2026-11-22) |
 
 **Running K2c-1:** as K2b, with `powervr.apple_selftest=3`. Expected: a
 `vm probe:` line per step until one says `ran on VM B`, then `back to VM
@@ -564,4 +564,29 @@ waiting for A (signalled by the first) and signalling B; the tool waits for B
 **Running K2c-4:** as K2c-3 (`powervr.apple_selftest=1`), then `pvr-cube
 queue`: both renders `ok`, last line `pvr-cube: queued renders done, in order,
 signalled`.
+
+**K2c-4 on the phone (2026-11-22, patches 0001-0017, `powervr.apple_selftest=1`).**
+
+```
+pvr-cube: 0x0100 x 0x0100 targets, queued through a render context
+  queue: both submitted after 0x00001f us, B signalled after 0x00035e us
+  queued render at 0x01e degrees: corner 0xe66337ff, centre 0xc00003ff, clear 0x00afbc cube 0x005044 untouched 0x000000  ok
+  queued render at 0x02d degrees: corner 0xe66337ff, centre 0xc00fffff, clear 0x00af10 cube 0x0050f0 untouched 0x000000  ok
+pvr-cube: queued renders done, in order, signalled
+pvr-cube: 0x0465 x 0x0984 targets, queued through a render context
+  queue: both submitted after 0x000009 us, B signalled after 0x000a86 us
+  ...  ok / ok
+```
+
+- Both `SUBMIT_JOBS` return in 9-31 us; B is signalled 0.86 ms (256x256)
+  or 2.7 ms (full panel size) after the first submission, about 1.35 ms per
+  full-size render, as the kernel's own cube.
+- Each queued render matches the synchronous render at its angle pixel for
+  pixel in the counts (30 degrees: `0xafbc` / `0x5044` at 256x256,
+  `0x23c31e` / `0x060df6` at 1125x2436, as in K2c-3).
+- The plain synchronous `pvr-cube` still passes on the same boot.
+- The first run showed the 45-degree cube in both targets: the tool's two
+  draws shared one shader block, whose vertex state program holds the
+  address of its stream's vertex pointer, so the second draw redirected the
+  first. Each draw now has its own block (a client rule, not a kernel bug).
 

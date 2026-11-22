@@ -228,9 +228,13 @@ static int queue_test(const struct gfx_target *t, x_u64 target_size)
 	for (i = 0; i < 2; i++) {
 		stream[i] = new_bo(vm.handle, 0x4000, stream_va[i], &hs[i]);
 		target[i] = new_bo(vm.handle, target_size, target_va[i], &ht[i]);
+		/*
+		 * Each draw needs its own shader block: the vertex state program
+		 * holds the address of its stream's vertex pointer.
+		 */
 		gfx_cube_mvp(i ? 45 : 30, t->width, t->height, mvp);
-		gfx_cube_draw((u8 *)stream[i], stream_va[i], (u8 *)usc,
-			      (u32)(usc_va - GFX_USC_BASE), t, mvp);
+		gfx_cube_draw((u8 *)stream[i], stream_va[i], (u8 *)usc + 0x1000 * i,
+			      (u32)(usc_va - GFX_USC_BASE) + 0x1000 * i, t, mvp);
 		for (x_u64 j = 0; j < target_size / 4; j++)
 			target[i][j] = POISON;
 	}
