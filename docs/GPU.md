@@ -2444,7 +2444,7 @@ image left).
 
 `scripts/host/gpu-cube-demo.sh [FRAMES [FPS]]` renders a cube with six
 coloured faces that turns once on the phone's screen (120 frames at 30 fps
-by default). Each frame the GPU transforms the 36 vertices by a new
+by default; seen rotating on the screen). Each frame the GPU transforms the 36 vertices by a new
 perspective/rotation matrix (vertex shader `scripts/host/kernels/vcube.metal`),
 culls the back faces, interpolates and fills the full 1125x2436 panel.
 
