@@ -2248,7 +2248,8 @@ The background program's marker is not written yet.
 carries `firmware/apple/gfx-t8015.bin` again):
 
 The triangle now renders at 512, 768, 1024 and over the whole panel,
-**1125x2436 including the areas left and right of the notch**, exact by
+**1125x2436 including the areas left and right of the notch**
+(confirmed on the glass: cyan to every edge and beside the notch), exact by
 readback (cyan clear `c00d9bff` in every pixel of rows 0-2435, neon pink
 `fff0f7c2` centred). The display scans out the full panel from
 `0x8b1624000` ("Display geometry" above); m1n1 only hides rows 0-89 from
