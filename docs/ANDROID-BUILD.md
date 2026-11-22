@@ -197,7 +197,14 @@ idles at about 3.5 % of one core. The touch module from the new
 `vendor_dlkm.img` loads, but touch stays off: its firmware
 (`apple/d221-touch-C1R1FC0,2.bin`) was in the deleted `android/firmware`
 folder, together with `apple/pmp-t8015.bin`. Both are in `firmware/apple/`
-on the Mac, to be copied back (docs/TOUCH.md, step 3).
+on the Mac. Copied back the same day (`scripts/host/ios-ssh.sh`, now with
+a repo key, see below); in the next boot the touch driver loads the
+firmware on the first try and registers the touchscreen at 11.9 s.
+
+`scripts/host/ios-ssh.sh --install-key` (run once, with palera1n's
+password) puts the repo's own key (`.cache/ios-ssh/`, git-ignored) into
+root's `authorized_keys` on the phone. From then on `ios-ssh.sh` logs in
+with the key only, so scripted iOS steps need no password.
 
 ## Known gaps for D221 once it boots
 
