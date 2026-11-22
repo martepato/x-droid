@@ -26,7 +26,7 @@ userspace (the compiler), not for the kernel.
 | K1b | Render job in C (`kernel/gfx/xdroid-gfx-render.c`): TA + 3D for a full-panel clear, checked word for word against `gpu-lab.py golden --job ta3d` (15,438 words, float register values from integer arithmetic) | **done** (identical, 2026-11-22) |
 | K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube + whole panel: **runs on the phone** (patches 0006-0007 + `m1n1-patches/0001`, 2026-11-22) |
 | K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands; steps K2a-K2d below | **done** (2026-11-22): K2a-K2d run on the phone; renders from userspace through contexts and syncobjs |
-| K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches"); steps K3a-K3d below | started (2026-11-22): the A11's pipe is iOS's block-structured UP pipe, not the A9/A10's ADBE |
+| K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches"); steps K3a-K3d below | **done** (2026-11-22): the A11's pipe is iOS's block-structured UP pipe, not the A9/A10's ADBE; KMS driver `apple-h10p`, the cube full screen at 60 fps without tearing |
 
 ## K2: the DRM interface
 
@@ -884,7 +884,7 @@ modelled on Orchard's `adbe`):
     screen showed the cube spinning correctly.
 
 **Open:** XRGB2101010 on the plane (iOS's 'w30r' word would be
-`0x017c8001`, unchecked), Mesa on top (K4), and runtime power management
+`0x017c8001`, unchecked), Mesa on top (no milestone yet), and runtime power management
 of the display.
 
 ## The development loop: kexec instead of DFU (2026-11-22)
