@@ -102,6 +102,12 @@ condition in bits 37:35 (umin `0f` -> 1, umax `17` -> 2, imin `2f` -> 5).
 An 8-bit immediate (fp: Apple's 8-bit float, 3.5 = `0x4c`) keeps its low 6
 bits in the operand byte and bits 7:6 in bits 45:44.
 
+**Memory instructions** (`05`/`45`) are the A12's encoding except bit 44
+(byte 5 bit 4, set on the A12: `05 01 04 0d 00 d4 32 00` there, `... c4 32
+00` here): base uniform pair in byte 2's low nibble and bits 27:24, the
+immediate offset in byte 2's high nibble (index 5 -> `54`), the channel
+mask and size in bytes 5-6 as applegpu decodes them for the A12.
+
 Confirmed per instruction (all pairs agree): fadd32/fmul32 D, A and B
 types, B, Am, Bm; isub D, A; imadd C; icmpsel D, B, X, Y and their types,
 cc; convert D, src, mode (bits 19:16), rounding (bit 17). Not yet: fmadd32's
