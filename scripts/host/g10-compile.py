@@ -4,6 +4,11 @@ GPU machine code on the Mac.
 
     scripts/host/g10-compile.py kernel.metal FUNCTION [-o out.bin]
     scripts/host/g10-compile.py shaders.metal FRAGMENT --vertex VERTEX [-o out]
+    scripts/host/g10-compile.py kernel.metal FUNCTION --arch applegpu_g13g
+
+--arch picks another target of Apple's compiler (applegpu-nt
+-available-archs ios 16.0): applegpu_g11p (A12), _g12p (A13), _g13g (M1),
+for comparing the A11's instruction set with the documented M1 one.
 
 Uses Xcode's Metal toolchain (a system-managed cryptex, mounted on first use
 by `xcrun metal`): metal -> AIR library, then applegpu-nt with a pipeline
@@ -61,18 +66,18 @@ def sections(d):
     return out
 
 
-def compile_kernel(source, function, out):
+def compile_kernel(source, function, out, arch="applegpu_g10p"):
     tc = toolchain()
     with tempfile.TemporaryDirectory() as tmp:
         air, lib, script = (os.path.join(tmp, n) for n in ("k.air", "k.metallib", "k.mtlp-json"))
-        subprocess.run([os.path.join(tc, "metal"), "-target", "air64-apple-ios16.0", "-c",
+        subprocess.run([os.path.join(tc, "metal"), "-w", "-target", "air64-apple-ios16.0", "-c",
                         source, "-o", air], check=True)
         subprocess.run([os.path.join(tc, "metallib"), air, "-o", lib], check=True)
         with open(script, "w") as f:
             json.dump({"libraries": {"paths": [{"path": lib, "label": "lib"}]},
                        "pipelines": {"compute_pipelines": [
                            {"compute_function": "alias:lib#%s" % function}]}}, f)
-        subprocess.run([os.path.join(tc, "applegpu-nt"), "-arch", "applegpu_g10p",
+        subprocess.run([os.path.join(tc, "applegpu-nt"), "-arch", arch,
                         "-platform_version", "ios", "16.0", "16.0", "-N", script, lib,
                         "-o", out], check=True)
     exe = open(out, "rb").read()
@@ -82,7 +87,8 @@ def compile_kernel(source, function, out):
     return obj
 
 
-def compile_render(source, vertex, fragment, out, pixel_format="BGRA8Unorm"):
+def compile_render(source, vertex, fragment, out, pixel_format="BGRA8Unorm",
+                   arch="applegpu_g10p"):
     """A render pipeline (vertex + fragment, one colour attachment): the
     executable's __TEXT,__vertex and __TEXT,__fragment sections are GPU
     objects like __compute (code in __TEXT,__text, compiler metadata in
@@ -91,7 +97,7 @@ def compile_render(source, vertex, fragment, out, pixel_format="BGRA8Unorm"):
     tc = toolchain()
     with tempfile.TemporaryDirectory() as tmp:
         air, lib, script = (os.path.join(tmp, n) for n in ("r.air", "r.metallib", "r.mtlp-json"))
-        subprocess.run([os.path.join(tc, "metal"), "-target", "air64-apple-ios16.0", "-c",
+        subprocess.run([os.path.join(tc, "metal"), "-w", "-target", "air64-apple-ios16.0", "-c",
                         source, "-o", air], check=True)
         subprocess.run([os.path.join(tc, "metallib"), air, "-o", lib], check=True)
         with open(script, "w") as f:
@@ -100,7 +106,7 @@ def compile_render(source, vertex, fragment, out, pixel_format="BGRA8Unorm"):
                            {"vertex_function": "alias:lib#%s" % vertex,
                             "fragment_function": "alias:lib#%s" % fragment,
                             "color_attachments": [{"pixel_format": pixel_format}]}]}}, f)
-        subprocess.run([os.path.join(tc, "applegpu-nt"), "-arch", "applegpu_g10p",
+        subprocess.run([os.path.join(tc, "applegpu-nt"), "-arch", arch,
                         "-platform_version", "ios", "16.0", "16.0", "-N", script, lib,
                         "-o", out], check=True)
     exe = open(out, "rb").read()
@@ -118,18 +124,20 @@ def main():
     ap.add_argument("source")
     ap.add_argument("function", help="compute kernel, or the fragment function with --vertex")
     ap.add_argument("--vertex", help="vertex function: compile a render pipeline")
+    ap.add_argument("--arch", default="applegpu_g10p", help="target (default applegpu_g10p)")
     ap.add_argument("-o", default=None)
     args = ap.parse_args()
-    out = args.o or os.path.splitext(args.source)[0] + ".g10p"
+    out = args.o or os.path.splitext(args.source)[0] + "." + args.arch.split("_")[-1]
     if args.vertex:
-        for stage, obj in compile_render(args.source, args.vertex, args.function, out).items():
+        for stage, obj in compile_render(args.source, args.vertex, args.function, out,
+                                         arch=args.arch).items():
             text = sections(obj).get(("__TEXT", "__text"), (0, b""))[1]
-            print("%s.%s.obj: %d bytes of G10 code" % (out, stage, len(text)))
+            print("%s.%s.obj: %d bytes of %s code" % (out, stage, len(text), args.arch))
             print(text.hex(" "))
         return
-    obj = compile_kernel(args.source, args.function, out)
+    obj = compile_kernel(args.source, args.function, out, arch=args.arch)
     text = sections(obj).get(("__TEXT", "__text"), (0, b""))[1]
-    print("%s: %d bytes of G10 code" % (out + ".obj", len(text)))
+    print("%s: %d bytes of %s code" % (out + ".obj", len(text), args.arch))
     print(text.hex(" "))
 
 
