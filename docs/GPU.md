@@ -2494,3 +2494,14 @@ culls the back faces, interpolates and fills the full 1125x2436 panel.
   (field 0). The cube shader indexes its matrix with `vertex_id >> 30` so
   Apple's compiler does not hoist the matrix load into a uniform preamble,
   which the lab does not run yet.
+- **Edge glitches in the animation: tearing.** Seen on the screen as
+  occasional small steps at the cube's edges. The GPU renders straight into
+  the buffer the display scans out, with no vsync (the 60 fps is a sleep),
+  so a scan can show part of the new frame and part of the old one, also
+  tile by tile (32x32) while the PBE stores. Only the silhouette differs
+  between frames (flat-coloured faces, constant background), so only the
+  edges show it. The fix belongs to the display side: double buffering with
+  a page flip at vblank, i.e. a display (KMS) driver that owns the scanout
+  address and the vblank interrupt (today Linux has only m1n1's static
+  framebuffer through simpledrm). Not a GPU bug; single frames read back
+  exact.
