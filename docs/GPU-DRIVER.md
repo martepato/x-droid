@@ -804,9 +804,11 @@ disp0: flip back: base 0xb1624000 (reads 0x12400000 before the commit), commit 0
   there. The flip back works the same way. A flip from the kernel is
   therefore: write the plane registers, write `0x4602c`, wait for the tag
   in `0x46030` (or the vblank interrupt, AIC 217).
-- **Not yet checked on the screen.** The probe runs about 4 s after the kernel
-  starts, and nobody was watching for the green band. The registers say the
-  pipe took the buffer.
+- **Seen on the screen.** A second run (tags 3 and 4, 28 ms and 32 ms)
+  was watched: the green band showed across the middle for three seconds,
+  then the screen returned to the original image. The tag counter survives
+  a kexec (it carried on from 2), so a driver starts from the value in
+  `0x46030`, not from 0.
 - **Frame counter.** It read 53000 at 4 s into this kernel: the display has
   been running since iBoot, through the kexecs.
 
