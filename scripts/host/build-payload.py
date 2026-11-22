@@ -11,7 +11,7 @@ not need the Linux build machine. Only the kernel and m1n1 do
 step too).
 
 Adds to upstream's ramdisk, as a second cpio archive:
-  /usr/bin/regread, gfx-power  compiled from tools/regread (freestanding
+  /usr/bin/regread, gfx-power, pvr-test  compiled from tools/regread (freestanding
                                aarch64; clang + ld.lld, on macOS:
                                brew install lld)
   /usr/bin/gpu-probe           tools/regread/gpu-probe
@@ -36,7 +36,7 @@ OUT = os.path.join(REPO, "out")
 TOOLS = os.path.join(REPO, "tools", "regread")
 FIRMWARE = os.path.join(REPO, "firmware")
 DEFAULT_BOOTARGS = "earlycon console=tty0 console=ttySAC0,115200 loglevel=7"
-C_TOOLS = ["regread", "gfx-power"]
+C_TOOLS = ["regread", "gfx-power", "pvr-test"]
 SCRIPTS = ["gpu-probe"]
 LD_LLD_CANDIDATES = ["/opt/homebrew/bin/ld.lld", "/opt/homebrew/opt/lld/bin/ld.lld",
                      "/usr/local/bin/ld.lld", "/usr/lib/llvm-18/bin/ld.lld"]

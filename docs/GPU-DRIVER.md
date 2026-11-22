@@ -322,7 +322,7 @@ phone instead of guessing.
 | | Step | Status |
 | --- | --- | --- |
 | K2c-1 | VM switch probe (`powervr.apple_selftest=3`): which means make the GPU take a new root | **done** (2026-11-22): only the host's MMU register writes + TLB invalidation; model: one VM at a time |
-| K2c-2 | User VMs: `CREATE_VM_CONTEXT` without an Imagination memory context, the driver's reserved pages mapped into each, the VM model from K2c-1 | |
+| K2c-2 | User VMs: `CREATE_VM_CONTEXT` without an Imagination memory context, A11 heaps, `pvr_apple_switch_vm()` (patch 0014); checked from userspace with `pvr-test` | written, compile-checked (2026-11-22) |
 | K2c-3 | Render contexts and `SUBMIT_JOBS`: geometry + fragment jobs turned into Apple TA/3D commands in the work rings (one command area per engine, rules 1-5) | |
 | K2c-4 | Completion: `drm_sched` fences signalled from the firmware's events (rule 5), timeouts | |
 
@@ -356,4 +356,41 @@ self-test: cube frame 3600, 60 frames/s (last: tiler 152 us, 3D 1092 us), 7201 c
   One slot per client would need the field that selects a job's GPU
   context, which is still unknown; it can come later without changing the
   UAPI side.
+
+### K2c-2: user VMs
+
+- `CREATE_VM_CONTEXT` builds powervr's page tables for the client and skips
+  the Imagination firmware memory context (Orchard does the same).
+- **A11 heaps** (`pvr_apple.h`, reported by `DEV_QUERY` and enforced by
+  `VM_MAP`):
+
+  | Heap | Base | Size |
+  | --- | --- | --- |
+  | general | `0x20_0000_0000` | 64 GiB |
+  | USC code | `0x11_8000_0000` | 2 GiB |
+  | region headers | `0x31_0000_0000` | 256 MiB (reported as 0 without quirk 63142, as upstream) |
+  | vis test | `0x31_1000_0000` | 2 MiB |
+  | transfer frag | `0x32_0000_0000` | 16 GiB |
+  | PDS code/data | `0x36_0000_0000` | 4 GiB |
+
+  Shader code must lie in the 4 GiB from the USC base (`P+0x10` =
+  `0x11_0000_0000`); the kernel keeps that window's first 2 GiB (its shader
+  page). Everything stays below 2^38, the A10's data-address limit (Orchard),
+  until the A11's is known, and clear of the kernel's GPU addresses (VA 0,
+  `0x15_...` data pages, `0x16_...` tiler heap, `0x18_...` scanout buffer),
+  which K2c-3's commands will map into client VMs as reserved pages.
+- `pvr_apple_switch_vm()`: one VM at a time, with K2c-1's writes; a VM that
+  goes away while active hands the GPU back to the kernel VM context. Used
+  by K2c-3's job submission.
+- **`pvr-test`** (`tools/regread/pvr-test.c`, in the payload as
+  `/usr/bin/pvr-test`): queries the GPU, the heaps and the static data areas,
+  creates a VM and a 64 KiB buffer, writes it through its CPU mapping, maps
+  it in the general and USC heaps, checks that mappings at the kernel's GPU
+  addresses are refused, unmaps, checks that `CREATE_CONTEXT` is still
+  refused, and frees everything. Its UAPI definitions
+  (`tools/regread/pvr-uapi.h`) were checked against the pinned kernel's
+  installed headers.
+
+**Running K2c-2:** as K2b (`powervr.apple_selftest=2`), then on the phone
+`pvr-test`: every line `ok`, last line `pvr-test: all checks passed`.
 

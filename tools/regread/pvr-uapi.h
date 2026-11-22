@@ -1,0 +1,121 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * The parts of the powervr DRM UAPI (include/uapi/drm/pvr_drm.h, drm.h)
+ * that pvr-test uses, for a freestanding build without kernel headers.
+ * Layouts and ioctl numbers were checked against the pinned kernel's
+ * installed UAPI headers (sizeof, offsetof and the DRM_IOCTL_* values).
+ */
+#ifndef XDROID_PVR_UAPI_H
+#define XDROID_PVR_UAPI_H
+
+typedef unsigned long long x_u64;
+typedef unsigned int x_u32;
+
+/* asm-generic/ioctl.h: dir << 30 | size << 16 | type << 8 | nr */
+#define X_IOC(dir, nr, size)	((unsigned long)(dir) << 30 | (unsigned long)(size) << 16 | \
+				 (unsigned long)'d' << 8 | (nr))
+#define X_IOW(nr, type)		X_IOC(1, nr, sizeof(type))
+#define X_IOWR(nr, type)	X_IOC(3, nr, sizeof(type))
+#define X_DRM_COMMAND_BASE	0x40
+
+struct x_pvr_obj_array {
+	x_u32 stride;
+	x_u32 count;
+	x_u64 array;
+};
+
+struct x_pvr_dev_query_gpu_info {
+	x_u64 gpu_id;
+	x_u32 num_phantoms;
+	x_u32 _padding_c;
+};
+
+struct x_pvr_heap {
+	x_u64 base;
+	x_u64 size;
+	x_u32 flags;
+	x_u32 page_size_log2;
+};
+
+struct x_pvr_dev_query_heap_info {
+	struct x_pvr_obj_array heaps;
+};
+
+struct x_pvr_dev_query_static_data_areas {
+	struct x_pvr_obj_array static_data_areas;
+};
+
+#define X_PVR_DEV_QUERY_GPU_INFO_GET		0
+#define X_PVR_DEV_QUERY_HEAP_INFO_GET		4
+#define X_PVR_DEV_QUERY_STATIC_DATA_AREAS_GET	5
+
+struct x_pvr_dev_query_args {
+	x_u32 type;
+	x_u32 size;
+	x_u64 pointer;
+};
+
+#define X_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS	(1ULL << 2)
+
+struct x_pvr_create_bo_args {
+	x_u64 size;
+	x_u32 handle;
+	x_u32 _padding_c;
+	x_u64 flags;
+};
+
+struct x_pvr_get_bo_mmap_offset_args {
+	x_u32 handle;
+	x_u32 _padding_4;
+	x_u64 offset;
+};
+
+struct x_pvr_vm_context_args {		/* create and destroy */
+	x_u32 handle;
+	x_u32 _padding_4;
+};
+
+struct x_pvr_vm_map_args {
+	x_u32 vm_context_handle;
+	x_u32 flags;
+	x_u64 device_addr;
+	x_u32 handle;
+	x_u32 _padding_14;
+	x_u64 offset;
+	x_u64 size;
+};
+
+struct x_pvr_vm_unmap_args {
+	x_u32 vm_context_handle;
+	x_u32 _padding_4;
+	x_u64 device_addr;
+	x_u64 size;
+};
+
+struct x_pvr_create_context_args {
+	x_u32 type;
+	x_u32 flags;
+	int priority;
+	x_u32 handle;
+	x_u64 static_context_state;
+	x_u32 static_context_state_len;
+	x_u32 vm_context_handle;
+	x_u64 callstack_addr;
+};
+
+struct x_gem_close {
+	x_u32 handle;
+	x_u32 pad;
+};
+
+#define X_IOCTL_PVR_DEV_QUERY		X_IOWR(X_DRM_COMMAND_BASE + 0x00, struct x_pvr_dev_query_args)
+#define X_IOCTL_PVR_CREATE_BO		X_IOWR(X_DRM_COMMAND_BASE + 0x01, struct x_pvr_create_bo_args)
+#define X_IOCTL_PVR_GET_BO_MMAP_OFFSET	X_IOWR(X_DRM_COMMAND_BASE + 0x02, struct x_pvr_get_bo_mmap_offset_args)
+#define X_IOCTL_PVR_CREATE_VM_CONTEXT	X_IOWR(X_DRM_COMMAND_BASE + 0x03, struct x_pvr_vm_context_args)
+#define X_IOCTL_PVR_DESTROY_VM_CONTEXT	X_IOW(X_DRM_COMMAND_BASE + 0x04, struct x_pvr_vm_context_args)
+#define X_IOCTL_PVR_VM_MAP		X_IOW(X_DRM_COMMAND_BASE + 0x05, struct x_pvr_vm_map_args)
+#define X_IOCTL_PVR_VM_UNMAP		X_IOW(X_DRM_COMMAND_BASE + 0x06, struct x_pvr_vm_unmap_args)
+#define X_IOCTL_PVR_CREATE_CONTEXT	X_IOWR(X_DRM_COMMAND_BASE + 0x07, struct x_pvr_create_context_args)
+#define X_IOCTL_GEM_CLOSE		X_IOW(0x09, struct x_gem_close)
+
+#endif
