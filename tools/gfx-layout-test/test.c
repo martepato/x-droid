@@ -17,6 +17,28 @@ static unsigned char *slurp(const char *path, size_t *len)
 	return b;
 }
 
+struct run { u64 va, pa, size; u32 flags; };
+static struct run runs[256];
+static int nruns;
+
+static int record(void *priv, u64 va, u64 pa, u64 size, u32 flags)
+{
+	(void)priv;
+	if (nruns == 256)
+		return -1;
+	runs[nruns++] = (struct run){ va, pa, size, flags };
+	return 0;
+}
+
+/* a run with exactly these values */
+static int has_run(u64 va, u64 pa, u64 size, u32 flags)
+{
+	for (int i = 0; i < nruns; i++)
+		if (runs[i].va == va && runs[i].pa == pa && runs[i].size == size && runs[i].flags == flags)
+			return 1;
+	return 0;
+}
+
 static int compare(const char *name, const unsigned char *got, const unsigned char *want, size_t len, size_t base)
 {
 	int bad = 0;
@@ -51,6 +73,29 @@ int main(int argc, char **argv)
 	int bad = compare("win", win + GFX_WIN_INIT, gwin, wl, GFX_WIN_INIT)
 		+ compare("heap", heap, gheap, hl, 0);
 	printf("init message %#llx; layout %s (%d differing words)\n", msg, bad ? "MISMATCH" : "identical to the lab", bad);
+
+	/* the root setter changes the 32 roots and nothing else */
+	{
+		unsigned char *h2 = malloc(GFX_HEAP_MAPPED);
+		u32 roots = 0;
+		int rbad = 0;
+
+		memcpy(h2, heap, GFX_HEAP_MAPPED);
+		gfx_layout_set_gpu_root(h2, 0x812345c000ULL);
+		memcpy(&roots, heap + GFX_HEAP_T + 0x914c, 4);
+		roots -= GFX_FW_VA_HEAP;
+		for (size_t i = 0; i < GFX_HEAP_MAPPED; i += 8) {
+			u64 a, b;
+			memcpy(&a, heap + i, 8); memcpy(&b, h2 + i, 8);
+			if (i >= roots && i < roots + 8 * GFX_CONTEXTS)
+				rbad += b != 0x812345c000ULL || a != heap_pa + GFX_HEAP_GPU_ROOT;
+			else
+				rbad += a != b;
+		}
+		printf("root setter: roots at heap %#x, %s\n", roots, rbad ? "WRONG" : "only the 32 roots changed");
+		bad += rbad != 0;
+		free(h2);
+	}
 
 	/* the render job: the canonical full-panel clear (gpu-lab.py golden --job ta3d) */
 	snprintf(path, sizeof path, "%s/job.words", dir);
@@ -93,6 +138,32 @@ int main(int argc, char **argv)
 		cbad = compare("cube", got, want, GFX_HEAP_JOB_SPAN, 0);
 		printf("cube frame: %s (%d differing words)\n", cbad ? "MISMATCH" : "identical to the lab", cbad);
 		bad += cbad;
+
+		/* its GPU mappings, read back from the (lab-identical) tables */
+		{
+			u64 pages = 0, fb0 = t.fb_pa & ~0x3fffULL;
+			int err = gfx_job_mappings(got, heap_pa, GFX_HEAP_JOB_SPAN, record, NULL), mbad = 0;
+
+			printf("GPU mappings: %d runs (err %d)\n", nruns, err);
+			for (int i = 0; i < nruns; i++) {
+				printf("  va %#012llx -> pa %#011llx  %6llu KiB%s\n", (unsigned long long)runs[i].va,
+				       (unsigned long long)runs[i].pa, (unsigned long long)runs[i].size >> 10,
+				       runs[i].flags & GFX_MAP_PM ? "  PM" : "");
+				pages += runs[i].size / GFX_GPU_PAGE;
+				if (i && runs[i].va < runs[i - 1].va + runs[i - 1].size)
+					mbad++;
+			}
+			mbad += err != 0;
+			mbad += !has_run(GFX_TA_HEAP_VA, heap_pa + GFX_TA_HEAP, GFX_TA_HEAP_SIZE, GFX_MAP_PM);
+			mbad += !has_run(GFX_USC_BASE, heap_pa + 0x110000, GFX_GPU_PAGE, 0);
+			{	/* the framebuffer: every page from GFX_FB_VA, contiguous */
+				u64 fbsize = (t.fb_pa - fb0 + 4ULL * t.stride_px * t.rows + 0x3fff) & ~0x3fffULL;
+				mbad += !has_run(GFX_FB_VA, fb0, fbsize, 0);
+			}
+			printf("GPU mappings: %llu pages, %s\n", (unsigned long long)pages,
+			       mbad ? "UNEXPECTED" : "tiler heap, shader page and framebuffer as expected");
+			bad += mbad;
+		}
 
 		/* animation frames: the lab's anim_frame commands against gfx_frame_ta/_3d */
 		for (int k = 1; k <= 300; k += 299) {

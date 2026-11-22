@@ -77,7 +77,7 @@ variant keeps the first part and replaces the second:
 | | What | Status |
 | --- | --- | --- |
 | K2a | powervr probes the A11, boots the firmware, sends the init data; the gfx-kf self-tests (clear, endless cube) run from powervr (patches 0008-0009, `CONFIG_DRM_POWERVR_APPLE`) | **runs on the phone** (2026-11-22): probe, firmware init, endless cube, `renderD128` |
-| K2b | Jobs on powervr's VM: the kernel VM context's root at `T+0x914c`, the self-test's buffers as GEM objects mapped through `pvr_vm_map()` instead of the heap's own page tables | |
+| K2b | Jobs on powervr's page tables: the kernel VM context's root at `T+0x914c`, the self-test's memory mapped through powervr's MMU code instead of the heap's own tables (patches 0011-0012) | written, host-tested and compile-checked (2026-11-22) |
 | K2c | `CREATE_VM_CONTEXT`, `CREATE_CONTEXT` and `SUBMIT_JOBS` (geometry + fragment) translated into Apple TA/3D commands, completion through the firmware's stamps and `drm_sched` fences | |
 | K2d | A userspace test: allocate, map, submit a clear and the cube through the UAPI | |
 
@@ -226,4 +226,44 @@ powervr 204000000.gpu: self-test: cube frame 3600, 60 frames/s (last: tiler 153 
   and it now sends one completion message per command (7201 for frame 0's
   two commands plus 3600 frames of two), where it sent about 0.65 per
   command before: each retirement is handled on its own.
+
+### K2b: the GPU on powervr's page tables
+
+The firmware takes each GPU context's page-table root by physical address
+from the array at `T+0x914c`. K2a pointed all of them at the lab's root in
+the heap (`GFX_HEAP_GPU_ROOT`); K2b points them at the kernel VM context's
+root (`pvr_vm_get_page_table_root_addr()`, `gfx_layout_set_gpu_root()`) and
+builds the self-test's mappings with powervr's MMU code.
+
+- **Same translations as the lab, by construction.** The render job keeps
+  writing the lab's tables in the heap (the golden check stays as it is);
+  `gfx_job_mappings()` reads them back as runs, and each run is mapped into
+  the kernel VM context. The host test lists the cube job's 12 runs (3928
+  pages): the tiler heap (48 MiB at `0x1600000000`, parameter-manager bit),
+  the shader page at `0x1100000000`, the data pages at `0x1500000000`, the
+  framebuffer at `0x1800000000`. It also shows two quirks of the lab's
+  tables that run on the phone today and are therefore kept: GPU VA 0-2 MiB
+  maps the framebuffer's first 2 MiB (the VA 0 table and the framebuffer's
+  first L2 table share heap `0x10d000`, and the framebuffer is written
+  last), and the 3D job remaps data pages 11 and 12 (the tiler's scissor and
+  depth-bias bases) onto the pages behind data pages 2 and 3.
+- **Mapping memory that is no GEM object.** The heap and the scanout buffer
+  are not GEM objects, so `pvr_vm_map_contig()` hands powervr's MMU a
+  one-entry sg table with the physical address (the GPU has no IOMMU here).
+  PTE flags: none for `PA | 1`, `DRM_PVR_BO_PM_FW_PROTECT` for bit 62.
+  Pieces stay within 2 MiB of GPU address: `pvr_mmu_op_context_create()`
+  sizes its table preallocation from the sg offset, not the address.
+- **TLB.** The mappings exist before the init message, whose generation
+  words force a full invalidation; frames reuse them unchanged.
+- **Open for K2c:** switching between VMs after init (a user VM per
+  client). Orchard's A10 writes the root and bumps the context's generation
+  (`T+0x9148`); on the A11 the firmware programs the GPU MMU (`0x17030` /
+  `0x17038`) from `T+0x914c` on its power-up path. Whether it reloads a
+  changed root on a generation change is still to be read from the firmware.
+
+Running: as K2a. Expected in addition: `GPU page-table root: the kernel VM
+context's at 0x...` and `self-test: 12 GPU mappings (3928 pages) through
+powervr's page tables`, then the cube as before (status line `0 in
+flight`). `powervr.apple_heap_tables=1` gives K2a's behaviour for
+comparison.
 

@@ -54,6 +54,19 @@ void gfx_job_cube(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 r
 /* the cube's matrix for a rotation of deg degrees (about y and x), fixed point */
 void gfx_cube_mvp(u32 deg, u32 width, u32 height, u32 mvp[16]);
 
+/*
+ * The job's GPU mappings, read back from the page tables it wrote under
+ * GFX_HEAP_GPU_ROOT (the lab's tables), for a driver that maps them
+ * through its own page tables instead: map() gets every run of 16 KiB pages
+ * contiguous in both GPU and physical address with the same flags, in
+ * address order (heap_size: the heap bytes the tables may lie in). Returns
+ * 0, the first error map() returns, or -EINVAL for a table outside the heap
+ * or an entry the lab never writes.
+ */
+#define GFX_MAP_PM	1	/* parameter-manager page (PTE bit 62) */
+int gfx_job_mappings(const u8 *heap, u64 heap_pa, u32 heap_size,
+		     int (*map)(void *priv, u64 va, u64 pa, u64 size, u32 flags), void *priv);
+
 /* animation frame k >= 1 after gfx_job_cube (see xdroid-gfx-render.c) */
 void gfx_frame_ta(u8 *heap, u32 k, const u32 mvp[16]);
 void gfx_frame_3d(u8 *heap, u32 k);

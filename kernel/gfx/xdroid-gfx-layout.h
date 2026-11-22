@@ -78,4 +78,10 @@ static inline u32 gfx_fw_va(u32 heap_off)
  */
 u64 gfx_layout_init(u8 *win, u8 *heap, u64 win_pa, u64 heap_pa);
 
+/*
+ * After gfx_layout_init: give every GPU context the page-table root at
+ * root_pa (a driver's own tables) instead of the heap's at GFX_HEAP_GPU_ROOT.
+ */
+void gfx_layout_set_gpu_root(u8 *heap, u64 root_pa);
+
 #endif

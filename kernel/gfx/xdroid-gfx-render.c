@@ -8,8 +8,10 @@
 #include "xdroid-gfx-render.h"
 
 #ifdef __KERNEL__
+#include <linux/errno.h>
 #include <linux/string.h>
 #else
+#include <errno.h>
 #include <string.h>
 #endif
 
@@ -235,6 +237,70 @@ static void gpu_map(u8 *heap, u64 heap_pa, u64 va, u32 heap_off, u32 l1, u32 l2,
 	put32(heap, GFX_HEAP_GPU_ROOT + 4 * i0, (u32)(((heap_pa + l1) >> 12) << 4) | 1);
 	put64(heap, l1 + 8 * i1, (heap_pa + l2) | 3);
 	put64(heap, l2 + 8 * i2, (heap_pa + heap_off) | leaf);
+}
+
+static u32 get32(const u8 *buf, u32 off)
+{
+	return buf[off] | buf[off + 1] << 8 | buf[off + 2] << 16 | (u32)buf[off + 3] << 24;
+}
+
+static u64 get64(const u8 *buf, u32 off)
+{
+	return get32(buf, off) | (u64)get32(buf, off + 4) << 32;
+}
+
+#define PTE_PA		0xffffffc000ULL		/* L2 entry: page PA, bits 39..14 */
+#define L1E_PA		0xfffffffc00ULL		/* L1 entry: L2 table PA, 1 KiB aligned */
+
+int gfx_job_mappings(const u8 *heap, u64 heap_pa, u32 heap_size,
+		     int (*map)(void *priv, u64 va, u64 pa, u64 size, u32 flags), void *priv)
+{
+	u64 run_va = 0, run_pa = 0, run_size = 0;
+	u32 run_flags = 0, i0, i1, i2;
+	int err;
+
+	for (i0 = 0; i0 < 1024; i0++) {
+		u32 e0 = get32(heap, GFX_HEAP_GPU_ROOT + 4 * i0);
+		u64 l1 = (u64)(e0 >> 4) << 12;
+
+		if (!(e0 & 1))
+			continue;
+		if ((e0 & 0xf) != 1 || l1 < heap_pa || l1 - heap_pa + 0x1000 > heap_size)
+			return -EINVAL;
+		for (i1 = 0; i1 < 512; i1++) {
+			u64 e1 = get64(heap, (u32)(l1 - heap_pa) + 8 * i1), l2 = e1 & L1E_PA;
+
+			if (!(e1 & 1))
+				continue;
+			if ((e1 & ~L1E_PA) != 3 || l2 < heap_pa || l2 - heap_pa + 0x400 > heap_size)
+				return -EINVAL;
+			for (i2 = 0; i2 < 128; i2++) {
+				u64 e2 = get64(heap, (u32)(l2 - heap_pa) + 8 * i2);
+				u64 va = (u64)i0 << 30 | (u64)i1 << 21 | (u64)i2 << 14, pa = e2 & PTE_PA;
+				u32 flags = e2 >> 62 & 1 ? GFX_MAP_PM : 0;
+
+				if (!(e2 & 1))
+					continue;
+				if (e2 & ~(PTE_PA | 1 | 1ULL << 62))
+					return -EINVAL;
+				if (run_size && va == run_va + run_size && pa == run_pa + run_size &&
+				    flags == run_flags) {
+					run_size += GFX_GPU_PAGE;
+					continue;
+				}
+				if (run_size) {
+					err = map(priv, run_va, run_pa, run_size, run_flags);
+					if (err)
+						return err;
+				}
+				run_va = va;
+				run_pa = pa;
+				run_size = GFX_GPU_PAGE;
+				run_flags = flags;
+			}
+		}
+	}
+	return run_size ? map(priv, run_va, run_pa, run_size, run_flags) : 0;
 }
 
 /* the region size the tiler and ISP agree on, from the tiles per macrotile */

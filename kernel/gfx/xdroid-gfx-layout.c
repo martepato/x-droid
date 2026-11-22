@@ -193,3 +193,15 @@ u64 gfx_layout_init(u8 *win, u8 *heap, u64 win_pa, u64 heap_pa)
 
 	return GFX_MSG_INIT | (win_pa + GFX_WIN_INIT);
 }
+
+void gfx_layout_set_gpu_root(u8 *heap, u64 root_pa)
+{
+	/* T+0x914c: firmware VA of the roots, one u64 physical address per context */
+	u32 roots = (heap[GFX_HEAP_T + 0x914c] | heap[GFX_HEAP_T + 0x914d] << 8 |
+		     heap[GFX_HEAP_T + 0x914e] << 16 | (u32)heap[GFX_HEAP_T + 0x914f] << 24) -
+		    GFX_FW_VA_HEAP;
+	int k;
+
+	for (k = 0; k < GFX_CONTEXTS; k++)
+		put64(heap, roots + 8 * k, root_pa);
+}
