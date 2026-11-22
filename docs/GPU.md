@@ -2248,14 +2248,19 @@ The background program's marker is not written yet.
 carries `firmware/apple/gfx-t8015.bin` again):
 
 The triangle now renders at 512, 768, 1024 and over the whole panel,
-1125x2346 (the device tree's framebuffer: 1125 x 2346, stride 4544 bytes,
-`x2r10g10b10`, exactly 0xa2a980 bytes; the memory after it is not RAM),
-exact by readback: neon pink `fff0f7c2` on black `c0000000`, every
-visible pixel through row 2345.
+**1125x2436 including the areas left and right of the notch**, exact by
+readback (cyan clear `c00d9bff` in every pixel of rows 0-2435, neon pink
+`fff0f7c2` centred). The display scans out the full panel from
+`0x8b1624000` ("Display geometry" above); m1n1 only hides rows 0-89 from
+Linux (the device tree's framebuffer is 1125 x 2346 from `0x8b1687d80`,
+stride 4544 bytes, `x2r10g10b10`). The lab now maps the whole scanout
+buffer (`XD_FB=full`, default: `FB_PA` = `0x8b1624000`, 2436 rows, ending
+at `0x8b20b2700` like Linux's part, after which there is no RAM;
+`XD_FB=linux` keeps the old view).
 
 ```
-XD_TA_HEAP=0x400000 XD_TA_HEAP_SIZE=0x3000000 XD_SIZE=1125x2346 \
-  XD_3D_FMT=bgr10a2 XD_DRAW_COLOR=1,0.06,0.94,1 XD_3D_CLEAR=0,0,0,1 \
+XD_TA_HEAP=0x400000 XD_TA_HEAP_SIZE=0x3000000 XD_SIZE=1125x2436 \
+  XD_3D_FMT=bgr10a2 XD_DRAW_COLOR=1,0.06,0.94,1 XD_3D_CLEAR=0,0.85,1,1 \
   XD_TA_DRAW=1 XD_3D_BG=clear XD_3D_PBE_FB=0,0 XD_SCREEN=0 \
   scripts/host/gpu-lab.py try --job ta3d --settle 3
 ```

@@ -671,8 +671,17 @@ def sections_of(d):
 # The phone's framebuffer (/proc/iomem): XRGB2101010, 1125 x 2346 visible,
 # stride 4544 bytes = 1136 pixels (the reserved range is 4544 * 2346 bytes;
 # simpledrm's 4500 is wrong and shears every row by 11 pixels).
-FB_PA = 0x8b1687d80
-FB_W, FB_H = 1136, 2346               # FB_W = stride in pixels: one thread each
+# The display scans out the whole panel, 1125 x 2436 from 0x8b1624000 (m1n1:
+# "fb init: 1125x2436 (30) [s=1136] @0x8b1624000"); m1n1 hides the notch by
+# handing Linux only rows 90.. ("Hiding notch, 1125x2436 -> 1125x2346 (+90)").
+# XD_FB=full (default) renders into the whole scanout buffer, including the
+# areas left and right of the notch; XD_FB=linux into Linux's part. Both end
+# at 0x8b20b2700.
+if os.environ.get("XD_FB", "full") == "linux":
+    FB_PA, FB_H = 0x8b1687d80, 2346
+else:
+    FB_PA, FB_H = 0x8b1624000, 2436
+FB_W = 1136                           # stride in pixels: one thread each
 FB_VA = 0x1800000000
 FB_L1 = 0x15c000                      # heap offsets of its page tables (free in
 FB_L2 = 0x10d000                      # compute jobs): one L1, 1 KiB L2s from here
