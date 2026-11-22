@@ -9,7 +9,7 @@
 // ios-capture-scan.py finds the render record by its markers (tan(60)/W,
 // the clear colour, the texture's GPU address).
 //
-//   capture OUTDIR [W H] [--draw] [--load] [--dontcare] [--all] [--fmt rgba8|rgba16f|bgr10a2|r8|...]
+//   capture OUTDIR [W H] [--draw] [--vbuf] [--load] [--dontcare] [--all] [--fmt rgba8|rgba16f|bgr10a2|r8|...]
 //
 // No Apple code or data; build with tools/ios-capture/build.sh.
 
@@ -29,6 +29,8 @@ static const char *kShader =
     "struct V { float4 pos [[position]]; };\n"
     "vertex V vmain(uint vid [[vertex_id]]) {\n"
     "  float2 p[3] = { float2(-0.5, -0.5), float2(0.5, -0.5), float2(0.0, 0.5) };\n"
+    "  V o; o.pos = float4(p[vid], 0.0, 1.0); return o; }\n"
+    "vertex V vbuf(uint vid [[vertex_id]], const device float2 *p [[buffer(0)]]) {\n"
     "  V o; o.pos = float4(p[vid], 0.0, 1.0); return o; }\n"
     "fragment half4 fmain(V in [[stage_in]]) { return half4(FCOLOR); }\n";
 static char g_fcolor[128] = "0.0h, 1.0h, 0.0h, 1.0h";   // --fcolor r,g,b,a
@@ -83,7 +85,7 @@ int main(int argc, char **argv) {
         }
         const char *dir = argv[1];
         NSUInteger w = 64, h = 64;
-        BOOL draw = NO, load = NO, dontcare = NO;
+        BOOL draw = NO, vbuf = NO, load = NO, dontcare = NO;
         MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;   // --fmt NAME: the render target's format
         NSUInteger bpp = 4;
         int pos = 0;
@@ -105,6 +107,8 @@ int main(int argc, char **argv) {
                 snprintf(g_fcolor, sizeof g_fcolor, "%.6fh, %.6fh, %.6fh, %.6fh", c[0], c[1], c[2], c[3]);
             } else if (!strcmp(argv[i], "--draw"))
                 draw = YES;
+            else if (!strcmp(argv[i], "--vbuf"))       // draw from a vertex buffer (vbuf, buffer 0)
+                draw = vbuf = YES;
             else if (!strcmp(argv[i], "--load"))       // loadAction Load instead of Clear
                 load = YES;
             else if (!strcmp(argv[i], "--all"))        // dump every read/write region too
@@ -174,7 +178,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-            pd.vertexFunction = [lib newFunctionWithName:@"vmain"];
+            pd.vertexFunction = [lib newFunctionWithName:vbuf ? @"vbuf" : @"vmain"];
             pd.fragmentFunction = [lib newFunctionWithName:@"fmain"];
             pd.colorAttachments[0].pixelFormat = fmt;
             pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
@@ -194,6 +198,16 @@ int main(int argc, char **argv) {
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (draw) {
             [enc setRenderPipelineState:pso];
+            if (vbuf) {
+                // the capture shader's triangle, then a marker tail to find the buffer
+                static const float v[16] = { -0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f,
+                                             1234.5f, 2345.5f, 3456.5f, 4567.5f };
+                id<MTLBuffer> vb = [dev newBufferWithBytes:v length:sizeof v
+                                                   options:MTLResourceStorageModeShared];
+                printf("vertex buffer: gpuAddress 0x%llx cpu %p\n",
+                       (unsigned long long)vb.gpuAddress, vb.contents);
+                [enc setVertexBuffer:vb offset:0 atIndex:0];
+            }
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
         [enc endEncoding];

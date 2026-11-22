@@ -27,6 +27,7 @@ it grows as the firmware tells us what it is missing.
 """
 
 import argparse
+import math
 import os
 import re
 import struct
@@ -821,6 +822,44 @@ AGC_VMAIN = bytes.fromhex(
     "c2000020 8a01c0000020 520400008 03f0119428001114380010940808101418008 01".replace(" ", ""))
 
 
+# Step 2: our own geometry. XD_DRAW_VERTS="x,y,x,y,..." (NDC, a triangle
+# list) or XD_DRAW_VERTS=1 (DEFAULT_VERTS) draws from a vertex buffer with
+# Apple's compiled vertex shader scripts/host/kernels/vbuf.metal `vbuf`
+# (position = buffer(0)[vertex_id]; build: g10-compile.py
+# scripts/host/kernels/vbuf.metal fmain --vertex vbuf -o .cache/frag/vbuf).
+# The compiler's code for iOS's capture shader equals the captured vmain byte
+# for byte; `vbuf` reads buffer(0)'s address from u0:u1 (c2 moves), as
+# compiled compute kernels do, so the vertex state program loads u0:u1 with
+# the 0x17 uniform load first.
+VERTS_OFF, VERTS_PTR_OFF = 0x1000, 0x3e8   # in the stream page: float2 vertices, their address
+
+
+def default_verts():
+    """A six-pointed star (two triangles) in the middle and a 200x200 px
+    square in the top-left corner (two triangles), in NDC for the render
+    size (x scaled so the star is regular on the panel)."""
+    W, H = render_size()
+    ax = H / W
+    r = 0.25                                            # star radius in NDC y
+    star = []
+    for k0 in (90, 270):
+        for k in range(3):
+            a = math.radians(k0 + 120 * k)
+            star += [r * ax * math.cos(a), r * math.sin(a)]
+    x0, y0 = -1 + 2 * 60 / W, 1 - 2 * 60 / H
+    x1, y1 = x0 + 2 * 200 / W, y0 - 2 * 200 / H
+    square = [x0, y0, x1, y0, x0, y1, x1, y0, x1, y1, x0, y1]
+    return star + square
+
+
+def draw_verts():
+    """The vertex list (flat x, y floats) or None for iOS's built-in triangle."""
+    v = os.environ.get("XD_DRAW_VERTS", "")
+    if not v:
+        return None
+    return default_verts() if v == "1" else [float(x) for x in v.split(",")]
+
+
 def ta_draw_stream(W, H, tx, ty):
     """The VDM stream of one draw, word for word as iOS's (only addresses
     and USC offsets are ours): 0x20000160; VDM_STATE0 0x48004000
@@ -854,12 +893,20 @@ def ta_draw_stream(W, H, tx, ty):
     words = [0x20000160, 0x48004000, 2, DRAW_VS_PROG | 1 << 2, 4]
     for n, a in ptrs[:-1]:
         words += pp(n, a)
-    words += [0x6e440600, 3, 0, 0, 0xaa] + pp(*ptrs[-1]) + [0xc0000000]
+    verts = draw_verts()
+    count = len(verts) // 2 if verts else 3              # INDEX_LIST2: index count
+    words += [0x6e440600, count, 0, 0, 0xaa] + pp(*ptrs[-1]) + [0xc0000000]
     s = struct.pack("<%dI" % len(words), *words)
     unif = [float(v) for v in os.environ.get("XD_DRAW_FS_UNIF", "").split(",") if v]
     s = s + b"\0" * (0x3c0 - len(s)) + struct.pack("<%df" % len(unif), *unif)
+    s = s + b"\0" * (VERTS_PTR_OFF - len(s)) + struct.pack("<Q", va0 + VERTS_OFF)
     s = s + b"\0" * (0x3f8 - len(s)) + struct.pack("<Q", int(os.environ.get("XD_DRAW_FS_U01", "0"), 0))
-    return s + b"\0" * (base - len(s)) + data
+    s = s + b"\0" * (base - len(s)) + data
+    if verts:
+        if VERTS_OFF + 4 * len(verts) > GPU_PAGE or len(s) > VERTS_OFF:
+            sys.exit("ERROR: too many vertices for the stream page")
+        s = s + b"\0" * (VERTS_OFF - len(s)) + struct.pack("<%df" % len(verts), *verts)
+    return s
 
 
 def draw_programs():
@@ -886,7 +933,16 @@ def draw_programs():
         fs = struct.pack("<Q", (0x17 | (n & 0x1f) << 21) | (ua >> 2) << 26) + fs
     fmain = bytes.fromhex(os.environ.get("XD_DRAW_FS", "")) or colour_pixel_shader(
         [float(v) for v in os.environ.get("XD_DRAW_COLOR", "1,0,0,1").split(",")])
-    return [(DRAW_VS_PROG, vs), (DRAW_FS_PROG, fs), (DRAW_VMAIN, AGC_VMAIN), (DRAW_FMAIN, fmain)]
+    vmain = AGC_VMAIN
+    if draw_verts():
+        obj = os.path.join(REPO, ".cache", "frag", "vbuf.vertex.obj")
+        if not os.path.exists(obj):
+            sys.exit("ERROR: compile it first: scripts/host/g10-compile.py "
+                     "scripts/host/kernels/vbuf.metal fmain --vertex vbuf -o .cache/frag/vbuf")
+        vmain = sections_of(open(obj, "rb").read())[("__TEXT", "__text")]
+        ua = GPU_DATA_VA + VERTS_PTR_OFF                 # u0:u1 = the vertex buffer's address
+        vs = struct.pack("<Q", (0x400017 & ((1 << 26) - 1)) | (ua >> 2) << 26) + vs
+    return [(DRAW_VS_PROG, vs), (DRAW_FS_PROG, fs), (DRAW_VMAIN, vmain), (DRAW_FMAIN, fmain)]
 
 
 def job_ta(heap_pa):
