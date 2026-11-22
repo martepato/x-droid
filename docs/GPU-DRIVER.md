@@ -24,7 +24,7 @@ userspace (the compiler), not for the kernel.
 | --- | --- | --- |
 | K1a | Init layout in C (`kernel/gfx/xdroid-gfx-layout.c`), byte for byte the lab's (`tools/gfx-layout-test/run.sh` against `gpu-lab.py golden`) | **done** (identical, 2026-11-22) |
 | K1b | Render job in C (`kernel/gfx/xdroid-gfx-render.c`): TA + 3D for a full-panel clear, checked word for word against `gpu-lab.py golden --job ta3d` (15,438 words, float register values from integer arithmetic) | **done** (identical, 2026-11-22) |
-| K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube + whole panel: patch 0006 + `m1n1-patches/0001`, checked on the Mac, not built yet |
+| K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube + whole panel: **runs on the phone** (patches 0006-0007 + `m1n1-patches/0001`, 2026-11-22) |
 | K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands | |
 | K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches") | |
 
@@ -87,3 +87,18 @@ messages arrive every 8 ms, two per frame), but the driver logged each of
 those messages at info level: 120 lines a second on the 115200-baud serial
 console kept the CPU printing and starved userspace (the shell no longer
 answered). Patch 0007 counts them instead.
+
+**K1 done: the kernel cube (2026-11-22, patches 0005-0007, x-droid m1n1).**
+Booted with `xdroid_gfx_kf.selftest=2`, the driver renders the cube on the
+whole panel (m1n1 passes `x-droid,hidden-rows` = 90) and keeps it turning
+from its kernel thread; the shell stays responsive:
+
+```
+gfx-kf: selftest: cube on 1125x2436 at 0x8b1624000 (stride 1136 px)
+gfx-kf: selftest: cube frame 0: tiler 573 us, 3D 1150 us; turning at 60 frames/s
+gfx-kf: cube frame 3600, 60 frames/s (last: tiler 150 us, 3D 1124 us), 5878 completion messages
+```
+
+About 1.3 ms of GPU time per full-panel frame. Fewer completion messages
+than commands: the firmware can announce several retirements with one
+message (Orchard saw the same).
