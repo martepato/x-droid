@@ -405,6 +405,19 @@ writes 1 with colour writes off, the cube drawn where the stencil equals
 pass and across two; `STENCIL_PROBE=1` draws the cube under each compare
 function (all as expected). Full-screen depth-stencil frames complete.
 
+**Depth buffers mapped page by page (2026-11-23, `0035`):** iOS's dense
+depth textures turned out to be a mapping, not a register (`docs/
+GPU-DRIVER.md` K4e): a depth buffer now reserves the Morton span in GPU
+address space and backs only the 16 KiB pages the image touches (2x2
+depth tile groups, 4x4 stencil tile groups), in row order in one buffer,
+each mapped at its Morton place. Full-screen depth takes 11.5 MB instead
+of 25.5 MB, as iOS's. On the phone: the suite all identical; full-screen
+frames with depth and with depth-stencil, and at 360x780 and 500x333,
+complete without faults (the hardware never touches the unmapped pages);
+a full-screen frame whose second cube is tested against depth reloaded
+from those pages is byte-identical to the one-pass frame, and differs
+from the frame without the depth test (the cubes overlap).
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,

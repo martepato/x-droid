@@ -1235,10 +1235,25 @@ A second iOS round (captures `p-*`, `s-*`; the capture tool gains
   `0x1ca1c0`, not the pages' `0x138000`): ISP_CTL `0x4000` (iOS's; register
   read back), ZLSCTL bits 0, 1, 5 and 1 \| 5 (M1's tiling bits), the depth
   address in `0x15310` (read back). The registers ISP_ZLS_PIXELS, ISP_ZLSCTL
-  and the bases read back as written. iOS's kernel builder takes all depth
-  words from the record as our kernel writes them, so the switch is most
-  likely a field of the firmware's 3D command outside the register blocks:
-  open.
+  and the bases read back as written.
+- **There is no switch: iOS maps its depth sparsely.** Running iOS
+  16.1.1's S copier (`0xfffffff006b642d0`, the record's block from page
+  `0x1f8`) by hand: descriptor `+0x5c0/+0x5c8` <- page `0x2e0/0x2e8`,
+  `+0x5d0/+0x5d8` <- `0x2f0/0x2f8`, `+0x5e0` <- `0x300`, `+0x5e8` <-
+  `0x328`, `+0x5f8` <- `0x350`, `+0x600` <- `0x378`, the rest of the depth
+  fields from words that are zero in every capture. Its 3D builder
+  (`0xfffffff006ba0384`; a second one at `0xfffffff006ba0600`) writes
+  block B `0x15320` <- `+0x5d8`, `0x15310` <- `+0x438` & ~0xf, `0x15318` <-
+  `+0x5c0`, `0x15328/0x15330` <- `+0x5e0/+0x5e8` (both the depth buffer),
+  `0x15338/0x15340` <- `+0x5f8/+0x600` (both the stencil plane): iOS's
+  depth registers are the kernel's, so its hardware writes the same Morton
+  layout. The difference is the memory behind it: iOS's next allocation
+  after a full-screen depth texture is 33.8 MB on (room for the 25.5 MB
+  Morton span), while the texture's memory is 11.5 MB; a 16 KiB GPU page
+  of the Morton layout is one 2x2 group of tiles (a 64x64-pixel "page" of
+  the decode), the page's index the group's Morton index; iOS backs only
+  the groups the image touches and keeps them in row order. Mesa now does
+  the same (`0035`).
 - **Stencil (Depth32Float_Stencil8)**: ISP_ZLSCTL adds stencil load
   `0x4000` and store `0x40000` (`0xe2000` stored, `0xee000` loaded and
   stored, `0x2e000` loaded only) with `0xc0000000` in the upper word; the

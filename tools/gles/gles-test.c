@@ -914,6 +914,8 @@ static void demo_draw(struct demo *d, double t, unsigned w, unsigned h)
    scene_mvp(t, w, h, -0.35f, 0.25f, 0, 1.0f, m);
    glUniformMatrix4fv(d->u_mvp, 1, GL_FALSE, m);
    glDrawArrays(GL_TRIANGLES, 0, 36);
+   if (getenv("DEMO_SPLIT"))          /* the second cube tested against loaded depth */
+      glFlush();
    scene_mvp(-1.3 * t + 0.5, w, h, 0.55f, -0.35f, 0.3f, 0.75f, m);
    glUniformMatrix4fv(d->u_mvp, 1, GL_FALSE, m);
    glDrawArrays(GL_TRIANGLES, 0, 36);
