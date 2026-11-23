@@ -253,7 +253,8 @@ buffers itself); a framebuffer object keeps GL's bottom-up rows, so the
 demo flips y in its projection and declares clockwise fronts. A GLSL
 cube (position and colour attributes, an MVP uniform, one varying, back
 faces culled) on the whole panel: **1125x2436 at 60 frames per second,
-2.2 ms per frame in GL**, plum background. Window surfaces of their own
+2.2 ms per frame in GL**, plum background; confirmed on the glass (the
+right way up, all faces, back faces culled). Window surfaces of their own
 (GBM, Android's) are the next platform step.
 
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
