@@ -44,7 +44,8 @@ N = 64                               # threads per test
 # (name, [output type, input types...], body, options)
 # body: one or more statements; t is the thread index, o the output, a/b/c
 # the inputs. options: dom = input domain ("f" any float in +-100, "fpos"
-# positive float, "i" any 32-bit, "small" 0..31, "u8"/"u16" ranges),
+# positive float, "fint" small integer-valued floats (exact arithmetic in any
+# order), "i" any 32-bit, "small" 0..31, "u8"/"u16" ranges),
 # ulp = tolerance for float outputs, n = elements per input (default 2N),
 # hw_ulp = tolerance on the GPU only (gpu-lab.py xdtest: its rcp, rsqrt, log2
 # and exp2 are within 2 ulp of the exact results the emulator computes).
@@ -114,6 +115,23 @@ TESTS = [
     ("hloop",     ["half", "half"],
      "half x = a[t]; uint n = 0; while (x > (half)1.0f && n < 20) { x = x * (half)0.75f; ++n; } "
      "o[t] = x;", {}),
+    # registers above r31 (Apple's code goes to r49 here)
+    ("regs48",    ["float4", "float4"],
+     "float4 x0 = a[t], x1 = a[t+64], x2 = a[t+128], x3 = a[t+192], x4 = a[t+256], "
+     "x5 = a[t+320], x6 = a[t+384], x7 = a[t+448], x8 = a[t+512], x9 = a[t+576], "
+     "x10 = a[t+640], x11 = a[t+704]; "
+     "float4 s = x0*x11 + x1*x10 + x2*x9 + x3*x8 + x4*x7 + x5*x6; "
+     "s += x0*x1*x2*x3 + x4*x5*x6*x7 + x8*x9*x10*x11; "
+     "o[t] = s + x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 + x11;",
+     {"n": 768, "dom": "fint"}),
+    ("iregs48",   ["uint4", "uint4"],
+     "uint4 x0 = a[t], x1 = a[t+64], x2 = a[t+128], x3 = a[t+192], x4 = a[t+256], "
+     "x5 = a[t+320], x6 = a[t+384], x7 = a[t+448], x8 = a[t+512], x9 = a[t+576], "
+     "x10 = a[t+640], x11 = a[t+704]; "
+     "uint4 s = (x0^x11) + (x1|x10) + (x2&x9) + (x3^x8) + (x4|x7) + (x5^x6); "
+     "s += (x0+x1+x2+x3) ^ (x4+x5+x6+x7) ^ (x8+x9+x10+x11); "
+     "o[t] = s + (x0^x1^x2^x3^x4^x5) + (x6|x7|x8|x9|x10|x11);",
+     {"n": 768, "dom": "i"}),
     ("if_store",  ["float", "float"],
      "if (a[t] > 0.0f) o[t] = a[t] * 2.0f; else o[t] = -a[t];", {}),
     ("if_only",   ["float", "float"], "o[t] = 1.0f; if (a[t] > 10.0f) o[t] = a[t] * 3.0f;", {}),
@@ -342,6 +360,8 @@ def gen_inputs(types, opts, rng):
             if base == "float":
                 if dom == "fpos":
                     x = rng.uniform(0.01, 100)
+                elif dom == "fint":             # small integers: exact in any order
+                    x = float(rng.randrange(-8, 8))
                 elif dom == "i":
                     x = rng.uniform(-3e9, 3e9)
                 else:

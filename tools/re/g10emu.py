@@ -92,10 +92,12 @@ class Thread:
         return sum(self.u[half + i] << (16 * i) for i in range(n))
 
     def src(self, byte, bits, imm_hi=0):
-        """A one-byte source: hint 0 = 8-bit immediate (bits 7:6 apart)."""
+        """A one-byte source: hint 0 = 8-bit immediate. The two extra bits
+        (imm_hi) are an immediate's bits 7:6, or for a register its half
+        index bits 7:6 (registers above r31)."""
         if byte >> 6 == 0:
             return (byte & 0x3f) | imm_hi << 6
-        return self.get(byte & 0x3f, bits)
+        return self.get((byte & 0x3f) | imm_hi << 6, bits)
 
 
 def mem_load(t, addr, nbytes):
@@ -120,12 +122,13 @@ def mem_store(t, addr, nbytes, v):
 
 
 def fp_src(t, byte, is32, mods_abs, mods_neg, imm_hi=0, f16src=False):
+    reg = (byte & 0x3f) | imm_hi << 6       # registers above r31: imm_hi
     if byte >> 6 == 0:
-        x = fp8((byte & 0x3f) | imm_hi << 6)
+        x = fp8(reg)
     elif is32:
-        x = f32(t.get(byte & 0x3f, 32))
+        x = f32(t.get(reg, 32))
     else:
-        x = f16(t.get(byte & 0x3f, 16))
+        x = f16(t.get(reg, 16))
     if mods_abs:
         x = abs(x)
     if mods_neg:
@@ -133,10 +136,10 @@ def fp_src(t, byte, is32, mods_abs, mods_neg, imm_hi=0, f16src=False):
     return x
 
 
-def fp_dst(t, w0, x, sat):
+def fp_dst(t, w0, x, sat, dext=0):
     if sat:
         x = 0.0 if x != x else min(max(x, 0.0), 1.0)
-    d = (w0 >> 10) & 0x3f
+    d = (w0 >> 10) & 0x3f | dext << 6
     if w0 & 0x100:
         t.put(d, 32, u32f(x))
     else:
@@ -224,8 +227,12 @@ def step(t, b, g10_len):
             fp_dst(t, w0, y, False)
             return n
         hi = (b[5] >> 4) & 3 if n == 6 else 0
-        a = fp_src(t, b[2], bool(m & 4), m & 1, m & 2)
         cmpsel = bool(sel & 1)
+        # registers above r31: 2 extension bits per operand, where the
+        # immediates keep their bits 7:6 (6 bytes: byte 5 = D 1:0, A 3:2,
+        # B 5:4; fmadd: byte 7 = D, A, B, C) - Apple's code above r31
+        ext = b[5] if n == 6 else b[7] if sel == 0xc else 0
+        a = fp_src(t, b[2], bool(m & 4), m & 1, m & 2, imm_hi=(ext >> 2) & 3)
         bhi = hi if n == 6 else (b[7] >> 4) & 3 if sel == 0xc else (m >> 6) & 3 if cmpsel else 0
         bb = fp_src(t, b[3], bool(m & 0x20), m & 8, m & 0x10, imm_hi=bhi)
         if sel == 0x8:
@@ -246,7 +253,7 @@ def step(t, b, g10_len):
             y = x if cond else yy
         else:
             raise Unsupported("fp op %x" % sel)
-        fp_dst(t, w0, y, bool(m & 0x40) and not cmpsel)
+        fp_dst(t, w0, y, bool(m & 0x40) and not cmpsel, dext=ext & 3)
         return n
 
     if op in (0x0e, 0x4e):                          # iadd / isub
@@ -266,7 +273,9 @@ def step(t, b, g10_len):
             bv = sext(bv, bbits)
         bv <<= b[5] & 0xf
         res = a - bv if op == 0x4e else a + bv
-        t.put((w0 >> 10) & 0x3f, dbits, res & ((1 << dbits) - 1))
+        # long form: byte 7 = D 1:0, A 3:2, B 5:4 (registers above r31)
+        dext = b[7] & 3 if long_ and n == 8 else 0
+        t.put((w0 >> 10) & 0x3f | dext << 6, dbits, res & ((1 << dbits) - 1))
         return n
 
     if op == 0x8e:                                  # imad
@@ -307,14 +316,15 @@ def step(t, b, g10_len):
     if op == 0x7e:                                  # bitop
         m = b[4]
         dbits = 32 if m & 1 else 16
-        a = t.src(b[2], 32 if m & 2 else 16)
+        # byte 5: D 1:0, A 3:2, B 5:4 (registers above r31 / B's bits 7:6)
+        a = t.src(b[2], 32 if m & 2 else 16, imm_hi=(b[5] >> 2) & 3)
         bv = t.src(b[3], 32 if m & 4 else 16, imm_hi=(b[5] >> 4) & 3)
         tt = m >> 4
         res = 0
         for i in range(dbits):
             idx = ((a >> i) & 1) | ((bv >> i) & 1) << 1
             res |= ((tt >> idx) & 1) << i
-        t.put((w0 >> 10) & 0x3f, dbits, res)
+        t.put((w0 >> 10) & 0x3f | (b[5] & 3) << 6, dbits, res)
         return n
 
     if op == 0x1e and b[1] & 1:                     # icmpsel

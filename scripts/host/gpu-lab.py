@@ -767,7 +767,7 @@ def job_xdtest(heap_pa):
     dispatch job with that main program and its buffers in the output page,
     buffer i at +0x1000 * i (its address in uniforms 2i, 2i + 1, which the
     state program loads from UBLOCK), XD_THREADS = 64 in XD_GROUP (64)
-    threads per group, XD_MAIN_CHUNKS register chunks (8; more than the
+    threads per group, XD_MAIN_CHUNKS register chunks (16 = all 128; more than the
     kernel needs only costs occupancy). After the run `try` compares the
     output buffer with the emulator's."""
     case = xdtest_case()
@@ -776,7 +776,7 @@ def job_xdtest(heap_pa):
     os.environ.update({"XD_SHADER": "kernel", "XD_KERNEL": case["code"].hex(),
                        "XD_THREADS": str(case["threads"]),
                        "XD_GROUP": os.environ.get("XD_GROUP", "64"),
-                       "XD_MAIN_CHUNKS": os.environ.get("XD_MAIN_CHUNKS", "8"),
+                       "XD_MAIN_CHUNKS": os.environ.get("XD_MAIN_CHUNKS", "16"),
                        "XD_ULD_COUNT": str(2 * len(bufs))})
     lines = job_dispatch(heap_pa)
     # the output buffer explicitly zeroed (poke_blob skips zero runs)

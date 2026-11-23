@@ -106,8 +106,13 @@ Building the tests corrected the emulator several times. fma's third
 source keeps an immediate's bits 7:6 in bits 63:62. The long iadd keeps
 B's in bits 61:60: Apple encodes +1000 as `250 << 2`. The convert
 instruction's 32-bit destination is byte 4 bit 0, not header bit 8. The fp
-mask instructions are 6 bytes. Not yet: more registers than 32 and
-spilling.
+mask instructions are 6 bytes. `0007` goes past r31: up to 128
+registers, through the operand extension bits (`docs/G10-ISA.md`
+"Registers above r31") of the forms that have them (fp ALU, fmadd, bit
+ops, the long iadd, loads and stores); values touched by other forms stay
+in r0-r31, and the low registers are tried first. Not yet: spilling, and
+an allocator as frugal as Apple's (regs48: 92 registers against Apple's
+50).
 
 **Stage 2 (2026-11-23):** `gpu-lab.py try --job xdtest` runs one
 of `g10test.py`'s kernels on the phone's GPU through the lab path that

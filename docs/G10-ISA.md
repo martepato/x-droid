@@ -222,11 +222,8 @@ Fields the round trip established (beyond those above):
 - **icmpsel:** header bit 8 = 32-bit result, byte 4 bit 0 = the selected
   values X/Y are 32-bit (bits 1, 2: A, B 32-bit).
 - **Long integer forms** (bit 47) without a third source carry byte 7 bits
-  61:56 in three 2-bit groups: most likely the register extension bits
-  (G13's bits 11:10 of each operand) for halves above 63, i.e. the long form
-  is how the A11 reaches more than 32 registers (the `x2` class's bit 14 is
-  a seventh destination bit). Which group belongs to D, A and B is open;
-  the encoder carries them as one field.
+  61:56 in three 2-bit groups: the register extension bits, D 57:56, A
+  59:58, B 61:60 (see "Registers above r31").
 - Carried as raw fields (their per-bit meaning not decoded): byte 4 of
   bfi/bfeil/asr/imadd (sizes), header bit 8 of the integer classes other
   than iadd/isub.
@@ -342,6 +339,30 @@ x-droid's compiler (`docs/MESA-G10.md`) uses the same instructions. For a
 threads (the number of ifs to its loop + 2 for break, + 1 for continue)
 and recomputes the mask with `pop_exec 0`. ALU writes to r0l do not change
 the mask by themselves.
+
+## Registers above r31 (2026-11-23)
+
+An operand byte reaches 64 halves (r0-r31). The A11 has up to 128
+registers (the launch word's 16 chunks of 16 halves), and an operand's
+half index bits 7:6 sit **where an 8-bit immediate keeps its bits 7:6**,
+2 bits per operand:
+
+| Form | D | A | B | C |
+|---|---|---|---|---|
+| fp ALU, 6 bytes (fadd, fmul) | 41:40 | 43:42 | 45:44 | |
+| fmadd, 8 bytes | 57:56 | 59:58 | 61:60 | 63:62 |
+| bitop, 6 bytes | 41:40 | 43:42 | 45:44 | |
+| iadd/isub long form (bit 47) | 57:56 | 59:58 | 61:60 | |
+| device load/store | data register 41:40, base 8 bits (19:16, 39:36) | | | |
+
+From kernels with twelve live float4/uint4 values, where Apple's compiler
+goes up to r49 (`g10test.py` regs48, iregs48, inputs exact in any order of
+evaluation): `8a 2b ca 4c 24 15` = fadd32 r37, r37, r38; `0e 22 a4 b6 15
+80 00 01` = iadd r36, r18, r27; `7e a0 fe c8 67 11` = xor r52, r31, r36.
+Decoded that way, the emulator reproduces the host C results exactly. The
+6-byte iadd has no such bits (its byte 5 holds the shift and the sign
+extension); Apple uses the long form for operands above r31. Not yet
+seen: compare-selects, masks, conversions, bitfield ops, the x2 class.
 
 ## Graphics I/O, first look (2026-11-23)
 
