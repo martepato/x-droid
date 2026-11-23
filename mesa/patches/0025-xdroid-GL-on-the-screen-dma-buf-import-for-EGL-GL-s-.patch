@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 20:23:30 +0100
+Subject: [PATCH] xdroid: GL on the screen: dma-buf import for EGL, GL's
+ viewport
+
+caps.dmabuf = DRM_PRIME_CAP_IMPORT, so EGL offers
+EGL_EXT_image_dma_buf_import: the display's scanout buffers become EGL
+images through resource_from_handle and GL renders into them as
+framebuffer objects (GL_OES_EGL_image).
+
+Draws use the frontend's viewport when it sets one (GL's translate and
+scale per axis in the PPP viewport words), else the whole target y-down
+as before: a framebuffer object keeps GL's bottom-up rows, and st/mesa's
+flipped viewport for window-system buffers keeps the pbuffer triangle
+pixel-identical to Apple's render.
+
+On the phone: x-droid's gles-test show spins a GLSL cube on the whole
+screen through EGL images of the display's buffers, 1125x2436 at 60
+frames per second, 2.2 ms per frame in GL.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.h |  1 +
+ src/gallium/drivers/xdroid/xd_draw.c    | 12 ++++++++++--
+ src/gallium/drivers/xdroid/xd_screen.c  |  5 ++++-
+ src/gallium/drivers/xdroid/xd_state.c   |  4 +++-
+ 4 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index 1489679..e8ea0c5 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -41,6 +41,7 @@ struct xd_context {
+    unsigned num_vb;
+    struct xd_vertex_elements *ve;
+    struct pipe_viewport_state viewport;
++   bool has_viewport;               /* set by the frontend (GL); else the whole target */
+    struct pipe_resource *target;    /* colour buffer 0 */
+    bool clear;
+    uint32_t clear_rgba[4];
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 4d0fd45..a56dfb4 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -81,6 +81,8 @@ struct xd_draw {
+    unsigned count, cull;
+    struct pipe_resource *tex; /* referenced until the pass is submitted */
+    uint64_t sampler;
++   bool has_viewport;
++   float vp[4];               /* GL's viewport: translate x, scale x, translate y, scale y */
+ };
+ 
+ #define XD_SAMPLER_NEAREST_CLAMP 0x00c00780000e0000ull
+@@ -515,6 +517,9 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+          .vcb = vcb, .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
+          .count = draws[i].count, .cull = ctx->cull,
+          .sampler = ctx->fs_sampler ? ctx->fs_sampler : XD_SAMPLER_NEAREST_CLAMP,
++         .has_viewport = ctx->has_viewport,
++         .vp = { ctx->viewport.translate[0], ctx->viewport.scale[0],
++                 ctx->viewport.translate[1], ctx->viewport.scale[1] },
+       };
+ 
+       if (draws[i].start || draws[i].count < 3)
+@@ -650,8 +655,11 @@ xd_draw_flush(struct xd_context *ctx)
+            fs_prog | 1 << 2, nv ? varying : 0, nv ? 2 : 0 },
+          { 0x00020000, (4 + nv) << 24 | 0x010000 },
+          { 0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000 },
+-         { 0x00000c00, 0x80000000 | (tx - 1), ty - 1, fui(W / 2.0f), fui(W / 2.0f),
+-           fui(H / 2.0f), fui(-(H / 2.0f)), 0, fui(1.0f) },
++         /* the viewport (a0, m0 per axis): GL's, else the whole target y-down, as the lab */
++         { 0x00000c00, 0x80000000 | (tx - 1), ty - 1,
++           fui(dr->has_viewport ? dr->vp[0] : W / 2.0f), fui(dr->has_viewport ? dr->vp[1] : W / 2.0f),
++           fui(dr->has_viewport ? dr->vp[2] : H / 2.0f),
++           fui(dr->has_viewport ? dr->vp[3] : -(H / 2.0f)), 0, fui(1.0f) },
+          { 0x00210000, 0x1e3ce508, 0x4a0 | (dr->cull & 3) },
+          { 0x00000020, 0 },
+       };
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index b1c1b7e..1341050 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -11,6 +11,7 @@
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
+ #include "util/u_screen.h"
++#include "drm-uapi/drm.h"
+ #include "frontend/winsys_handle.h"
+ #include "xd_compiler.h"
+ #include "xd_public.h"
+@@ -190,7 +191,9 @@ xd_init_caps(struct xd_screen *screen)
+    caps->supported_prim_modes_with_restart = BITFIELD_BIT(MESA_PRIM_TRIANGLES);
+    caps->max_vertex_buffers = 16;
+    caps->max_vertex_element_src_offset = 2047;
+-   caps->packed_uniforms = true; /* load_uniform in 32-bit slots: push constants (xd_gl.c) */
++   caps->packed_uniforms = true;
++   /* EGL_EXT_image_dma_buf_import: render into other drivers' buffers (resource_from_handle) */
++   caps->dmabuf = DRM_PRIME_CAP_IMPORT; /* load_uniform in 32-bit slots: push constants (xd_gl.c) */
+    /* OpenGL ES 2.0 (st/mesa): its required extensions, GLSL ES 1.00 */
+    caps->npot_textures = true;
+    caps->blend_equation_separate = true;
+diff --git a/src/gallium/drivers/xdroid/xd_state.c b/src/gallium/drivers/xdroid/xd_state.c
+index ce0dd63..bfdde67 100644
+--- a/src/gallium/drivers/xdroid/xd_state.c
++++ b/src/gallium/drivers/xdroid/xd_state.c
+@@ -77,8 +77,10 @@ static void
+ xd_set_viewport_states(struct pipe_context *pctx, unsigned start, unsigned num,
+                        const struct pipe_viewport_state *vp)
+ {
+-   if (start == 0 && num)
++   if (start == 0 && num) {
+       xd_context(pctx)->viewport = vp[0];
++      xd_context(pctx)->has_viewport = true;
++   }
+ }
+ 
+ static void
+-- 
+2.54.0 (Apple Git-157)
+

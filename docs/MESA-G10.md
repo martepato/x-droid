@@ -243,6 +243,19 @@ gles-phone.sh`):
   normalized vertex formats, `glDrawArrays` from a first vertex other than
   0, indexed draws, window surfaces (GBM/KMS) and Android.
 
+**GL on the screen (2026-11-23, `0025`):** the screen advertises dma-buf
+import (`caps.dmabuf`), so EGL offers `EGL_EXT_image_dma_buf_import`;
+`gles-test show` makes the display's two XRGB8888 dumb buffers EGL images,
+binds them as framebuffer objects' colour buffers (`GL_OES_EGL_image`) and
+flips between them. Draws now use GL's viewport when the frontend sets one
+(the pbuffer triangle stays pixel-identical: st/mesa flips window-system
+buffers itself); a framebuffer object keeps GL's bottom-up rows, so the
+demo flips y in its projection and declares clockwise fronts. A GLSL
+cube (position and colour attributes, an MVP uniform, one varying, back
+faces culled) on the whole panel: **1125x2436 at 60 frames per second,
+2.2 ms per frame in GL**, plum background. Window surfaces of their own
+(GBM, Android's) are the next platform step.
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,

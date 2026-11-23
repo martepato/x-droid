@@ -10,6 +10,14 @@
  *                                from an attribute, a constant colour
  *                                (1, 0.06, 0.94, 1: the lab's plain mode)
  *
+ *   gles-test show SECONDS [/dev/dri/card1]
+ *                                a GLSL spinning cube on the whole screen:
+ *                                the display's two XRGB8888 dumb buffers
+ *                                imported as EGL images
+ *                                (EGL_EXT_image_dma_buf_import) and bound
+ *                                as framebuffer objects' colour buffers
+ *                                (GL_OES_EGL_image), one page flip per frame
+ *
  * EGL on the surfaceless platform (EGL_MESA_platform_surfaceless: Mesa
  * finds the render node itself), a GLES2 context and a 64x64 pbuffer.
  * Prints what EGL and GL report and the first pixels; OUT gets the 64x64
@@ -26,9 +34,20 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <sys/ioctl.h>
+#include <time.h>
+
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
+
+#include "drm-uapi/drm.h"
+#include "drm-uapi/drm_fourcc.h"
+#include "drm-uapi/drm_mode.h"
 
 #define W 64
 #define H 64
@@ -89,16 +108,238 @@ static GLuint shader(GLenum type, const char *src)
    return s;
 }
 
+/* ---- show: a GL cube on the screen ---- */
+
+static int kms(int fd, unsigned long req, void *arg)
+{
+   int r;
+
+   do {
+      r = ioctl(fd, req, arg);
+   } while (r == -1 && (errno == EINTR || errno == EAGAIN));
+   return r == -1 ? -errno : 0;
+}
+
+static double now_s(void)
+{
+   struct timespec ts;
+
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void mat_mul(float r[16], const float a[16], const float b[16])
+{
+   float t[16];
+
+   for (int c = 0; c < 4; ++c)          /* column-major */
+      for (int rw = 0; rw < 4; ++rw) {
+         t[c * 4 + rw] = 0;
+         for (int k = 0; k < 4; ++k)
+            t[c * 4 + rw] += a[k * 4 + rw] * b[c * 4 + k];
+      }
+   memcpy(r, t, sizeof(t));
+}
+
+/* the lab's cube (gpu-lab.py cube_mvp), y flipped for a framebuffer object
+ * scanned out top row first, column-major */
+static void cube_mvp(double t, unsigned w, unsigned h, float m[16])
+{
+   const float n = 1, f = 10, sx = 0.8f * sqrtf(4.5f * 4.5f - 3) / sqrtf(3);
+   const float cy = cosf(t), sy = sinf(t), cx = cosf(0.7f * t), sxr = sinf(0.7f * t);
+   const float proj[16] = { sx, 0, 0, 0, 0, -sx * w / h, 0, 0, 0, 0, f / (n - f), -1,
+                            0, 0, n * f / (n - f), 0 };
+   const float view[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -4.5f, 1 };
+   const float ry[16] = { cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1 };
+   const float rx[16] = { 1, 0, 0, 0, 0, cx, sxr, 0, 0, -sxr, cx, 0, 0, 0, 0, 1 };
+
+   mat_mul(m, ry, rx);
+   mat_mul(m, view, m);
+   mat_mul(m, proj, m);
+}
+
+/* 36 vertices: x y z, r g b a (the lab's cube_tris) */
+static void cube_verts(float *out)
+{
+   static const int faces[6][5] = {
+      { 0, 1, 1, 0, 0 }, { 0, -1, 0, 1, 1 }, { 1, 1, 0, 1, 0 },
+      { 1, -1, 1, 0, 1 }, { 2, 1, 0, 0, 1 }, { 2, -1, 1, 1, 0 },
+   };
+   static const int quad[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
+   static const int order[6] = { 0, 1, 2, 0, 2, 3 };
+   int n = 0;
+
+   for (int fc = 0; fc < 6; ++fc) {
+      int ax = faces[fc][0], sg = faces[fc][1], u = (ax + 1) % 3, v = (ax + 2) % 3;
+      for (int i = 0; i < 6; ++i) {
+         float q[3];
+         q[ax] = sg;
+         q[u] = quad[order[i]][0] * sg;
+         q[v] = quad[order[i]][1];
+         out[n++] = q[0]; out[n++] = q[1]; out[n++] = q[2];
+         out[n++] = faces[fc][2]; out[n++] = faces[fc][3]; out[n++] = faces[fc][4]; out[n++] = 1;
+      }
+   }
+}
+
+static int show(EGLDisplay dpy, double seconds, const char *card_path)
+{
+   int card = open(card_path, O_RDWR | O_CLOEXEC);
+   uint32_t crtcs[4], conns[4];
+   struct drm_mode_modeinfo modes[8];
+   struct drm_mode_card_res res = {0};
+   struct drm_mode_get_connector conn = {0};
+
+   if (card < 0 || kms(card, DRM_IOCTL_MODE_GETRESOURCES, &res) || !res.count_crtcs ||
+       !res.count_connectors || res.count_crtcs > 4 || res.count_connectors > 4)
+      die("no KMS display");
+   res.count_fbs = res.count_encoders = 0;
+   res.crtc_id_ptr = (uintptr_t)crtcs;
+   res.connector_id_ptr = (uintptr_t)conns;
+   kms(card, DRM_IOCTL_MODE_GETRESOURCES, &res);
+   conn.connector_id = conns[0];
+   kms(card, DRM_IOCTL_MODE_GETCONNECTOR, &conn);
+   if (!conn.count_modes)
+      die("no display mode");
+   conn.count_modes = conn.count_modes > 8 ? 8 : conn.count_modes;
+   conn.count_props = conn.count_encoders = 0;
+   conn.modes_ptr = (uintptr_t)modes;
+   kms(card, DRM_IOCTL_MODE_GETCONNECTOR, &conn);
+   unsigned w = modes[0].hdisplay, h = modes[0].vdisplay;
+
+   PFNEGLCREATEIMAGEKHRPROC create_image =
+      (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+   PFNGLEGLIMAGETARGETRENDERBUFFERSTORAGEOESPROC rb_storage =
+      (PFNGLEGLIMAGETARGETRENDERBUFFERSTORAGEOESPROC)eglGetProcAddress(
+         "glEGLImageTargetRenderbufferStorageOES");
+   if (!create_image || !rb_storage ||
+       !strstr(eglQueryString(dpy, EGL_EXTENSIONS), "EGL_EXT_image_dma_buf_import"))
+      die("no EGL_EXT_image_dma_buf_import / GL_OES_EGL_image");
+
+   GLuint fbo[2], rbo[2];
+   uint32_t fb[2];
+   glGenFramebuffers(2, fbo);
+   glGenRenderbuffers(2, rbo);
+   for (int i = 0; i < 2; ++i) {
+      struct drm_mode_create_dumb c = { .height = h, .width = w, .bpp = 32 };
+      struct drm_mode_fb_cmd2 f = { .width = w, .height = h, .pixel_format = DRM_FORMAT_XRGB8888 };
+      struct drm_prime_handle ex = { .flags = DRM_CLOEXEC | DRM_RDWR };
+      if (kms(card, DRM_IOCTL_MODE_CREATE_DUMB, &c))
+         die("CREATE_DUMB");
+      f.handles[0] = ex.handle = c.handle;
+      f.pitches[0] = c.pitch;
+      if (kms(card, DRM_IOCTL_MODE_ADDFB2, &f) || kms(card, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ex))
+         die("ADDFB2 / PRIME export");
+      fb[i] = f.fb_id;
+      const EGLint ia[] = {
+         EGL_WIDTH, (EGLint)w, EGL_HEIGHT, (EGLint)h,
+         EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_XRGB8888,
+         EGL_DMA_BUF_PLANE0_FD_EXT, ex.fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+         EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)c.pitch, EGL_NONE,
+      };
+      EGLImageKHR img = create_image(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, ia);
+      close(ex.fd);
+      if (img == EGL_NO_IMAGE_KHR)
+         die("eglCreateImageKHR (dma-buf)");
+      glBindRenderbuffer(GL_RENDERBUFFER, rbo[i]);
+      rb_storage(GL_RENDERBUFFER, img);
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo[i]);
+      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+         die("the display buffer's framebuffer is incomplete");
+   }
+
+   GLuint prog = glCreateProgram();
+   glAttachShader(prog, shader(GL_VERTEX_SHADER,
+                               "uniform mat4 u_mvp;\n"
+                               "attribute vec3 a_pos;\n"
+                               "attribute vec4 a_col;\n"
+                               "varying vec4 v_col;\n"
+                               "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0); v_col = a_col; }\n"));
+   glAttachShader(prog, shader(GL_FRAGMENT_SHADER,
+                               "precision mediump float;\n"
+                               "varying vec4 v_col;\n"
+                               "void main() { gl_FragColor = v_col; }\n"));
+   glBindAttribLocation(prog, 0, "a_pos");
+   glBindAttribLocation(prog, 1, "a_col");
+   glLinkProgram(prog);
+   GLint ok;
+   glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+   if (!ok)
+      die("link");
+   glUseProgram(prog);
+   GLint u_mvp = glGetUniformLocation(prog, "u_mvp");
+   static float verts[36 * 7];
+   cube_verts(verts);
+   GLuint vbo;
+   glGenBuffers(1, &vbo);
+   glBindBuffer(GL_ARRAY_BUFFER, vbo);
+   glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 28, (void *)0);
+   glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 28, (void *)12);
+   glEnableVertexAttribArray(0);
+   glEnableVertexAttribArray(1);
+   glEnable(GL_CULL_FACE);
+   glCullFace(GL_BACK);
+   glFrontFace(GL_CW);        /* the y flip mirrors the winding */
+   glViewport(0, 0, w, h);
+   printf("gles-test show: %ux%u, a GLSL cube into the display's buffers through EGL images\n", w, h);
+
+   double t0 = now_s(), gl = 0;
+   unsigned frames = 0;
+   for (unsigned i = 0;; ++i) {
+      int back = i & 1;
+      float m[16];
+
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo[back]);
+      cube_mvp(i * M_PI / 180.0, w, h, m);
+      double g0 = now_s();
+      glUniformMatrix4fv(u_mvp, 1, GL_FALSE, m);
+      glClearColor(0.45f, 0.1f, 0.35f, 1.0f);   /* plum: unlike the gallium demos' blue */
+      glClear(GL_COLOR_BUFFER_BIT);
+      glDrawArrays(GL_TRIANGLES, 0, 36);
+      glFinish();
+      gl += now_s() - g0;
+      if (i == 0) {
+         struct drm_mode_crtc c = {
+            .set_connectors_ptr = (uintptr_t)&conns[0], .count_connectors = 1,
+            .crtc_id = crtcs[0], .fb_id = fb[back], .mode_valid = 1, .mode = modes[0],
+         };
+         if (kms(card, DRM_IOCTL_MODE_SETCRTC, &c))
+            die("SETCRTC");
+         t0 = now_s();
+         gl = 0;
+         continue;
+      }
+      struct drm_mode_crtc_page_flip pf = {
+         .crtc_id = crtcs[0], .fb_id = fb[back], .flags = DRM_MODE_PAGE_FLIP_EVENT,
+      };
+      if (kms(card, DRM_IOCTL_MODE_PAGE_FLIP, &pf))
+         die("PAGE_FLIP");
+      struct drm_event_vblank ev;
+      while (read(card, &ev, sizeof(ev)) > 0 && ev.base.type != DRM_EVENT_FLIP_COMPLETE)
+         ;
+      frames++;
+      if (now_s() - t0 >= seconds)
+         break;
+   }
+   double secs = now_s() - t0;
+   printf("gles-test show: %u frames in %.1f s: %.1f frames/s, %.2f ms per frame in GL\n", frames,
+          secs, frames / secs, 1000 * gl / (frames + 1));
+   return 0;
+}
+
 int main(int argc, char **argv)
 {
    struct sigaction sa = { .sa_sigaction = crashed, .sa_flags = SA_SIGINFO };
    sigaction(SIGSEGV, &sa, NULL);
    sigaction(SIGBUS, &sa, NULL);
    int tri = argc > 1 && !strcmp(argv[1], "tri");
-   const char *out = argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
+   int showing = argc > 2 && !strcmp(argv[1], "show");
+   const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
-   if (argc < 2 || (!tri && strcmp(argv[1], "clear")) || (tri && argc < 3)) {
-      fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT]\n");
+   if (argc < 2 || (!tri && !showing && strcmp(argv[1], "clear")) || (tri && argc < 3)) {
+      fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card]\n");
       return 1;
    }
 
@@ -135,6 +376,8 @@ int main(int argc, char **argv)
           glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION),
           glGetString(GL_SHADING_LANGUAGE_VERSION));
 
+   if (showing)
+      return show(dpy, atof(argv[2]), argc > 3 ? argv[3] : "/dev/dri/card1");
    glViewport(0, 0, W, H);
    if (!tri) {
       glClearColor(0.2f, 0.4f, 0.8f, 1.0f);
