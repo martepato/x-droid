@@ -368,9 +368,19 @@ the pass, so the tile's depth survives them (the depth-tested cube with
 a `glTexSubImage2D` between its draws: one pass, identical). Depth still
 does not survive a pass that does end: loading and storing it (ZLS)
 needs an iOS capture of a depth load/store pass first (Orchard's A10
-notes: iOS's ZLS words alone left stores incomplete). Also open: a
-buffer rewritten between recorded draws (buffer maps never wait for the
-pass, so a draw recorded earlier reads the new contents).
+notes: iOS's ZLS words alone left stores incomplete).
+
+**Buffers rewritten between draws (2026-11-23, `0032`):** a pass runs
+when it is flushed, reading vertex and index buffers at the addresses
+recorded with each draw, and buffer maps never waited for it: a
+`glBufferSubData` or `glBufferData` between two draws changed what the
+first one drew (`gles-test suite`: 538 pixels of the cube missing). The
+pass now keeps the buffers its draws read; writing one before the pass
+ran gives the resource new storage (the old contents copied unless the
+write discards all of it; `invalidate_resource` likewise), and the old
+storage lives until the pass ran. No flush, so the tile's depth stays.
+Both cases now equal the reference, each still one pass. Buffers over
+8 MiB written partly mid-pass end the pass instead of being copied.
 
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup

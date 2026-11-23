@@ -290,6 +290,27 @@ static int suite(const char *out)
    glDrawArrays(GL_TRIANGLES, 18, 18);
    CHECK("two passes (the second loads)");
 
+   /* a vertex buffer rewritten between draws: the first draw keeps the
+    * data it was given (moved off screen, the rewritten vertices) */
+   {
+      static float moved[36 * 7];
+      memcpy(moved, v, sizeof(moved));
+      for (int i = 0; i < 18; ++i)
+         moved[7 * i] += 100.0f;
+      BEGIN();
+      glDrawArrays(GL_TRIANGLES, 0, 18);
+      glBufferSubData(GL_ARRAY_BUFFER, 0, 18 * 28, moved);
+      glDrawArrays(GL_TRIANGLES, 18, 18);
+      CHECK("buffer rewritten between draws (sub)");
+      glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STATIC_DRAW);
+      BEGIN();
+      glDrawArrays(GL_TRIANGLES, 0, 18);
+      glBufferData(GL_ARRAY_BUFFER, sizeof(moved), moved, GL_STATIC_DRAW);
+      glDrawArrays(GL_TRIANGLES, 18, 18);
+      CHECK("buffer replaced between draws (data)");
+      glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STATIC_DRAW);
+   }
+
    /* split draws, the second from vertex 6 */
    BEGIN();
    glDrawArrays(GL_TRIANGLES, 6, 30);

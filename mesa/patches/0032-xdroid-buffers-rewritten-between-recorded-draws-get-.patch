@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 21:39:06 +0100
+Subject: [PATCH] xdroid: buffers rewritten between recorded draws get new
+ storage
+
+A render pass reads vertex and index buffers when it is flushed, at the
+addresses recorded with each draw, but buffer maps never waited for it:
+a buffer rewritten between two draws changed what the earlier one drew.
+The pass now references the buffers its draws read; a write to one
+before the pass ran (map without UNSYNCHRONIZED, or invalidate_resource)
+gives the resource new storage, copying the old contents unless the
+whole resource is discarded, and keeps the old storage until the pass
+ran. No flush, so the tile's depth survives. Large partial rewrites
+(over 8 MiB) end the pass instead.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.c | 45 ++++++++++++++++++++++++-
+ src/gallium/drivers/xdroid/xd_context.h |  5 +++
+ src/gallium/drivers/xdroid/xd_draw.c    | 36 ++++++++++++++++++++
+ 3 files changed, 85 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+index 24c0648..64109c3 100644
+--- a/src/gallium/drivers/xdroid/xd_context.c
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -51,8 +51,32 @@ static void *
+ xd_buffer_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned level,
+               unsigned usage, const struct pipe_box *box, struct pipe_transfer **out)
+ {
+-   struct pipe_transfer *t = CALLOC_STRUCT(pipe_transfer);
++   struct pipe_transfer *t;
+ 
++   /*
++    * The recorded pass reads buffers when it runs, at the addresses of
++    * their storage when the draws were recorded: a write before then gets
++    * new storage (the old contents copied unless all of it is discarded),
++    * the old kept until the pass ran. Ending the pass instead would lose
++    * the tile's depth. Very large copies end the pass.
++    */
++   if ((usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
++       xd_draw_uses(xd_context(pctx), pres)) {
++      struct xd_resource *res = xd_resource(pres);
++      bool discard = usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE;
++      struct xd_bo *bo = discard || pres->width0 <= XD_RENAME_COPY_MAX
++                            ? xd_bo_create(xd_dev(pctx), res->bo->size, res->bo->heap) : NULL;
++
++      if (bo) {
++         if (!discard)
++            memcpy(bo->map, res->bo->map, pres->width0);
++         xd_draw_retire(xd_context(pctx), res->bo);
++         res->bo = bo;
++      } else {
++         xd_draw_flush(xd_context(pctx));
++      }
++   }
++   t = CALLOC_STRUCT(pipe_transfer);
+    if (!t)
+       return NULL;
+    pipe_resource_reference(&t->resource, pres);
+@@ -157,6 +181,24 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
+    return (uint8_t *)res->bo->map + box->y * res->stride + box->x * 4;
+ }
+ 
++/* glBufferData on a buffer the pass reads: new storage, nothing to keep */
++static void
++xd_invalidate_resource(struct pipe_context *pctx, struct pipe_resource *pres)
++{
++   struct xd_resource *res = xd_resource(pres);
++   struct xd_bo *bo;
++
++   if (pres->target != PIPE_BUFFER || !xd_draw_uses(xd_context(pctx), pres))
++      return;
++   bo = xd_bo_create(xd_dev(pctx), res->bo->size, res->bo->heap);
++   if (!bo) {
++      xd_draw_flush(xd_context(pctx));
++      return;
++   }
++   xd_draw_retire(xd_context(pctx), res->bo);
++   res->bo = bo;
++}
++
+ static void
+ xd_buffer_unmap(struct pipe_context *pctx, struct pipe_transfer *t)
+ {
+@@ -440,6 +482,7 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
+    p->destroy = xd_context_destroy;
+    p->flush = xd_flush;
+    p->buffer_map = xd_buffer_map;
++   p->invalidate_resource = xd_invalidate_resource;
+    p->buffer_unmap = xd_buffer_unmap;
+    p->texture_map = xd_texture_map;
+    p->texture_unmap = xd_texture_unmap;
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index a3279ad..2af5266 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -14,6 +14,7 @@
+  * compiler's uniform operands reach half 255) */
+ #define XD_CB0_MAX     512
+ #define XD_ULOAD_WORDS 32  /* one uniform load (count 32 = 0) */
++#define XD_RENAME_COPY_MAX (8 << 20) /* larger buffers rewritten mid-pass end the pass */
+ #define XD_MAX_VARYINGS 8  /* the varying table: 3 copies of 2 + 8 words in 0x80 bytes */
+ 
+ struct xd_cb {
+@@ -55,6 +56,8 @@ struct xd_context {
+    bool clear;
+    uint32_t clear_rgba[4];
+    struct util_dynarray draws;      /* struct xd_draw */
++   struct util_dynarray pass_bufs;  /* struct pipe_resource *: buffers the draws read */
++   struct util_dynarray retired;    /* struct xd_bo *: buffers' old storage the draws read */
+ };
+ 
+ static inline struct xd_context *
+@@ -82,5 +85,7 @@ void xd_draw_fini(struct xd_context *ctx);
+ void xd_draw_flush(struct xd_context *ctx);
+ /* whether the recorded pass reads or renders into a resource */
+ bool xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres);
++/* a buffer's storage the recorded pass reads, kept until the pass ran */
++void xd_draw_retire(struct xd_context *ctx, struct xd_bo *bo);
+ 
+ #endif
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index e818280..b3a4136 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -311,6 +311,20 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct
+    return v;
+ }
+ 
++/* the pass reads this buffer at the address recorded now (a write to it
++ * before the pass runs gets new storage: xd_buffer_map) */
++static void
++pass_buffer(struct xd_context *ctx, struct pipe_resource *pres)
++{
++   util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r) {
++      if (*r == pres)
++         return;
++   }
++   struct pipe_resource *ref = NULL;
++   pipe_resource_reference(&ref, pres);
++   util_dynarray_append(&ctx->pass_bufs, struct pipe_resource *, ref);
++}
++
+ /* an OpenGL fragment shader's code for a blend state (false: refused) */
+ static bool
+ xd_gl_fs_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh,
+@@ -674,6 +688,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+             return;
+          }
+          addr = xd_resource(b->buffer.resource)->bo->va + b->buffer_offset + e->src_offset;
++         pass_buffer(ctx, b->buffer.resource);
+          memcpy(attrs + 16 * a, &addr, 8);
+          memcpy(attrs + 16 * a + 8, &stride, 4);
+       }
+@@ -763,6 +778,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+                pipe_resource_reference(&d.ib, info->index.resource);
+             }
+             ib_va = xd_resource(d.ib)->bo->va + off;
++            pass_buffer(ctx, d.ib);
+          }
+          memcpy(blk, &ib_va, 8);
+          memcpy(blk + 8, &first, 4);
+@@ -1032,9 +1048,21 @@ out:
+       pipe_resource_reference(&dr->ib, NULL);
+    }
+    util_dynarray_clear(&ctx->draws);
++   util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r)
++      pipe_resource_reference(r, NULL);
++   util_dynarray_clear(&ctx->pass_bufs);
++   util_dynarray_foreach(&ctx->retired, struct xd_bo *, b)
++      xd_bo_destroy(dev, *b);
++   util_dynarray_clear(&ctx->retired);
+    ctx->clear = false;
+ }
+ 
++void
++xd_draw_retire(struct xd_context *ctx, struct xd_bo *bo)
++{
++   util_dynarray_append(&ctx->retired, struct xd_bo *, bo);
++}
++
+ /* whether the recorded pass uses a texture or index buffer, or renders into it */
+ bool
+ xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres)
+@@ -1045,6 +1073,10 @@ xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres)
+       if (dr->tex == pres || dr->ib == pres)
+          return true;
+    }
++   util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r) {
++      if (*r == pres)
++         return true;
++   }
+    return false;
+ }
+ 
+@@ -1054,6 +1086,8 @@ xd_draw_init(struct xd_context *ctx)
+    struct pipe_context *p = &ctx->base;
+ 
+    util_dynarray_init(&ctx->draws, NULL);
++   util_dynarray_init(&ctx->pass_bufs, NULL);
++   util_dynarray_init(&ctx->retired, NULL);
+    p->create_vs_state = xd_create_gfx_state;
+    p->create_fs_state = xd_create_gfx_state;
+    p->bind_vs_state = xd_bind_vs_state;
+@@ -1082,4 +1116,6 @@ xd_draw_fini(struct xd_context *ctx)
+    pipe_resource_reference(&ctx->target, NULL);
+    pipe_sampler_view_reference(&ctx->fs_view, NULL);
+    util_dynarray_fini(&ctx->draws);
++   util_dynarray_fini(&ctx->pass_bufs);
++   util_dynarray_fini(&ctx->retired);
+ }
+-- 
+2.54.0 (Apple Git-157)
+
