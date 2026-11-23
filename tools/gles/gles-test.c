@@ -578,6 +578,73 @@ static int suite(const char *out)
              d ? "DIFFERS" : "identical", d);
       bad += d != 0;
    }
+   /* 16-bit depth (a GL_DEPTH_COMPONENT16 renderbuffer: stored as 16-bit
+    * unorm, x-droid kernel patch 0038): the same cases in a framebuffer
+    * object, and a clear depth that hides about half the cube against the
+    * default framebuffer's */
+   {
+      static unsigned char half_ref[W * H * 4];
+      GLuint zfbo, zrb[2];
+      float half_z = 1.0f;
+      unsigned best = ~0u;
+      for (float z = 0.5f; z < 1.0f; z += 0.005f) {   /* the clear depth for half */
+         unsigned c = 0;
+         glClearDepthf(z);
+         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+         glDrawArrays(GL_TRIANGLES, 0, 36);
+         read_rgba(got);
+         for (int i = 0; i < W * H; ++i)
+            c += memcmp(got + 4 * i, got, 4) != 0;
+         if ((unsigned)abs((int)c - (int)drawn / 2) < best) {
+            best = abs((int)c - (int)drawn / 2);
+            half_z = z;
+            memcpy(half_ref, got, sizeof(half_ref));
+         }
+      }
+      glClearDepthf(1.0f);
+      glGenFramebuffers(1, &zfbo);
+      glGenRenderbuffers(2, zrb);
+      glBindRenderbuffer(GL_RENDERBUFFER, zrb[0]);
+      glRenderbufferStorage(GL_RENDERBUFFER, 0x8058 /* GL_RGBA8_OES */, W, H);
+      glBindRenderbuffer(GL_RENDERBUFFER, zrb[1]);
+      glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, W, H);
+      glBindFramebuffer(GL_FRAMEBUFFER, zfbo);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, zrb[0]);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, zrb[1]);
+      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+         die("16-bit depth framebuffer incomplete");
+      glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      glDrawArrays(GL_TRIANGLES, 0, 36);
+      CHECK("depth16: unculled cube, GL_LESS");
+      glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      glDrawArrays(GL_TRIANGLES, 0, 18);
+      {
+         unsigned char px1[4];
+         glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px1);
+      }
+      glDrawArrays(GL_TRIANGLES, 18, 18);
+      CHECK("depth16: kept across two passes");
+      glClearDepthf(half_z);
+      glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      glDrawArrays(GL_TRIANGLES, 0, 36);
+      glClearDepthf(1.0f);
+      read_rgba(got);
+      unsigned d = 0, n = 0;
+      for (int i = 0; i < W * H; ++i) {
+         d += memcmp(got + 4 * i, half_ref + 4 * i, 4) != 0;
+         n += memcmp(half_ref + 4 * i, half_ref, 4) != 0;
+      }
+      /* 16-bit rounding may move a pixel or two right at the clear depth */
+      char name[40];
+      snprintf(name, sizeof(name), "depth16: cleared to %.3f", half_z);
+      printf("suite: %-34s %s (%u pixels differ, %u of %u drawn)\n", name,
+             d > 8 || !n || n >= drawn ? "DIFFERS" : d ? "within rounding" : "identical", d, n,
+             drawn);
+      bad += d > 8 || !n || n >= drawn;
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      glDeleteFramebuffers(1, &zfbo);
+      glDeleteRenderbuffers(2, zrb);
+   }
    /* stencil: a quad over the left half writes 1 (no colour), the cube is
     * then drawn where the stencil equals 1; once in one pass, once with a
     * readback between (the stencil plane stored and loaded, patch 0037) */

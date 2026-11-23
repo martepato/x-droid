@@ -418,6 +418,22 @@ a full-screen frame whose second cube is tested against depth reloaded
 from those pages is byte-identical to the one-pass frame, and differs
 from the frame without the depth test (the cubes overlap).
 
+**16-bit depth (2026-11-23, `0036`, kernel `0038`):** Z16 resources are
+stored as 16-bit unorm instead of 32-bit float: half the size
+(`XD_DEPTH16_SIZE`), the clear depth an integer, the render job told by
+`XD_RENDER_DEPTH_16`. A 16 KiB page holds 2x4 tiles of 2 KiB (64x128
+pixels), so the mapping takes the group's Morton index with the x bit
+first; 5.9 MB at full screen. The `XD_DEPTH_PAD` trace now compares the
+pages written with the pages mapped (equal at full screen) and prints the
+16-bit values' range. On the phone: `gles-test suite` gains three cases in
+a framebuffer with a `GL_DEPTH_COMPONENT16` renderbuffer (the unculled
+cube, depth across two passes, and a clear depth hiding about half the
+cube, which differs from the 32-bit default framebuffer by one boundary
+pixel); all identical. The full-screen demo frame (16-bit depth) with its
+second cube tested against reloaded depth is byte-identical to the
+one-pass frame and differs from the frame without depth; the 32-bit
+depth-stencil frame is byte-identical to it too.
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,

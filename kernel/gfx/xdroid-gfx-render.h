@@ -34,6 +34,7 @@ struct gfx_target {
 	u64 depth_va;		/* 0, or a depth buffer (32-bit float, 32x32 tiles) */
 	u32 depth_clear;	/* the tiles' depth without a load, IEEE single */
 	u32 depth_load, depth_store;	/* 1: the depth buffer is loaded / stored */
+	u32 depth16;		/* 1: 16-bit unorm depth (depth_clear an integer) */
 	u64 stencil_va;		/* 0, or the stencil plane (one byte per pixel) */
 	u32 stencil_clear;	/* the tiles' stencil without a load */
 	u32 stencil_load, stencil_store;	/* 1: loaded / stored */

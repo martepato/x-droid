@@ -668,6 +668,12 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
 		blk_b[9] = (t->width - 1) | (u64)(t->height - 1) << 15;	/* 0x15320 */
 		blk_b[11] = 0x22000 | (t->depth_load ? 0x8000 : 0) |
 			    (t->depth_store ? 0x80000 : 0);			/* 0x15318 */
+		/* Depth16Unorm (iOS's d16 captures): ISP_ZLSCTL | 0x05000000
+		 * (M1's Z format field 2, and bit 24), ISP_CTL 0x44000 */
+		if (t->depth16) {
+			blk_b[11] |= 0x05000000;
+			blk_b[7] = 0x44000;					/* 0x15020 */
+		}
 		blk_b[12] = t->depth_va;				/* 0x15328 */
 		blk_b[13] = t->depth_va;				/* 0x15330 */
 	}

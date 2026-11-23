@@ -103,7 +103,7 @@ int main(int argc, char **argv)
 	if (f) {
 		unsigned char *want = calloc(1, GFX_HEAP_JOB_SPAN), *got = calloc(1, GFX_HEAP_JOB_SPAN);
 		unsigned long long off, val;
-		const struct gfx_target t = { 0x8b1624000ULL, 1136, 2436, 1125, 2436, GFX_FMT_X2R10G10B10, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+		const struct gfx_target t = { 0x8b1624000ULL, 1136, 2436, 1125, 2436, GFX_FMT_X2R10G10B10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 		const u32 rgba[4] = { gfx_f32_ratio(6, 10), gfx_f32_ratio(2, 10), gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
 		int jbad, nwords = 0;
 
@@ -125,7 +125,7 @@ int main(int argc, char **argv)
 	if (f) {
 		unsigned char *want = calloc(1, GFX_HEAP_JOB_SPAN), *got = calloc(1, GFX_HEAP_JOB_SPAN);
 		unsigned long long off, val;
-		const struct gfx_target t = { 0x8b1624000ULL, 1136, 2436, 1125, 2436, GFX_FMT_X2R10G10B10, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+		const struct gfx_target t = { 0x8b1624000ULL, 1136, 2436, 1125, 2436, GFX_FMT_X2R10G10B10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 		const u32 rgba[4] = { gfx_f32_ratio(1, 10), gfx_f32_ratio(1, 10), gfx_f32_ratio(15, 100), gfx_f32_ratio(1, 1) };
 		u32 mvp[16];
 		int cbad;
@@ -237,7 +237,7 @@ int main(int argc, char **argv)
 			/* a client frame with the kernel's own stream and target = the proven frame path */
 			{
 				unsigned char *fa = calloc(1, GFX_HEAP_JOB_SPAN), *fb = calloc(1, GFX_HEAP_JOB_SPAN);
-				const struct gfx_target small = { 0, 256, 128, 250, 120, GFX_FMT_X2R10G10B10, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+				const struct gfx_target small = { 0, 256, 128, 250, 120, GFX_FMT_X2R10G10B10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 				int fbad;
 				u32 ppp;
 

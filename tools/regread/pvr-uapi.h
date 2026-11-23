@@ -144,6 +144,7 @@ struct x_pvr_apple_render {
 #define X_PVR_APPLE_RENDER_DEPTH_STORE	(1 << 2)
 #define X_PVR_APPLE_RENDER_STENCIL_LOAD	(1 << 3)
 #define X_PVR_APPLE_RENDER_STENCIL_STORE	(1 << 4)
+#define X_PVR_APPLE_RENDER_DEPTH_16	(1 << 5)	/* 0038: 16-bit unorm depth */
 
 /* tiles start as the target's pixels instead of the clear (xrgb8888; 0035) */
 #define X_PVR_APPLE_RENDER_LOAD	(1 << 0)

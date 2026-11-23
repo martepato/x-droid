@@ -1265,12 +1265,29 @@ A second iOS round (captures `p-*`, `s-*`; the capture tool gains
   22/19/16 in Rogue's enum, read and write masks), the reference in ISPA's
   low byte, ISPCTL's two-sided bit 19 with it.
 - **D16**: ISP_ZLSCTL `| 0x05000000`, ISP_CTL bit 18, the clear as an
-  integer; not used yet (GL depth stays 32-bit float).
+  integer; used since patch 0038 (K4f).
 
 **Patch 0037** adds the stencil plane to the render job. With the
 kernel's store (Morton tiles) the plane takes one byte per pixel in the
 depth plane's tile order, measured at 1125x2436: 2740500 bytes, inside a
 quarter of the depth plane.
+
+### K4f: 16-bit depth (2026-11-23)
+
+**Patch 0038** adds `PVR_APPLE_RENDER_DEPTH_16`: the depth buffer holds
+16-bit unorm depth (no stencil plane; `depth_clear` the integer clear,
+up to `0xffff`). The registers are iOS's Depth16Unorm ones (K4e):
+ISP_ZLSCTL `| 0x05000000`, ISP_CTL `0x44000`, ISP_BGOBJDEPTH the integer.
+Measured with Mesa's marked buffer (`XD_DEPTH_PAD=2`, the demo at
+1125x2436 into a `GL_DEPTH_COMPONENT16` renderbuffer): the store wrote
+1370250 words (5481000 bytes, 2 per pixel, half the 32-bit store), the
+last at `0xc2d04c` inside half the 32-bit size (`0xc2d800`). The values
+run from `0xe36a` to `0xffff` (unorm, cleared to 1.0). The tiles keep the
+32-bit layout's Morton order at 2 KiB each, so a 16 KiB page holds a 2x4
+group (64x128 pixels, iOS's 16-bit page in the K4e decode), and the
+pages written were exactly the set that predicts (none outside it, none
+missed). Mesa maps only those pages (`0036`): 5.9 MB at full screen,
+against 11.5 MB for 32-bit depth.
 
 ## The development loop: kexec instead of DFU (2026-11-22)
 
