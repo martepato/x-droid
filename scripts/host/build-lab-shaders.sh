@@ -8,7 +8,7 @@ cd "$(dirname "$0")/../.."
 XD=.cache/mesa-lineage/build/src/xdroid/compiler/xd_compile
 [ -x "$XD" ] || { echo "ERROR: build xd_compile first (scripts/host/build-mesa-mac.sh)" >&2; exit 1; }
 mkdir -p .cache/frag/ours
-for f in vbuf.vert vcol.vert vtex.vert vcube.vert fconst.frag fcol.frag ftex.frag; do
+for f in vbuf.vert vcol.vert vtex.vert vcube.vert vtexcube.vert fconst.frag fcol.frag ftex.frag; do
   name=${f%.*}; stage=${f##*.}
   glslangValidator -V --target-env vulkan1.2 "scripts/host/kernels/$f" -o ".cache/frag/ours/$f.spv" >/dev/null
   "$XD" ".cache/frag/ours/$f.spv" main ".cache/frag/ours/$name.$stage.bin" --stage "$stage" | sed 's/^/  /'

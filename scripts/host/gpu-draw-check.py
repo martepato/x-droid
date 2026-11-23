@@ -6,7 +6,9 @@ the same mode (docs/MESA-G10.md, stage 3).
     scripts/host/gpu-draw-check.py [--expect DIR] [MODE...]
 
 Modes: plain (vbuf + fconst), colour (vcol + fcol), cube (vcube + fcol,
-back faces culled), colour-x2 (the colour mode drawn twice in one pass),
+back faces culled), texture (vtex + ftex: the lab's 4x4 RGBA8 texture,
+uploaded linearly, twiddled by the driver, sampled nearest), colour-x2
+(the colour mode drawn twice in one pass),
 all 64x64 BGRA8, cleared to (0, 0, 0, 1), with the lab's own vertex data
 (gpu-lab.py draw_verts) and the lab shaders' SPIR-V
 (scripts/host/build-lab-shaders.sh). The expected images are the render
@@ -45,8 +47,17 @@ MODES = {
     "plain": ({}, "vbuf", "fconst", 0, 2, 1, "plain"),
     "colour": ({"XD_DRAW_VARY": "1"}, "vcol", "fcol", 0, 6, 1, "colour"),
     "cube": ({"XD_DRAW_CUBE": "1"}, "vcube", "fcol", PIPE_FACE_BACK, None, 1, "cube"),
+    "texture": ({"XD_DRAW_TEX": "1"}, "vtex", "ftex", 0, 4, 1, "texture"),
     "colour-x2": ({"XD_DRAW_VARY": "1"}, "vcol", "fcol", 0, 6, 2, "colour"),
 }
+
+
+def lab_texture():
+    """the lab's 4x4 texture (gpu-lab.py texel(), alpha 0xff) as linear RGBA8 rows"""
+    spec = importlib.util.spec_from_file_location("gpulab", os.path.join(HERE, "gpu-lab.py"))
+    lab = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lab)
+    return b"".join(bytes(lab.texel(x, y)) + b"\xff" for y in range(4) for x in range(4))
 
 
 def lab_verts(env):
@@ -70,7 +81,7 @@ def blob(b):
 
 
 def bundle(modes):
-    out = [b"XDDW", struct.pack("<II", 1, len(modes))]
+    out = [b"XDDW", struct.pack("<II", 2, len(modes))]
     for m in modes:
         env, vs, fs, cull, per, draws, _ = MODES[m]
         verts = lab_verts(env)
@@ -81,6 +92,10 @@ def bundle(modes):
         out.append(blob(open(os.path.join(SPV, vs + ".vert.spv"), "rb").read()))
         out.append(blob(open(os.path.join(SPV, fs + ".frag.spv"), "rb").read()))
         out.append(blob(data))
+        if "XD_DRAW_TEX" in env:
+            out.append(struct.pack("<II", 4, 4) + blob(lab_texture()))
+        else:
+            out.append(struct.pack("<II", 0, 0) + blob(b""))
     return b"".join(out)
 
 

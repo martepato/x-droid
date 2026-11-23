@@ -190,6 +190,24 @@ self-test cube is on white). On the phone: **1125x2436 at 60 frames per
 second**, 2.1 ms per frame in the driver (1800 frames in 30 s);
 confirmed on the glass: the six-coloured cube turning on deep blue.
 
+**Textures, first slice (2026-11-23, `0023`):** one fragment texture,
+square and power of two, RGBA8 stored twiddled (Morton order, y bit first,
+as iOS uploads; other 8-bit RGBA orders converted on upload, transfers
+through an untwiddled staging copy). The fragment state program loads the
+texture state (`0x17` to destination `0x800`: format word `0x0344050a`,
+width - 1 from bit 27, height - 1 from bit 41; bits 24-25 are 3 in every
+descriptor, so iOS's `1b44050a 00000600` for 4x4 is exactly that) and the
+sampler (`0x13` to `0x800`) before the launch; the PDS word carries the
+resource counts (`0xffff8000 | ceil(uniform registers / 32) << 1 |
+ceil(textures / 8) << 4 | ceil(samplers / 4) << 9`: `0xffff8212` for one
+texture). Only the nearest/clamp sampler (`000e0000 00c00780`) is known;
+other filters and wraps fall back to it with a warning.
+`gpu-draw-check.py`'s texture mode (the lab's 4x4, uploaded linearly) is
+**pixel-identical to Apple's**, 5 of 5 modes now; `xd-draw show-tex` spins
+the cube with a 128x128 texture on the screen (`scripts/host/kernels/
+vtexcube.vert`). Not yet: linear filtering and wrapping (the sampler
+words), mipmaps, other sizes and formats, more than one texture.
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,
