@@ -12,6 +12,17 @@ binaries they read come from `scripts/host/ios-files.py`,
 | `fw.py` | the GPU firmware (`firmware/apple/gfx-t8015.bin`): Thumb-2 disassembly, cached instruction list |
 | `dsc.py` | the dyld shared cache (`.cache/ios/dyld/`): images, address mapping, Mach-O sections |
 
+A11 GPU instruction set (`docs/G10-ISA.md`) and x-droid's compiler
+(`docs/MESA-G10.md`):
+
+| module | does |
+| --- | --- |
+| `g10isa.py`, `g10fields.py`, `g10spec.py` | corpus of Apple-compiled kernels, instruction lengths, field statistics |
+| `g10dis.py` | disassembler (`--check`: against the A12 listing) |
+| `g10enc.py` | reference encoder (round trip over the corpus) |
+| `g10emu.py` | emulator for the decoded subset: runs a compute kernel over threads on Python buffers |
+| `g10test.py` | equivalence tests: each kernel written once, compiled by Apple (Metal) and by x-droid's compiler (OpenCL), both run in the emulator and checked against the same body compiled as host C |
+
 Setup, once:
 
 ```

@@ -46,10 +46,18 @@ NIR in, A11 machine code out:
    Instructions whose encoding is the M1's (memory, tile, varying, texture,
    branch) follow the published M1 layouts (applegpu).
 
-**Checked offline:** a test tool (`xd_compile`) compiles compute shaders
-(GLSL -> SPIR-V -> NIR) to A11 code; `tools/re/g10dis.py` disassembles it
-and the result is compared, in meaning, with Apple's compiler output for
-the same shader (`scripts/host/g10-compile.py`).
+**Checked offline:** `tools/re/g10test.py` writes each test kernel once
+(buffer types and a body in the C subset OpenCL C and Metal share) and
+generates both languages. Apple's compiler compiles the Metal version for
+the A11 (`scripts/host/g10-compile.py`), ours the OpenCL version (clang ->
+SPIR-V -> `xd_compile`). An emulator for the decoded instructions
+(`tools/re/g10emu.py`: registers, uniforms, ALU, compare-selects, bitfield
+ops, converts, device loads and stores) runs both programs over 64 threads
+on the same random inputs. The same body compiled as plain C on the Mac is
+the reference, so a misread instruction shows up as "Apple != C" instead
+of passing on both sides. Output buffers must match bit for bit, apart from
+a stated ulp tolerance where Apple fuses into fma and we don't, or the
+reverse.
 
 ## The graphics driver (`src/gallium/drivers/xdroid`)
 
@@ -62,16 +70,25 @@ apps), not the whole API at once.
 
 ## Status
 
-**Stage 1 started (2026-11-23):** `mesa/patches/0001` (1 357 lines) is the
-compiler's first slice: straight-line compute kernels with kernel
-arguments, the thread index, 64-bit address arithmetic, fp32 and integer
-ALU, global loads and stores. `scripts/host/build-mesa-mac.sh` builds it and
-compiles `mesa/tests/*.cl` (clang -> SPIR-V -> NIR -> A11). First result:
-`t_fma` (`o[t] = fma(a[t + 64], 3.5, a[t])`) compiles to 80 bytes that
-match Apple's compilation of the same kernel in meaning (Apple: 86 bytes,
-the same instructions with a different schedule; the fma is the same
-instruction, `ca .. .. 0c 04 .. 04 10`, apart from registers and Apple's
-discard hints).
+**Stage 1 started (2026-11-23):** `mesa/patches/0001` (the first slice:
+straight-line compute kernels, kernel arguments, the thread index, 64-bit
+address arithmetic, fp32 and integer ALU, global loads and stores) and
+`0002` (compare-selects with folded comparisons, min/max, shifts as
+bitfield insert/extract and arithmetic shift, conversions, fneg/fabs as
+source modifiers, 8/16-bit memory, vector loads and stores).
+`scripts/host/build-mesa-mac.sh` builds `xd_compile`.
+
+**Equivalence tests: 51 of 51 pass** (`tools/re/g10test.py`): fp32
+arithmetic, immediates, min/max, compare-selects, saturate, floor/rcp/
+rsqrt/log2/exp2, integer add/sub/mul/mad, bit ops, shifts by constants
+and registers, signed and unsigned compares, int <-> float conversions,
+8/16-bit loads and stores, float4 loads and stores, dot products, bitfield
+extract and insert. Our code is within a few bytes of Apple's for each
+kernel. Building the tests corrected the emulator twice. fma's third source
+keeps an immediate's bits 7:6 in bits 63:62. The long iadd keeps B's in
+bits 61:60: Apple encodes +1000 as `250 << 2`. The convert instruction's
+32-bit destination is byte 4 bit 0, not header bit 8. Not yet: control
+flow, 16-bit fp, more registers than 32, spilling.
 
 ## Stages, each checked on the phone
 

@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""A small emulator for A11 (G10) GPU code, for testing x-droid's compiler.
+
+    from g10emu import run_kernel
+    out = run_kernel(code, buffers, threads, main_offset=0)
+
+Executes one thread at a time (no SIMD groups, no divergence yet): the
+instructions whose semantics docs/G10-ISA.md establishes (moves, immediates,
+special registers, integer and fp ALU, compare-selects, converts, device
+loads and stores, waits). Apple's compute kernels start with a preamble at
+offset 0 (it fills uniform registers) and the main program at a 64-byte
+boundary after it; run_kernel runs the preamble once, then the main program
+for every thread. Kernel buffers are given as bytearrays; buffer i's address
+is in uniform halves 4i..4i+3 (buffer 1 at u2_u3), as Apple's kernels and
+x-droid's compiler expect. Raises Unsupported for anything else, so a test
+never passes on an instruction the emulator does not know.
+"""
+
+import math
+import struct
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+
+class Unsupported(Exception):
+    pass
+
+
+BASE = 0x10_0000_0000          # buffer i lives at BASE * (i + 1)
+
+
+def f32(u):
+    return struct.unpack("<f", struct.pack("<I", u & 0xffffffff))[0]
+
+
+def u32f(x):
+    try:
+        return struct.unpack("<I", struct.pack("<f", x))[0]
+    except OverflowError:
+        return 0x7f800000 if x > 0 else 0xff800000
+
+
+def f16(u):
+    return struct.unpack("<e", struct.pack("<H", u & 0xffff))[0]
+
+
+def u16f(x):
+    try:
+        return struct.unpack("<H", struct.pack("<e", x))[0]
+    except OverflowError:
+        return 0x7c00 if x > 0 else 0xfc00
+
+
+def fp8(v):
+    e, m = (v >> 4) & 7, v & 0xf
+    x = (m / 16.0) * 0.25 if e == 0 else (1 + m / 16.0) * 2.0 ** (e - 3)
+    return -x if v & 0x80 else x
+
+
+def sext(v, bits):
+    v &= (1 << bits) - 1
+    return v - (1 << bits) if v >> (bits - 1) else v
+
+
+class Thread:
+    def __init__(self, uniforms, mem, sr):
+        self.r = [0] * 256            # registers in 16-bit halves
+        self.u = uniforms             # shared uniform halves
+        self.mem = mem
+        self.sr = sr
+
+    # register access in halves
+    def get(self, half, bits):
+        if bits == 16:
+            return self.r[half]
+        n = bits // 16
+        v = 0
+        for i in range(n):
+            v |= self.r[half + i] << (16 * i)
+        return v
+
+    def put(self, half, bits, v):
+        n = max(1, bits // 16)
+        for i in range(n):
+            self.r[half + i] = (v >> (16 * i)) & 0xffff
+
+    def uget(self, half, bits):
+        n = max(1, bits // 16)
+        return sum(self.u[half + i] << (16 * i) for i in range(n))
+
+    def src(self, byte, bits, imm_hi=0):
+        """A one-byte source: hint 0 = 8-bit immediate (bits 7:6 apart)."""
+        if byte >> 6 == 0:
+            return (byte & 0x3f) | imm_hi << 6
+        return self.get(byte & 0x3f, bits)
+
+
+def mem_load(t, addr, nbytes):
+    for base, buf in t.mem:
+        if base <= addr < base + len(buf):
+            o = addr - base
+            if o + nbytes > len(buf):
+                raise IndexError("load past buffer end at %#x" % addr)
+            return int.from_bytes(buf[o:o + nbytes], "little")
+    raise IndexError("load from unmapped %#x" % addr)
+
+
+def mem_store(t, addr, nbytes, v):
+    for base, buf in t.mem:
+        if base <= addr < base + len(buf):
+            o = addr - base
+            if o + nbytes > len(buf):
+                raise IndexError("store past buffer end at %#x" % addr)
+            buf[o:o + nbytes] = (v & ((1 << (8 * nbytes)) - 1)).to_bytes(nbytes, "little")
+            return
+    raise IndexError("store to unmapped %#x" % addr)
+
+
+def fp_src(t, byte, is32, mods_abs, mods_neg, imm_hi=0, f16src=False):
+    if byte >> 6 == 0:
+        x = fp8((byte & 0x3f) | imm_hi << 6)
+    elif is32:
+        x = f32(t.get(byte & 0x3f, 32))
+    else:
+        x = f16(t.get(byte & 0x3f, 16))
+    if mods_abs:
+        x = abs(x)
+    if mods_neg:
+        x = -x
+    return x
+
+
+def fp_dst(t, w0, x, sat):
+    if sat:
+        x = 0.0 if x != x else min(max(x, 0.0), 1.0)
+    d = (w0 >> 10) & 0x3f
+    if w0 & 0x100:
+        t.put(d, 32, u32f(x))
+    else:
+        t.put(d, 16, u16f(x))
+
+
+def step(t, b, g10_len):
+    """Execute the instruction at b; returns its length, or 0 to stop."""
+    n = g10_len(b)
+    if not n:
+        raise Unsupported("unknown instruction %s" % b[:8].hex(" "))
+    op, lo, sel = b[0], b[0] & 0xf, b[0] >> 4
+    w0 = b[0] | b[1] << 8
+    v = int.from_bytes(b[:n], "little")
+
+    if op == 0x08:
+        return 0                                    # stop / trap
+    if op in (0x38, 0x0d):
+        return n                                    # wait, barrier
+    if op & 0x1f == 0x02 or op & 0x3f == 0x12:      # x2 class
+        d = b[1] & 0x7f
+        bits = 32 if op & 0x40 else 16
+        if op & 0x20:                               # get_sr
+            sr = (b[2] & 0x3f) | ((b[3] >> 2) & 1) << 6
+            if sr not in t.sr:
+                raise Unsupported("sr%d" % sr)
+            t.put(d, bits, t.sr[sr])
+        elif op & 0x10:                             # immediate
+            imm = int.from_bytes(b[2:n], "little")
+            t.put(d, bits, imm)
+        elif b[3] & 0x10:                           # register -> uniform
+            val = t.get(b[2] & 0x3f, bits)
+            for i in range(max(1, bits // 16)):
+                t.u[d + i] = (val >> (16 * i)) & 0xffff
+        else:                                       # mov from uniform/register
+            s = b[2]
+            val = t.uget(s & 0x3f, bits) if s >> 6 == 0 else t.get(s & 0x3f, bits)
+            t.put(d, bits, val)
+        return n
+
+    if op & 0x7f in (0x05, 0x45):                   # device load / store
+        if (v >> 24) & 1 == 0:
+            raise Unsupported("register index")
+        F = ((v >> 7) & 7) | ((v >> 48) & 1) << 3
+        if F not in (0, 1, 2):
+            raise Unsupported("format %d" % F)
+        size = {0: 1, 1: 2, 2: 4}[F]
+        R = ((v >> 10) & 0x3f) | ((v >> 40) & 3) << 6
+        A = ((v >> 16) & 0xf) | ((v >> 36) & 0xf) << 4
+        O = ((v >> 20) & 0xf) | ((v >> 32) & 0xf) << 4 | ((v >> 56) & 0xff) << 8
+        shift = (v >> 42) & 3
+        mask = (v >> 52) & 0xf
+        base = t.uget(A, 64) if (v >> 27) & 1 else t.get(A, 64)
+        addr = base + (O * size << shift)
+        rbits = 32 if (v >> 49) & 1 else 16
+        step_h = rbits // 16
+        k = 0
+        for c in range(4):
+            if not mask >> c & 1:
+                continue
+            a = addr + c * size
+            if op & 0x7f == 0x45:
+                mem_store(t, a, size, t.get(R + k * step_h, rbits))
+            else:
+                val = mem_load(t, a, size)
+                t.put(R + k * step_h, rbits, val)
+            k += 1
+        return n
+
+    if lo in (0xa, 0x6) and op != 0x26:             # fp ALU
+        m = b[4] if n > 4 else 0
+        if sel == 0 and n == 4:                     # single operand
+            fop = (b[3] >> 3) & 0xf
+            x = fp_src(t, b[2], bool(b[3] & 4), False, False)
+            try:
+                y = {0x0: math.floor, 0x8: lambda a: 1.0 / a, 0x9: lambda a: 1.0 / math.sqrt(a),
+                     0xc: math.log2, 0xd: lambda a: 2.0 ** a}[fop](x)
+            except KeyError:
+                raise Unsupported("fop %x" % fop)
+            except (ValueError, ZeroDivisionError):
+                y = float("nan") if fop in (0x9, 0xc) else float("inf")
+            fp_dst(t, w0, y, False)
+            return n
+        hi = (b[5] >> 4) & 3 if n == 6 else 0
+        a = fp_src(t, b[2], bool(m & 4), m & 1, m & 2)
+        cmpsel = bool(sel & 1)
+        bhi = hi if n == 6 else (b[7] >> 4) & 3 if sel == 0xc else (m >> 6) & 3 if cmpsel else 0
+        bb = fp_src(t, b[3], bool(m & 0x20), m & 8, m & 0x10, imm_hi=bhi)
+        if sel == 0x8:
+            y = a + bb
+        elif sel == 0x4:
+            y = a * bb
+        elif sel == 0xc:
+            c = fp_src(t, b[5], bool(b[6] & 4), b[6] & 1, b[6] & 2, imm_hi=b[7] >> 6)
+            y = a * bb + c
+        elif sel & 1:                                # compare-select
+            cc = sel >> 1
+            x = fp_src(t, b[5], bool(w0 & 0x100), 0, 0, imm_hi=b[7] & 3)
+            yy = fp_src(t, b[6], bool(w0 & 0x100), 0, 0, imm_hi=(b[7] >> 4) & 3)
+            cond = {0: a == bb, 1: a < bb, 2: a > bb, 5: a >= bb, 6: a <= bb,
+                    3: a < bb, 7: a > bb}.get(cc)
+            if cond is None:
+                raise Unsupported("fcmp cc %d" % cc)
+            y = x if cond else yy
+        else:
+            raise Unsupported("fp op %x" % sel)
+        fp_dst(t, w0, y, bool(m & 0x40) and not cmpsel)
+        return n
+
+    if op in (0x0e, 0x4e):                          # iadd / isub
+        m = b[4]
+        sz = lambda k: {0: 16, 1: 32, 2: 64}.get((m >> k) & 3, 64)
+        dbits, abits, bbits = sz(0), sz(2), sz(4)
+        long_ = bool(b[5] & 0x80)
+        a = t.src(b[2], abits, imm_hi=(b[7] >> 2) & 3 if long_ and n == 8 else 0)
+        bsigned = bool(b[5] & 0x10) and b[3] >> 6 != 0 and not long_
+        bv = t.src(b[3], bbits, imm_hi=((b[7] if long_ else b[5]) >> 4) & 3)
+        if b[2] >> 6 != 0 and abits < dbits:
+            a &= (1 << abits) - 1
+        if bsigned:
+            bv = sext(bv, bbits)
+        bv <<= b[5] & 0xf
+        res = a - bv if op == 0x4e else a + bv
+        t.put((w0 >> 10) & 0x3f, dbits, res & ((1 << dbits) - 1))
+        return n
+
+    if op == 0x8e:                                  # imad
+        m = b[4]
+        if m & 3 == 2:
+            raise Unsupported("imad 64-bit product %#x" % m)
+        bits = 32 if m & 1 else 16
+        a, bv = t.src(b[2], bits), t.src(b[3], bits)
+        c = t.src(b[6], bits) if n == 8 and b[5] & 0x80 else 0
+        t.put((w0 >> 10) & 0x3f, bits, (a * bv + c) & ((1 << bits) - 1))
+        return n
+
+    if op in (0x2e, 0x6e):                          # bfi, bfeil
+        m = b[4]
+        dbits = 32 if m & 1 else 16
+        a = t.src(b[2], 32 if m & 2 else 16)
+        bv = t.src(b[3], 32 if m & 4 else 16)
+        sh = t.src(b[6], 32 if m & 8 else 16) & 0x1f if n == 8 else 0
+        w = b[5] & 0x1f
+        full = (1 << dbits) - 1
+        mask = full if w == 0 else (1 << w) - 1
+        if op == 0x2e:
+            res = (a & ~(mask << sh)) | ((bv & mask) << sh)
+        else:
+            res = (a & ~mask) | ((bv >> sh) & mask)
+        t.put((w0 >> 10) & 0x3f, dbits, res & full)
+        return n
+
+    if op == 0xee:                                  # asr
+        m = b[4]
+        dbits = 32 if m & 1 else 16
+        abits = 32 if m & 2 else 16
+        a = sext(t.src(b[2], abits), abits)
+        sh = min(t.src(b[3], 32 if m & 4 else 16), abits - 1)
+        t.put((w0 >> 10) & 0x3f, dbits, (a >> sh) & ((1 << dbits) - 1))
+        return n
+
+    if op == 0x7e:                                  # bitop
+        m = b[4]
+        dbits = 32 if m & 1 else 16
+        a = t.src(b[2], 32 if m & 2 else 16)
+        bv = t.src(b[3], 32 if m & 4 else 16, imm_hi=(b[5] >> 4) & 3)
+        tt = m >> 4
+        res = 0
+        for i in range(dbits):
+            idx = ((a >> i) & 1) | ((bv >> i) & 1) << 1
+            res |= ((tt >> idx) & 1) << i
+        t.put((w0 >> 10) & 0x3f, dbits, res)
+        return n
+
+    if op == 0x1e and b[1] & 1:                     # icmpsel
+        m = b[4]
+        abits = 32 if m & 2 else 16
+        bbits = 32 if m & 4 else 16
+        xybits = 32 if m & 1 else 16
+        a = t.src(b[2], abits)
+        bv = t.src(b[3], bbits, imm_hi=(m >> 6) & 3)
+        x = t.src(b[5], xybits, imm_hi=b[7] & 3)
+        y = t.src(b[6], xybits, imm_hi=(b[7] >> 4) & 3)
+        cc = (m >> 3) & 7
+        sa, sb = sext(a, abits), sext(bv, bbits)
+        cond = {0: a == bv, 1: a < bv, 2: a > bv, 4: sa == sb, 5: sa < sb,
+                6: sa > sb}.get(cc)
+        if cond is None:
+            raise Unsupported("icmp cc %d" % cc)
+        t.put((w0 >> 10) & 0x3f, 32 if w0 & 0x100 else 16, x if cond else y)
+        return n
+
+    if op == 0xbe:                                  # convert
+        mode = b[2] & 0xf
+        s = b[3]
+        if mode in (8, 9):
+            x = f32(t.get(s & 0x3f, 32))
+            if x != x:
+                r = 0
+            else:
+                r = int(x) if mode == 9 else max(0, int(x))
+                lim = (1 << 31) if mode == 9 else (1 << 32)
+                r = max(-lim if mode == 9 else 0, min(r, lim - 1))
+            t.put((w0 >> 10) & 0x3f, 32, r & 0xffffffff)
+        elif mode in (0xa, 0xb):
+            val = t.src(s, 32)
+            x = float(sext(val, 32) if mode == 0xb else val)
+            fp_dst(t, w0 | (0x100 if b[4] & 1 else 0), x, False)
+        else:
+            raise Unsupported("convert mode %d" % mode)
+        return n
+
+    raise Unsupported("instruction %s" % b[:n].hex(" "))
+
+
+def run_program(t, code, start, g10_len, limit=100000):
+    p = start
+    for _ in range(limit):
+        k = step(t, code[p:], g10_len)
+        if k == 0:
+            return
+        p += k
+    raise RuntimeError("instruction limit")
+
+
+def main_offset(code, g10_len):
+    """Apple's kernels: the main program at the first 64-byte boundary after
+    the preamble's stop (padding is trap). 0 if there is no padding."""
+    p = 0
+    while p < len(code):
+        if code[p:p + 2] == b"\x08\x01":
+            q = p + 2
+            while code[q:q + 2] == b"\x08\x00":
+                q += 2
+            if q % 64 == 0 and q < len(code):
+                return q
+            return 0
+        k = g10_len(code[p:])
+        if not k:
+            return 0
+        p += k
+    return 0
+
+
+def run_kernel(code, buffers, threads, g10_len, preamble=None):
+    """Run code for threads 0..threads-1. buffers: list of bytearrays
+    (modified in place). preamble: True/False, or None to detect Apple's."""
+    uniforms = [0] * 512
+    mem = []
+    for i, buf in enumerate(buffers):
+        addr = BASE * (i + 1)
+        mem.append((addr, buf))
+        for h in range(4):
+            uniforms[4 * i + h] = (addr >> (16 * h)) & 0xffff
+    start = main_offset(code, g10_len) if preamble is None else (main_offset(code, g10_len) if preamble else 0)
+    if start:
+        run_program(Thread(uniforms, mem, {}), code, 0, g10_len)
+    for tid in range(threads):
+        sr = {80: tid, 81: 0, 82: 0, 48: tid % 32, 0: tid // 32}
+        run_program(Thread(uniforms, mem, sr), code, start, g10_len)

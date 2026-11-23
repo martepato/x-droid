@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
 Date: Mon, 23 Nov 2026 01:09:10 +0100
-Subject: [PATCH] xdroid: compiler for the Apple A11 GPU (G10), first slice
+Subject: [PATCH 1/2] xdroid: compiler for the Apple A11 GPU (G10), first slice
 
 x-droid's own compiler for the A11's GPU (src/xdroid/compiler, not
 derived from any other driver): NIR in, A11 machine code out, for
