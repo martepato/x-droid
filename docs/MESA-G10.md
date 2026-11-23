@@ -71,9 +71,13 @@ colour pinned to r0-r3, then Apple's `wait_pix` pair and the tile store
 and runs Apple's and our programs in the emulator: vertex outputs per slot
 and fragment colours must match. **6 of 6 pipelines match** (colour
 passthrough, constants, uv * colour, a select between two expressions,
-a matrix from uniforms). Not yet: textures, discard, fragment position,
-16-bit colour, interpolation qualifiers, and the driver's side (the
-pipeline state that tells the hardware the varying layout).
+a matrix from uniforms). `0009` adds discard (a keep variable, Apple's
+flag value and sequence), the fragment position (x, y from the pixel
+registers, z as a linear varying slot) and 16-bit colour output, with
+Apple's per-pipeline fragment slot layout (w, z, varyings): **11 of 11
+pipelines match**, among them discard inside nested ifs. Not yet:
+textures, interpolation qualifiers, 16-bit varyings, and the driver's
+side (the pipeline state that tells the hardware the varying layout).
 
 ## The graphics driver (`src/gallium/drivers/xdroid`)
 

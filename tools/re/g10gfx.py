@@ -44,7 +44,9 @@ GLSL_VERT_HEAD = """#version 450
 layout(buffer_reference, std430) readonly buffer Vec4s { vec4 v[]; };
 layout(buffer_reference, std430) readonly buffer Mat4s { mat4 m; };
 """
-GLSL_FRAG_HEAD = "#version 450\n"
+GLSL_FRAG_HEAD = ("#version 450\n"
+                  "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require\n"
+                  "#extension GL_EXT_shader_16bit_storage : require\n")
 
 UV_COL_OUT = "layout(location = 0) out vec2 uv;\nlayout(location = 1) out vec4 col;\n"
 UV_COL_IN = "layout(location = 0) in vec2 uv;\nlayout(location = 1) in vec4 col;\n"
@@ -102,6 +104,48 @@ TESTS = [
      UV_COL_IN + FRAG_OUT +
      "void main() { o = uv.x < uv.y ? col * 2.0 : vec4(uv, uv.y - uv.x, 1.0); }\n",
      [4 * (N + 3)], {}),
+    ("fragcoord", 4,
+     "vertex P vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]]) {\n"
+     "   P v; v.pos = p[vid]; v.col = p[vid + 1]; return v; }\n",
+     "fragment float4 fs_t(P in [[stage_in]]) {\n"
+     "   return float4(in.pos.xy * 0.001, in.pos.z, 1) * in.col; }\n",
+     PUSH1 + COL_OUT +
+     "void main() { gl_Position = pc.p.v[gl_VertexIndex]; col = pc.p.v[gl_VertexIndex + 1]; }\n",
+     COL_IN + FRAG_OUT +
+     "void main() { o = vec4(gl_FragCoord.xy * 0.001, gl_FragCoord.z, 1.0) * col; }\n",
+     [4 * (N + 1)], {"z": True}),
+    ("fragz", 0,
+     "vertex Q vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]]) {\n"
+     "   Q v; v.pos = p[vid]; return v; }\n",
+     "fragment float4 fs_t(Q in [[stage_in]]) {\n"
+     "   return float4(in.pos.xy * 0.001, in.pos.z, 1); }\n",
+     PUSH1 + "void main() { gl_Position = pc.p.v[gl_VertexIndex]; }\n",
+     FRAG_OUT + "void main() { o = vec4(gl_FragCoord.xy * 0.001, gl_FragCoord.z, 1.0); }\n",
+     [4 * N], {"z": True}),
+    ("discard", 6, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]]) {\n"
+     "   if (in.uv.x < in.uv.y) discard_fragment(); return in.col; }\n",
+     VS_UVCOL[1],
+     UV_COL_IN + FRAG_OUT + "void main() { if (uv.x < uv.y) discard; o = col; }\n",
+     [4 * (N + 3)], {}),
+    ("discard2", 6, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]]) {\n"
+     "   float4 c = in.col * 2.0; if (c.x > c.y) { if (in.uv.x > 0.0) discard_fragment(); }\n"
+     "   return c + float4(in.uv, 0, 0); }\n",
+     VS_UVCOL[1],
+     UV_COL_IN + FRAG_OUT +
+     "void main() { vec4 c = col * 2.0; if (c.x > c.y) { if (uv.x > 0.0) discard; }\n"
+     "   o = c + vec4(uv, 0.0, 0.0); }\n",
+     [4 * (N + 3)], {}),
+    ("half", 4,
+     "vertex P vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]]) {\n"
+     "   P v; v.pos = p[vid]; v.col = p[vid + 1]; return v; }\n",
+     "fragment half4 fs_t(P in [[stage_in]]) { return half4(in.col * 0.25); }\n",
+     PUSH1 + COL_OUT +
+     "void main() { gl_Position = pc.p.v[gl_VertexIndex]; col = pc.p.v[gl_VertexIndex + 1]; }\n",
+     COL_IN + "layout(location = 0) out f16vec4 o;\n"
+     "void main() { o = f16vec4(col * 0.25); }\n",
+     [4 * (N + 1)], {}),
     ("mvp", 4,
      "vertex P vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]],\n"
      "              constant float4x4 &m [[buffer(1)]]) {\n"
@@ -206,26 +250,49 @@ def run_test(t, verbose):
             for _ in range(N)]
     for v in vary:
         v[0] = g10emu.u32f(1.0)                   # the position's w
+    # the fragment slot layout (Apple's): 0 = w if there are varyings, then
+    # z if the program reads it, then the varyings
+    if opts.get("z"):
+        for v in vary:
+            if ncomp == 0:                        # no varyings, no w: z at 0
+                v[0] = g10emu.u32f(rng.random())
+                continue
+            for j in range(ncomp, 0, -1):
+                v[j + 1] = v[j]
+            v[1] = g10emu.u32f(rng.random())
+    fragz = None
     try:
-        fa = g10emu.run_graphics(apple[1], [], N, g10_len, vary=vary)
+        fa = g10emu.run_graphics(apple[1], [], N, g10_len, vary=vary, fragz=fragz)
     except Exception as e:  # noqa: BLE001
         return "EMU-APPLE", "fragment: %s" % e
     try:
-        fo = g10emu.run_graphics(ours[1], [], N, g10_len, vary=vary)
+        fo = g10emu.run_graphics(ours[1], [], N, g10_len, vary=vary, fragz=fragz)
     except Exception as e:  # noqa: BLE001
         return "EMU-OURS", "fragment: %s" % e
+    kept = 0
     for i in range(N):
+        if fa[i].keep != fo[i].keep:
+            return "FAIL", "fragment %d: keep Apple %d, ours %d" % (i, fa[i].keep, fo[i].keep)
+        if not fa[i].keep:
+            continue
+        kept += 1
         if fa[i].tile is None or fo[i].tile is None:
             return "FAIL", "fragment %d: no tile store (Apple %s, ours %s)" % (
                 i, fa[i].tile is not None, fo[i].tile is not None)
         if fa[i].tile_bits != fo[i].tile_bits or len(fa[i].tile) != len(fo[i].tile):
             return "FAIL", "fragment %d: tile format" % i
         for c, (x, y) in enumerate(zip(fa[i].tile, fo[i].tile)):
+            if fa[i].tile_bits == 16:
+                if x != y:
+                    return "FAIL", "fragment %d comp %d: Apple %r, ours %r (fp16)" % (
+                        i, c, g10emu.f16(x), g10emu.f16(y))
+                continue
             if not floats_close(x, y, ulp):
                 return "FAIL", "fragment %d comp %d: Apple %r, ours %r" % (
                     i, c, g10emu.f32(x), g10emu.f32(y))
-    return "PASS", "(vs %d vs Apple %d bytes, fs %d vs %d)" % (
-        len(ours[0]), len(apple[0]), len(ours[1]), len(apple[1]))
+    return "PASS", "(vs %d vs Apple %d bytes, fs %d vs %d%s)" % (
+        len(ours[0]), len(apple[0]), len(ours[1]), len(apple[1]),
+        "" if kept == N else "; %d of %d fragments kept" % (kept, N))
 
 
 def main():

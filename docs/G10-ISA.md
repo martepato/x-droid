@@ -396,14 +396,29 @@ kernels:
   contents preloaded in uniforms from half 8 (`mov r8, u4`, ...), i.e. the
   driver pushes it with the uniform DMA. GLSL's push constants after a
   64-bit address (`{ Vec4s p; mat4 m; }`) land in the same place.
+- **The fragment slot layout is per pipeline** (more pipelines,
+  `tools/re/g10gfx.py`): slot 0 is w when there are varyings, then z when
+  the program reads the position's z, then the varyings in declaration
+  order. fs_mul: w 0, uv 1-2, col 3-6; a colour pipeline that reads z: w
+  0, z 1, col 2-5; fs_fragcoord (no varyings): z 0. The driver programs
+  the same layout.
+- **Varying reads without perspective:** `11` is `51` without bit 6 (same
+  fields); Apple reads z that way (`11 12 40 00` = r2 <- slot 0). The
+  8-byte form is used for the first read in the program **when there is
+  a w slot** (`11 22 41 80 00 00 10 00` reads z at slot 1 first); without
+  w even the first read is 4 bytes.
 - **Fragment position:** x and y as integers from sr80/sr81 (`get_sr`,
-  then u2f and + 0.5), z with `11 12 40 00` (4 bytes: r2 <- z).
-  front_facing is sr62 (`a2 08 3e 00`).
+  then u2f and + 0.5), z as above. front_facing is sr62 (`a2 08 3e 00`).
 - **Output:** `wait_pix` (`48 00 c2 00`, `48 0c 00 00`) and the tile store
-  `09 02 00 00 00 00 f2 ff`, byte-identical to the A12's (applegpu:
-  st_tile); byte 6 bit 1 = 32-bit source registers (fs_half: `f0 ff`).
-- **discard:** `c1 fe 00 23` and `58 01 00 00` between the waits, then
-  the varying read again (`51 02 03 00`).
+  `09 RR 00 00 00 00 f2 ff`, byte-identical to the A12's (applegpu:
+  st_tile): the colour's first register in the header's destination
+  field (`09 02` = r0, `09 12` = r2), byte 6 bit 1 = 32-bit components
+  (fs_half: `f0 ff` from r0l-r1h).
+- **discard:** a keep flag (16 bits, non-zero = keep; Apple writes fp16
+  0.015625 or 0 with a compare-select), then `48 00 c2 00`, `48 01 00 00`,
+  `c1 fe RR 23` (RR: the flag's register as a header's destination, `10`
+  = r2l), `58 01 00 00`, the rest of the program, `48 0c 00 00` and the
+  tile store.
 
 ## Next
 

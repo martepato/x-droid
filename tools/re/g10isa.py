@@ -146,9 +146,10 @@ def g10_len(b):
         return 6                                # texture loads 81/83/87 c0 .. .. 00 20
     if op & 0x7f == 0x01:                       # vertex output store, as on the A12
         return 4
-    if op == 0x51 and len(b) > 3:               # varying load (ldcf): long form flag
+    if op in (0x51, 0x11) and len(b) > 3:       # varying read (perspective 51, linear
+                                                # 11): long form flag
         return 8 if b[3] & 0x80 else 4
-    if op in (0x11, 0xc1, 0x58):                # frag coord input, discard, signal_pix
+    if op in (0xc1, 0x58):                      # discard, signal_pix
         return 4
     if op == 0x1e and len(b) > 1 and b[1] & 1:  # icmpsel (destination type 1 or 3): long;
         return 8                                # types 0 and 2 are the if forms

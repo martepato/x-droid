@@ -165,7 +165,8 @@ def step(t, b, g10_len):
         bits = 32 if w0 & 0x100 else 16
         t.out[b[2] & 0x3f] = t.get((w0 >> 10) & 0x3f, bits)
         return n
-    if op == 0x51:                                  # varying -> registers
+    if op in (0x51, 0x11):                          # varying -> registers (51
+                                                    # perspective, 11 linear: z)
         d, cnt, slot = (w0 >> 10) & 0x3f, (b[2] >> 6) or 4, b[2] & 0x3f
         for i in range(cnt):
             v = t.vary[slot + i]                    # fp32 bits
@@ -174,12 +175,12 @@ def step(t, b, g10_len):
             else:
                 t.put(d + i, 16, u16f(f32(v)))
         return n
-    if op == 0x11:                                  # fragment z
-        if not w0 & 0x200 or b[2] != 0x40:
-            raise Unsupported("fragment input %s" % b[:4].hex(" "))
-        t.put((w0 >> 10) & 0x3f, 32, t.fragz)
+    if op == 0x48 or op == 0x58:                    # wait_pix, 58 (after discard)
         return n
-    if op == 0x48:                                  # wait_pix
+    if op == 0xc1:                                  # discard: keep flag (fs_discard
+        if b[1] != 0xfe or b[3] != 0x23:            # c1 fe 00 23, flag in r0l)
+            raise Unsupported("c1 form %s" % b[:4].hex(" "))
+        t.keep = int(t.get(b[2] >> 2, 16) != 0)     # register as a header's dst
         return n
     if op == 0x09:                                  # tile store (st_tile)
         is32 = bool(b[6] & 2)
@@ -545,7 +546,7 @@ def run_graphics(code, buffers, threads, g10_len, vary=None, fragz=None, udata=N
     """Run a vertex program (vary None: thread i is vertex i, vertex_id in
     r5, instance_id 0 in r6, base instance u4 = 0) or a fragment program
     (vary[i]: {slot: fp32 bits} for thread i, fragz[i] its z, pixel x = i in
-    sr80, y = 0 in sr81). Buffer i's address in uniforms 4i..4i+3 as for
+    sr80, y = 0 in sr81; z is a varying slot like the others). Buffer i's address in uniforms 4i..4i+3 as for
     kernels; udata (half offset, bytes): data preloaded into uniforms (a
     small constant buffer, as Apple's pipelines expect it). Returns the
     threads: t.out {slot: value} (vertex), t.tile and t.tile_bits
@@ -572,7 +573,7 @@ def run_graphics(code, buffers, threads, g10_len, vary=None, fragz=None, udata=N
             sr = {80: tid, 81: 0, 48: tid % SIMD, 0: tid // SIMD}
             t = Thread(uniforms, mem, sr)
             t.r = [rng.getrandbits(16) for _ in range(256)]
-            t.out, t.tile, t.tile_bits = {}, None, 0
+            t.out, t.tile, t.tile_bits, t.keep = {}, None, 0, 1
             if vary is None:
                 t.put(10, 32, tid)                  # r5 = vertex_id
                 t.put(12, 32, 0)                    # r6 = instance_id
