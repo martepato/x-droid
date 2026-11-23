@@ -187,7 +187,8 @@ spins the lab's cube on the whole panel: two XRGB8888 dumb buffers of the
 display's KMS driver (`h10p`, `/dev/dri/card1`) exported and imported, one
 pass and one page flip per frame, deep blue background (the kernel's own
 self-test cube is on white). On the phone: **1125x2436 at 60 frames per
-second**, 2.1 ms per frame in the driver (1800 frames in 30 s).
+second**, 2.1 ms per frame in the driver (1800 frames in 30 s);
+confirmed on the glass: the six-coloured cube turning on deep blue.
 
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
