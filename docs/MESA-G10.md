@@ -75,9 +75,14 @@ a matrix from uniforms). `0009` adds discard (a keep variable, Apple's
 flag value and sequence), the fragment position (x, y from the pixel
 registers, z as a linear varying slot) and 16-bit colour output, with
 Apple's per-pipeline fragment slot layout (w, z, varyings): **11 of 11
-pipelines match**, among them discard inside nested ifs. Not yet:
-textures, interpolation qualifiers, 16-bit varyings, and the driver's
-side (the pipeline state that tells the hardware the varying layout).
+pipelines match**, among them discard inside nested ifs. `0010` adds
+texture sampling (texture/sampler bindings as indices, implicit and
+explicit LOD, bias, integer fetches, 1D/2D/3D/cube/2D arrays, packed
+partial results, fp16 results) from the decoded instruction (`docs/G10-
+ISA.md` "Textures"): **21 of 21 pipelines match**, 11 of them with
+textures. Not yet: shadow compares, offsets, gradients, gathers,
+interpolation qualifiers, 16-bit varyings, and the driver's side (the
+pipeline state for the varying layout, texture and sampler descriptors).
 
 ## The graphics driver (`src/gallium/drivers/xdroid`)
 

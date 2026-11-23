@@ -134,10 +134,8 @@ def g10_len(b):
         return 6                                # jmp_exec_none / _any, as on the A12
     if op == 0x26:                              # push_exec
         return 6
-    if op & 0x3f == 0x21:                       # iter (varyings), as on the A12
-        return 4
-    if op == 0x0f:                              # texture sample/read, as on the A12
-        return 6
+    if op & 0x3f == 0x21 and len(b) > 5:        # texture sample (21) / read (61), bit 7
+        return 10 if b[5] & 0x80 else 6         # 3D/array; long form: byte 5 bit 7
     if op == 0x48:                              # wait_pix, as on the A12
         return 4
     if op & 0x7f == 0x09:                       # 09 st_tile (as on the A12), 89 tile load

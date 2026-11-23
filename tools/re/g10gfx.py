@@ -54,6 +54,16 @@ COL_OUT = "layout(location = 0) out vec4 col;\n"
 COL_IN = "layout(location = 0) in vec4 col;\n"
 FRAG_OUT = "layout(location = 0) out vec4 o;\n"
 PUSH1 = "layout(push_constant) uniform PC { Vec4s p; } pc;\n"
+MT = "texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]"
+# linked GLSL (Mesa's linker drops varyings the fragment program does not
+# read, as Apple's pipeline compiler does): uv only, col only
+GVS_UV = (PUSH1 + "layout(location = 0) out vec2 uv;\n"
+          "void main() { vec4 q = pc.p.v[gl_VertexIndex]; gl_Position = q; uv = q.xy; }\n")
+GFS_UV = "layout(location = 0) in vec2 uv;\n"
+GVS_COL3 = (PUSH1 + "layout(location = 1) out vec4 col;\n"
+            "void main() { gl_Position = pc.p.v[gl_VertexIndex]; col = pc.p.v[gl_VertexIndex + 3]; }\n")
+GFS_COL = "layout(location = 1) in vec4 col;\n"
+GT = "layout(set = 0, binding = 0) uniform sampler2D t;\n"
 # a small constant buffer: its contents in uniforms (Apple preloads Metal's
 # `constant T &x [[buffer(1)]]` there, from half 8; std430 puts the mat4 at
 # byte 16 = half 8 too)
@@ -146,6 +156,65 @@ TESTS = [
      COL_IN + "layout(location = 0) out f16vec4 o;\n"
      "void main() { o = f16vec4(col * 0.25); }\n",
      [4 * (N + 1)], {}),
+    # textures (Apple numbers the textures and samplers a program uses from
+    # 0, in declaration order; ours are the GLSL bindings)
+    ("tex", 2, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], " + MT + ") { return t.sample(s, in.uv); }\n",
+     GVS_UV, GFS_UV + GT + FRAG_OUT + "void main() { o = texture(t, uv); }\n",
+     [4 * (N + 3)], {}),
+    ("texmul", 6, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], " + MT + ") {\n"
+     "   return t.sample(s, in.uv * 2.0) * in.col; }\n",
+     VS_UVCOL[1], UV_COL_IN + GT + FRAG_OUT + "void main() { o = texture(t, uv * 2.0) * col; }\n",
+     [4 * (N + 3)], {}),
+    ("texlod", 6, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], " + MT + ") {\n"
+     "   return t.sample(s, in.uv, level(in.col.x)); }\n",
+     VS_UVCOL[1], UV_COL_IN + GT + FRAG_OUT + "void main() { o = textureLod(t, uv, col.x); }\n",
+     [4 * (N + 3)], {}),
+    ("texlod0", 2, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], " + MT + ") {\n"
+     "   return t.sample(s, in.uv, level(0.0)); }\n",
+     GVS_UV, GFS_UV + GT + FRAG_OUT + "void main() { o = textureLod(t, uv, 0.0); }\n",
+     [4 * (N + 3)], {}),
+    ("texbias", 6, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], " + MT + ") {\n"
+     "   return t.sample(s, in.uv, bias(in.col.x)); }\n",
+     VS_UVCOL[1], UV_COL_IN + GT + FRAG_OUT + "void main() { o = texture(t, uv, col.x); }\n",
+     [4 * (N + 3)], {}),
+    ("texfetch", 2, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+     "   return t.read(uint2(abs(in.uv))); }\n",
+     GVS_UV, GFS_UV + GT + FRAG_OUT +
+     "void main() { o = texelFetch(t, ivec2(abs(uv)), 0); }\n",
+     [4 * (N + 3)], {}),
+    ("tex2", 6, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], texture2d<float> t0 [[texture(0)]],\n"
+     "   texture2d<float> t1 [[texture(1)]], sampler s0 [[sampler(0)]], sampler s1 [[sampler(1)]]) {\n"
+     "   return t0.sample(s0, in.uv) + t1.sample(s1, in.col.zw); }\n",
+     VS_UVCOL[1], UV_COL_IN +
+     "layout(set = 0, binding = 0) uniform sampler2D t0;\n"
+     "layout(set = 0, binding = 1) uniform sampler2D t1;\n" + FRAG_OUT +
+     "void main() { o = texture(t0, uv) + texture(t1, col.zw); }\n",
+     [4 * (N + 3)], {}),
+    ("texxy", 2, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], " + MT + ") {\n"
+     "   float4 c = t.sample(s, in.uv); return float4(c.xy, 0, 1); }\n",
+     GVS_UV, GFS_UV + GT + FRAG_OUT +
+     "void main() { vec4 c = texture(t, uv); o = vec4(c.xy, 0.0, 1.0); }\n",
+     [4 * (N + 3)], {}),
+    ("texcube", 4, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], texturecube<float> t [[texture(0)]],\n"
+     "   sampler s [[sampler(0)]]) { return t.sample(s, in.col.xyz); }\n",
+     GVS_COL3, GFS_COL + "layout(set = 0, binding = 0) uniform samplerCube t;\n" +
+     FRAG_OUT + "void main() { o = texture(t, col.xyz); }\n",
+     [4 * (N + 3)], {}),
+    ("tex3d", 4, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], texture3d<float> t [[texture(0)]],\n"
+     "   sampler s [[sampler(0)]]) { return t.sample(s, in.col.xyz); }\n",
+     GVS_COL3, GFS_COL + "layout(set = 0, binding = 0) uniform sampler3D t;\n" +
+     FRAG_OUT + "void main() { o = texture(t, col.xyz); }\n",
+     [4 * (N + 3)], {}),
     ("mvp", 4,
      "vertex P vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]],\n"
      "              constant float4x4 &m [[buffer(1)]]) {\n"

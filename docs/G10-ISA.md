@@ -420,6 +420,35 @@ kernels:
   = r2l), `58 01 00 00`, the rest of the program, `48 0c 00 00` and the
   tile store.
 
+## Textures (2026-11-23)
+
+From Metal variants compiled by Apple (`.cache/g10test/tex`), checked with
+the emulator's texture model (`tools/re/g10emu.py`: each result a value
+derived from every field the instruction passes) on Apple's programs and
+on ours (`tools/re/g10gfx.py`, 11 texture pipelines):
+
+`21 DD TS CC MM LL` [`RR 80 00 KK`], 6 bytes, 10 with byte 5 bit 7:
+
+| Field | Bits | Values |
+|---|---|---|
+| operation | byte 0 | `21` sample, `61` read (integer coordinates; the M1's `31`/`71` differ in the same bit 6); bit 7 for 3D and arrays (`a1 02` 3D, `a1 01` 2D array) |
+| destination | byte 1 bits 7:2 | half index; the components in the mask come back **packed** (mask `0c` writes z, w to the first two registers) |
+| dimension | byte 1 bits 1:0 | 1D 0, 2D 1, 3D 2, cube 3 |
+| texture, sampler | byte 2 | texture in 3:0, sampler in 7:4 (`12` = texture 2, sampler 1) |
+| coordinates | byte 3 bits 5:1 | 32-bit register (`0b` = r5), consecutive components |
+| 32-bit result | byte 3 bit 0 | clear: fp16 results in halves (texture2d<half>) |
+| last use | byte 3 bit 6 | set when the coordinates are not read again |
+| mask | byte 4 bits 3:0 | components returned |
+| LOD mode | byte 5 bits 2:0 | the M1's: 0 implicit, 2 level 0 (also reads), 5 bias, 6 level, both in a 16-bit register (fp16, integer for reads) |
+| kill helpers | byte 5 bit 3 | on the program's last texture instruction (the M1's "kill") |
+| long form | byte 5 bit 7 (bit 6 always set) | then byte 6 = the LOD register (half index), `80`, `00`, and a kind: `20` none, `10` fp16 register, `30` integer register |
+
+Apple numbers the textures and samplers a pipeline uses from 0, so the
+index fields only show with several textures. Apple uses the long form
+for 2D textures and explicit LODs and the short one for 3D, cube and
+arrays, with one 2D exception (`coordmath`) not explained yet. The texture
+results arrive asynchronously (`wait`), as loads.
+
 ## Next
 
 1. The remaining fields: the `x2` class's other members, the A11-only

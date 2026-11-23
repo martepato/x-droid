@@ -146,6 +146,35 @@ def fp_dst(t, w0, x, sat, dext=0):
         t.put(d, 16, u16f(x))
 
 
+TEX_COORDS = {0: 1, 1: 2, 2: 3, 3: 3}               # 1D, 2D, 3D, cube
+
+
+def texture(t, b, n):
+    """Texture sample/read (docs/G10-ISA.md "Textures"). No real texture:
+    each component is a value derived from everything the instruction
+    passes (texture, sampler, dimension, coordinates, LOD mode and value),
+    so two programs agree only if they pass the same fields in the same
+    registers. Result: the masked components packed from the destination."""
+    import zlib
+    dim, layer = b[1] & 3, b[0] >> 7
+    d, res32 = b[1] >> 2, b[3] & 1
+    creg = ((b[3] >> 1) & 0x1f) * 2
+    nc = TEX_COORDS[dim] + (1 if layer and dim == 1 else 0)
+    coords = tuple(t.get(creg + 2 * i, 32) for i in range(nc))
+    mode = b[5] & 7
+    lod = t.get(b[6], 16) if n == 10 and mode in (5, 6) else None
+    key = (b[2] & 0xf, b[2] >> 4, dim, layer, bool(b[0] & 0x40), coords, mode, lod)
+    k = 0
+    for c in range(4):
+        if b[4] >> c & 1:
+            v = (zlib.crc32(repr((key, c)).encode()) % 1021) / 1024.0
+            if res32:
+                t.put(d + 2 * k, 32, u32f(v))
+            else:
+                t.put(d + k, 16, u16f(v))
+            k += 1
+
+
 def step(t, b, g10_len):
     """Execute the instruction at b; returns its length, or 0 to stop."""
     n = g10_len(b)
@@ -174,6 +203,9 @@ def step(t, b, g10_len):
                 t.put(d + 2 * i, 32, v)
             else:
                 t.put(d + i, 16, u16f(f32(v)))
+        return n
+    if op & 0x3f == 0x21:                           # texture sample (21) / read (61)
+        texture(t, b, n)
         return n
     if op == 0x48 or op == 0x58:                    # wait_pix, 58 (after discard)
         return n
