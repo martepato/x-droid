@@ -146,6 +146,29 @@ def fp_dst(t, w0, x, sat, dext=0):
         t.put(d, 16, u16f(x))
 
 
+# compare-select extension fields: operand -> (byte, shift)
+# (searched over all assignments on Apple's register-heavy sel40/isel40: the
+# only one matching the C reference; immediates' bits 7:6 sit there too)
+CMPSEL_EXT = {"D": (7, 0), "A": (7, 2), "B": (7, 4), "X": (7, 6), "Y": (4, 6)}
+
+
+# 8-byte integer forms with a third source (imad, bfi, bfeil): operand ->
+# (byte, shift) of its 2 extension bits (registers above r31, immediates)
+LONG3_EXT = {"D": (7, 0), "A": (7, 2), "B": (7, 4), "C": (7, 6)}
+
+
+def long3_ext(b, op, n):
+    if n != 8:
+        return 0
+    byte, sh = LONG3_EXT[op]
+    return (b[byte] >> sh) & 3
+
+
+def cmpsel_ext(b, op):
+    byte, sh = CMPSEL_EXT[op]
+    return (b[byte] >> sh) & 3
+
+
 TEX_COORDS = {0: 1, 1: 2, 2: 3, 3: 3}               # 1D, 2D, 3D, cube
 
 
@@ -328,9 +351,12 @@ def step(t, b, g10_len):
         # registers above r31: 2 extension bits per operand, where the
         # immediates keep their bits 7:6 (6 bytes: byte 5 = D 1:0, A 3:2,
         # B 5:4; fmadd: byte 7 = D, A, B, C) - Apple's code above r31
+        # compare-selects (8 bytes): byte 7 = X 1:0, A 3:2, Y 5:4, D 7:6
         ext = b[5] if n == 6 else b[7] if sel == 0xc else 0
-        a = fp_src(t, b[2], bool(m & 4), m & 1, m & 2, imm_hi=(ext >> 2) & 3)
-        bhi = hi if n == 6 else (b[7] >> 4) & 3 if sel == 0xc else (m >> 6) & 3 if cmpsel else 0
+        dext = cmpsel_ext(b, "D") if cmpsel and n == 8 else ext & 3
+        aext = cmpsel_ext(b, "A") if cmpsel and n == 8 else (ext >> 2) & 3
+        a = fp_src(t, b[2], bool(m & 4), m & 1, m & 2, imm_hi=aext)
+        bhi = hi if n == 6 else (b[7] >> 4) & 3 if sel == 0xc else cmpsel_ext(b, "B") if cmpsel else 0
         bb = fp_src(t, b[3], bool(m & 0x20), m & 8, m & 0x10, imm_hi=bhi)
         if sel == 0x8:
             y = a + bb
@@ -341,8 +367,8 @@ def step(t, b, g10_len):
             y = a * bb + c
         elif sel & 1:                                # compare-select
             cc = sel >> 1
-            x = fp_src(t, b[5], bool(w0 & 0x100), 0, 0, imm_hi=b[7] & 3)
-            yy = fp_src(t, b[6], bool(w0 & 0x100), 0, 0, imm_hi=(b[7] >> 4) & 3)
+            x = fp_src(t, b[5], bool(w0 & 0x100), 0, 0, imm_hi=cmpsel_ext(b, "X"))
+            yy = fp_src(t, b[6], bool(w0 & 0x100), 0, 0, imm_hi=cmpsel_ext(b, "Y"))
             cond = {0: a == bb, 1: a < bb, 2: a > bb, 5: a >= bb, 6: a <= bb,
                     3: a < bb, 7: a > bb}.get(cc)
             if cond is None:
@@ -350,7 +376,7 @@ def step(t, b, g10_len):
             y = x if cond else yy
         else:
             raise Unsupported("fp op %x" % sel)
-        fp_dst(t, w0, y, bool(m & 0x40) and not cmpsel, dext=ext & 3)
+        fp_dst(t, w0, y, bool(m & 0x40) and not cmpsel, dext=dext)
         return n
 
     if op in (0x0e, 0x4e):                          # iadd / isub
@@ -380,17 +406,19 @@ def step(t, b, g10_len):
         if m & 3 == 2:
             raise Unsupported("imad 64-bit product %#x" % m)
         bits = 32 if m & 1 else 16
-        a, bv = t.src(b[2], bits), t.src(b[3], bits)
-        c = t.src(b[6], bits) if n == 8 and b[5] & 0x80 else 0
-        t.put((w0 >> 10) & 0x3f, bits, (a * bv + c) & ((1 << bits) - 1))
+        a = t.src(b[2], bits, imm_hi=long3_ext(b, "A", n))
+        bv = t.src(b[3], bits, imm_hi=long3_ext(b, "B", n))
+        c = t.src(b[6], bits, imm_hi=long3_ext(b, "C", n)) if n == 8 and b[5] & 0x80 else 0
+        t.put((w0 >> 10) & 0x3f | long3_ext(b, "D", n) << 6, bits,
+              (a * bv + c) & ((1 << bits) - 1))
         return n
 
     if op in (0x2e, 0x6e):                          # bfi, bfeil
         m = b[4]
         dbits = 32 if m & 1 else 16
-        a = t.src(b[2], 32 if m & 2 else 16)
-        bv = t.src(b[3], 32 if m & 4 else 16)
-        sh = t.src(b[6], 32 if m & 8 else 16) & 0x1f if n == 8 else 0
+        a = t.src(b[2], 32 if m & 2 else 16, imm_hi=long3_ext(b, "A", n))
+        bv = t.src(b[3], 32 if m & 4 else 16, imm_hi=long3_ext(b, "B", n))
+        sh = t.src(b[6], 32 if m & 8 else 16, imm_hi=long3_ext(b, "C", n)) & 0x1f if n == 8 else 0
         w = b[5] & 0x1f
         full = (1 << dbits) - 1
         mask = full if w == 0 else (1 << w) - 1
@@ -398,7 +426,7 @@ def step(t, b, g10_len):
             res = (a & ~(mask << sh)) | ((bv & mask) << sh)
         else:
             res = (a & ~mask) | ((bv >> sh) & mask)
-        t.put((w0 >> 10) & 0x3f, dbits, res & full)
+        t.put((w0 >> 10) & 0x3f | long3_ext(b, "D", n) << 6, dbits, res & full)
         return n
 
     if op == 0xee:                                  # asr
@@ -429,39 +457,44 @@ def step(t, b, g10_len):
         abits = 32 if m & 2 else 16
         bbits = 32 if m & 4 else 16
         xybits = 32 if m & 1 else 16
-        a = t.src(b[2], abits)
-        bv = t.src(b[3], bbits, imm_hi=(m >> 6) & 3)
-        x = t.src(b[5], xybits, imm_hi=b[7] & 3)
-        y = t.src(b[6], xybits, imm_hi=(b[7] >> 4) & 3)
+        # byte 7 = X 1:0, A 3:2, Y 5:4, D 7:6; B's in byte 4 bits 7:6
+        a = t.src(b[2], abits, imm_hi=cmpsel_ext(b, "A"))
+        bv = t.src(b[3], bbits, imm_hi=cmpsel_ext(b, "B"))
+        x = t.src(b[5], xybits, imm_hi=cmpsel_ext(b, "X"))
+        y = t.src(b[6], xybits, imm_hi=cmpsel_ext(b, "Y"))
         cc = (m >> 3) & 7
         sa, sb = sext(a, abits), sext(bv, bbits)
         cond = {0: a == bv, 1: a < bv, 2: a > bv, 4: sa == sb, 5: sa < sb,
                 6: sa > sb}.get(cc)
         if cond is None:
             raise Unsupported("icmp cc %d" % cc)
-        t.put((w0 >> 10) & 0x3f, 32 if w0 & 0x100 else 16, x if cond else y)
+        t.put((w0 >> 10) & 0x3f | cmpsel_ext(b, "D") << 6, 32 if w0 & 0x100 else 16,
+              x if cond else y)
         return n
 
     if op == 0xbe:                                  # convert
         mode = b[2] & 0xf
-        s = b[3]
+        # the source (byte 3) keeps its bits 7:6 in 45:44, D in 41:40, as
+        # the other 6-byte forms (Apple's cvt40: be 02 0b d8 61 10)
+        sh = (b[3] & 0x3f) | ((b[5] >> 4) & 3) << 6
+        d = (w0 >> 10) & 0x3f | (b[5] & 3) << 6
         if mode in (8, 9):
-            x = f32(t.get(s & 0x3f, 32))
+            x = f32(t.get(sh, 32))
             if x != x:
                 r = 0
             else:
                 r = int(x) if mode == 9 else max(0, int(x))
                 lim = (1 << 31) if mode == 9 else (1 << 32)
                 r = max(-lim if mode == 9 else 0, min(r, lim - 1))
-            t.put((w0 >> 10) & 0x3f, 32, r & 0xffffffff)
+            t.put(d, 32, r & 0xffffffff)
         elif mode == 4:                             # float -> 16-bit unsigned (an
-            x = f32(t.get(s & 0x3f, 32))            # array layer, Apple's only use)
+            x = f32(t.get(sh, 32))                  # array layer, Apple's only use)
             r = 0 if x != x else max(0, min(int(x), 0xffff))
-            t.put((w0 >> 10) & 0x3f, 16, r)
+            t.put(d, 16, r)
         elif mode in (0xa, 0xb):
-            val = t.src(s, 32)
+            val = t.src(b[3], 32, imm_hi=(b[5] >> 4) & 3)
             x = float(sext(val, 32) if mode == 0xb else val)
-            fp_dst(t, w0 | (0x100 if b[4] & 1 else 0), x, False)
+            fp_dst(t, w0 | (0x100 if b[4] & 1 else 0), x, False, dext=b[5] & 3)
         else:
             raise Unsupported("convert mode %d" % mode)
         return n

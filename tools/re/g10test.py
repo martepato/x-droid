@@ -132,6 +132,10 @@ TESTS = [
      "s += (x0+x1+x2+x3) ^ (x4+x5+x6+x7) ^ (x8+x9+x10+x11); "
      "o[t] = s + (x0^x1^x2^x3^x4^x5) + (x6|x7|x8|x9|x10|x11);",
      {"n": 768, "dom": "i"}),
+    ("iselimm",   ["uint", "uint"], "o[t] = a[t] < 100u ? 200u : 77u;", {"dom": "u8"}),
+    ("iselimm2",  ["uint", "uint"], "o[t] = a[t] < 70u ? 5u : 131u;", {"dom": "u8"}),
+    ("iselimm3",  ["uint", "uint"], "o[t] = a[t] == 3u ? 250u : a[t];", {"dom": "small"}),
+    ("fselimm",   ["float", "float"], "o[t] = a[t] < 20.0f ? 24.0f : 0.375f;", {}),
     ("if_store",  ["float", "float"],
      "if (a[t] > 0.0f) o[t] = a[t] * 2.0f; else o[t] = -a[t];", {}),
     ("if_only",   ["float", "float"], "o[t] = 1.0f; if (a[t] > 10.0f) o[t] = a[t] * 3.0f;", {}),
@@ -163,6 +167,38 @@ TESTS = [
      "uint x = (a[t] & 0xffff) + 1; uint n = 0; while (x > 1 && n < 50) "
      "{ x = (x & 1) ? 3 * x + 1 : x >> 1; ++n; } o[t] = n;", {"dom": "i"}),
     ("bfins",     ["uint", "uint", "uint"], "o[t] = (a[t] & ~0xff0u) | ((b[t] & 0xff) << 4);", {"dom": "i"}),
+]
+
+
+def _many(ty, n, expr_terms, tail):
+    """A body with n live scalars x0..x{n-1} = a[t + 64 i] (register pressure
+    above r31 in Apple's code), combined by expr_terms."""
+    loads = "%s " % ty + ", ".join("x%d = a[t + %d]" % (i, 64 * i) for i in range(n)) + "; "
+    return loads + "%s s = %s; o[t] = s%s;" % (ty, " + ".join(expr_terms), tail)
+
+
+_N = 40
+_SUM = " + " + " + ".join("x%d" % i for i in range(_N))
+TESTS += [
+    ("sel40", ["float", "float"],
+     _many("float", _N, ["(x%d < x%d ? x%d : x%d)" % (i, i + 1, i + 2, i + 3) for i in range(0, _N - 3, 2)] +
+           ["fmin(x%d, x%d)" % (i, i + 5) for i in range(0, _N - 5, 3)], _SUM),
+     {"n": 64 * _N, "dom": "fint"}),
+    ("isel40", ["uint", "uint"],
+     _many("uint", _N, ["(x%d < x%d ? x%d : x%d)" % (i, i + 1, i + 2, i + 3) for i in range(0, _N - 3, 2)] +
+           ["min(x%d, x%d)" % (i, i + 5) for i in range(0, _N - 5, 3)] +
+           ["max(x%d, x%d)" % (i, i + 7) for i in range(1, _N - 7, 4)], _SUM),
+     {"n": 64 * _N, "dom": "i"}),
+    ("cvt40", ["float", "int"],
+     _many("int", _N, ["(int)((float)x%d * 0.5f)" % i for i in range(_N)], ""),
+     {"n": 64 * _N, "dom": "small"}),
+    ("bf40", ["uint", "uint"],
+     _many("uint", _N, ["((x%d >> %d) & %d)" % (i, i % 13 + 1, (1 << (i % 9 + 3)) - 1) for i in range(_N)] +
+           ["(x%d << %d)" % (i, i % 7 + 1) for i in range(0, _N, 2)], _SUM),
+     {"n": 64 * _N, "dom": "i"}),
+    ("mad40", ["uint", "uint"],
+     _many("uint", _N, ["x%d * x%d + x%d" % (i, (i + 7) % _N, (i + 13) % _N) for i in range(_N)], _SUM),
+     {"n": 64 * _N, "dom": "i"}),
 ]
 
 SIZES = {"half": 2, "float": 4, "int": 4, "uint": 4, "uchar": 1, "ushort": 2, "short": 2,
@@ -320,7 +356,10 @@ def our_binaries(tests):
     with open(cl, "w") as f:
         for name, types, body, _ in tests:
             f.write(cl_source(name, types, body) + "\n")
+    # no auto-vectorizing: 40 scalar loads would become a <32 x i32>, which
+    # llvm-spirv refuses
     subprocess.run([os.path.join(LLVM, "clang"), "-cl-std=CL2.0", "-target", "spir64", "-O2",
+                    "-fno-slp-vectorize", "-fno-vectorize",
                     "-emit-llvm", "-c", "-Xclang", "-finclude-default-header", cl,
                     "-o", cl[:-3] + ".bc"], check=True)
     subprocess.run([os.path.join(SPIRV, "llvm-spirv"), cl[:-3] + ".bc", "-o", cl[:-3] + ".spv"],
