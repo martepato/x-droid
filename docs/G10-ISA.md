@@ -442,6 +442,12 @@ kernels:
 - **16-bit varyings** travel as 32-bit floats: the vertex program rounds
   to fp16 and widens, the fragment program reads them into halves (size
   bit clear: `51 10 83 80` ...). Integer varyings are flat 32-bit.
+  A 32-bit varying used only as fp16 (`half4(in.col)`) is read the same
+  way. **The interpolator's fp16 rounding is not a convert's** (GPU,
+  2026-11-23): reading 32 bits and converting with `fadd r0l, r9, -0`
+  gave one unit more in 13 of 124 pixels of a colour triangle after the
+  render target's unorm8 conversion; the half read matches Apple's
+  output exactly.
 - **Fragment position:** x and y as integers from sr80/sr81 (`get_sr`,
   then u2f and + 0.5), z as above. front_facing is sr62 (`a2 08 3e 00`).
 - **Output:** `wait_pix` (`48 00 c2 00`, `48 0c 00 00`) and the tile store

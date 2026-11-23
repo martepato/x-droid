@@ -27,9 +27,9 @@ for m in "${modes[@]}"; do
   esac
   for who in apple ours; do
     extra=(); [ $who = ours ] && extra=(XD_DRAW_OURS=1)
-    env "${common[@]}" "${env_m[@]}" "${extra[@]}" \
+    env "${common[@]}" "${env_m[@]}" ${extra[@]+"${extra[@]}"} \
       python3 scripts/host/gpu-lab.py try --job ta3d --settle 3 > "$OUT/$m-$who.log" 2>&1
-    env "${common[@]}" "${env_m[@]}" "${extra[@]}" \
+    env "${common[@]}" "${env_m[@]}" ${extra[@]+"${extra[@]}"} \
       python3 scripts/host/gpu-lab.py fetch heap $PBE_HEAP 0x4000 "$OUT/$m-$who.rt" >> "$OUT/$m-$who.log" 2>&1
   done
   verdict=$(python3 - "$OUT/$m-apple.rt" "$OUT/$m-ours.rt" <<'PY'

@@ -212,7 +212,7 @@ form. **With 0006 all 74 kernels match on the GPU in one run** (the 63
 and 11 new fp16 kernels: 16-bit float arithmetic, compares, conversions,
 a half loop), bit for bit apart from the 2-ulp transcendentals.
 
-## Checking on the phone (prepared 2026-11-23)
+## Checking on the phone (run 2026-11-23)
 
 Before the driver work, one phone session checks the compiler's code on
 the GPU, so that a driver problem is never an encoding problem:
@@ -247,6 +247,22 @@ scripts/host/phone-session.sh run        # 86 kernels, 4 renders; report in logs
 
 Not covered until the driver: spilling (scratch memory), textures beyond
 the lab's 4x4 RGBA8, the other render-target formats.
+
+**Result on the phone (2026-11-23):**
+
+- **Compute: 85 of 86 kernels match the emulator** on the GPU, the
+  r32-and-up kernels (regs48, sel40, mad40, ...) and the compare-select
+  immediates included. The one miss is `spill160`, the only kernel that
+  spills: it reads back zeros because the lab sets up no scratch memory
+  (expected; the GPU carried on with the next job).
+- **Graphics: all four render modes pixel-identical** to Apple's shaders
+  (plain, per-vertex colour, texture, cube with depth and culling), after
+  one fix the GPU found: the colour mode first differed in 13 of 124
+  pixels, each one unit in one channel, ours higher. Apple reads an input
+  used only as fp16 straight into halves (`51 00 01 80`), so the
+  interpolator rounds to fp16; ours read 32 bits and converted, which
+  rounds differently in borderline cases. `0019` folds such reads; the
+  fragment program is now Apple's byte for byte (26 bytes).
 
 ## Stages, each checked on the phone
 
