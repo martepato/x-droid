@@ -412,15 +412,21 @@ def step(t, b, g10_len):
         return n
 
     if op == 0x8e:                                  # imad
+        # byte 4 = sizes: D bits 1:0 (1 32-bit, 2 64-bit), A 32-bit bit 2, B
+        # bit 3, C bits 5:4 (0 none, 1 32-bit, 2 64-bit): Apple's vertex
+        # address r4_r5 = r5 * #24 + r0_r1 is 8e 20 ca 18 26 80 c0 00
         m = b[4]
-        if m & 3 == 2:
-            raise Unsupported("imad 64-bit product %#x" % m)
-        bits = 32 if m & 1 else 16
-        a = t.src(b[2], bits, imm_hi=long3_ext(b, "A", n))
-        bv = t.src(b[3], bits, imm_hi=long3_ext(b, "B", n))
-        c = t.src(b[6], bits, imm_hi=long3_ext(b, "C", n)) if n == 8 and b[5] & 0x80 else 0
-        t.put((w0 >> 10) & 0x3f | long3_ext(b, "D", n) << 6, bits,
-              (a * bv + c) & ((1 << bits) - 1))
+        dbits = {1: 32, 2: 64}.get(m & 3, 16)
+        abits, bbits = (32 if m & 4 else 16), (32 if m & 8 else 16)
+        cbits = {1: 32, 2: 64}.get((m >> 4) & 3, 0)
+        if m & 3 == 1 and not m & 0x30 and (m >> 2) & 3 == 3:
+            abits = bbits = 32                      # 0d / 1d: the 32-bit forms
+        a = t.src(b[2], abits, imm_hi=long3_ext(b, "A", n))
+        bv = t.src(b[3], bbits, imm_hi=long3_ext(b, "B", n))
+        c = t.src(b[6], cbits or dbits, imm_hi=long3_ext(b, "C", n)) \
+            if n == 8 and b[5] & 0x80 and (cbits or m & 0x10) else 0
+        t.put((w0 >> 10) & 0x3f | long3_ext(b, "D", n) << 6, dbits,
+              (a * bv + c) & ((1 << dbits) - 1))
         return n
 
     if op in (0x2e, 0x6e):                          # bfi, bfeil

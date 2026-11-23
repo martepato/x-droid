@@ -212,6 +212,42 @@ form. **With 0006 all 74 kernels match on the GPU in one run** (the 63
 and 11 new fp16 kernels: 16-bit float arithmetic, compares, conversions,
 a half loop), bit for bit apart from the 2-ulp transcendentals.
 
+## Checking on the phone (prepared 2026-11-23)
+
+Before the driver work, one phone session checks the compiler's code on
+the GPU, so that a driver problem is never an encoding problem:
+
+```
+scripts/host/phone-session.sh prepare    # offline: build, every offline check, boot payload
+CONSOLE=agent scripts/host/boot.sh       # DFU, the lab's arguments (cma=160M nr_cpus=1)
+scripts/host/phone-session.sh run        # 86 kernels, 4 renders; report in logs/
+```
+
+- **Compute** (`gpu-xdtests.sh`): all 86 `g10test.py` kernels through the
+  lab's `xdtest` job, the GPU's output against the emulator's. Kernels
+  with buffers over a page (the register-heavy ones, up to 40 KiB) get
+  heap pages of their own mapped after the stream page. Covers the
+  compare-select fix, r32 and up, fp16, every ALU form; spilling only if
+  a kernel spills (none does now: scratch memory needs driver setup).
+- **Graphics** (`gpu-graphics-check.sh`): the lab's four render modes
+  (plain, per-vertex colour, texture, cube), each drawn with Apple's
+  compiled shaders and with ours (`XD_DRAW_OURS=1`: the GLSL twins in
+  `scripts/host/kernels/*.vert|frag`, `build-lab-shaders.sh`), the same
+  state and data otherwise; the two 64x64 render targets must be
+  identical. Covers vertex inputs and outputs, varyings, texture
+  sampling, the tile store. Our vbuf and vtex vertex mains are byte-size
+  Apple's (54, 62 bytes); the cube's indexed matrix and 28-byte vertices
+  use the 64-bit multiply-add (`0018`).
+- **Offline beforehand** (`gpu-lab-verify.py`): every job's memory image
+  is walked through our GPU page tables: kernel code in the shader page,
+  buffer addresses in the uniform block, every input byte at its address;
+  for the renders, our mains where the launch words point, nothing else
+  changed, and in the emulator our mains give Apple's vertex outputs on
+  the job's own data and Apple's tile values.
+
+Not covered until the driver: spilling (scratch memory), textures beyond
+the lab's 4x4 RGBA8, the other render-target formats.
+
 ## Stages, each checked on the phone
 
 1. **Compiler, offline:** compute shaders through `xd_compile`, compared

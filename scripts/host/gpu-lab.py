@@ -665,6 +665,8 @@ def job_dispatch(heap_pa):
 
 
 UBLOCK = 0x3f00     # output-page offset of the uniform block the preamble loads
+XD_DATA_HEAP = 0x3800000             # xdtest's larger buffers: heap pages from here,
+XD_DATA_VA = GPU_DATA_VA + 2 * GPU_PAGE   # mapped from here (after stream, output)
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -755,8 +757,8 @@ def xdtest_case():
         if isinstance(code, str):
             sys.exit("ERROR: x-droid's compiler: %s" % code)
     bufs = g10test.gen_inputs(types, opts, _random.Random(name))
-    if len(bufs) > 4 or any(len(b) > 0xf00 for b in bufs):
-        sys.exit("ERROR: %s: buffers do not fit the output page" % name)
+    if sum((len(b) + GPU_PAGE - 1) // GPU_PAGE for b in bufs) > 126:
+        sys.exit("ERROR: %s: buffers larger than the lab's data window (2 MiB)" % name)
     XDTEST.update(name=name, code=code, bufs=bufs, threads=g10test.N,
                   expect=g10test.run(code, bufs), types=types, opts=opts, g10test=g10test)
     return XDTEST
@@ -779,12 +781,37 @@ def job_xdtest(heap_pa):
                        "XD_MAIN_CHUNKS": os.environ.get("XD_MAIN_CHUNKS", "16"),
                        "XD_ULD_COUNT": str(2 * len(bufs))})
     lines = job_dispatch(heap_pa)
-    # the output buffer explicitly zeroed (poke_blob skips zero runs)
-    lines += ["heap %#x %s" % (GPU_BUFFER + o, " ".join(["0x0"] * 32))
-              for o in range(0, len(bufs[0]), 128)]
-    for i, b in enumerate(bufs[1:], 1):
-        lines += poke_blob(GPU_BUFFER + 0x1000 * i, bytes(b))
-    ublock = struct.pack("<%dQ" % len(bufs), *[out_va + 0x1000 * i for i in range(len(bufs))])
+    if all(len(b) <= 0xf00 for b in bufs) and len(bufs) <= 4:
+        # the original layout: every buffer in the output page
+        lines += ["heap %#x %s" % (GPU_BUFFER + o, " ".join(["0x0"] * 32))
+                  for o in range(0, len(bufs[0]), 128)]
+        for i, b in enumerate(bufs[1:], 1):
+            lines += poke_blob(GPU_BUFFER + 0x1000 * i, bytes(b))
+        vas = [out_va + 0x1000 * i for i in range(len(bufs))]
+        XDTEST["out_heap"] = GPU_BUFFER
+    else:
+        # larger buffers (the register-heavy kernels: up to 40 KiB): pages
+        # of their own from heap XD_DATA_HEAP on, mapped at XD_DATA_VA on
+        # (the stream's L2 table, after fill_l2's spare pages, which these
+        # mappings replace), the output buffer zeroed
+        leaf = int(os.environ.get("XD_PTE", "1"), 0)
+        vas, cursor = [], 0
+        for i, b in enumerate(bufs):
+            npages = (len(b) + GPU_PAGE - 1) // GPU_PAGE
+            heap_off, va = XD_DATA_HEAP + cursor, XD_DATA_VA + cursor
+            for k in range(npages):
+                lines += gpu_map(heap_pa, va + k * GPU_PAGE, heap_off + k * GPU_PAGE,
+                                 GPU_L1B, GPU_L2B, leaf)
+            if i == 0:
+                lines += ["heap %#x %s" % (heap_off + o, " ".join(["0x0"] * 32))
+                          for o in range(0, len(b), 128)]
+                XDTEST["out_heap"] = heap_off
+            else:
+                lines += poke_blob(heap_off, bytes(b))
+            vas.append(va)
+            cursor += npages * GPU_PAGE
+        assert XD_DATA_VA - GPU_DATA_VA + cursor <= 128 * GPU_PAGE, "buffers past the L2 table"
+    ublock = struct.pack("<%dQ" % len(vas), *vas)
     return lines + poke_blob(GPU_BUFFER + UBLOCK, ublock)
 
 
@@ -792,8 +819,9 @@ def xdtest_check():
     """Read the output buffer back and compare it with the emulator's."""
     case = xdtest_case()
     n = len(case["bufs"][0])
-    _, out = run("dd if=%s/heap bs=4096 skip=%d count=1 2>/dev/null | head -c %d | od -An -v -tx1"
-                 % (DBG, GPU_BUFFER // 4096, n), timeout=300, quiet=True)
+    at = case.get("out_heap", GPU_BUFFER)
+    _, out = run("dd if=%s/heap bs=4096 skip=%d count=%d 2>/dev/null | head -c %d | od -An -v -tx1"
+                 % (DBG, at // 4096, (n + 4095) // 4096, n), timeout=600, quiet=True)
     got = bytes(int(x, 16) for x in out.split())[:n]
     g = case["g10test"]
     # hw_ulp: the GPU's rcp/rsqrt/log2/exp2 are within 2 ulp of the exact
@@ -917,6 +945,33 @@ def pm_slot_block(heap_va, pages, pl_va):
 # a Rogue VDM control stream (Mesa csbgen/rogue/vdm.xml) whose PPP_STATE
 # blocks point at plain Rogue PPP state words (ppp.xml), as on the A10:
 DRAW_VS_PROG, DRAW_FS_PROG, DRAW_VMAIN, DRAW_FMAIN = 0x600, 0x640, 0x700, 0x800
+# XD_DRAW_OURS=1: the vertex and fragment mains from x-droid's compiler
+# (scripts/host/build-lab-shaders.sh: the GLSL twins of kernels/*.metal),
+# everything else as for Apple's; they may be longer, so they sit higher in
+# the USC page (free from 0x900 on)
+if os.environ.get("XD_DRAW_OURS") == "1":
+    DRAW_VMAIN, DRAW_FMAIN = 0x1000, 0x2000
+
+
+def ours_programs(vmain, fmain):
+    """XD_DRAW_OURS=1: x-droid's compiler's vertex and fragment mains for
+    the current draw mode instead of Apple's (same state, same data)."""
+    if os.environ.get("XD_DRAW_OURS") != "1":
+        return vmain, fmain
+    if not draw_verts():
+        sys.exit("ERROR: XD_DRAW_OURS needs XD_DRAW_VERTS (a vertex buffer)")
+    vname, fname = (("vcube", "fcol") if cube_on() else ("vcol", "fcol") if vary_on()
+                    else ("vtex", "ftex") if tex_on() else ("vbuf", "fconst"))
+    d = os.path.join(REPO, ".cache", "frag", "ours")
+    try:
+        v = open(os.path.join(d, vname + ".vert.bin"), "rb").read()
+        f = open(os.path.join(d, fname + ".frag.bin"), "rb").read()
+    except OSError:
+        sys.exit("ERROR: compile them first: scripts/host/build-lab-shaders.sh")
+    if fmt3d() != "bgra8":
+        sys.exit("ERROR: XD_DRAW_OURS: our fragment mains store for bgra8 (XD_3D_FMT)")
+    assert len(v) <= DRAW_FMAIN - DRAW_VMAIN and len(f) <= 0x1000
+    return v, f
 # vmain: positions (-0.5,-0.5) (0.5,-0.5) (0,0.5) from the vertex index
 AGC_VMAIN = bytes.fromhex(
     "9200003c1e0f8a022000c000d2000038" "00b81e0bca012080810052060000000016" "0a83000000c2001602c30000c0c1008a09"
@@ -1237,6 +1292,7 @@ def draw_programs():
         vs = (struct.pack("<QQ", 0x03 | 2 << 21 | (ua >> 2) << 26,
                           (0x1000f if cube_on() else 0x1001f) | (1 << 36 if os.environ.get("XD_VS_BIT36", "1" if vary_on() else "0") == "1" else 0)
                           | (DRAW_VMAIN >> 6) << 38) + G10_STOP)   # vtex, vbuf: clear
+    vmain, fmain = ours_programs(vmain, fmain)
     return [(DRAW_VS_PROG, vs), (DRAW_FS_PROG, fs), (DRAW_VMAIN, vmain), (DRAW_FMAIN, fmain)] + extra
 
 

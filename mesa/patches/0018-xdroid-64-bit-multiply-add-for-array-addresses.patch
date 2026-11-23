@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:43:43 +0100
+Subject: [PATCH] xdroid: 64-bit multiply-add for array addresses
+
+An index (32 bits, extended) times a constant stride, or shifted by more
+than 4, becomes a deferred value: a 64-bit add folds it into one imad
+(D 64-bit = index * stride + base, as Apple's vertex code: 8e 20 ca 18
+26 80 c0 00), any other use gets an imad without the add. Byte 4 holds
+the sizes (D bits 1:0, A bit 2, B bit 3, C bits 5:4). Vertex buffers with
+24- and 28-byte strides and an indexed matrix array compile.
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/xd_compiler.h |  2 ++
+ src/xdroid/compiler/xd_isel.c     | 49 +++++++++++++++++++++++++++++--
+ src/xdroid/compiler/xd_pack.c     | 22 ++++++++++++++
+ src/xdroid/compiler/xd_print.c    |  2 +-
+ src/xdroid/compiler/xd_ra.c       |  1 +
+ 5 files changed, 73 insertions(+), 3 deletions(-)
+
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index feea038..0c1abbb 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -88,6 +88,8 @@ enum xd_op {
+    XD_OP_WAIT_PIX, /* raw 4 bytes in label */
+    XD_OP_ST_TILE,  /* the colour from r0 to the tile (src[0]: 128 bits fp32, 64 fp16) */
+    XD_OP_SAMPLE_MASK, /* discard: src[0] (r0l, 16-bit) = keep (1) or not (0) */
++   XD_OP_IMAD,     /* dst (32/64-bit) = src[0] (32-bit) * src[1] + src[2] (none: imm
++                    * 0 of 0 bits, or 32/64-bit) - the 8-byte multiply-add */
+    XD_OP_TEX,      /* texture sample/read: dst = the masked components packed,
+                     * src[0] coordinates (consecutive 32-bit), src[1] the LOD
+                     * (16-bit) for modes 5/6; slot = texture, count = sampler,
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index a62f9dc..2527b49 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -33,6 +33,9 @@ enum val_kind {
+                   * users */
+    VAL_FRAGC,    /* a component (sr) of the fragment position, computed on
+                   * first use in a region */
++   VAL_MUL64,    /* (ssa 32-bit, extended) * constant as 64 bits: folded into
++                  * the 64-bit add that uses it (an array address: Apple's
++                  * imad D64 = index * stride + base), an imad otherwise */
+ };
+ 
+ struct val {
+@@ -313,6 +316,17 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
+       }
+       return xd_ssa(v->moved, 32);
+    }
++   case VAL_MUL64: {
++      if (!cached(c, v)) {
++         struct xd_ins t = {.op = XD_OP_IMAD, .nr_srcs = 3};
++         t.src[0] = xd_ssa_part(v->index, 32, v->offset);
++         t.src[1] = v->value < 0x100 ? xd_imm((uint32_t)v->value, 32)
++                                     : xd_ssa(mov_imm(c, (uint32_t)v->value, 32), 32);
++         t.src[2] = xd_imm(0, 0);
++         set_cached(c, v, push_def(c, &t, 64));
++      }
++      return xd_ssa(v->moved, 64);
++   }
+    case VAL_CMP: {
+       if (!cached(c, v)) {
+          struct val one = {.kind = VAL_CONST, .bits = 32, .value = 1, .moved = -1};
+@@ -686,6 +700,11 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+             dstv->shift = k;
+             return;
+          }
++         if (k < 31) { /* index << k = index * 2^k: the deferred imad */
++            *dstv = (struct val){.kind = VAL_MUL64, .bits = 64, .index = srcv->index,
++                                 .offset = srcv->offset, .value = 1u << k, .moved = -1};
++            return;
++         }
+       }
+       if (bits == 64 && nir_src_is_const(alu->src[1].src) &&
+           (srcv->kind == VAL_SSA || srcv->kind == VAL_UNIFORM)) {
+@@ -736,8 +755,18 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+       struct val *va = alu->op == nir_op_ineg ? &zero : srcv;
+       struct val *vb = alu->op == nir_op_ineg ? srcv : get(c, &alu->src[1], user);
+       bool sub = alu->op != nir_op_iadd;
+-      if (!sub && (va->kind == VAL_EXTENDED || va->kind == VAL_CONST)) { /* commute */
+-         struct val *tv = va; va = vb; vb = tv;
++      if (!sub && (va->kind == VAL_EXTENDED || va->kind == VAL_CONST || va->kind == VAL_MUL64)) {
++         struct val *tv = va; va = vb; vb = tv; /* commute */
++      }
++      if (!sub && bits == 64 && vb->kind == VAL_MUL64 && !cached(c, vb)) {
++         /* base + index * stride: one imad, as Apple's code */
++         struct xd_ins t = {.op = XD_OP_IMAD, .nr_srcs = 3};
++         t.src[0] = xd_ssa_part(vb->index, 32, vb->offset);
++         t.src[1] = vb->value < 0x100 ? xd_imm((uint32_t)vb->value, 32)
++                                      : xd_ssa(mov_imm(c, (uint32_t)vb->value, 32), 32);
++         t.src[2] = reg_of(c, va, user);
++         set_ssa(c, def, push_def(c, &t, 64));
++         return;
+       }
+       xd_ref A = va->kind == VAL_CONST && va->value == 0 ? xd_imm(0, reg_bits(bits))
+                                                          : reg_of(c, va, user);
+@@ -767,6 +796,22 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+    }
+ 
+    case nir_op_imul:
++      if (bits == 64) {
++         /* an index (32 bits extended) times a stride: deferred */
++         struct val *a = srcv, *b = get(c, &alu->src[1], user);
++         if (a->kind == VAL_CONST) {
++            struct val *t = a;
++            a = b;
++            b = t;
++         }
++         if (a->kind == VAL_EXTENDED && a->shift == 0 && b->kind == VAL_CONST &&
++             b->value < (1ull << 31)) {
++            *dstv = (struct val){.kind = VAL_MUL64, .bits = 64, .index = a->index,
++                                 .offset = a->offset, .value = b->value, .moved = -1};
++            return;
++         }
++         break;
++      }
+       if (bits == 32) {
+          /* x * (2^k + 1) = x + (x << k), k <= 4: one add, as Apple's
+           * compiler does for x * 3 */
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index 6903147..7e52ca6 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -399,6 +399,28 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+          pack_iadd(out, I->src[1].neg, I->dst, I->src[0], I->src[1], I->shift, I->b_sext);
+          break;
+ 
++      case XD_OP_IMAD: {
++         /* 8 bytes: A byte 2, B byte 3, sizes byte 4 (D bits 1:0: 1 32-bit,
++          * 2 64-bit; A 32-bit 2, B 32-bit 3; C bits 5:4: 0 none, 1 32-bit, 2
++          * 64-bit), long flag 47, C byte 6, extensions byte 7 (D, A, B, C).
++          * Apple: r4_r5 = r5 * #24 + r0_r1 = 8e 20 ca 18 26 80 c0 00 */
++         unsigned ahi, bhi, chi;
++         unsigned a = src_byte(I->src[0], &ahi), b = src_byte(I->src[1], &bhi);
++         unsigned cc = src_byte(I->src[2], &chi);
++         xd_ref C = I->src[2];
++         unsigned csz = C.kind == XD_REF_IMM ? 0 : C.bits >= 64 ? 2 : 1;
++         check(I->src[0].kind == XD_REF_REG && I->src[0].bits == 32);
++         uint64_t raw = header_ext(0x8e, I->dst, false) | ((uint64_t)a << 16) |
++                        ((uint64_t)b << 24);
++         raw |= (uint64_t)((I->dst.bits >= 64 ? 2 : 1) | 4 | (reg32(I->src[1]) ? 8 : 0) |
++                           (csz << 4))
++                << 32;
++         raw |= (1ull << 47) | ((uint64_t)cc << 48) |
++                ((uint64_t)(reg_ext(I->dst) | (ahi << 2) | (bhi << 4) | (chi << 6)) << 56);
++         put(out, raw, 8);
++         break;
++      }
++
+       case XD_OP_IMUL: {
+          /* 6 bytes, or with an operand above r31 the 8-byte multiply-add
+           * with C = #0 and the extensions in byte 7 (D 1:0, A 3:2, B 5:4;
+diff --git a/src/xdroid/compiler/xd_print.c b/src/xdroid/compiler/xd_print.c
+index 89ba834..eb088b5 100644
+--- a/src/xdroid/compiler/xd_print.c
++++ b/src/xdroid/compiler/xd_print.c
+@@ -17,7 +17,7 @@ static const char *const names[] = {
+    [XD_OP_JMP_NONE] = "jmp_none", [XD_OP_LABEL] = "label",
+    [XD_OP_PRELOAD] = "preload", [XD_OP_ST_VAR] = "st_var", [XD_OP_LD_VAR] = "ld_var",
+    [XD_OP_WAIT_PIX] = "wait_pix", [XD_OP_ST_TILE] = "st_tile",
+-   [XD_OP_SAMPLE_MASK] = "sample_mask", [XD_OP_TEX] = "tex",
++   [XD_OP_SAMPLE_MASK] = "sample_mask", [XD_OP_TEX] = "tex", [XD_OP_IMAD] = "imad",
+    [XD_OP_GET_SR] = "get_sr", [XD_OP_LOAD] = "load",       [XD_OP_STORE] = "store",
+    [XD_OP_WAIT] = "wait",     [XD_OP_STOP] = "stop",
+ };
+diff --git a/src/xdroid/compiler/xd_ra.c b/src/xdroid/compiler/xd_ra.c
+index 4479523..8f41627 100644
+--- a/src/xdroid/compiler/xd_ra.c
++++ b/src/xdroid/compiler/xd_ra.c
+@@ -91,6 +91,7 @@ high_ok(const struct xd_ins *I)
+    case XD_OP_BFEIL:
+    case XD_OP_CONVERT:
+    case XD_OP_IMUL:
++   case XD_OP_IMAD:
+    case XD_OP_MOV:
+    case XD_OP_LOAD:
+    case XD_OP_STORE:
+-- 
+2.54.0 (Apple Git-157)
+
