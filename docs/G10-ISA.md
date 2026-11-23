@@ -217,9 +217,11 @@ in Mesa (`docs/MESA-G10.md`).
 Fields the round trip established (beyond those above):
 
 - **8-bit immediates keep bits 7:6 apart from their operand byte:** B's in
-  bits 45:44 (6-byte forms: fp, bitop; **not iadd/isub**, see below), and in compare-selects B's
-  in 39:38, X's in 57:56, Y's in 61:60. Seen in clamps:
-  `1e .. .. 3f cb .. 3f 30` = "x < 255 ? x : 255" (B = Y = `3f` | 3 << 6).
+  bits 45:44 (6-byte forms: fp, bitop; **not iadd/isub**, see below), and
+  in compare-selects **B's in 61:60, X's in 63:62, Y's in 39:38**
+  (corrected 2026-11-23: the clamps first read here, `1e .. .. 3f cb ..
+  3f 30` = "x < 255 ? x : 255", have B = Y and cannot tell them apart;
+  `1e 11 c4 24 4b 08 0d d0` = r2 < 100 ? 200 : 77 can).
 - **iadd/isub bit 44** with a register B: B sign-extended (64-bit address
   arithmetic with a signed index).
 - **icmpsel:** header bit 8 = 32-bit result, byte 4 bit 0 = the selected
@@ -356,6 +358,10 @@ half index bits 7:6 sit **where an 8-bit immediate keeps its bits 7:6**,
 | fmadd, 8 bytes | 57:56 | 59:58 | 61:60 | 63:62 |
 | bitop, 6 bytes | 41:40 | 43:42 | 45:44 | |
 | iadd/isub long form (bit 47) | 57:56 | 59:58 | 61:60 | |
+| compare-selects (fp and integer, 8 bytes) | 57:56 | 59:58 | 61:60 | X 63:62, Y 39:38 |
+| imad, bfi, bfeil (8 bytes) | 57:56 | 59:58 | 61:60 | 63:62 |
+| convert (6 bytes) | 41:40 | | source 45:44 | |
+| x2 class (mov, get_sr, uniform store) | | | source 27:26 (byte 3 bits 3:2) | |
 | device load/store | data register 41:40, base 8 bits (19:16, 39:36) | | | |
 
 From kernels with twelve live float4/uint4 values, where Apple's compiler
@@ -364,8 +370,14 @@ evaluation): `8a 2b ca 4c 24 15` = fadd32 r37, r37, r38; `0e 22 a4 b6 15
 80 00 01` = iadd r36, r18, r27; `7e a0 fe c8 67 11` = xor r52, r31, r36.
 Decoded that way, the emulator reproduces the host C results exactly. The
 6-byte iadd has no such bits (its byte 5 holds the shift and the sign
-extension); Apple uses the long form for operands above r31. Not yet
-seen: compare-selects, masks, conversions, bitfield ops, the x2 class.
+extension); Apple uses the long form for operands above r31, and the
+8-byte multiply-add with C = #0 for a multiply. The compare-select and
+imad/bitfield positions come from searching every assignment of the
+2-bit fields to operands against the C results of register-heavy kernels
+(`g10test.py` sel40, isel40, mad40, bf40, cvt40): the compare-selects
+have exactly one, the others the one above among few, consistent with
+fmadd and the long iadd. Not yet seen above r31: masks, asr, the 6-byte
+imul.
 
 ## Graphics I/O, first look (2026-11-23)
 

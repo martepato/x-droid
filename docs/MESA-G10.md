@@ -98,7 +98,11 @@ gradients on 3D and cube textures, 3D offsets. **43 of 43 pipelines
 match** (33 with textures). `0013` reaches all 256 uniform halves.
 `0014` adds interpolation qualifiers (flat, noperspective, centroid,
 sample), 16-bit and integer varyings, and Apple's slot layout rules for
-them: **53 of 53 pipelines match**.
+them: **53 of 53 pipelines match**. `0015` fixes compare-selects with
+immediates above 63 (their bits 7:6 were in the wrong fields, a mistake
+the emulator shared, so no test could see it; Apple's code with three
+different large immediates settled it) and lets compare-selects,
+bit-field operations, conversions and multiplies use r32 and up.
 
 ## The graphics driver (`src/gallium/drivers/xdroid`)
 
