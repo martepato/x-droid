@@ -2422,6 +2422,13 @@ vec2 uv):
   halves, field 3 = interpolation: 1 flat, 2 noperspective); the slot is
   the fragment program's (declaration order). Flat and noperspective
   checked on the GPU (2026-11-23, `gpu-vary-check.py`).
+- **ISP words for depth and blending** (Rogue's `STATE_ISPA`, checked on
+  the GPU 2026-11-23): iOS's `0x002e0f00` = depth compare ALWAYS (bits
+  17-19), depth write disabled (bit 21), point/line width 0x0f; a depth
+  test is the compare mode with bit 21 clear, against tile depth cleared
+  to ISP_BGOBJDEPTH (1.0) per tile; blending draws are pass type 1
+  (bits 24-26, translucent). The viewport's z words (a2, m2) map clip z
+  to depth.
 - **PPP varying words** (iOS's vertex variant constructor `0x209eac6f8`
   from six byte fields of the vertex metadata): word 0 = 32-bit
   perspective | flat << 8 | noperspective << 16 components; word 1 = the

@@ -15,7 +15,9 @@
  *                                byte colours and short positions, split
  *                                draws from a first vertex, uniform
  *                                arrays past 128 bytes, the colour split
- *                                across several varyings); each must
+ *                                across several varyings, depth tested
+ *                                instead of culled, blended quads (against
+ *                                the blend worked out on the CPU)); each must
  *                                equal the reference drawn with floats,
  *                                not indexed; OUT gets the reference
  *   gles-test show SECONDS [/dev/dri/card1]
@@ -484,6 +486,120 @@ static int suite(const char *out)
    }
    glUseProgram(prog);
 
+   /* depth: the cube without culling, its back faces hidden by the test */
+   glDisable(GL_CULL_FACE);
+   glEnable(GL_DEPTH_TEST);
+   glDepthFunc(GL_LESS);
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   glDrawArrays(GL_TRIANGLES, 0, 36);
+   CHECK("depth: unculled cube, GL_LESS");
+   glDepthFunc(GL_GREATER);           /* nothing passes against the 1.0 clear */
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   glDrawArrays(GL_TRIANGLES, 0, 36);
+   read_rgba(got);
+   {
+      unsigned d = 0;
+      for (int i = 0; i < W * H; ++i)
+         d += got[4 * i] || got[4 * i + 1] || got[4 * i + 2];
+      printf("suite: %-34s %s (%u pixels drawn)\n", "depth: GL_GREATER draws nothing",
+             d ? "DIFFERS" : "identical", d);
+      bad += d != 0;
+   }
+   glDisable(GL_DEPTH_TEST);          /* and without the test the back faces show */
+   glClear(GL_COLOR_BUFFER_BIT);
+   glDrawArrays(GL_TRIANGLES, 0, 36);
+   read_rgba(got);
+   {
+      unsigned d = 0;
+      for (int i = 0; i < W * H; ++i)
+         d += memcmp(got + 4 * i, ref + 4 * i, 4) != 0;
+      printf("suite: %-34s %s (%u pixels differ)\n", "depth: off, unculled cube differs",
+             d ? "as expected" : "UNEXPECTED", d);
+      bad += d == 0;
+   }
+   glEnable(GL_CULL_FACE);
+
+   /* blending: a quad over the reference cube, against the blend worked
+    * out here from the reference pixels (red, green, blue within 1/255) */
+   GLuint qp = glCreateProgram(), qbuf;
+   GLint qok;
+   glAttachShader(qp, shader(GL_VERTEX_SHADER,
+                             "attribute vec2 a_pos;\n"
+                             "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n"));
+   glAttachShader(qp, shader(GL_FRAGMENT_SHADER,
+                             "precision mediump float;\nuniform vec4 u_col;\n"
+                             "void main() { gl_FragColor = u_col; }\n"));
+   glBindAttribLocation(qp, 0, "a_pos");
+   glLinkProgram(qp);
+   glGetProgramiv(qp, GL_LINK_STATUS, &qok);
+   if (!qok)
+      die("link (quad)");
+   static const float quad[12] = { -1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1 };
+   static const float qcol[4] = { 0.25f, 0.5f, 0.75f, 0.5f }, bcol[4] = { 0.5f, 0.25f, 1, 1 };
+   glGenBuffers(1, &qbuf);
+   for (int mode = 0; mode < 4; ++mode) {
+      static const char *names[] = { "blend: src alpha, 1 - src alpha", "blend: one, one",
+                                     "blend: colour mask red only", "blend: constant colour" };
+      glUseProgram(prog);
+      glBindBuffer(GL_ARRAY_BUFFER, vbo);
+      glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 28, (void *)0);
+      glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 28, (void *)12);
+      glEnableVertexAttribArray(1);
+      BEGIN();
+      glDrawArrays(GL_TRIANGLES, 0, 36);
+      glUseProgram(qp);
+      glUniform4fv(glGetUniformLocation(qp, "u_col"), 1, qcol);
+      glBindBuffer(GL_ARRAY_BUFFER, qbuf);
+      glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+      glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void *)0);
+      glDisableVertexAttribArray(1);
+      if (mode == 0) {
+         glEnable(GL_BLEND);
+         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+      } else if (mode == 1) {
+         glEnable(GL_BLEND);
+         glBlendFunc(GL_ONE, GL_ONE);
+      } else if (mode == 2) {
+         glColorMask(GL_TRUE, GL_FALSE, GL_FALSE, GL_FALSE);
+      } else {
+         glEnable(GL_BLEND);
+         glBlendColor(bcol[0], bcol[1], bcol[2], bcol[3]);
+         glBlendFunc(GL_CONSTANT_COLOR, GL_ZERO);
+      }
+      glDrawArrays(GL_TRIANGLES, 0, 6);
+      read_rgba(got);
+      glDisable(GL_BLEND);
+      glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+      unsigned d = 0, worst = 0, first = ~0u;
+      for (int i = 0; i < W * H; ++i) {
+         for (int k = 0; k < 3; ++k) {
+            float dst = ref[4 * i + k] / 255.0f, sc = qcol[k], r;
+            r = mode == 0 ? sc * qcol[3] + dst * (1 - qcol[3])
+                : mode == 1 ? sc + dst
+                : mode == 2 ? (k == 0 ? sc : dst)
+                : sc * bcol[k];
+            int want = (int)((r > 1 ? 1 : r) * 255 + 0.5f), e = abs(got[4 * i + k] - want);
+            worst = e > (int)worst ? (unsigned)e : worst;
+            if (e > 1) {
+               d++;
+               if (first == ~0u)
+                  first = i;
+            }
+         }
+      }
+      printf("suite: %-34s %s (worst %u/255", names[mode], d ? "DIFFERS" : "identical", worst);
+      if (d)
+         printf(", %u channels off, first at %u,%u: %02x%02x%02x", d, first % W, first / W,
+                got[4 * first], got[4 * first + 1], got[4 * first + 2]);
+      printf(")\n");
+      bad += d != 0;
+   }
+   glDeleteProgram(qp);
+   glUseProgram(prog);
+   glBindBuffer(GL_ARRAY_BUFFER, vbo);
+   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 28, (void *)0);
+   glEnableVertexAttribArray(1);
+
    printf("suite: %s\n", bad ? "FAILED" : "all identical to the reference");
    return bad != 0;
 }
@@ -662,6 +778,7 @@ int main(int argc, char **argv)
 
    const EGLint cattr[] = {
       EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+      EGL_DEPTH_SIZE, 16,
       EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE,
    };
    EGLConfig cfg;

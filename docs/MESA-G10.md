@@ -332,6 +332,32 @@ no flat varyings, so GL itself waits for an ES 3 context; the GL suite
 and the gallium renders are unchanged (all identical). Not yet: z read
 with varyings (its table entry), centroid and per-sample varyings.
 
+**Blending and depth (2026-11-23, `0030`):** as Orchard found on the A10,
+the GPU has no blender: Apple's compiler appends the blend to the fragment
+shader, which reads the tile's colour, and the draw is translucent (ISPA
+pass type 1). The tile read, from Apple's compiled `[[color(0)]]`
+shaders: `79 02 00 00 00 00 fa ff` (r0-r3 as fp32; `f8 ff` as halves into
+r0l-r1h), the tile store's layout, after `wait_pix 00c2` and `08`, the
+store then preceded by `wait_pix 04` alone. The compiler turns
+`nir_lower_blend`'s framebuffer read into it (r0-r3 fixed, as Apple's; not
+yet in programs with control flow, where r0 is the mask counter, nor with
+discard). GL fragment shaders get a variant per blend state (colour
+buffer 0's equations, factors, colour mask, format; the blend constant
+folded in when a factor uses it). Depth: the render job clears each
+tile's depth to 1.0 (ISP_BGOBJDEPTH) and neither loads nor stores it, so
+a depth buffer is tile memory: ISPA's compare mode (bits 17-19, Rogue's
+order = gallium's `PIPE_FUNC_*`) and depth write (bit 21 disables), GL's
+depth range in the viewport's z words (until now 0 and 1), depth formats
+accepted as storage only. `gles-test suite` on the phone: the cube drawn
+without culling under `GL_LESS` is **pixel-identical to the culled
+reference**, `GL_GREATER` against the clear draws nothing, without the
+test 591 pixels differ; a quad blended over the cube with source alpha /
+one minus source alpha, one / one, a red-only colour mask and a constant
+colour matches the blend computed on the CPU in every pixel (worst
+0/255). Not yet: depth clears to values other than 1.0, a depth clear
+between draws, depth kept across passes (load/store), stencil, logic
+ops, the 16-bit tile read (packed, not exercised).
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,
