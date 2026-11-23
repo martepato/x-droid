@@ -179,6 +179,16 @@ in C):
   (the kernel's render job always clears), the GL/EGL frontend (st/mesa's
   NIR: uniforms, vertex attributes) and the loader.
 
+**On the screen (2026-11-23, `0022`):** `resource_from_handle` imports a
+dma-buf with its pitch as a render target (PRIME on the powervr node, a
+mapping in the screen's VM, no CPU mapping), so the driver renders into
+the display's scanout buffers. `xd-draw show VCUBE.spv FCOL.spv SECONDS`
+spins the lab's cube on the whole panel: two XRGB8888 dumb buffers of the
+display's KMS driver (`h10p`, `/dev/dri/card1`) exported and imported, one
+pass and one page flip per frame, deep blue background (the kernel's own
+self-test cube is on white). On the phone: **1125x2436 at 60 frames per
+second**, 2.1 ms per frame in the driver (1800 frames in 30 s).
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,
