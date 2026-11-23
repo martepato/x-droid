@@ -80,9 +80,18 @@ texture sampling (texture/sampler bindings as indices, implicit and
 explicit LOD, bias, integer fetches, 1D/2D/3D/cube/2D arrays, packed
 partial results, fp16 results) from the decoded instruction (`docs/G10-
 ISA.md` "Textures"): **21 of 21 pipelines match**, 11 of them with
-textures. Not yet: shadow compares, offsets, gradients, gathers,
-interpolation qualifiers, 16-bit varyings, and the driver's side (the
-pipeline state for the varying layout, texture and sampler descriptors).
+textures. `0011` completes them: shadow compares, constant offsets,
+gradients (2D), gathers (with component, offset, compare), 2D arrays,
+levels always in a register (Apple's mode 2 takes its level from a
+uniform), size and level queries from a push-constant block the driver
+fills (byte 64, 16 bytes per texture: width, height, depth/layers,
+levels; 4 textures, as uniforms above half 63 are not decoded), and
+coordinates and colours used in place instead of copied. **37 of 37
+pipelines match**, 27 with textures; fragment programs are now close to
+Apple's size (a texture sample: 38 bytes against 34). Not yet: offsets
+with compare, gradients on 3D/cube, interpolation qualifiers, 16-bit
+varyings, and the driver's side (the pipeline state for the varying
+layout, texture and sampler descriptors).
 
 ## The graphics driver (`src/gallium/drivers/xdroid`)
 

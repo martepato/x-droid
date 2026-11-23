@@ -151,19 +151,45 @@ TEX_COORDS = {0: 1, 1: 2, 2: 3, 3: 3}               # 1D, 2D, 3D, cube
 
 def texture(t, b, n):
     """Texture sample/read (docs/G10-ISA.md "Textures"). No real texture:
-    each component is a value derived from everything the instruction
-    passes (texture, sampler, dimension, coordinates, LOD mode and value),
-    so two programs agree only if they pass the same fields in the same
-    registers. Result: the masked components packed from the destination."""
+    each component is a value derived from what the instruction means
+    (texture, sampler, dimension, coordinates and array layer, LOD kind and
+    value, offset, compare reference, gather component), so two programs
+    agree only if they pass the same things, however they encode them (a
+    level from a uniform or from a register). The masked components come
+    back packed from the destination."""
     import zlib
-    dim, layer = b[1] & 3, b[0] >> 7
+    dim, flag = b[1] & 3, b[0] >> 7
     d, res32 = b[1] >> 2, b[3] & 1
     creg = ((b[3] >> 1) & 0x1f) * 2
-    nc = TEX_COORDS[dim] + (1 if layer and dim == 1 else 0)
-    coords = tuple(t.get(creg + 2 * i, 32) for i in range(nc))
+    icoord = bool(b[0] & 0x40)
+    coords = tuple(t.get(creg + 2 * i, 32) for i in range(TEX_COORDS[dim]))
+    layer = t.get(creg + 4, 16) if flag and dim == 1 else None   # 2D array
     mode = b[5] & 7
-    lod = t.get(b[6], 16) if n == 10 and mode in (5, 6) else None
-    key = (b[2] & 0xf, b[2] >> 4, dim, layer, bool(b[0] & 0x40), coords, mode, lod)
+    if mode == 0:
+        lod = ("auto",)
+    elif mode == 2:                                 # level from a 16-bit uniform
+        lod = ("level", t.u[b[6]] if n == 10 else 0)
+    elif mode == 6:
+        lod = ("level", t.get(b[6], 16))
+    elif mode == 5:
+        lod = ("bias", t.get(b[6], 16))
+    elif mode == 4:                                 # gradients: 4 x 32-bit
+        lod = ("grad", tuple(t.get(b[6] + 2 * i, 32) for i in range(4)))
+    else:
+        raise Unsupported("LOD mode %d" % mode)
+    if lod[0] == "level" and lod[1] in (0, 0x8000):  # fp16 or integer zero
+        lod = ("level", 0)
+    offset = ref = None
+    if n == 10:
+        kind = b[9]
+        if kind & 0xc0 == 0xc0:
+            raise Unsupported("texture offset with compare")
+        if kind & 0x40:
+            offset = t.get(b[8] & ~1, 16)
+        if kind & 0x80:
+            ref = t.get(b[8] & ~1, 32)
+    gather = (b[4] >> 4) & 3 if b[4] & 0x40 else None
+    key = (b[2] & 0xf, b[2] >> 4, dim, flag, icoord, coords, layer, lod, offset, ref, gather)
     k = 0
     for c in range(4):
         if b[4] >> c & 1:
@@ -423,6 +449,10 @@ def step(t, b, g10_len):
                 lim = (1 << 31) if mode == 9 else (1 << 32)
                 r = max(-lim if mode == 9 else 0, min(r, lim - 1))
             t.put((w0 >> 10) & 0x3f, 32, r & 0xffffffff)
+        elif mode == 4:                             # float -> 16-bit unsigned (an
+            x = f32(t.get(s & 0x3f, 32))            # array layer, Apple's only use)
+            r = 0 if x != x else max(0, min(int(x), 0xffff))
+            t.put((w0 >> 10) & 0x3f, 16, r)
         elif mode in (0xa, 0xb):
             val = t.src(s, 32)
             x = float(sext(val, 32) if mode == 0xb else val)
@@ -590,8 +620,7 @@ def run_graphics(code, buffers, threads, g10_len, vary=None, fragz=None, udata=N
         mem.append((addr, buf))
         for h in range(4):
             uniforms[4 * i + h] = (addr >> (16 * h)) & 0xffff
-    if udata:
-        off, data = udata
+    for off, data in ([udata] if udata and isinstance(udata[0], int) else udata or []):
         for k in range(0, len(data), 2):
             uniforms[off + k // 2] = int.from_bytes(data[k:k + 2], "little")
     start = main_offset(code, g10_len)

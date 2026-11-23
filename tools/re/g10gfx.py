@@ -63,6 +63,17 @@ GFS_UV = "layout(location = 0) in vec2 uv;\n"
 GVS_COL3 = (PUSH1 + "layout(location = 1) out vec4 col;\n"
             "void main() { gl_Position = pc.p.v[gl_VertexIndex]; col = pc.p.v[gl_VertexIndex + 3]; }\n")
 GFS_COL = "layout(location = 1) in vec4 col;\n"
+MD = "depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]]"
+GD = "layout(set = 0, binding = 0) uniform sampler2DShadow t;\n"
+MA = "texture2d_array<float> t [[texture(0)]], sampler s [[sampler(0)]]"
+GA = "layout(set = 0, binding = 0) uniform sampler2DArray t;\n"
+FS_TEX = "fragment float4 fs_t(V in [[stage_in]], %s) { %s }\n"
+VS_POS = ("vertex Q vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]]) {\n"
+          "   Q v; v.pos = p[vid]; return v; }\n")
+GVS_POS = PUSH1 + "void main() { gl_Position = pc.p.v[gl_VertexIndex]; }\n"
+# texture sizes: Apple's driver puts width, height in u0, u1 (halves 0-3);
+# ours: push constant byte 64 (half 32): width, height, depth, levels
+TEXINFO = {"uints": [(0, [37, 19]), (32, [37, 19, 1, 6])]}
 GT = "layout(set = 0, binding = 0) uniform sampler2D t;\n"
 # a small constant buffer: its contents in uniforms (Apple preloads Metal's
 # `constant T &x [[buffer(1)]]` there, from half 8; std430 puts the mat4 at
@@ -215,6 +226,70 @@ TESTS = [
      GVS_COL3, GFS_COL + "layout(set = 0, binding = 0) uniform sampler3D t;\n" +
      FRAG_OUT + "void main() { o = texture(t, col.xyz); }\n",
      [4 * (N + 3)], {}),
+    ("texcmp", 6, VS_UVCOL[0], FS_TEX % (MD, "return float4(t.sample_compare(s, in.uv, in.col.x));"),
+     VS_UVCOL[1], UV_COL_IN + GD + FRAG_OUT +
+     "void main() { o = vec4(texture(t, vec3(uv, col.x))); }\n", [4 * (N + 3)], {}),
+    ("texoff", 2, VS_UVCOL[0], FS_TEX % (MT, "return t.sample(s, in.uv, int2(1, -2));"),
+     GVS_UV, GFS_UV + GT + FRAG_OUT + "void main() { o = textureOffset(t, uv, ivec2(1, -2)); }\n",
+     [4 * (N + 3)], {}),
+    ("texoff2", 2, VS_UVCOL[0], FS_TEX % (MT, "return t.sample(s, in.uv, int2(-8, 7));"),
+     GVS_UV, GFS_UV + GT + FRAG_OUT + "void main() { o = textureOffset(t, uv, ivec2(-8, 7)); }\n",
+     [4 * (N + 3)], {}),
+    ("texlodoff", 6, VS_UVCOL[0],
+     FS_TEX % (MT, "return t.sample(s, in.uv, level(in.col.x), int2(3, 1));"),
+     VS_UVCOL[1], UV_COL_IN + GT + FRAG_OUT +
+     "void main() { o = textureLodOffset(t, uv, col.x, ivec2(3, 1)); }\n", [4 * (N + 3)], {}),
+    ("texgrad", 6, VS_UVCOL[0],
+     FS_TEX % (MT, "return t.sample(s, in.uv, gradient2d(in.col.xy, in.col.zw));"),
+     VS_UVCOL[1], UV_COL_IN + GT + FRAG_OUT +
+     "void main() { o = textureGrad(t, uv, col.xy, col.zw); }\n", [4 * (N + 3)], {}),
+    ("gather", 2, VS_UVCOL[0], FS_TEX % (MT, "return t.gather(s, in.uv);"),
+     GVS_UV, GFS_UV + GT + FRAG_OUT + "void main() { o = textureGather(t, uv); }\n",
+     [4 * (N + 3)], {}),
+    ("gather1", 2, VS_UVCOL[0], FS_TEX % (MT, "return t.gather(s, in.uv, int2(0), component::y);"),
+     GVS_UV, GFS_UV + GT + FRAG_OUT + "void main() { o = textureGather(t, uv, 1); }\n",
+     [4 * (N + 3)], {}),
+    ("gather3", 2, VS_UVCOL[0], FS_TEX % (MT, "return t.gather(s, in.uv, int2(0), component::w);"),
+     GVS_UV, GFS_UV + GT + FRAG_OUT + "void main() { o = textureGather(t, uv, 3); }\n",
+     [4 * (N + 3)], {}),
+    ("gatheroff", 2, VS_UVCOL[0], FS_TEX % (MT, "return t.gather(s, in.uv, int2(2, -1));"),
+     GVS_UV, GFS_UV + GT + FRAG_OUT + "void main() { o = textureGatherOffset(t, uv, ivec2(2, -1)); }\n",
+     [4 * (N + 3)], {}),
+    ("gathercmp", 6, VS_UVCOL[0], FS_TEX % (MD, "return t.gather_compare(s, in.uv, in.col.x);"),
+     VS_UVCOL[1], UV_COL_IN + GD + FRAG_OUT +
+     "void main() { o = textureGather(t, uv, col.x); }\n", [4 * (N + 3)], {}),
+    ("texarr", 6, VS_UVCOL[0],
+     FS_TEX % (MA, "return t.sample(s, in.uv, uint(abs(in.col.x) + 0.5));"),
+     VS_UVCOL[1], UV_COL_IN + GA + FRAG_OUT +
+     "void main() { o = texture(t, vec3(uv, abs(col.x))); }\n", [4 * (N + 3)], {}),
+    ("texarrlod", 6, VS_UVCOL[0],
+     FS_TEX % (MA, "return t.sample(s, in.uv, uint(abs(in.col.x) + 0.5), level(in.col.y));"),
+     VS_UVCOL[1], UV_COL_IN + GA + FRAG_OUT +
+     "void main() { o = textureLod(t, vec3(uv, abs(col.x)), col.y); }\n", [4 * (N + 3)], {}),
+    ("texcubelod", 4, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], texturecube<float> t [[texture(0)]],\n"
+     "   sampler s [[sampler(0)]]) { return t.sample(s, in.col.xyz, level(in.col.w)); }\n",
+     GVS_COL3, GFS_COL + "layout(set = 0, binding = 0) uniform samplerCube t;\n" + FRAG_OUT +
+     "void main() { o = textureLod(t, col.xyz, col.w); }\n", [4 * (N + 3)], {}),
+    ("texsize", 0, VS_POS,
+     "fragment float4 fs_t(Q in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+     "   return float4(t.get_width(), t.get_height(), 0, 1); }\n",
+     GVS_POS, GT + FRAG_OUT + "void main() { o = vec4(textureSize(t, 0), 0.0, 1.0); }\n",
+     [4 * N], TEXINFO),
+    ("texsize1", 0, VS_POS,
+     "fragment float4 fs_t(Q in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+     "   return float4(t.get_width(1), t.get_height(1), 0, 1); }\n",
+     GVS_POS, GT + FRAG_OUT + "void main() { o = vec4(textureSize(t, 1), 0.0, 1.0); }\n",
+     [4 * N], TEXINFO),
+    ("vtex", 4,
+     "vertex P vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]],\n"
+     "   texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+     "   P v; v.pos = p[vid] + t.sample(s, p[vid].xy, level(0.0)); v.col = p[vid + 1]; return v; }\n",
+     "fragment float4 fs_t(P in [[stage_in]]) { return in.col; }\n",
+     PUSH1 + COL_OUT + "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+     "void main() { vec4 q = pc.p.v[gl_VertexIndex]; gl_Position = q + textureLod(t, q.xy, 0.0);\n"
+     "   col = pc.p.v[gl_VertexIndex + 1]; }\n",
+     COL_IN + FRAG_OUT + "void main() { o = col; }\n", [4 * (N + 1)], {}),
     ("mvp", 4,
      "vertex P vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]],\n"
      "              constant float4x4 &m [[buffer(1)]]) {\n"
@@ -296,6 +371,9 @@ def run_test(t, verbose):
     if "udata" in opts:
         off, n = opts["udata"]
         udata = (off, struct.pack("<%df" % n, *[val() for _ in range(n)]))
+    fudata = udata
+    if "uints" in opts:                           # fragment uniforms [(half, [uint32])]
+        fudata = [(off, struct.pack("<%dI" % len(v), *v)) for off, v in opts["uints"]]
     # vertex
     try:
         va = g10emu.run_graphics(apple[0], [bytearray(b) for b in bufs], N, g10_len,
@@ -331,11 +409,11 @@ def run_test(t, verbose):
             v[1] = g10emu.u32f(rng.random())
     fragz = None
     try:
-        fa = g10emu.run_graphics(apple[1], [], N, g10_len, vary=vary, fragz=fragz)
+        fa = g10emu.run_graphics(apple[1], [], N, g10_len, vary=vary, fragz=fragz, udata=fudata)
     except Exception as e:  # noqa: BLE001
         return "EMU-APPLE", "fragment: %s" % e
     try:
-        fo = g10emu.run_graphics(ours[1], [], N, g10_len, vary=vary, fragz=fragz)
+        fo = g10emu.run_graphics(ours[1], [], N, g10_len, vary=vary, fragz=fragz, udata=fudata)
     except Exception as e:  # noqa: BLE001
         return "EMU-OURS", "fragment: %s" % e
     kept = 0
