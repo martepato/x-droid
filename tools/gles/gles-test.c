@@ -21,6 +21,15 @@
  *                                the blend worked out on the CPU)); each must
  *                                equal the reference drawn with floats,
  *                                not indexed; OUT gets the reference
+ *   gles-test demo SECONDS [/dev/dri/card1]
+ *                                show's display path with the latest
+ *                                slices in one scene: two interpenetrating
+ *                                cubes without culling (the depth test
+ *                                sorts them; the colour through two
+ *                                varyings), then glFlush (a second render
+ *                                pass, loading the first's pixels) and a
+ *                                translucent band blended over them
+ *   gles-test demo-shot OUT [T]  one demo frame (360x780) read back
  *   gles-test show SECONDS [/dev/dri/card1]
  *                                a GLSL spinning cube on the whole screen:
  *                                the display's two XRGB8888 dumb buffers
@@ -653,7 +662,157 @@ static int suite(const char *out)
    return bad != 0;
 }
 
-static int show(EGLDisplay dpy, double seconds, const char *card_path)
+/* ---- demo: the features of the latest slices in one scene ---- */
+
+/* proj * view * translate(tx, ty, tz) * rotation(t) * scale(sc), as cube_mvp_f */
+static void scene_mvp(double t, unsigned w, unsigned h, float tx, float ty, float tz, float sc,
+                      float m[16])
+{
+   const float n = 1, f = 10, sx = 0.8f * sqrtf(4.5f * 4.5f - 3) / sqrtf(3);
+   const float cy = cosf(t), sy = sinf(t), cx = cosf(0.7f * t), sxr = sinf(0.7f * t);
+   const float proj[16] = { sx, 0, 0, 0, 0, -sx * w / h, 0, 0, 0, 0, f / (n - f), -1,
+                            0, 0, n * f / (n - f), 0 };
+   const float view[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -4.5f, 1 };
+   const float tr[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, ty, tz, 1 };
+   const float scl[16] = { sc, 0, 0, 0, 0, sc, 0, 0, 0, 0, sc, 0, 0, 0, 0, 1 };
+   const float ry[16] = { cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1 };
+   const float rx[16] = { 1, 0, 0, 0, 0, cx, sxr, 0, 0, -sxr, cx, 0, 0, 0, 0, 1 };
+
+   mat_mul(m, ry, rx);
+   mat_mul(m, m, scl);
+   mat_mul(m, tr, m);
+   mat_mul(m, view, m);
+   mat_mul(m, proj, m);
+}
+
+struct demo {
+   GLuint cube, band, vbo, qbuf;
+   GLint u_mvp, u_x;
+};
+
+static void demo_setup(struct demo *d)
+{
+   GLint ok;
+
+   /* the cubes: the colour split across two varyings */
+   d->cube = glCreateProgram();
+   glAttachShader(d->cube, shader(GL_VERTEX_SHADER,
+                                  "uniform mat4 u_mvp;\n"
+                                  "attribute vec3 a_pos;\nattribute vec4 a_col;\n"
+                                  "varying vec2 v_rg;\nvarying vec2 v_ba;\n"
+                                  "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0);\n"
+                                  "   v_rg = a_col.xy; v_ba = a_col.zw; }\n"));
+   glAttachShader(d->cube, shader(GL_FRAGMENT_SHADER,
+                                  "precision mediump float;\n"
+                                  "varying vec2 v_rg;\nvarying vec2 v_ba;\n"
+                                  "void main() { gl_FragColor = vec4(v_rg, v_ba); }\n"));
+   glBindAttribLocation(d->cube, 0, "a_pos");
+   glBindAttribLocation(d->cube, 1, "a_col");
+   glLinkProgram(d->cube);
+   glGetProgramiv(d->cube, GL_LINK_STATUS, &ok);
+   if (!ok)
+      die("link (demo cube)");
+   d->u_mvp = glGetUniformLocation(d->cube, "u_mvp");
+
+   /* the band: a translucent vertical stripe, blended over the cubes */
+   d->band = glCreateProgram();
+   glAttachShader(d->band, shader(GL_VERTEX_SHADER,
+                                  "uniform float u_x;\nattribute vec2 a_pos;\n"
+                                  "void main() { gl_Position = vec4(a_pos.x * 0.3 + u_x, a_pos.y, 0.0, 1.0); }\n"));
+   glAttachShader(d->band, shader(GL_FRAGMENT_SHADER,
+                                  "precision mediump float;\n"
+                                  "void main() { gl_FragColor = vec4(0.95, 0.95, 0.6, 0.45); }\n"));
+   glBindAttribLocation(d->band, 0, "a_pos");
+   glLinkProgram(d->band);
+   glGetProgramiv(d->band, GL_LINK_STATUS, &ok);
+   if (!ok)
+      die("link (demo band)");
+   d->u_x = glGetUniformLocation(d->band, "u_x");
+
+   static float verts[36 * 7];
+   static const float quad[12] = { -1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1 };
+   cube_verts(verts);
+   glGenBuffers(1, &d->vbo);
+   glBindBuffer(GL_ARRAY_BUFFER, d->vbo);
+   glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+   glGenBuffers(1, &d->qbuf);
+   glBindBuffer(GL_ARRAY_BUFFER, d->qbuf);
+   glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+}
+
+/*
+ * One frame: two interpenetrating cubes without culling, sorted by the
+ * depth test alone; glFlush ends that render pass; the band is then
+ * blended over the image, in a pass that starts by loading it
+ */
+static void demo_draw(struct demo *d, double t, unsigned w, unsigned h)
+{
+   float m[16];
+
+   glViewport(0, 0, w, h);
+   glClearColor(0.45f, 0.1f, 0.35f, 1.0f);
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   glDisable(GL_CULL_FACE);
+   glEnable(GL_DEPTH_TEST);
+   glDepthFunc(GL_LESS);
+   glUseProgram(d->cube);
+   glBindBuffer(GL_ARRAY_BUFFER, d->vbo);
+   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 28, (void *)0);
+   glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 28, (void *)12);
+   glEnableVertexAttribArray(0);
+   glEnableVertexAttribArray(1);
+   scene_mvp(t, w, h, -0.35f, 0.25f, 0, 1.0f, m);
+   glUniformMatrix4fv(d->u_mvp, 1, GL_FALSE, m);
+   glDrawArrays(GL_TRIANGLES, 0, 36);
+   scene_mvp(-1.3 * t + 0.5, w, h, 0.55f, -0.35f, 0.3f, 0.75f, m);
+   glUniformMatrix4fv(d->u_mvp, 1, GL_FALSE, m);
+   glDrawArrays(GL_TRIANGLES, 0, 36);
+   glFlush();                          /* the end of the first pass */
+
+   glDisable(GL_DEPTH_TEST);
+   glEnable(GL_BLEND);
+   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   glUseProgram(d->band);
+   glUniform1f(d->u_x, 0.9f * sinf(0.8f * t));
+   glBindBuffer(GL_ARRAY_BUFFER, d->qbuf);
+   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void *)0);
+   glDisableVertexAttribArray(1);
+   glDrawArrays(GL_TRIANGLES, 0, 6);
+   glDisable(GL_BLEND);
+}
+
+/* one demo frame into a framebuffer object, read back (OUT: RGBA rows) */
+static int demo_shot(const char *out, double t)
+{
+   const unsigned w = 360, h = 780;
+   GLuint fbo, rb[2];
+   struct demo d;
+
+   glGenFramebuffers(1, &fbo);
+   glGenRenderbuffers(2, rb);
+   glBindRenderbuffer(GL_RENDERBUFFER, rb[0]);
+   glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA4, w, h);
+   glBindRenderbuffer(GL_RENDERBUFFER, rb[1]);
+   glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[0]);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+   if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+      die("demo-shot: framebuffer incomplete");
+   demo_setup(&d);
+   demo_draw(&d, t, w, h);
+   static unsigned char px[360 * 780 * 4];
+   glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   FILE *f = fopen(out, "wb");
+   if (!f)
+      die("demo-shot: output");
+   fwrite(px, 1, sizeof(px), f);
+   fclose(f);
+   printf("gles-test demo-shot: %ux%u at t = %.2f, GL error %#x\n", w, h, t, glGetError());
+   return 0;
+}
+
+static int show(EGLDisplay dpy, double seconds, const char *card_path, int demo)
 {
    int card = open(card_path, O_RDWR | O_CLOEXEC);
    uint32_t crtcs[4], conns[4];
@@ -716,10 +875,20 @@ static int show(EGLDisplay dpy, double seconds, const char *card_path)
       rb_storage(GL_RENDERBUFFER, img);
       glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
       glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo[i]);
+      if (demo) {
+         GLuint drb;
+         glGenRenderbuffers(1, &drb);
+         glBindRenderbuffer(GL_RENDERBUFFER, drb);
+         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, drb);
+      }
       if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
          die("the display buffer's framebuffer is incomplete");
    }
 
+   struct demo dm;
+   if (demo)
+      demo_setup(&dm);
    GLuint prog = glCreateProgram();
    glAttachShader(prog, shader(GL_VERTEX_SHADER,
                                "uniform mat4 u_mvp;\n"
@@ -754,7 +923,9 @@ static int show(EGLDisplay dpy, double seconds, const char *card_path)
    glCullFace(GL_BACK);
    glFrontFace(GL_CW);        /* the y flip mirrors the winding */
    glViewport(0, 0, w, h);
-   printf("gles-test show: %ux%u, a GLSL cube into the display's buffers through EGL images\n", w, h);
+   printf("gles-test %s: %ux%u, %s into the display's buffers through EGL images\n",
+          demo ? "demo" : "show", w, h,
+          demo ? "two depth-tested cubes and a blended band" : "a GLSL cube");
 
    double t0 = now_s(), gl = 0;
    unsigned frames = 0;
@@ -763,12 +934,16 @@ static int show(EGLDisplay dpy, double seconds, const char *card_path)
       float m[16];
 
       glBindFramebuffer(GL_FRAMEBUFFER, fbo[back]);
-      cube_mvp(i * M_PI / 180.0, w, h, m);
       double g0 = now_s();
-      glUniformMatrix4fv(u_mvp, 1, GL_FALSE, m);
-      glClearColor(0.45f, 0.1f, 0.35f, 1.0f);   /* plum: unlike the gallium demos' blue */
-      glClear(GL_COLOR_BUFFER_BIT);
-      glDrawArrays(GL_TRIANGLES, 0, 36);
+      if (demo) {
+         demo_draw(&dm, i * M_PI / 180.0, w, h);
+      } else {
+         cube_mvp(i * M_PI / 180.0, w, h, m);
+         glUniformMatrix4fv(u_mvp, 1, GL_FALSE, m);
+         glClearColor(0.45f, 0.1f, 0.35f, 1.0f);   /* plum: unlike the gallium demos' blue */
+         glClear(GL_COLOR_BUFFER_BIT);
+         glDrawArrays(GL_TRIANGLES, 0, 36);
+      }
       glFinish();
       gl += now_s() - g0;
       if (i == 0) {
@@ -806,12 +981,16 @@ int main(int argc, char **argv)
    sigaction(SIGSEGV, &sa, NULL);
    sigaction(SIGBUS, &sa, NULL);
    int tri = argc > 1 && !strcmp(argv[1], "tri");
-   int showing = argc > 2 && !strcmp(argv[1], "show");
+   int demo = argc > 2 && !strcmp(argv[1], "demo");
+   int showing = argc > 2 && (!strcmp(argv[1], "show") || demo);
    int suiting = !strcmp(argc > 1 ? argv[1] : "", "suite");
+   int shot = argc > 2 && !strcmp(argv[1], "demo-shot");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
-   if (argc < 2 || (!tri && !showing && !suiting && strcmp(argv[1], "clear")) || (tri && argc < 3)) {
-      fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card]\n");
+   if (argc < 2 || (!tri && !showing && !suiting && !shot && strcmp(argv[1], "clear")) ||
+       (tri && argc < 3)) {
+      fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
+                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT]\n");
       return 1;
    }
 
@@ -850,7 +1029,9 @@ int main(int argc, char **argv)
           glGetString(GL_SHADING_LANGUAGE_VERSION));
 
    if (showing)
-      return show(dpy, atof(argv[2]), argc > 3 ? argv[3] : "/dev/dri/card1");
+      return show(dpy, atof(argv[2]), argc > 3 ? argv[3] : "/dev/dri/card1", demo);
+   if (shot)
+      return demo_shot(argv[2], argc > 3 ? atof(argv[3]) : 0.8);
    if (suiting) {
       glViewport(0, 0, W, H);
       return suite(argc > 2 ? argv[2] : NULL);
