@@ -329,6 +329,84 @@ int main(int argc, char **argv)
 		}
 	}
 
+	/*
+	 * the compute command: gpu-lab.py golden --job dispatch (its stream at
+	 * GPU_DATA_VA), at the lab's placement (HEAP_SCRATCH, ring 2's entries);
+	 * the queue, command and ring words only (the lab's job also maps pages
+	 * and writes its stream and shader, the client's part here)
+	 */
+	snprintf(path, sizeof path, "%s-compute/job.words", dir);
+	f = fopen(path, "r");
+	if (f) {
+		const u32 base = GFX_HEAP_SCRATCH, ent = GFX_RING2_ENT;
+		unsigned char *want = calloc(1, GFX_HEAP_MAPPED), *got = calloc(1, GFX_HEAP_MAPPED);
+		unsigned long long off, val;
+		int cbad = 0, nwords = 0, k;
+#define IN_COMPUTE(o) (((o) >= base && (o) < base + GFX_COMPUTE_SPAN) || \
+		       ((o) >= ent && (o) < ent + 0x20 * GFX_RING_ENTRIES) || (o) == GFX_RING_IDX(2) + 0x20)
+
+		while (fscanf(f, "%llx %llx", &off, &val) == 2) {
+			if (off + 4 > GFX_HEAP_MAPPED || !IN_COMPUTE(off))
+				continue;
+			memcpy(want + off, &(unsigned){ (unsigned)val }, 4);
+			nwords++;
+		}
+		fclose(f);
+		gfx_compute_init(got, base, ent);
+		gfx_compute_submit(got, base, ent, 0, 0x1500000000ULL);
+		for (size_t o = 0; o < GFX_HEAP_MAPPED; o += 4) {
+			u32 a, b;
+			memcpy(&a, got + o, 4); memcpy(&b, want + o, 4);
+			if (a == b)
+				continue;
+			if (!IN_COMPUTE(o) || cbad < 8)
+				printf("  compute heap %#zx: C %#x, lab %#x%s\n", o, a, b,
+				       IN_COMPUTE(o) ? "" : " (outside the command's words)");
+			cbad++;
+		}
+		printf("compute command (%d lab words): %s (%d differing words)\n", nwords,
+		       cbad ? "MISMATCH" : "identical to the lab", cbad);
+		bad += cbad;
+
+		/* runs 1..299: only the stamps, the completion value, the queue slot,
+		 * the ring entry and the producer change; slots and entries wrap */
+		for (k = 1, cbad = 0; k < 300; k++) {
+			const u32 e = k % GFX_RING_ENTRIES;
+
+			memcpy(want, got, GFX_HEAP_MAPPED);
+			got[base + 0xd004] = 0x5a;		/* a stamp the submit clears */
+			gfx_compute_submit(got, base, ent, k, 0x2000004000ULL + 0x100 * k);
+			for (size_t o = 0; o < GFX_HEAP_MAPPED; o += 4) {
+				u32 a, b;
+				memcpy(&a, got + o, 4); memcpy(&b, want + o, 4);
+				if (a == b || o == base + 0xd004 ||
+				    (o >= base + 0x4000 + 0x68 && o < base + 0x4000 + 0x78) ||
+				    o == base + 0x4000 + 0x274 || o == base + 0x3000 + 4 * e ||
+				    (o >= ent + 0x20 * e && o < ent + 0x20 * e + 0x10) ||
+				    o == GFX_RING_IDX(2) + 0x20)
+					continue;
+				if (!cbad)
+					printf("  run %d: heap %#zx changed %#x -> %#x\n", k, o, b, a);
+				cbad++;
+			}
+			{
+				u32 v, p, s;
+				u64 st;
+				memcpy(&v, got + base + 0x4000 + 0x274, 4);
+				memcpy(&p, got + GFX_RING_IDX(2) + 0x20, 4);
+				memcpy(&s, got + base + 0xd004, 4);
+				memcpy(&st, got + base + 0x4000 + 0x68, 8);
+				cbad += v != gfx_compute_done(k) || ((v >> 8) & 0x7f) != (u32)k % 128 ||
+					p != (u32)(k + 1) % 256 || s != 0 || st != 0x2000004000ULL + 0x100 * k;
+			}
+		}
+		printf("compute runs 1-299: %s\n", cbad ? "WRONG" : "only the per-run words change, slots wrap");
+		bad += cbad != 0;
+		free(want);
+		free(got);
+#undef IN_COMPUTE
+	}
+
 	/* fixed-point matrices against double precision (the lab's cube_mvp, rates 1) */
 	{
 		double worst = 0;

@@ -45,10 +45,11 @@ typedef int64_t s64;
 #define GFX_HEAP_GPU_ROOT	0x100000	/* GPU page-table root of context 0 (by PA) */
 #define GFX_HEAP_IO_RAM		0x300000	/* RAM behind I/O entries not known yet */
 
-/* Work rings 0 (TA) and 1 (3D): 256 entries of 0x20 bytes each */
+/* Work rings 0 (TA), 1 (3D) and 2 (compute): 256 entries of 0x20 bytes each */
 #define GFX_RING_ENTRIES	256
 #define GFX_RING0_ENT		0x94000
 #define GFX_RING1_ENT		0x96000
+#define GFX_RING2_ENT		0x98000
 #define GFX_RING_IDX(k)		(GFX_HEAP_PAGES + 0x2000 + 0x40 * (k))	/* index blocks */
 #define GFX_EVENT_IDX		GFX_RING_IDX(13)	/* fw producer +0x20, host consumer +0 */
 

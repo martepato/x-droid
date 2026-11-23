@@ -60,10 +60,11 @@ HEAP_SEQ = 0x21000   # empty sequence program (init+0x08)
 HEAP_PAGES = 0x30000  # from here: zeroed pages handed out by layout_g10p
 HEAP_SCRATCH = 0x80000   # 0x80000-0xe0000: zeroed, mapped, free for experiments
 # Work rings have 256 entries of 0x20 bytes (8 KiB; Orchard: fw consumer
-# +1 & 0xff); layout_g10p hands each ring one 4 KiB page, so rings 0 (TA) and
-# 1 (3D) get 8 KiB of their own in free scratch heap (between the TA job's
-# area, up to ~0x92900, and the 3D job's at 0xb0000).
-RING_ENT_BIG = {0: 0x94000, 1: 0x96000}
+# +1 & 0xff); layout_g10p hands each ring one 4 KiB page, so rings 0 (TA),
+# 1 (3D) and 2 (compute) get 8 KiB of their own in free scratch heap (between
+# the TA job's area, up to ~0x92900, and the 3D job's at 0xb0000; the
+# kernel's compute queue follows at 0x9a000).
+RING_ENT_BIG = {0: 0x94000, 1: 0x96000, 2: 0x98000}   # 256 entries each (the kernel resubmits)
 RING_ENTRIES = 256
 EVENT_IDX = HEAP_PAGES + 0x2000 + 0x40 * 13   # event ring (X+0x68): fw producer +0x20, host consumer +0
 
@@ -413,7 +414,7 @@ def job_compute2():
     """A compute command (type 3) on ring 2 with the entry's data-master
     field (+0x00) = 2, so the compute data master (handler 0x73e2) gets it.
     Grows as the handler names what it needs."""
-    ent = HEAP_PAGES + 0x3000 + 0x1000 * 2
+    ent = ring_ent(2)
     cmd = HEAP_SCRATCH + 0x4000
     ctx = HEAP_SCRATCH + 0x8000
     useq = HEAP_SCRATCH + 0xc000

@@ -969,3 +969,87 @@ void gfx_frame_3d(u8 *heap, u32 k)
 	put32(heap, GFX_RING1_ENT + 0x20 * e + 0xc, 0);
 	put32(heap, GFX_RING_IDX(1) + 0x20, next);
 }
+
+/* ---- compute (work ring 2, the CDM) ---- */
+
+/*
+ * gpu-lab.py job_compute2 + job_dispatch, at heap offset base: the queue
+ * (base), its command ring (+0x3000), the type-3 command (+0x4000), its
+ * scheduling entries (+0x6000), context state (+0x8000) and context chain
+ * (+0x9000..), the microsequence (+0xc000), stamps (+0xd000), fence words
+ * (+0xe000, +0xf000) and op 41's counter, zero words and launch records
+ * (+0x10000).
+ */
+void gfx_compute_init(u8 *heap, u32 base, u32 ent)
+{
+	const u32 S = base, q = S, cmd = S + 0x4000, ctx = S + 0x8000, useq = S + 0xc000;
+	const u32 stamp = S + 0xd000, misc = S + 0x10000;
+	u32 prog[40], n = 0;
+
+#define W(v) (prog[n++] = (u32)(v))
+#define ST(o, v) do { W(0x2000000e); W(gfx_fw_va(stamp + (o))); W(v); } while (0)
+	ST(0xc, 0x11111111);
+	/* op 41: CDM start (handler 0xed3a) */
+	W(0x29); W(gfx_fw_va(cmd + 0x18)); W(gfx_fw_va(cmd + 0x68));
+	W(gfx_fw_va(misc + 0x100));		/* +0x0c: launch records */
+	W(0x5a5a);
+	W(0);					/* +0x14: GPU+0x10200 bits 8+ */
+	W(0); W(0);				/* +0x1c: GPU+0x10200 bits 0-5 (context) */
+	W(0); W(0); W(0);
+	W(gfx_fw_va(misc + 0x10));		/* +0x2c: -> 0 */
+	W(0); W(0);
+	W(gfx_fw_va(misc + 0x10));		/* +0x38: kill flag, 0 = run */
+	W(0); W(0);				/* +0x3c: u64 sequence, below *(+0x44) */
+	W(gfx_fw_va(misc));			/* +0x44: -> u64 counter (1) */
+	W(0x101);				/* wait: compute done */
+	ST(0, 0x44444444);
+	/* op 43: finalize (retires the command), stores 0x22222222 */
+	W(0x2b); W(0); W(0); W(gfx_fw_va(stamp + 4)); W(0x22222222); W(0); W(0); W(0);
+#undef ST
+#undef W
+
+	queue(heap, ent, 2, q, cmd, S);
+	put32(heap, cmd + 0x00, 3);
+	put32(heap, cmd + 0x14, gfx_fw_va(ctx));		/* context state */
+	put32(heap, ctx, gfx_fw_va(S + 0xe000));
+	put32(heap, S + 0x9004, gfx_fw_va(S + 0xa000));
+	put32(heap, S + 0x9008, gfx_fw_va(S + 0xf000));
+	put32(heap, S + 0xa004, gfx_fw_va(S + 0xb000));
+	put32(heap, cmd + 0x1e8, gfx_fw_va(useq));
+	put32(heap, cmd + 0x1ec, 4 * n);
+	put_words(heap, useq, prog, n);
+	put32(heap, misc + 0x0, 1);
+	put32(heap, misc + 0x4, 0);
+	put32(heap, cmd + 0x26c, gfx_fw_va(stamp + 8));		/* completion record */
+	put32(heap, cmd + 0x270, 0);
+	put32(heap, cmd + 0x278, 0);
+}
+
+u32 gfx_compute_done(u32 k)
+{
+	return (0x33000033 & ~0x7f00) | (k % 128) << 8;
+}
+
+/*
+ * Run k on the command: stamps cleared, the CDM block pointed at the
+ * client's stream (+0: start, GPU+0x14020; +8: read pointer, GPU+0x14000,
+ * also the start), the completion value for k (its bits 8-14 pick the
+ * scheduling entry), the command in queue slot and ring entry k mod 256,
+ * ring 2's producer index past it (as gfx_frame_ta() does for the tiler).
+ */
+void gfx_compute_submit(u8 *heap, u32 base, u32 ent, u32 k, u64 stream_va)
+{
+	const u32 S = base, cmd = S + 0x4000;
+	const u32 e = k % GFX_RING_ENTRIES, next = (k + 1) % GFX_RING_ENTRIES;
+
+	memset(heap + S + 0xd000, 0, 0x20);
+	put64(heap, cmd + 0x68, stream_va);
+	put64(heap, cmd + 0x70, stream_va);
+	put32(heap, cmd + 0x274, gfx_compute_done(k));
+	put32(heap, S + 0x3000 + 4 * e, gfx_fw_va(cmd));
+	put32(heap, ent + 0x20 * e + 0x0, 2);
+	put32(heap, ent + 0x20 * e + 0x4, gfx_fw_va(S));
+	put32(heap, ent + 0x20 * e + 0x8, next);
+	put32(heap, ent + 0x20 * e + 0xc, 0);
+	put32(heap, GFX_RING_IDX(2) + 0x20, next);
+}

@@ -27,6 +27,7 @@ userspace (the compiler), not for the kernel.
 | K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube + whole panel: **runs on the phone** (patches 0006-0007 + `m1n1-patches/0001`, 2026-11-22) |
 | K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands; steps K2a-K2d below | **done** (2026-11-22): K2a-K2d run on the phone; renders from userspace through contexts and syncobjs |
 | K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches"); steps K3a-K3d below | **done** (2026-11-22): the A11's pipe is iOS's block-structured UP pipe, not the A9/A10's ADBE; KMS driver `apple-h10p`, the cube full screen at 60 fps without tearing |
+| K4 | The interface Mesa's driver needs, starting with compute (`docs/MESA-G10.md` stage 2): K4a below | K4a built and host-tested (2026-11-23), not yet on the phone |
 
 ## K2: the DRM interface
 
@@ -1015,6 +1016,67 @@ position updates in 10 s (59.96/s); primary flips unchanged (59.96/s).
 **Next:** Android (drm_hwcomposer assigns layers to both planes), then
 the scaler (from iOS's code, `+0xb0`-`+0x134`) if drm_hwcomposer wants
 scaled layers.
+
+## K4: what Mesa's driver needs
+
+### K4a: compute jobs from userspace (2026-11-23)
+
+Stage 2 of `docs/MESA-G10.md`: compiled kernels run through the driver
+instead of the lab. Everything comes from the lab's proven compute job
+(`gpu-lab.py job_dispatch` / `job_xdtest`, 85 of 86 g10test kernels on the
+GPU); nothing new is decoded.
+
+- **What the client supplies** (as for renders, K2c-3): the CDM control
+  stream (launch words, `0xc0000160`, the terminate `0x80000000`), the
+  state programs and kernels in its USC code heap, the uniform data, the
+  buffers. **What the kernel keeps:** the firmware's compute command on
+  work ring 2 (queue, type-3 command, the microsequence: stamp, op 41 CDM
+  start, wait for compute done `0x101`, stamp, op 43 finalize, completion
+  record). The command needs no GPU pages of the kernel's.
+- **Job format:** `SUBMIT_JOBS`, type `DRM_PVR_JOB_TYPE_COMPUTE`, command
+  stream `struct pvr_apple_compute` (32 bytes, `pvr_apple.h`): magic
+  `XDC1`, the VM, the stream's GPU address. Synchronous without a context,
+  queued on a compute context (`CREATE_CONTEXT` type compute) with sync
+  operations otherwise, on the scheduler renders use (one job at a time).
+- **Work ring 2** gets 256 entries (8 KiB at heap `0x98000`) as rings 0
+  and 1, because the firmware wraps every work ring at 256 (Orchard); the
+  init layout gave it one 4 KiB page, enough only for the lab's single
+  command. The compute command lives at heap `0x9a000-0xaa200`, free
+  firmware-mapped heap between the tiler's and the 3D command's areas.
+  Run k uses ring slot k mod 256 and scheduling entry k mod 128 (bits 8-14
+  of the completion value), as the tiler's frames do.
+- **The state data heap:** a state program's indirect uniform load names a
+  32-bit word offset from `0x17_0000_0000` (GPU.md session 13). The A11
+  has no PDS, so powervr's PDS code/data heap moves there (4 GiB): a client
+  puts its uniform block in it and loads it as the lab did.
+- **Host-tested** (`tools/gfx-layout-test`): the compute command at the
+  lab's placement is word for word `gpu-lab.py golden --job dispatch`;
+  runs 1-299 change only the per-run words and wrap; the init layout with
+  ring 2 moved is identical to the lab's (which moved it too).
+- **`pvr-compute`** (`tools/regread/pvr-compute.c`, in the payload) runs a
+  bundle of kernels, each with its own buffers in one VM (state program,
+  uniform block, stream, buffers at client addresses, laid out as the
+  lab's xdtest job), synchronously or all queued on a compute context.
+  `scripts/host/pvr-xdtests.py [--queue]` builds the bundle from
+  `g10test.py`'s kernels (x-droid's compiler), serves it over the USB
+  network, runs it and compares each output with the emulator's.
+- **Open:** scratch memory for spilling (the compute command does not set
+  it up; spill160's output stays zero), whether the CDM reads past the
+  terminate (the lab mapped the rest of the stream's 2 MiB; clients keep
+  mapped memory after the stream), jobs longer than the 1 s completion
+  timeout.
+
+**Running K4a:** the kernel with patches through 0033, booted with
+`powervr.apple_enable=1 powervr.apple_selftest=1 cma=160M nr_cpus=1`, then
+on the Mac:
+
+```
+scripts/host/pvr-xdtests.py           # one job per kernel
+scripts/host/pvr-xdtests.py --queue   # all queued on a compute context
+```
+
+Expected: every kernel `MATCHES THE EMULATOR` except spill160, and
+`pvr-test`, `pvr-cube` and `pvr-cube queue` still pass.
 
 ## The development loop: kexec instead of DFU (2026-11-22)
 

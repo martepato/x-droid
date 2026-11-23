@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 18:22:34 +0100
+Subject: [PATCH] soc: apple: x-droid: GPU library: compute jobs on work ring 2
+
+Updated copies of x-droid's kernel/gfx (host-tested against the lab):
+work ring 2 (the compute data master) gets 256 entries of its own, as
+rings 0 and 1 (the firmware wraps every work ring at 256); a compute
+command, gpu-lab.py job_dispatch's queue, command and microsequence
+(stamp, op 41 CDM start, wait for compute done, stamp, op 43 finalize),
+which ran every g10test kernel on the phone, now built by
+gfx_compute_init() at a free part of the firmware-mapped heap, and
+gfx_compute_submit() to run a client's CDM control stream as run k
+(ring slot k mod 256, scheduling entry k mod 128, as the tiler's
+frames). init + submit(0) give the lab's job words.
+---
+ drivers/soc/apple/xdroid-gfx-exports.c |  9 ++-
+ drivers/soc/apple/xdroid-gfx-layout.c  |  4 +-
+ drivers/soc/apple/xdroid-gfx-layout.h  |  3 +-
+ drivers/soc/apple/xdroid-gfx-render.c  | 84 ++++++++++++++++++++++++++
+ drivers/soc/apple/xdroid-gfx-render.h  | 24 ++++++++
+ 5 files changed, 119 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/soc/apple/xdroid-gfx-exports.c b/drivers/soc/apple/xdroid-gfx-exports.c
+index eb320e0a5..d7a6c4b7e 100644
+--- a/drivers/soc/apple/xdroid-gfx-exports.c
++++ b/drivers/soc/apple/xdroid-gfx-exports.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only OR MIT
+ /*
+- * x-droid: the A11 GPU's init data (xdroid-gfx-layout.c) and render jobs
+- * (xdroid-gfx-render.c) as a library for the gfx-kf test driver and
++ * x-droid: the A11 GPU's init data (xdroid-gfx-layout.c) and render and
++ * compute jobs (xdroid-gfx-render.c) as a library for the gfx-kf test driver and
+  * powervr's Apple variant. Those two files are verbatim copies of x-droid's
+  * kernel/gfx, checked against the lab on the host
+  * (tools/gfx-layout-test), so the exports live here.
+@@ -25,6 +25,9 @@ EXPORT_SYMBOL_GPL(gfx_frame_ta);
+ EXPORT_SYMBOL_GPL(gfx_frame_3d);
+ EXPORT_SYMBOL_GPL(gfx_frame_3d_done);
+ EXPORT_SYMBOL_GPL(gfx_job_mappings);
++EXPORT_SYMBOL_GPL(gfx_compute_init);
++EXPORT_SYMBOL_GPL(gfx_compute_submit);
++EXPORT_SYMBOL_GPL(gfx_compute_done);
+ 
+-MODULE_DESCRIPTION("x-droid: Apple A11 GPU init data and render jobs");
++MODULE_DESCRIPTION("x-droid: Apple A11 GPU init data, render and compute jobs");
+ MODULE_LICENSE("Dual MIT/GPL");
+diff --git a/drivers/soc/apple/xdroid-gfx-layout.c b/drivers/soc/apple/xdroid-gfx-layout.c
+index be3e8ca4e..0df932edd 100644
+--- a/drivers/soc/apple/xdroid-gfx-layout.c
++++ b/drivers/soc/apple/xdroid-gfx-layout.c
+@@ -99,7 +99,7 @@ u64 gfx_layout_init(u8 *win, u8 *heap, u64 win_pa, u64 heap_pa)
+ 	put32(heap, GFX_HEAP_X + 0xf4, gfx_fw_va(NEXT_PAGE()));
+ 	put32(heap, GFX_HEAP_X + 0xf8, gfx_fw_va(NEXT_PAGE()));
+ 
+-	/* 13 work rings at X+0x00..+0x60: index block, entries; rings 0 and 1 get 8 KiB */
++	/* 13 work rings at X+0x00..+0x60: index block, entries; rings 0-2 get 8 KiB */
+ 	idx = NEXT_PAGE();
+ 	for (k = 0; k < 13; k++) {
+ 		u32 ent = NEXT_PAGE();
+@@ -108,6 +108,8 @@ u64 gfx_layout_init(u8 *win, u8 *heap, u64 win_pa, u64 heap_pa)
+ 			ent = GFX_RING0_ENT;
+ 		else if (k == 1)
+ 			ent = GFX_RING1_ENT;
++		else if (k == 2)
++			ent = GFX_RING2_ENT;
+ 		put32(heap, GFX_HEAP_X + 8 * k, gfx_fw_va(idx + 0x40 * k));
+ 		put32(heap, GFX_HEAP_X + 8 * k + 4, gfx_fw_va(ent));
+ 	}
+diff --git a/drivers/soc/apple/xdroid-gfx-layout.h b/drivers/soc/apple/xdroid-gfx-layout.h
+index 7b1a71b14..262aae5fd 100644
+--- a/drivers/soc/apple/xdroid-gfx-layout.h
++++ b/drivers/soc/apple/xdroid-gfx-layout.h
+@@ -45,10 +45,11 @@ typedef int64_t s64;
+ #define GFX_HEAP_GPU_ROOT	0x100000	/* GPU page-table root of context 0 (by PA) */
+ #define GFX_HEAP_IO_RAM		0x300000	/* RAM behind I/O entries not known yet */
+ 
+-/* Work rings 0 (TA) and 1 (3D): 256 entries of 0x20 bytes each */
++/* Work rings 0 (TA), 1 (3D) and 2 (compute): 256 entries of 0x20 bytes each */
+ #define GFX_RING_ENTRIES	256
+ #define GFX_RING0_ENT		0x94000
+ #define GFX_RING1_ENT		0x96000
++#define GFX_RING2_ENT		0x98000
+ #define GFX_RING_IDX(k)		(GFX_HEAP_PAGES + 0x2000 + 0x40 * (k))	/* index blocks */
+ #define GFX_EVENT_IDX		GFX_RING_IDX(13)	/* fw producer +0x20, host consumer +0 */
+ 
+diff --git a/drivers/soc/apple/xdroid-gfx-render.c b/drivers/soc/apple/xdroid-gfx-render.c
+index 18d18d6c6..16d8d8b1b 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.c
++++ b/drivers/soc/apple/xdroid-gfx-render.c
+@@ -969,3 +969,87 @@ void gfx_frame_3d(u8 *heap, u32 k)
+ 	put32(heap, GFX_RING1_ENT + 0x20 * e + 0xc, 0);
+ 	put32(heap, GFX_RING_IDX(1) + 0x20, next);
+ }
++
++/* ---- compute (work ring 2, the CDM) ---- */
++
++/*
++ * gpu-lab.py job_compute2 + job_dispatch, at heap offset base: the queue
++ * (base), its command ring (+0x3000), the type-3 command (+0x4000), its
++ * scheduling entries (+0x6000), context state (+0x8000) and context chain
++ * (+0x9000..), the microsequence (+0xc000), stamps (+0xd000), fence words
++ * (+0xe000, +0xf000) and op 41's counter, zero words and launch records
++ * (+0x10000).
++ */
++void gfx_compute_init(u8 *heap, u32 base, u32 ent)
++{
++	const u32 S = base, q = S, cmd = S + 0x4000, ctx = S + 0x8000, useq = S + 0xc000;
++	const u32 stamp = S + 0xd000, misc = S + 0x10000;
++	u32 prog[40], n = 0;
++
++#define W(v) (prog[n++] = (u32)(v))
++#define ST(o, v) do { W(0x2000000e); W(gfx_fw_va(stamp + (o))); W(v); } while (0)
++	ST(0xc, 0x11111111);
++	/* op 41: CDM start (handler 0xed3a) */
++	W(0x29); W(gfx_fw_va(cmd + 0x18)); W(gfx_fw_va(cmd + 0x68));
++	W(gfx_fw_va(misc + 0x100));		/* +0x0c: launch records */
++	W(0x5a5a);
++	W(0);					/* +0x14: GPU+0x10200 bits 8+ */
++	W(0); W(0);				/* +0x1c: GPU+0x10200 bits 0-5 (context) */
++	W(0); W(0); W(0);
++	W(gfx_fw_va(misc + 0x10));		/* +0x2c: -> 0 */
++	W(0); W(0);
++	W(gfx_fw_va(misc + 0x10));		/* +0x38: kill flag, 0 = run */
++	W(0); W(0);				/* +0x3c: u64 sequence, below *(+0x44) */
++	W(gfx_fw_va(misc));			/* +0x44: -> u64 counter (1) */
++	W(0x101);				/* wait: compute done */
++	ST(0, 0x44444444);
++	/* op 43: finalize (retires the command), stores 0x22222222 */
++	W(0x2b); W(0); W(0); W(gfx_fw_va(stamp + 4)); W(0x22222222); W(0); W(0); W(0);
++#undef ST
++#undef W
++
++	queue(heap, ent, 2, q, cmd, S);
++	put32(heap, cmd + 0x00, 3);
++	put32(heap, cmd + 0x14, gfx_fw_va(ctx));		/* context state */
++	put32(heap, ctx, gfx_fw_va(S + 0xe000));
++	put32(heap, S + 0x9004, gfx_fw_va(S + 0xa000));
++	put32(heap, S + 0x9008, gfx_fw_va(S + 0xf000));
++	put32(heap, S + 0xa004, gfx_fw_va(S + 0xb000));
++	put32(heap, cmd + 0x1e8, gfx_fw_va(useq));
++	put32(heap, cmd + 0x1ec, 4 * n);
++	put_words(heap, useq, prog, n);
++	put32(heap, misc + 0x0, 1);
++	put32(heap, misc + 0x4, 0);
++	put32(heap, cmd + 0x26c, gfx_fw_va(stamp + 8));		/* completion record */
++	put32(heap, cmd + 0x270, 0);
++	put32(heap, cmd + 0x278, 0);
++}
++
++u32 gfx_compute_done(u32 k)
++{
++	return (0x33000033 & ~0x7f00) | (k % 128) << 8;
++}
++
++/*
++ * Run k on the command: stamps cleared, the CDM block pointed at the
++ * client's stream (+0: start, GPU+0x14020; +8: read pointer, GPU+0x14000,
++ * also the start), the completion value for k (its bits 8-14 pick the
++ * scheduling entry), the command in queue slot and ring entry k mod 256,
++ * ring 2's producer index past it (as gfx_frame_ta() does for the tiler).
++ */
++void gfx_compute_submit(u8 *heap, u32 base, u32 ent, u32 k, u64 stream_va)
++{
++	const u32 S = base, cmd = S + 0x4000;
++	const u32 e = k % GFX_RING_ENTRIES, next = (k + 1) % GFX_RING_ENTRIES;
++
++	memset(heap + S + 0xd000, 0, 0x20);
++	put64(heap, cmd + 0x68, stream_va);
++	put64(heap, cmd + 0x70, stream_va);
++	put32(heap, cmd + 0x274, gfx_compute_done(k));
++	put32(heap, S + 0x3000 + 4 * e, gfx_fw_va(cmd));
++	put32(heap, ent + 0x20 * e + 0x0, 2);
++	put32(heap, ent + 0x20 * e + 0x4, gfx_fw_va(S));
++	put32(heap, ent + 0x20 * e + 0x8, next);
++	put32(heap, ent + 0x20 * e + 0xc, 0);
++	put32(heap, GFX_RING_IDX(2) + 0x20, next);
++}
+diff --git a/drivers/soc/apple/xdroid-gfx-render.h b/drivers/soc/apple/xdroid-gfx-render.h
+index 62a1df56a..14db4afba 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.h
++++ b/drivers/soc/apple/xdroid-gfx-render.h
+@@ -115,6 +115,30 @@ void gfx_frame_ta(u8 *heap, u32 k, const u32 mvp[16]);
+ void gfx_frame_3d(u8 *heap, u32 k);
+ u32 gfx_frame_3d_done(u32 k);
+ 
++/*
++ * Compute: a command on work ring 2 (the compute data master, CDM) that runs
++ * a client's CDM control stream (launch words, barriers, the terminate
++ * 0x80000000) at stream_va in the client's VM: gpu-lab.py job_dispatch's
++ * command and microsequence (stamp, op 41 CDM start, wait for compute done,
++ * stamp, op 43 finalize), which ran every g10test kernel on the phone. The
++ * client's stream, state programs, shaders, uniforms and buffers are all
++ * its own; the command needs no GPU mappings of the kernel's.
++ *
++ * gfx_compute_init() writes the queue and command at heap offset base
++ * (GFX_COMPUTE_SPAN bytes, inside the firmware's mapping of the heap) with
++ * work ring 2's entries at ent; gfx_compute_submit() queues run k (k >= 0,
++ * one after another: ring slot k mod 256, scheduling entry k mod 128) for
++ * the stream; the caller rings the doorbell and waits for
++ * heap[GFX_COMPUTE_DONE_OFF(base)] == gfx_compute_done(k), then for the
++ * firmware's retirement event. init + submit(0) give the lab's job words.
++ */
++#define GFX_COMPUTE_BASE	0x9a000		/* the kernel's placement (after ring 2's entries) */
++#define GFX_COMPUTE_SPAN	0x10200
++#define GFX_COMPUTE_DONE_OFF(base)	((base) + 0xd008)
++void gfx_compute_init(u8 *heap, u32 base, u32 ent);
++void gfx_compute_submit(u8 *heap, u32 base, u32 ent, u32 k, u64 stream_va);
++u32 gfx_compute_done(u32 k);
++
+ /* completion: the TA's op 0x18 stamp, the 3D command's retirement record */
+ #define GFX_TA_DONE_OFF		(GFX_HEAP_SCRATCH + 0xd004)
+ #define GFX_TA_DONE_VAL		0x22222222
+-- 
+2.54.0 (Apple Git-157)
+

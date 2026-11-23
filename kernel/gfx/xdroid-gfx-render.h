@@ -115,6 +115,30 @@ void gfx_frame_ta(u8 *heap, u32 k, const u32 mvp[16]);
 void gfx_frame_3d(u8 *heap, u32 k);
 u32 gfx_frame_3d_done(u32 k);
 
+/*
+ * Compute: a command on work ring 2 (the compute data master, CDM) that runs
+ * a client's CDM control stream (launch words, barriers, the terminate
+ * 0x80000000) at stream_va in the client's VM: gpu-lab.py job_dispatch's
+ * command and microsequence (stamp, op 41 CDM start, wait for compute done,
+ * stamp, op 43 finalize), which ran every g10test kernel on the phone. The
+ * client's stream, state programs, shaders, uniforms and buffers are all
+ * its own; the command needs no GPU mappings of the kernel's.
+ *
+ * gfx_compute_init() writes the queue and command at heap offset base
+ * (GFX_COMPUTE_SPAN bytes, inside the firmware's mapping of the heap) with
+ * work ring 2's entries at ent; gfx_compute_submit() queues run k (k >= 0,
+ * one after another: ring slot k mod 256, scheduling entry k mod 128) for
+ * the stream; the caller rings the doorbell and waits for
+ * heap[GFX_COMPUTE_DONE_OFF(base)] == gfx_compute_done(k), then for the
+ * firmware's retirement event. init + submit(0) give the lab's job words.
+ */
+#define GFX_COMPUTE_BASE	0x9a000		/* the kernel's placement (after ring 2's entries) */
+#define GFX_COMPUTE_SPAN	0x10200
+#define GFX_COMPUTE_DONE_OFF(base)	((base) + 0xd008)
+void gfx_compute_init(u8 *heap, u32 base, u32 ent);
+void gfx_compute_submit(u8 *heap, u32 base, u32 ent, u32 k, u64 stream_va);
+u32 gfx_compute_done(u32 k);
+
 /* completion: the TA's op 0x18 stamp, the 3D command's retirement record */
 #define GFX_TA_DONE_OFF		(GFX_HEAP_SCRATCH + 0xd004)
 #define GFX_TA_DONE_VAL		0x22222222

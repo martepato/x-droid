@@ -99,7 +99,7 @@ u64 gfx_layout_init(u8 *win, u8 *heap, u64 win_pa, u64 heap_pa)
 	put32(heap, GFX_HEAP_X + 0xf4, gfx_fw_va(NEXT_PAGE()));
 	put32(heap, GFX_HEAP_X + 0xf8, gfx_fw_va(NEXT_PAGE()));
 
-	/* 13 work rings at X+0x00..+0x60: index block, entries; rings 0 and 1 get 8 KiB */
+	/* 13 work rings at X+0x00..+0x60: index block, entries; rings 0-2 get 8 KiB */
 	idx = NEXT_PAGE();
 	for (k = 0; k < 13; k++) {
 		u32 ent = NEXT_PAGE();
@@ -108,6 +108,8 @@ u64 gfx_layout_init(u8 *win, u8 *heap, u64 win_pa, u64 heap_pa)
 			ent = GFX_RING0_ENT;
 		else if (k == 1)
 			ent = GFX_RING1_ENT;
+		else if (k == 2)
+			ent = GFX_RING2_ENT;
 		put32(heap, GFX_HEAP_X + 8 * k, gfx_fw_va(idx + 0x40 * k));
 		put32(heap, GFX_HEAP_X + 8 * k + 4, gfx_fw_va(ent));
 	}

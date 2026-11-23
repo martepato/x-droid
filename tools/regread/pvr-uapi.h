@@ -136,6 +136,23 @@ struct x_pvr_apple_render {
 	x_u64 _reserved;
 };
 
+/*
+ * x-droid's Apple compute job (version 1), the command stream of a compute
+ * job: drivers/gpu/drm/imagination/pvr_apple.h, struct pvr_apple_compute.
+ */
+#define X_PVR_APPLE_COMPUTE_MAGIC	0x31434458	/* "XDC1" */
+#define X_PVR_JOB_TYPE_COMPUTE		2
+#define X_PVR_CTX_TYPE_COMPUTE		1
+
+struct x_pvr_apple_compute {
+	x_u32 magic;
+	x_u32 vm_context_handle;	/* 0 with a context */
+	x_u64 stream_va;		/* the CDM control stream */
+	x_u32 flags;			/* 0 */
+	x_u32 _reserved0;
+	x_u64 _reserved1;
+};
+
 struct x_pvr_destroy_context_args {
 	x_u32 handle;
 	x_u32 _padding_4;
