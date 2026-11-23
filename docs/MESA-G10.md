@@ -453,6 +453,24 @@ pixel by pixel against sampling worked out on the CPU, all as expected:
 `XD_TEX_LINEAR=1` makes one-level textures linear: the same cases all as
 expected. The measured correction was the sampler stride: 8 bytes, not 16.
 
+**Drawing into textures (2026-11-23, `0038`, kernel `0039`):** a
+framebuffer's texture level, or cube face, is the render target: its size
+is the level's, its address the level's (and the face's), and the render
+command says twiddled and RGBA8 or BGRA8. Every sampled texture is
+twiddled now, the EGL pbuffer included. Renderbuffers and imported
+buffers stay linear, now in RGBA8 too. Mapping the texture being drawn
+into runs the pass first. Inside a level, the twiddle follows the level's
+own padded size, corrected from the first slice: an explicit 5x17 chain's
+levels 1 and 2 now sample right.
+
+`gles-test tex` covers it: drawing into RGBA8 37x23, into 64x64 levels 1
+and 2, into BGRA8 24x40 and into a cube face, each in one pass and in two
+(the second loading). Each is read back and sampled into the window, 77
+cases in all, all as expected. The GL suite runs on the twiddled pbuffer,
+all identical. The full-screen demo frames are byte-identical to before.
+Drawing into 565, 4444 and 5551 textures is still refused, since their
+PBE and tile formats are not known yet.
+
 **16-bit depth (2026-11-23, `0036`, kernel `0038`):** Z16 resources are
 stored as 16-bit unorm instead of 32-bit float: half the size
 (`XD_DEPTH16_SIZE`), the clear depth an integer, the render job told by

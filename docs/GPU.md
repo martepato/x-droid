@@ -2482,6 +2482,15 @@ vec2 uv):
   - *Loads* (`ESLStateLoadEncoder::addImageStateDMA` and the sampler's):
     `opcode | first << 8 | count << 20 | address >> 2 << 26` (count 0 = 64),
     `0x17` image states 24 bytes apart, `0x13` samplers 8 bytes apart.
+  - *Twiddled levels, corrected* (2026-11-23, K4g): inside level l the
+    twiddle follows the level's own size padded to powers of two (iOS hands
+    its twiddle copy and its PBE the level's size); the level offsets still
+    pad level 0 and halve it.
+  - *PBE* (`PBEStateEncoderGen4<G10>`): word 0 = dimension \| twiddled << 3
+    \| channels << 5 \| type << 12 \| swizzle 2 bits per component from bit
+    15 \| width - 1 << 23 \| height - 1 << 37; word 1 = address >> 4 \| row
+    pitch / 16 - 1 (linear) or layers - 1 (twiddled) << 44. No level field:
+    a level's address and own size.
 - Apple's fragment shaders end with the store for the pipeline's format
   (`g10-compile.py` compiles for BGRA8: `09 02 .. f0 ff`); the lab keeps
   the iterate/sample code and uses the store for the target format

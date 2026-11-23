@@ -663,6 +663,158 @@ static int tex_suite(void)
       }
       glDeleteTextures(1, &t);
    }
+   /* a non-square, not power-of-two chain with every level given: level l
+    * (5x17 -> 2x8 -> 1x4 ...) sampled 1:1 */
+   {
+      GLuint t;
+      static float lf[5][5 * 17 * 4];
+      glGenTextures(1, &t);
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_2D, t);
+      for (int l = 0; l < 5; ++l) {
+         int w = 5 >> l ? 5 >> l : 1, h = 17 >> l ? 17 >> l : 1;
+         for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+               for (int k = 0; k < 4; ++k) {
+                  rgba[4 * (y * w + x) + k] = to8(pat(x + 3 * l, y + 5 * l, k));
+                  lf[l][4 * (y * w + x) + k] = rgba[4 * (y * w + x) + k] / 255.0f;
+               }
+         glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+      }
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glUseProgram(rgb_p);
+      for (int l = 1; l < 3; ++l) {
+         int w = 5 >> l ? 5 >> l : 1, h = 17 >> l;
+         struct ref_tex r = { w, h, lf[l], GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE };
+         snprintf(name, sizeof(name), "level %d of a 5x17 chain (%dx%d)", l, w, h);
+         tex_case(name, &r, w, h, 0, 0, 1, 1, 0, 0, 0);
+      }
+      glDeleteTextures(1, &t);
+   }
+
+   /* drawing into textures: a gradient (v_uv, 0.5) into a level or face,
+    * read back, then sampled 1:1 into the window */
+   {
+      GLuint grad = tex_prog(0, "gl_FragColor = vec4(v_uv, 0.5, 1.0);");
+      GLuint fbo;
+      glGenFramebuffers(1, &fbo);
+      struct { const char *n; GLenum target, fmt; int w, h, level, split; } rt[] = {
+         { "RGBA8 37x23", GL_TEXTURE_2D, GL_RGBA, 37, 23, 0, 0 },
+         { "RGBA8 37x23, two passes (the second loads)", GL_TEXTURE_2D, GL_RGBA, 37, 23, 0, 1 },
+         { "RGBA8 64x64, level 1", GL_TEXTURE_2D, GL_RGBA, 64, 64, 1, 0 },
+         { "RGBA8 64x64, level 2, two passes", GL_TEXTURE_2D, GL_RGBA, 64, 64, 2, 1 },
+         { "BGRA8 24x40", GL_TEXTURE_2D, 0x80E1 /* GL_BGRA_EXT */, 24, 40, 0, 0 },
+         { "BGRA8 24x40, two passes", GL_TEXTURE_2D, 0x80E1, 24, 40, 0, 1 },
+         { "cube 16x16, face +Y", GL_TEXTURE_CUBE_MAP_POSITIVE_Y, GL_RGBA, 16, 16, 0, 0 },
+      };
+      for (unsigned i = 0; i < sizeof(rt) / sizeof(rt[0]); ++i) {
+         GLuint t;
+         int lw = rt[i].w >> rt[i].level, lh = rt[i].h >> rt[i].level;
+         int cube = rt[i].target != GL_TEXTURE_2D;
+         GLenum bt = cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+         glGenTextures(1, &t);
+         glActiveTexture(GL_TEXTURE0);
+         glBindTexture(bt, t);
+         memset(rgba, 0x40, sizeof(rgba));
+         /* the whole chain when drawing into a level (a complete texture) */
+         for (int f = 0; f < (cube ? 6 : 1); ++f)
+            for (int l = 0; l == 0 || (rt[i].level && ((rt[i].w | rt[i].h) >> l)); ++l)
+               glTexImage2D(cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : GL_TEXTURE_2D, l,
+                            rt[i].fmt, rt[i].w >> l ? rt[i].w >> l : 1,
+                            rt[i].h >> l ? rt[i].h >> l : 1, 0, rt[i].fmt, GL_UNSIGNED_BYTE, rgba);
+         glTexParameteri(bt, GL_TEXTURE_MIN_FILTER,
+                         rt[i].level ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
+         glTexParameteri(bt, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+         glTexParameteri(bt, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+         glTexParameteri(bt, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, rt[i].target, t,
+                                rt[i].level);
+         GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+         if (st != GL_FRAMEBUFFER_COMPLETE) {
+            printf("tex: %-40s DIFFERS (framebuffer incomplete %#x)\n", rt[i].n, st);
+            tex_bad++;
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteTextures(1, &t);
+            continue;
+         }
+         glUseProgram(grad);
+         glViewport(0, 0, lw, lh);
+         glClearColor(0.25f, 0.5f, 0.75f, 1);
+         glClear(GL_COLOR_BUFFER_BIT);
+         glClearColor(0, 0, 0, 1);
+         for (int y = 0; y < lh; ++y)
+            for (int x = 0; x < lw; ++x) {
+               unsigned char *e = exp + 4 * (y * lw + x);
+               e[0] = to8((x + 0.5f) / lw);
+               e[1] = to8((y + 0.5f) / lh);
+               e[2] = 128;
+               e[3] = 255;
+            }
+         if (rt[i].split) {
+            /* the left half, a readback ending the pass, then the right */
+            const float q[24] = { -1, -1, 0, 0, 0, -1, 0.5f, 0, 0, 1, 0.5f, 1,
+                                  -1, -1, 0, 0, 0, 1, 0.5f, 1, -1, 1, 0, 1 };
+            unsigned char px[4];
+            glBindBuffer(GL_ARRAY_BUFFER, tex_vbo);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(q), q, GL_STREAM_DRAW);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void *)0);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void *)8);
+            glEnableVertexAttribArray(0);
+            glEnableVertexAttribArray(1);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            const float q2[24] = { 0, -1, 0.5f, 0, 1, -1, 1, 0, 1, 1, 1, 1,
+                                   0, -1, 0.5f, 0, 1, 1, 1, 1, 0, 1, 0.5f, 1 };
+            glBufferData(GL_ARRAY_BUFFER, sizeof(q2), q2, GL_STREAM_DRAW);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void *)0);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void *)8);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            /* pixels of an odd width's middle column: the halves meet at
+             * lw / 2, inside it; leave them to whichever half drew them */
+         } else {
+            tex_quad(0, 0, 1, 1);
+         }
+         snprintf(name, sizeof(name), "into %s, read back", rt[i].n);
+         tex_check(name, lw, lh, exp, 1);
+         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         /* sampled into the window */
+         glViewport(0, 0, lw, lh);
+         glClear(GL_COLOR_BUFFER_BIT);
+         if (cube) {
+            GLuint p = glCreateProgram();
+            GLint ok;
+            glAttachShader(p, shader(GL_VERTEX_SHADER,
+                                     "attribute vec2 a_pos;\nattribute vec2 a_uv;\nvarying vec2 v_uv;\n"
+                                     "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); v_uv = a_uv; }\n"));
+            glAttachShader(p, shader(GL_FRAGMENT_SHADER,
+                                     "precision mediump float;\nvarying vec2 v_uv;\nuniform samplerCube c;\n"
+                                     "void main() { float sc = 2.0 * v_uv.x - 1.0, tc = 2.0 * v_uv.y - 1.0;\n"
+                                     "gl_FragColor = vec4(textureCube(c, vec3(sc, 1.0, tc)).rgb, 1.0); }\n"));
+            glBindAttribLocation(p, 0, "a_pos");
+            glBindAttribLocation(p, 1, "a_uv");
+            glLinkProgram(p);
+            glGetProgramiv(p, GL_LINK_STATUS, &ok);
+            if (!ok)
+               die("link (cube rt)");
+            glUseProgram(p);
+            tex_quad(0, 0, 1, 1);
+            glDeleteProgram(p);
+         } else {
+            glUseProgram(rgb_p);
+            tex_quad(0, 0, 1, 1);
+         }
+         snprintf(name, sizeof(name), "into %s, sampled", rt[i].n);
+         tex_check(name, lw, lh, exp, 1);
+         glDeleteTextures(1, &t);
+      }
+      glDeleteFramebuffers(1, &fbo);
+      glDeleteProgram(grad);
+   }
+
    printf("tex: %s (GL error %#x)\n", tex_bad ? "FAILED" : "all as expected", glGetError());
    return tex_bad != 0;
 }

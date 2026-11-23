@@ -1289,6 +1289,45 @@ pages written were exactly the set that predicts (none outside it, none
 missed). Mesa maps only those pages (`0036`): 5.9 MB at full screen,
 against 11.5 MB for 32-bit depth.
 
+### K4g: render jobs into twiddled textures (2026-11-23)
+
+GL draws into textures (framebuffer objects, `glCopyTexImage`'s path,
+compositors), and Mesa's driver keeps sampled textures twiddled
+(`docs/MESA-G10.md` "Textures"). iOS's end-of-tile store, read offline
+(`PBEStateEncoderGen4<G10>`, `TextureGen2::pbeState`):
+- **PBE word 0** has the texture image state's fields where they overlap:
+  dimension (bits 0-2), twiddled (3), channels and type (5-14); then the
+  swizzle, 2 bits per component from bit 15 (BGRA8 `0xc6` = R, G, B, A
+  from channels 2, 1, 0, 3); width - 1 (bit 23) and height - 1 (bit 37).
+- **PBE word 1** holds the address >> 4, then at bit 44 the row pitch /
+  16 - 1 (linear) or the layer count - 1 (twiddled).
+- **No level field.** iOS points the PBE at a level's address and gives
+  it the level's own size; the hardware pads that size to powers of two.
+  The texture unit does the same inside a level, while the level offsets
+  pad level 0 and halve it. A 5x17 chain's levels 1 and 2 sample right
+  only that way.
+
+**Patch 0039** adds `PVR_APPLE_RENDER_TWIDDLED`: the target is a twiddled
+level (`stride_px` 0, sized as 4 bytes x its powers of two), with PBE
+layout `0x0a` and no pitch. It also adds format 2 (RGBA8: the XRGB8888
+words with the swizzle 0, 1, 2, 3). Both 8-bit formats may load. The
+load shader (`kernel/gfx/shaders/bgload.frag`) gains a mode word in u8:
+- twiddled: the twiddle index from bit spreading, no loops;
+- the byte order.
+
+Its 684 bytes still go in at USC `0x2000`, the two pixel waits left out
+as before. The golden layout is unchanged (`tools/gfx-layout-test`).
+Through Mesa, `gles-test tex` draws a gradient into each of these:
+- RGBA8 37x23;
+- 64x64 levels 1 and 2;
+- BGRA8 24x40;
+- face +Y of a cube;
+- each split in two passes, so the second loads.
+
+Each is read back and also sampled into the window, matching within
+1/255. The EGL pbuffer itself is a twiddled texture now, and the GL suite
+on it is all identical.
+
 ## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A

@@ -38,11 +38,13 @@ struct gfx_target {
 	u64 stencil_va;		/* 0, or the stencil plane (one byte per pixel) */
 	u32 stencil_clear;	/* the tiles' stencil without a load */
 	u32 stencil_load, stencil_store;	/* 1: loaded / stored */
+	u32 twiddled;		/* 1: a twiddled texture level (stride_px unused) */
 };
 
 #define GFX_FMT_X2R10G10B10	0	/* B in bits 0-9 (BGR10A2): iBoot's scanout */
 #define GFX_FMT_XRGB8888	1	/* bytes B, G, R, X (BGRA8) */
-#define GFX_FMT_COUNT		2
+#define GFX_FMT_RGBA8		2	/* bytes R, G, B, A */
+#define GFX_FMT_COUNT		3
 
 /* IEEE single-precision bits of num / den (num, den > 0), round to nearest even */
 u32 gfx_f32_ratio(u64 num, u64 den);
