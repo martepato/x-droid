@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:27:37 +0100
+Subject: [PATCH] xdroid: fewer registers: budgeted placement, pressure-aware
+ scheduling
+
+- A middle allocation pass: values that may live in r32 and up take low
+  registers only where enough low halves stay free for the values that
+  must live low (a budget per instruction), r32 and up elsewhere; the
+  old high-first pass stays as the last resort. regs48: 184 halves down
+  to 122, the peak its instruction order needs.
+- nir_schedule (threshold 24, the best measured) after leaving SSA:
+  loads move next to their uses. isel40 162 -> 64 halves, bf40 178 ->
+  38, mad40 126 -> 60, cvt40 90 -> 32; spill160 no longer spills.
+
+86 compute tests and 53 pipelines pass.
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/xd_compile.c |  8 ++++++++
+ src/xdroid/compiler/xd_ra.c      | 24 +++++++++++++++++++++---
+ 2 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+index dcede50..0078ad1 100644
+--- a/src/xdroid/compiler/xd_compile.c
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -8,6 +8,7 @@
+ 
+ #include "xd_compiler.h"
+ #include "compiler/nir/nir_builder.h"
++#include "compiler/nir/nir_schedule.h"
+ #include "compiler/glsl_types.h"
+ 
+ const nir_shader_compiler_options xd_nir_options = {
+@@ -168,6 +169,13 @@ xd_preprocess_nir(nir_shader *nir)
+    /* phis to registers (copied in and out by the instruction selection) */
+    NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
+    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
++
++   /* schedule within blocks to keep register pressure down (loads close to
++    * their uses), as Apple's code is: fewer registers and spills (a
++    * threshold of 24 measured best on the register-heavy tests). After
++    * leaving SSA, as nir_schedule requires. */
++   const nir_schedule_options sched = {.threshold = 24};
++   NIR_PASS(_, nir, nir_schedule, &sched);
+ }
+ 
+ bool
+diff --git a/src/xdroid/compiler/xd_ra.c b/src/xdroid/compiler/xd_ra.c
+index cc4167e..4479523 100644
+--- a/src/xdroid/compiler/xd_ra.c
++++ b/src/xdroid/compiler/xd_ra.c
+@@ -226,13 +226,21 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
+       order[b] = v;
+    }
+ 
+-   /* Pass 0: everything in the low registers. Pass 1, if that runs out:
++   /* Pass 0: everything in the low registers. Pass 1: values that may live
++    * high take low halves only where enough stay free for the values that
++    * must live low (a budget per instruction), r32 and up elsewhere. Pass 2:
+     * values that may live high search r32 and up first. */
++   int *lowonly = calloc(n + 1, sizeof(int)), *highlow = calloc(n + 1, sizeof(int));
++   for (unsigned i = 0; i < s->nr_ssa; ++i)
++      if (iv[i].start >= 0 && iv[i].low)
++         for (int p = iv[i].start; p <= iv[i].end; ++p)
++            lowonly[p] += halves(s->ssa_bits[i]);
+    unsigned max_half = s->reserved;
+    int owner_end[XD_NUM_HALVES];
+    bool owner_multi[XD_NUM_HALVES];
+    int failed = ok ? -1 : -2;
+-   for (unsigned pass = 0; pass < 2 && ok; ++pass) {
++   for (unsigned pass = 0; pass < 3 && ok; ++pass) {
++      memset(highlow, 0, (n + 1) * sizeof(int));
+       bool done = true;
+       max_half = s->reserved;
+       for (unsigned h = 0; h < XD_NUM_HALVES; ++h)
+@@ -254,7 +262,15 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
+          }
+          unsigned limit = iv[v].low ? XD_LOW_HALVES : XD_NUM_HALVES;
+          unsigned first = ALIGN_POT(MAX2(s->reserved, s->ssa_min[v]), align);
+-         unsigned start = pass == 1 && !iv[v].low ? XD_LOW_HALVES : first;
++         bool go_high = !iv[v].low && pass == 2;
++         if (!iv[v].low && pass == 1) {
++            for (int p = iv[v].start; p <= iv[v].end && !go_high; ++p)
++               go_high = lowonly[p] + highlow[p] + (int)need + (int)s->reserved > XD_LOW_HALVES;
++            if (!go_high)
++               for (int p = iv[v].start; p <= iv[v].end; ++p)
++                  highlow[p] += need;
++         }
++         unsigned start = go_high ? XD_LOW_HALVES : first;
+          unsigned found = ~0u;
+          /* a half is free if its owner's interval ended before this one
+           * starts, or ends where it starts (read before the write, as the
+@@ -295,6 +311,8 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
+ 
+    *ivp = iv;
+    *max_half_out = max_half;
++   free(lowonly);
++   free(highlow);
+    free(order);
+    free(loop_start);
+    free(loop_end);
+-- 
+2.54.0 (Apple Git-157)
+

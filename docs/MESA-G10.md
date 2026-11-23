@@ -161,8 +161,14 @@ mask instructions are 6 bytes. `0007` goes past r31: up to 128
 registers, through the operand extension bits (`docs/G10-ISA.md`
 "Registers above r31") of the forms that have them (fp ALU, fmadd, bit
 ops, the long iadd, loads and stores); values touched by other forms stay
-in r0-r31, and the low registers are tried first. Not yet: an allocator
-as frugal as Apple's (regs48: 92 registers against Apple's 50).
+in r0-r31, and the low registers are tried first. `0017` makes it
+frugal: a middle pass lets values that may live high take low registers
+only where enough stay free for those that must live low (regs48 from 184
+halves to the 124 its instruction order needs), and NIR's pressure-aware
+scheduler (threshold 24, the best of those measured) brings loads next to
+their uses: isel40 162 -> 64 halves, bf40 178 -> 38, mad40 126 -> 60, and
+spill160 no longer spills (Apple's code still does). regs48 needs 132
+halves against Apple's 100.
 
 **Stage 2 (2026-11-23):** `gpu-lab.py try --job xdtest` runs one
 of `g10test.py`'s kernels on the phone's GPU through the lab path that

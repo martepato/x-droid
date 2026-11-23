@@ -502,7 +502,13 @@ for 2D textures, explicit LODs and extra operands and the short one for
 3D, cube and arrays; some 2D samples with computed coordinates take the
 short form too (`cm_a`-`cm_c` against `m_auto`, with the same structure):
 which one Apple picks there is not understood, both carry the same
-fields. The texture results arrive asynchronously (`wait`), as loads.
+fields. Usually the long form follows coordinates read straight from a
+varying and the short one coordinates computed by fp arithmetic, but
+`m_auto` and `m_half` break that. The long form's fixed byte 7 (`80`)
+sets bit 63, which on the M1 is the texture instruction's "slot to pass to
+wait": possibly the forms differ in which wait slot reports the result.
+Only the phone can tell; x-droid's compiler uses the long form, Apple's
+usual choice, with the wait it emits anyway. The texture results arrive asynchronously (`wait`), as loads.
 
 ## Next
 
