@@ -71,6 +71,7 @@ class Thread:
         self.u = uniforms             # shared uniform halves
         self.mem = mem
         self.sr = sr
+        self.scratch = bytearray()      # thread-private scratch memory (spills)
 
     # register access in halves
     def get(self, half, bits):
@@ -315,7 +316,8 @@ def step(t, b, g10_len):
         O = ((v >> 20) & 0xf) | ((v >> 32) & 0xf) << 4 | ((v >> 56) & 0xff) << 8
         shift = (v >> 42) & 3
         mask = (v >> 52) & 0xf
-        base = t.uget(A, 64) if (v >> 27) & 1 else t.get(A, 64)
+        scratch = (v >> 28) & 1                     # thread-private scratch (spills)
+        base = 0 if scratch else t.uget(A, 64) if (v >> 27) & 1 else t.get(A, 64)
         addr = base + (O * size << shift)
         rbits = 32 if (v >> 49) & 1 else 16
         step_h = rbits // 16
@@ -324,7 +326,15 @@ def step(t, b, g10_len):
             if not mask >> c & 1:
                 continue
             a = addr + c * size
-            if op & 0x7f == 0x45:
+            if scratch:
+                buf = t.scratch
+                if a + size > len(buf):
+                    buf.extend(bytes(a + size - len(buf)))
+                if op & 0x7f == 0x45:
+                    buf[a:a + size] = (t.get(R + k * step_h, rbits) & ((1 << (8 * size)) - 1)).to_bytes(size, "little")
+                else:
+                    t.put(R + k * step_h, rbits, int.from_bytes(buf[a:a + size], "little"))
+            elif op & 0x7f == 0x45:
                 mem_store(t, a, size, t.get(R + k * step_h, rbits))
             else:
                 val = mem_load(t, a, size)

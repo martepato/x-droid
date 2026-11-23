@@ -379,6 +379,19 @@ have exactly one, the others the one above among few, consistent with
 fmadd and the long iadd. Not yet seen above r31: masks, asr, the 6-byte
 imul.
 
+## Spills: thread-private scratch memory (2026-11-23)
+
+With more values live than 128 registers hold (`g10test.py` spill160: 160
+live 32-bit values), Apple's code spills with ordinary loads and stores
+that have **bit 28** set and base 0: the address is the thread's own
+scratch memory plus the offset. A 32-bit register goes out as two 16-bit
+elements (format i16, mask xy): `c5 60 00 11 00 c0 30 00` stores r12 at
+slot 0, `c5 68 20 11 ...` r13 at slot 2 (offsets in 16-bit units); the
+loads are `85 ..` with the same fields, and unlike other loads without
+bit 26. The emulator, given per-thread scratch, reproduces the kernel's
+C results. The driver has to give the pipeline that scratch memory (not
+yet found on the driver side).
+
 ## Graphics I/O, first look (2026-11-23)
 
 From the corpus's render pipelines (`tools/re/g10-corpus/render.metal`,

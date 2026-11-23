@@ -196,6 +196,9 @@ TESTS += [
      _many("uint", _N, ["((x%d >> %d) & %d)" % (i, i % 13 + 1, (1 << (i % 9 + 3)) - 1) for i in range(_N)] +
            ["(x%d << %d)" % (i, i % 7 + 1) for i in range(0, _N, 2)], _SUM),
      {"n": 64 * _N, "dom": "i"}),
+    ("spill160", ["uint", "uint"],
+     _many("uint", 160, ["x%d * x%d" % (i, 159 - i) for i in range(80)], " + " + " + ".join("x%d" % i for i in range(160))),
+     {"n": 64 * 160, "dom": "i"}),
     ("mad40", ["uint", "uint"],
      _many("uint", _N, ["x%d * x%d + x%d" % (i, (i + 7) % _N, (i + 13) % _N) for i in range(_N)], _SUM),
      {"n": 64 * _N, "dom": "i"}),

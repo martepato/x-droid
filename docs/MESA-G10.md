@@ -103,6 +103,12 @@ immediates above 63 (their bits 7:6 were in the wrong fields, a mistake
 the emulator shared, so no test could see it; Apple's code with three
 different large immediates settled it) and lets compare-selects,
 bit-field operations, conversions and multiplies use r32 and up.
+`0016` spills when 128 registers are not enough: the value live at the
+point allocation fails that lives longest goes to scratch memory, stored
+after each definition and reloaded before each use, as Apple's scratch
+accesses (bit 28); the binary reports its scratch size per thread for the
+driver. spill160 (160 live values) matches; Apple spills far less (30
+stores against our 113).
 
 ## The graphics driver (`src/gallium/drivers/xdroid`)
 
@@ -155,9 +161,8 @@ mask instructions are 6 bytes. `0007` goes past r31: up to 128
 registers, through the operand extension bits (`docs/G10-ISA.md`
 "Registers above r31") of the forms that have them (fp ALU, fmadd, bit
 ops, the long iadd, loads and stores); values touched by other forms stay
-in r0-r31, and the low registers are tried first. Not yet: spilling, and
-an allocator as frugal as Apple's (regs48: 92 registers against Apple's
-50).
+in r0-r31, and the low registers are tried first. Not yet: an allocator
+as frugal as Apple's (regs48: 92 registers against Apple's 50).
 
 **Stage 2 (2026-11-23):** `gpu-lab.py try --job xdtest` runs one
 of `g10test.py`'s kernels on the phone's GPU through the lab path that
