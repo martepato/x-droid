@@ -59,6 +59,22 @@ of passing on both sides. Output buffers must match bit for bit, apart from
 a stated ulp tolerance where Apple fuses into fma and we don't, or the
 reverse.
 
+**Vertex and fragment shaders (2026-11-23, `0008`):** `xd_compile
+--stage vert|frag` takes Vulkan-style GLSL (glslang): buffer addresses and
+small constants as push constants (uniforms, as Apple's pipelines),
+buffer references for memory. Vertex: vertex_id preloaded in r5 (a pinned
+register), outputs at the end, position in slots 0-3 and the varyings
+packed in location order, the last output flagged. Fragment: each varying
+read whole (`51`, the first in the 8-byte form, as Apple's code), the
+colour pinned to r0-r3, then Apple's `wait_pix` pair and the tile store
+(BGRA8Unorm). `tools/re/g10gfx.py` writes each pipeline in Metal and GLSL
+and runs Apple's and our programs in the emulator: vertex outputs per slot
+and fragment colours must match. **6 of 6 pipelines match** (colour
+passthrough, constants, uv * colour, a select between two expressions,
+a matrix from uniforms). Not yet: textures, discard, fragment position,
+16-bit colour, interpolation qualifiers, and the driver's side (the
+pipeline state that tells the hardware the varying layout).
+
 ## The graphics driver (`src/gallium/drivers/xdroid`)
 
 Buffers and textures in GPU memory, the GPU's state (VDM/PPP control

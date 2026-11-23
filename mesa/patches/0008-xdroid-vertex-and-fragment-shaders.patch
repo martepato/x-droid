@@ -1,0 +1,619 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 10:27:43 +0100
+Subject: [PATCH] xdroid: vertex and fragment shaders
+
+xd_compile --stage vert|frag takes Vulkan-style SPIR-V (GLSL through
+glslang):
+
+- push constants are uniforms (byte offset / 2), buffer references are
+  64-bit global memory, so buffer 0's address and small constants (a
+  matrix) sit where Apple's pipelines expect them;
+- vertex: vertex_id arrives in r5 (a preload pinned to its register),
+  outputs are written at the end (01 RR SS 80), position in slots 0-3,
+  the varyings packed in location order, bit 7 on the last one;
+- fragment: each varying read whole (51 DD SS, count in bits 7:6, the
+  first read in the 8-byte form as Apple's code), slot = 1 + packed
+  offset; the colour pinned to r0-r3, then Apple's two wait_pix and the
+  tile store (BGRA8Unorm);
+- the allocator honours pinned registers; copy coalescing writes into
+  one component of a vector (the colour).
+
+Six pipelines match Apple's programs under emulation (vertex outputs and
+fragment colours); all 76 compute tests still pass.
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/xd_compile.c      |  35 +++++-
+ src/xdroid/compiler/xd_compile_tool.c |  35 ++++--
+ src/xdroid/compiler/xd_compiler.h     |  15 ++-
+ src/xdroid/compiler/xd_isel.c         | 154 +++++++++++++++++++++++++-
+ src/xdroid/compiler/xd_opt.c          |  39 ++++++-
+ src/xdroid/compiler/xd_pack.c         |  42 +++++++
+ src/xdroid/compiler/xd_print.c        |   2 +
+ src/xdroid/compiler/xd_ra.c           |  34 +++++-
+ 8 files changed, 340 insertions(+), 16 deletions(-)
+
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+index 1187559..d48346c 100644
+--- a/src/xdroid/compiler/xd_compile.c
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -50,6 +50,13 @@ optimize(nir_shader *nir)
+    } while (progress);
+ }
+ 
++/* I/O sizes in vec4 slots (locations) for nir_lower_io */
++int
++xd_io_type_size(const struct glsl_type *type, bool bindless)
++{
++   return glsl_count_attribute_slots(type, false);
++}
++
+ /* OpenCL's global offset: not supported by this driver, always 0 */
+ static bool
+ lower_base_global_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+@@ -79,15 +86,37 @@ xd_preprocess_nir(nir_shader *nir)
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_base_global_id,
+             nir_metadata_control_flow, NULL);
+ 
++   bool kernel = nir->info.stage == MESA_SHADER_KERNEL;
+    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
+-            nir_var_uniform | nir_var_function_temp | nir_var_shader_temp |
++            (kernel ? nir_var_uniform : 0) | nir_var_function_temp | nir_var_shader_temp |
+                nir_var_mem_shared | nir_var_mem_global,
+             glsl_get_cl_type_size_align);
+-   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_uniform,
+-            nir_address_format_32bit_offset_as_64bit);
++   if (kernel)
++      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_uniform,
++               nir_address_format_32bit_offset_as_64bit);
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+             nir_address_format_64bit_global);
+ 
++   if (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_FRAGMENT) {
++      /* push constants: load_push_constant (byte offsets, uniforms); outputs
++       * written once at the end (vertex outputs, the fragment colour);
++       * inputs and outputs as scalar load_input/store_output by location */
++      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
++               nir_address_format_32bit_offset);
++      NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir),
++               true, false);
++      NIR_PASS(_, nir, nir_lower_global_vars_to_local);
++      NIR_PASS(_, nir, nir_split_var_copies);
++      NIR_PASS(_, nir, nir_lower_var_copies);
++      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++      nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, nir->info.stage);
++      nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, nir->info.stage);
++      NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
++               xd_io_type_size, (nir_lower_io_options)0);
++      NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_in | nir_var_shader_out, NULL,
++               NULL);
++   }
++
+    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+    optimize(nir);
+diff --git a/src/xdroid/compiler/xd_compile_tool.c b/src/xdroid/compiler/xd_compile_tool.c
+index d8436ae..ce50bc6 100644
+--- a/src/xdroid/compiler/xd_compile_tool.c
++++ b/src/xdroid/compiler/xd_compile_tool.c
+@@ -25,10 +25,25 @@ int
+ main(int argc, char **argv)
+ {
+    if (argc < 4) {
+-      fprintf(stderr, "usage: %s KERNEL.spv ENTRYPOINT OUT.bin [-v]\n", argv[0]);
++      fprintf(stderr, "usage: %s KERNEL.spv ENTRYPOINT OUT.bin [-v] [--stage vert|frag]\n",
++              argv[0]);
+       return 1;
+    }
+-   bool verbose = argc > 4 && !strcmp(argv[4], "-v");
++   bool verbose = false;
++   mesa_shader_stage stage = MESA_SHADER_KERNEL;
++   for (int i = 4; i < argc; ++i) {
++      if (!strcmp(argv[i], "-v"))
++         verbose = true;
++      else if (!strcmp(argv[i], "--stage") && i + 1 < argc) {
++         const char *st = argv[++i];
++         stage = !strcmp(st, "vert") ? MESA_SHADER_VERTEX
++                 : !strcmp(st, "frag") ? MESA_SHADER_FRAGMENT : MESA_SHADER_NONE;
++         if (stage == MESA_SHADER_NONE) {
++            fprintf(stderr, "unknown stage %s\n", st);
++            return 1;
++         }
++      }
++   }
+ 
+    int fd = open(argv[1], O_RDONLY);
+    if (fd < 0) {
+@@ -42,16 +57,22 @@ main(int argc, char **argv)
+ 
+    glsl_type_singleton_init_or_ref();
+ 
++   /* OpenCL kernels, or Vulkan-style vertex/fragment shaders (GLSL through
++    * glslang): push constants (buffer addresses) and buffer references */
+    struct spirv_to_nir_options opts = {
+-      .environment = NIR_SPIRV_OPENCL,
+-      .shared_addr_format = nir_address_format_32bit_offset_as_64bit,
++      .environment = stage == MESA_SHADER_KERNEL ? NIR_SPIRV_OPENCL : NIR_SPIRV_VULKAN,
++      .shared_addr_format = stage == MESA_SHADER_KERNEL ? nir_address_format_32bit_offset_as_64bit
++                                                       : nir_address_format_32bit_offset,
+       .global_addr_format = nir_address_format_64bit_global,
+-      .temp_addr_format = nir_address_format_32bit_offset_as_64bit,
++      .temp_addr_format = stage == MESA_SHADER_KERNEL ? nir_address_format_32bit_offset_as_64bit
++                                                     : nir_address_format_32bit_offset,
+       .constant_addr_format = nir_address_format_64bit_global,
++      .phys_ssbo_addr_format = nir_address_format_64bit_global,
++      .push_const_addr_format = nir_address_format_32bit_offset,
+    };
+ 
+-   nir_shader *nir = spirv_to_nir(spirv, st.st_size / 4, NULL, 0, MESA_SHADER_KERNEL,
+-                                  argv[2], &opts, &xd_nir_options);
++   nir_shader *nir = spirv_to_nir(spirv, st.st_size / 4, NULL, 0, stage, argv[2], &opts,
++                                  &xd_nir_options);
+    if (!nir) {
+       fprintf(stderr, "spirv_to_nir failed\n");
+       return 1;
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index d96e2ce..dc1c65b 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -67,13 +67,19 @@ enum xd_op {
+    XD_OP_WAIT,
+    XD_OP_STOP,
+ 
+-   /* control flow: the execution-mask stack in r0l (one counter per
++   /* control flow: the execution-mask stack in r0 (one counter per
+     * thread, active = 0), as on the M1 (applegpu) */
+    XD_OP_MASK,     /* if/else/while: compare A, B (fp or int, cc, inv), push n;
+                     * pop: n */
+    XD_OP_JMP_ANY,  /* to label if any thread is active */
+    XD_OP_JMP_NONE, /* to label if no thread is active */
+    XD_OP_LABEL,    /* a jump target (no code) */
++   /* graphics I/O (docs/G10-ISA.md "Graphics I/O") */
++   XD_OP_PRELOAD,  /* dst arrives in its (fixed) register: vertex_id r5 (no code) */
++   XD_OP_ST_VAR,   /* vertex output: src[0] (32-bit) to slot; last */
++   XD_OP_LD_VAR,   /* varying slots slot..slot+count-1 -> dst (32-bit each) */
++   XD_OP_WAIT_PIX, /* raw 4 bytes in label */
++   XD_OP_ST_TILE,  /* the colour in r0-r3 (fp32) to the tile */
+ };
+ 
+ enum xd_mask_kind {
+@@ -111,12 +117,17 @@ struct xd_ins {
+    /* memory: base = src[mem_base], offset = src[mem_base + 1] (scaled by
+     * the format's size << shift), data = dst (load) or src[0] (store) */
+    uint8_t format, mask;
++
++   /* graphics I/O: varying slot, components, the last vertex output */
++   uint8_t slot, count;
++   bool last;
+ };
+ 
+ struct xd_shader {
+    struct util_dynarray ins; /* struct xd_ins */
+    unsigned nr_ssa;
+    uint8_t *ssa_bits;  /* size of each SSA value */
++   int16_t *ssa_fixed; /* its register (first half) if fixed, else -1 */
+    uint32_t *ssa_reg;  /* after allocation: its first half */
+    unsigned max_half;  /* registers used, in halves */
+    unsigned reserved;  /* halves 0..reserved-1 not allocated (r0: the
+@@ -146,6 +157,8 @@ bool xd_select(nir_shader *nir, struct xd_shader *s);
+ bool xd_allocate(struct xd_shader *s);
+ void xd_insert_waits(struct xd_shader *s);
+ 
++int xd_io_type_size(const struct glsl_type *type, bool bindless);
++
+ /* xd_opt.c */
+ void xd_coalesce(struct xd_shader *s);
+ 
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 3c59d19..79b5540 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -62,6 +62,16 @@ struct isel {
+    bool continued;    /* a continue so far in the innermost loop's body */
+    struct val scratch[32];
+    unsigned next_scratch;
++
++   /* graphics: the first varying slot of each location (vertex outputs:
++    * position 0-3, then the varyings packed in location order; fragment
++    * inputs: 1 + the same packing, docs/G10-ISA.md "Graphics I/O"), the
++    * fragment colour's components, vertex_id */
++   mesa_shader_stage stage;
++   uint8_t io_slot[VARYING_SLOT_MAX], io_count[VARYING_SLOT_MAX];
++   struct val vary[VARYING_SLOT_MAX]; /* a fragment input read into registers */
++   struct val *color[4];
++   int vertex_id;
+ };
+ 
+ static bool
+@@ -129,6 +139,8 @@ new_ssa(struct isel *c, unsigned bits)
+    unsigned i = s->nr_ssa++;
+    s->ssa_bits = realloc(s->ssa_bits, s->nr_ssa);
+    s->ssa_bits[i] = reg_bits(bits);
++   s->ssa_fixed = realloc(s->ssa_fixed, s->nr_ssa * sizeof(int16_t));
++   s->ssa_fixed[i] = -1;
+    return i;
+ }
+ 
+@@ -947,6 +959,84 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
+ {
+    nir_instr *user = &intr->instr;
+    switch (intr->intrinsic) {
++   case nir_intrinsic_load_push_constant: {
++      /* push constants (buffer addresses, ...) are uniforms: byte offset B
++       * = half B / 2, buffer 0's address in u0_u1 as Apple's vertex code */
++      if (!nir_src_is_const(intr->src[0]) || intr->def.bit_size < 32) {
++         fail(c, user, "push constant layout");
++         return;
++      }
++      unsigned off = nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[0]);
++      if (off % 4) {
++         fail(c, user, "push constant alignment");
++         return;
++      }
++      /* vectors (a matrix column): one uniform per component */
++      for (unsigned i = 0; i < intr->def.num_components; ++i)
++         *val_of(c, &intr->def, i) = (struct val){
++            .kind = VAL_UNIFORM, .bits = intr->def.bit_size,
++            .index = off / 2 + i * intr->def.bit_size / 16, .moved = -1};
++      return;
++   }
++
++   case nir_intrinsic_load_vertex_id:
++      if (c->vertex_id < 0) {
++         fail(c, user, "vertex_id outside a vertex shader");
++         return;
++      }
++      set_ssa(c, &intr->def, c->vertex_id);
++      return;
++
++   case nir_intrinsic_store_output: {
++      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++      unsigned comp = nir_intrinsic_component(intr);
++      struct val *v = get_val(c, val_of(c, intr->src[0].ssa, 0), user);
++      if (nir_src_bit_size(intr->src[0]) != 32 || !nir_src_is_const(intr->src[1]) ||
++          nir_src_as_uint(intr->src[1])) {
++         fail(c, user, "output layout");
++         return;
++      }
++      if (c->stage == MESA_SHADER_FRAGMENT) {
++         if (sem.location != FRAG_RESULT_DATA0 && sem.location != FRAG_RESULT_COLOR) {
++            fail(c, user, "fragment output");
++            return;
++         }
++         c->color[comp] = v; /* stored at the end */
++         return;
++      }
++      struct xd_ins t = {.op = XD_OP_ST_VAR, .nr_srcs = 1,
++                         .slot = c->io_slot[sem.location] + comp};
++      t.src[0] = reg_of(c, v, user);
++      push(c, &t);
++      return;
++   }
++
++   case nir_intrinsic_load_input: {
++      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++      if (c->stage != MESA_SHADER_FRAGMENT || intr->def.bit_size != 32 ||
++          intr->def.num_components != 1 || !nir_src_is_const(intr->src[0]) ||
++          nir_src_as_uint(intr->src[0])) {
++         fail(c, user, "input");
++         return;
++      }
++      /* the whole varying in one instruction (up to 4 components), as
++       * Apple's code; reused in this region and the ones nested in it */
++      unsigned loc = sem.location, n = c->io_count[loc];
++      if (n < 1 || n > 4) {
++         fail(c, user, "input size");
++         return;
++      }
++      struct val *v = &c->vary[loc];
++      if (!cached(c, v)) {
++         struct xd_ins t = {.op = XD_OP_LD_VAR, .count = n, .slot = c->io_slot[loc]};
++         set_cached(c, v, push_def(c, &t, 32 * n));
++      }
++      struct val r = ssa_val(v->moved, 32);
++      r.offset = 2 * nir_intrinsic_component(intr);
++      *val_of(c, &intr->def, 0) = r;
++      return;
++   }
++
+    case nir_intrinsic_load_kernel_input: {
+       if (!nir_src_is_const(intr->src[0])) {
+          fail(c, user, "indirect kernel input");
+@@ -1315,10 +1405,36 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+    nir_index_ssa_defs(impl);
+ 
+-   struct isel c = {.s = s, .nr_regions = 1};
++   struct isel c = {.s = s, .nr_regions = 1, .stage = nir->info.stage, .vertex_id = -1};
+    c.vals = calloc(impl->ssa_alloc * 4, sizeof(struct val));
+    c.parent = calloc(1, sizeof(uint32_t));
+ 
++   if (c.stage == MESA_SHADER_VERTEX || c.stage == MESA_SHADER_FRAGMENT) {
++      /* varyings packed in location order, as Apple's pipelines: vertex
++       * slot = 4 + offset (position 0-3), fragment slot = 1 + offset (slot 0
++       * is the vertex's slot 3, the position's w) */
++      nir_variable_mode mode =
++         c.stage == MESA_SHADER_VERTEX ? nir_var_shader_out : nir_var_shader_in;
++      unsigned next = c.stage == MESA_SHADER_VERTEX ? 4 : 1;
++      for (unsigned loc = VARYING_SLOT_VAR0; loc < VARYING_SLOT_MAX; ++loc) {
++         nir_foreach_variable_with_modes(var, nir, mode) {
++            if (var->data.location == (int)loc) {
++               c.io_slot[loc] = next;
++               c.io_count[loc] = glsl_get_components(var->type);
++               c.vary[loc] = (struct val){.kind = VAL_NONE, .moved = -1};
++               next += c.io_count[loc];
++            }
++         }
++      }
++      c.io_slot[VARYING_SLOT_POS] = 0;
++   }
++   if (c.stage == MESA_SHADER_VERTEX) {
++      /* vertex_id arrives in r5 */
++      struct xd_ins t = {.op = XD_OP_PRELOAD};
++      c.vertex_id = push_def(&c, &t, 32);
++      s->ssa_fixed[c.vertex_id] = 10;
++   }
++
+    if (exec_list_length(&impl->body) != 1) {
+       /* control flow: r0 is the execution-mask counter, 0 = on. Zeroed as
+        * 32 bits, as Apple's compiler does: the hardware reads all of r0,
+@@ -1333,6 +1449,42 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+ 
+    select_cf_list(&c, &impl->body);
+ 
++   if (c.stage == MESA_SHADER_FRAGMENT) {
++      /* the colour in r0-r3 (fixed), then Apple's waits and tile store
++       * (BGRA8Unorm render target, fp32 colour: 09 02 .. f2 ff) */
++      unsigned col = new_ssa(&c, 128);
++      s->ssa_fixed[col] = 0;
++      for (unsigned i = 0; i < 4; ++i) {
++         struct val *v = c.color[i];
++         struct xd_ins t = {.nr_srcs = 1};
++         if (!v || (v->kind == VAL_CONST && v->bits <= 32)) {
++            t.op = XD_OP_MOV_IMM;
++            t.src[0] = xd_imm(v ? (uint32_t)v->value : 0, 32);
++         } else {
++            t.op = XD_OP_MOV;
++            t.src[0] = reg_of(&c, v, NULL);
++         }
++         t.dst = xd_ssa_part(col, 32, 2 * i);
++         push(&c, &t);
++      }
++      struct xd_ins w0 = {.op = XD_OP_WAIT_PIX, .label = 0x00c20048};
++      struct xd_ins w1 = {.op = XD_OP_WAIT_PIX, .label = 0x00000c48};
++      push(&c, &w0);
++      push(&c, &w1);
++      struct xd_ins st = {.op = XD_OP_ST_TILE, .nr_srcs = 1};
++      st.src[0] = xd_ssa(col, 128);
++      push(&c, &st);
++   }
++   if (c.stage == MESA_SHADER_VERTEX) {
++      /* bit 7 on the last output */
++      struct xd_ins *last = NULL;
++      xd_foreach_ins(s, I)
++         if (I->op == XD_OP_ST_VAR)
++            last = I;
++      if (last)
++         last->last = true;
++   }
++
+    emit(&c, XD_OP_STOP);
+    free(c.vals);
+    free(c.parent);
+diff --git a/src/xdroid/compiler/xd_opt.c b/src/xdroid/compiler/xd_opt.c
+index 2733202..47f014a 100644
+--- a/src/xdroid/compiler/xd_opt.c
++++ b/src/xdroid/compiler/xd_opt.c
+@@ -43,6 +43,25 @@ writes(const struct xd_ins *I, unsigned v)
+    return I->dst.kind == XD_REF_SSA && I->dst.index == v;
+ }
+ 
++/* does a reference touch halves [off, off + n) of value v? */
++static bool
++touches(const xd_ref *r, unsigned v, unsigned off, unsigned n)
++{
++   if (r->kind != XD_REF_SSA || r->index != v)
++      return false;
++   unsigned rn = r->bits <= 16 ? 1 : r->bits / 16;
++   return r->offset < off + n && off < r->offset + rn;
++}
++
++static bool
++reads_part(const struct xd_ins *I, unsigned v, unsigned off, unsigned n)
++{
++   for (unsigned i = 0; i < I->nr_srcs; ++i)
++      if (touches(&I->src[i], v, off, n))
++         return true;
++   return false;
++}
++
+ /* a plain copy of a whole value into another of the same size */
+ static bool
+ whole_copy(const struct xd_ins *I)
+@@ -53,6 +72,16 @@ whole_copy(const struct xd_ins *I)
+           I->dst.index != I->src[0].index;
+ }
+ 
++/* a copy of a whole value into a value or one part of a vector */
++static bool
++part_copy(const struct xd_ins *I, const struct xd_shader *s)
++{
++   return I->op == XD_OP_MOV && I->nr_srcs == 1 && I->dst.kind == XD_REF_SSA &&
++          I->src[0].kind == XD_REF_SSA && I->src[0].offset == 0 && !I->src[0].neg &&
++          !I->src[0].abs && I->dst.bits == I->src[0].bits &&
++          s->ssa_bits[I->src[0].index] == I->src[0].bits && I->dst.index != I->src[0].index;
++}
++
+ static void
+ rename_reads(struct xd_ins *ins, unsigned from, unsigned to, unsigned n, unsigned start)
+ {
+@@ -108,12 +137,14 @@ xd_coalesce(struct xd_shader *s)
+       uses[x]--; /* the move's own read */
+    }
+ 
+-   /* write copies: x = mov v, v's instruction writes x */
++   /* write copies: x = mov v (or one component of a vector x: the fragment
++    * colour), v's instruction writes x */
+    for (unsigned k = 0; k < n; ++k) {
+       struct xd_ins *I = &ins[k];
+-      if (dead[k] || !whole_copy(I))
++      if (dead[k] || !part_copy(I, s))
+          continue;
+       unsigned x = I->dst.index, v = I->src[0].index;
++      unsigned xo = I->dst.offset, xn = I->dst.bits <= 16 ? 1 : I->dst.bits / 16;
+       if (defs[v] != 1 || uses[v] != 1)
+          continue;
+       int d = -1;
+@@ -125,13 +156,15 @@ xd_coalesce(struct xd_shader *s)
+             d = j;
+             break;
+          }
+-         ok = !is_cf(&ins[j]) && !reads(&ins[j], x) && !writes(&ins[j], x);
++         ok = !is_cf(&ins[j]) && !reads_part(&ins[j], x, xo, xn) &&
++              !touches(&ins[j].dst, x, xo, xn);
+       }
+       /* the defining instruction must write all of v (not one component of
+        * a vector); it may read x itself */
+       if (!ok || d < 0 || ins[d].dst.offset != 0 || ins[d].dst.bits != I->dst.bits)
+          continue;
+       ins[d].dst.index = x;
++      ins[d].dst.offset = xo;
+       defs[x]++;
+       defs[v] = 0;
+       uses[v] = 0;
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index 5faffad..8a17515 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -221,6 +221,7 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+    struct util_dynarray jumps; /* (byte offset, label) */
+    util_dynarray_init(&jumps, NULL);
+ 
++   bool first_var = true;
+    xd_foreach_ins(s, I) {
+       unsigned hi;
+       switch (I->op) {
+@@ -232,6 +233,47 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+          label_off[I->label] = out->size;
+          break;
+ 
++      case XD_OP_PRELOAD:
++         break;
++
++      case XD_OP_ST_VAR: {
++         /* 01 RR SS 80: the register (32-bit), slot | 0x40, bit 7 of byte 0
++          * on the last output (Apple: 81 09 45 80) */
++         xd_ref r = I->src[0];
++         check(r.kind == XD_REF_REG && r.index < 64 && r.bits == 32 && I->slot < 64);
++         put(out, (I->last ? 0x81 : 0x01) | 0x100 | ((uint64_t)(r.index & 0x3f) << 10) |
++                     ((uint64_t)(0x40 | I->slot) << 16) | (0x80ull << 24), 4);
++         break;
++      }
++
++      case XD_OP_LD_VAR: {
++         /* 51 DD SS FF: destination (bit 9 = 32-bit components), byte 2 =
++          * count << 6 (4 = 0) | slot; the first one in the program in the
++          * 8-byte form, as Apple's (51 02 01 80 00 00 10 00) */
++         check(I->dst.kind == XD_REF_REG && I->dst.index < 64 && I->slot < 64 &&
++               I->count >= 1 && I->count <= 4);
++         uint64_t raw = 0x51 | 0x200 | ((uint64_t)(I->dst.index & 0x3f) << 10) |
++                        ((uint64_t)(((I->count & 3) << 6) | I->slot) << 16);
++         if (first_var) {
++            raw |= (0x80ull << 24) | (0x10ull << 48);
++            put(out, raw, 8);
++            first_var = false;
++         } else {
++            put(out, raw, 4);
++         }
++         break;
++      }
++
++      case XD_OP_WAIT_PIX:
++         put(out, I->label, 4);
++         break;
++
++      case XD_OP_ST_TILE:
++         /* the fp32 colour in r0-r3 to a BGRA8Unorm tile, Apple's bytes */
++         check(I->src[0].kind == XD_REF_REG && I->src[0].index == 0);
++         put(out, 0xfff2000000000209ull, 8);
++         break;
++
+       case XD_OP_JMP_ANY:
+       case XD_OP_JMP_NONE:
+          /* as on the A12: 00 c0 / 20 c0, then the offset from this
+diff --git a/src/xdroid/compiler/xd_print.c b/src/xdroid/compiler/xd_print.c
+index 2184dc9..03adb94 100644
+--- a/src/xdroid/compiler/xd_print.c
++++ b/src/xdroid/compiler/xd_print.c
+@@ -15,6 +15,8 @@ static const char *const names[] = {
+    [XD_OP_BFEIL] = "bfeil",   [XD_OP_ASR] = "asr",         [XD_OP_CONVERT] = "convert",
+    [XD_OP_MOV] = "mov",       [XD_OP_MASK] = "mask",       [XD_OP_JMP_ANY] = "jmp_any",
+    [XD_OP_JMP_NONE] = "jmp_none", [XD_OP_LABEL] = "label",
++   [XD_OP_PRELOAD] = "preload", [XD_OP_ST_VAR] = "st_var", [XD_OP_LD_VAR] = "ld_var",
++   [XD_OP_WAIT_PIX] = "wait_pix", [XD_OP_ST_TILE] = "st_tile",
+    [XD_OP_GET_SR] = "get_sr", [XD_OP_LOAD] = "load",       [XD_OP_STORE] = "store",
+    [XD_OP_WAIT] = "wait",     [XD_OP_STOP] = "stop",
+ };
+diff --git a/src/xdroid/compiler/xd_ra.c b/src/xdroid/compiler/xd_ra.c
+index 581e291..3b5decf 100644
+--- a/src/xdroid/compiler/xd_ra.c
++++ b/src/xdroid/compiler/xd_ra.c
+@@ -102,6 +102,27 @@ struct interval {
+    bool low;   /* touched by an instruction without extension bits */
+ };
+ 
++/* Does putting v at halves h..h+need-1 collide with a pinned value whose
++ * interval overlaps v's (touching ends allowed, as for other values)? */
++static bool
++pinned_conflict(struct xd_shader *s, const struct interval *iv, unsigned v, unsigned h,
++                unsigned need)
++{
++   for (unsigned w = 0; w < s->nr_ssa; ++w) {
++      if (w == v || s->ssa_fixed[w] < 0 || iv[w].start < 0)
++         continue;
++      unsigned f = s->ssa_fixed[w], fn = halves(s->ssa_bits[w]);
++      if (f + fn <= h || h + need <= f)
++         continue;
++      bool simple = !iv[w].multi && !iv[v].multi;
++      bool apart = iv[w].end < iv[v].start || iv[v].end < iv[w].start ||
++                   (simple && (iv[w].end == iv[v].start || iv[v].end == iv[w].start));
++      if (!apart)
++         return true;
++   }
++   return false;
++}
++
+ bool
+ xd_allocate(struct xd_shader *s)
+ {
+@@ -209,6 +230,17 @@ xd_allocate(struct xd_shader *s)
+       for (unsigned k = 0; k < nr; ++k) {
+          unsigned v = order[k], need = halves(s->ssa_bits[v]);
+          unsigned align = need >= 2 ? 2 : 1;
++         if (s->ssa_fixed[v] >= 0) {
++            /* pinned (vertex_id in r5, the fragment colour in r0-r3) */
++            unsigned f = s->ssa_fixed[v];
++            s->ssa_reg[v] = f;
++            for (unsigned j = 0; j < need; ++j) {
++               owner_end[f + j] = MAX2(owner_end[f + j], iv[v].end);
++               owner_multi[f + j] = iv[v].multi;
++            }
++            max_half = MAX2(max_half, f + need);
++            continue;
++         }
+          unsigned limit = iv[v].low ? XD_LOW_HALVES : XD_NUM_HALVES;
+          unsigned first = ALIGN_POT(s->reserved, align);
+          unsigned start = pass == 1 && !iv[v].low ? XD_LOW_HALVES : first;
+@@ -219,7 +251,7 @@ xd_allocate(struct xd_shader *s)
+          for (unsigned n = 0, h = start; n < 2 && found == ~0u; ++n, h = first) {
+             unsigned end = n == 0 ? limit : start;
+             for (; h + need <= end; h += align) {
+-               bool free_ = true;
++               bool free_ = !pinned_conflict(s, iv, v, h, need);
+                for (unsigned j = 0; j < need && free_; ++j)
+                   free_ = owner_end[h + j] < iv[v].start ||
+                           (owner_end[h + j] == iv[v].start && !owner_multi[h + j] &&
+-- 
+2.54.0 (Apple Git-157)
+

@@ -159,6 +159,39 @@ def step(t, b, g10_len):
         return 0                                    # stop / trap
     if op in (0x38, 0x0d):
         return n                                    # wait, barrier
+
+    # graphics I/O (docs/G10-ISA.md "Graphics I/O")
+    if op & 0x7f == 0x01:                           # vertex output
+        bits = 32 if w0 & 0x100 else 16
+        t.out[b[2] & 0x3f] = t.get((w0 >> 10) & 0x3f, bits)
+        return n
+    if op == 0x51:                                  # varying -> registers
+        d, cnt, slot = (w0 >> 10) & 0x3f, (b[2] >> 6) or 4, b[2] & 0x3f
+        for i in range(cnt):
+            v = t.vary[slot + i]                    # fp32 bits
+            if w0 & 0x200:
+                t.put(d + 2 * i, 32, v)
+            else:
+                t.put(d + i, 16, u16f(f32(v)))
+        return n
+    if op == 0x11:                                  # fragment z
+        if not w0 & 0x200 or b[2] != 0x40:
+            raise Unsupported("fragment input %s" % b[:4].hex(" "))
+        t.put((w0 >> 10) & 0x3f, 32, t.fragz)
+        return n
+    if op == 0x48:                                  # wait_pix
+        return n
+    if op == 0x09:                                  # tile store (st_tile)
+        is32 = bool(b[6] & 2)
+        r, mask = (w0 >> 10) & 0x3f, b[6] >> 4
+        k = 0
+        t.tile = []
+        for c in range(4):
+            if mask >> c & 1:
+                t.tile.append(t.get(r + (2 if is32 else 1) * k, 32 if is32 else 16))
+                k += 1
+        t.tile_bits = 32 if is32 else 16
+        return n
     if op & 0x1f == 0x02 or op & 0x3f == 0x12:      # x2 class
         d = b[1] & 0x7f
         bits = 32 if op & 0x40 else 16
@@ -506,6 +539,50 @@ def main_offset(code, g10_len):
             return 0
         p += k
     return 0
+
+
+def run_graphics(code, buffers, threads, g10_len, vary=None, fragz=None, udata=None):
+    """Run a vertex program (vary None: thread i is vertex i, vertex_id in
+    r5, instance_id 0 in r6, base instance u4 = 0) or a fragment program
+    (vary[i]: {slot: fp32 bits} for thread i, fragz[i] its z, pixel x = i in
+    sr80, y = 0 in sr81). Buffer i's address in uniforms 4i..4i+3 as for
+    kernels; udata (half offset, bytes): data preloaded into uniforms (a
+    small constant buffer, as Apple's pipelines expect it). Returns the
+    threads: t.out {slot: value} (vertex), t.tile and t.tile_bits
+    (fragment)."""
+    uniforms = [0] * 512
+    mem = []
+    for i, buf in enumerate(buffers):
+        addr = BASE * (i + 1)
+        mem.append((addr, buf))
+        for h in range(4):
+            uniforms[4 * i + h] = (addr >> (16 * h)) & 0xffff
+    if udata:
+        off, data = udata
+        for k in range(0, len(data), 2):
+            uniforms[off + k // 2] = int.from_bytes(data[k:k + 2], "little")
+    start = main_offset(code, g10_len)
+    if start:
+        run_program(Thread(uniforms, mem, {}), code, 0, g10_len)
+    rng = random.Random(1)
+    done = []
+    for g in range(0, threads, SIMD):
+        group = []
+        for tid in range(g, min(g + SIMD, threads)):
+            sr = {80: tid, 81: 0, 48: tid % SIMD, 0: tid // SIMD}
+            t = Thread(uniforms, mem, sr)
+            t.r = [rng.getrandbits(16) for _ in range(256)]
+            t.out, t.tile, t.tile_bits = {}, None, 0
+            if vary is None:
+                t.put(10, 32, tid)                  # r5 = vertex_id
+                t.put(12, 32, 0)                    # r6 = instance_id
+            else:
+                t.vary = vary[tid]
+                t.fragz = fragz[tid] if fragz else 0
+            group.append(t)
+        run_group(group, code, start, g10_len)
+        done += group
+    return done
 
 
 def run_kernel(code, buffers, threads, g10_len, preamble=None):

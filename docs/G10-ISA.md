@@ -383,10 +383,19 @@ kernels:
 - **Varyings in the fragment program:** `51 DD SS FF` (4 bytes; 8 bytes
   with byte 3 bit 7, which Apple uses on the first one: `51 02 01 80 00
   00 10 00`). Byte 1: the destination (`02` = r0 as 32-bit components,
-  `00` = r0l as halves), byte 2: the slot in bits 5:0 (components after
-  position, the first varying at 1) and the component count in bits 7:6
-  (0 = 4, 1 = 1, 2 = 2: fs_col `01`, fs_discard's uv.x `41`, fs_uv `81`;
-  fs_mul reads col at slot 1 and uv at `85`).
+  `00` = r0l as halves), byte 2: the slot in bits 5:0 and the component
+  count in bits 7:6 (0 = 4, 1 = 1, 2 = 2: fs_col `01`, fs_discard's uv.x
+  `41`, fs_uv `81`). The slots are the vertex outputs' in declaration
+  order, 3 lower: fragment slot k = vertex slot k + 3, so slot 0 is the
+  position's w and the first varying starts at 1. One read can span
+  varyings: fs_mul (uv 1-2, col 3-6) reads slots 1-4 (uv.xy, col.xy) with
+  `51 02 01 80`, multiplies, then col.zw with `51 12 85 00`. Checked with
+  the emulator on Apple's fragment programs (`tools/re/g10gfx.py`).
+- **Constant buffers:** a small Metal `constant T &x [[buffer(1)]]` (a
+  float4x4) is not read from memory: Apple's vertex program expects its
+  contents preloaded in uniforms from half 8 (`mov r8, u4`, ...), i.e. the
+  driver pushes it with the uniform DMA. GLSL's push constants after a
+  64-bit address (`{ Vec4s p; mat4 m; }`) land in the same place.
 - **Fragment position:** x and y as integers from sr80/sr81 (`get_sr`,
   then u2f and + 0.5), z with `11 12 40 00` (4 bytes: r2 <- z).
   front_facing is sr62 (`a2 08 3e 00`).
