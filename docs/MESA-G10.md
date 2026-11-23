@@ -205,7 +205,8 @@ other filters and wraps fall back to it with a warning.
 `gpu-draw-check.py`'s texture mode (the lab's 4x4, uploaded linearly) is
 **pixel-identical to Apple's**, 5 of 5 modes now; `xd-draw show-tex` spins
 the cube with a 128x128 texture on the screen (`scripts/host/kernels/
-vtexcube.vert`). Not yet: linear filtering and wrapping (the sampler
+vtexcube.vert`), confirmed on the glass (quadrants, checker, border and
+diagonal in place on every face: the size fields hold beyond iOS's 4x4). Not yet: linear filtering and wrapping (the sampler
 words), mipmaps, other sizes and formats, more than one texture.
 
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
