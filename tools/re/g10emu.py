@@ -253,7 +253,10 @@ def step(t, b, g10_len):
         long_ = bool(b[5] & 0x80)
         a = t.src(b[2], abits, imm_hi=(b[7] >> 2) & 3 if long_ and n == 8 else 0)
         bsigned = bool(b[5] & 0x10) and b[3] >> 6 != 0 and not long_
-        bv = t.src(b[3], bbits, imm_hi=((b[7] if long_ else b[5]) >> 4) & 3)
+        # immediate bits 7:6: only the long form has them (61:60); in the
+        # short form bit 44 sign-extends a register B, and the GPU reads a
+        # short-form immediate 64 (bit 44 set) as 0 (phone, 2026-11-23)
+        bv = t.src(b[3], bbits, imm_hi=(b[7] >> 4) & 3 if long_ else 0)
         if b[2] >> 6 != 0 and abits < dbits:
             a &= (1 << abits) - 1
         if bsigned:
@@ -361,7 +364,7 @@ FCMP = {0: lambda a, b: a == b, 1: lambda a, b: a < b, 2: lambda a, b: a > b}
 
 def mask_update(kind, v, n, cond):
     """The M1's execution-mask stack semantics (applegpu), per thread:
-    v = the thread's r0l, cond() its condition (evaluated only if needed)."""
+    v = the thread's r0 (32 bits), cond() its condition (evaluated only if needed)."""
     if kind == "pop":
         return max(0, v - n)
     if kind == "if":
@@ -426,7 +429,7 @@ def mask_instruction(b):
 def run_group(threads, code, start, g10_len, limit=1000000):
     """Run a SIMD group in lockstep: ALU and memory instructions for the
     active threads, execution-mask instructions and jumps for the group.
-    All threads start active (r0l is not the mask until a mask instruction
+    All threads start active (r0 is not the mask until a mask instruction
     sets it)."""
     exec_ = [True] * len(threads)
     p = start
@@ -438,6 +441,9 @@ def run_group(threads, code, start, g10_len, limit=1000000):
         if op == 0x08:
             if b[1] != 0x01:
                 raise Unsupported("trap")
+            if not all(exec_):
+                # on the GPU such a job never completes (phone, 2026-11-23)
+                raise RuntimeError("stop with threads switched off")
             return
         if op == 0x20 or (op == 0x00 and b[1] == 0xc0):     # jmp_exec_none / any
             off = int.from_bytes(b[2:6], "little", signed=True)
@@ -448,8 +454,11 @@ def run_group(threads, code, start, g10_len, limit=1000000):
         if mi:
             kind, n, cond = mi
             for i, t in enumerate(threads):
-                v = mask_update(kind, t.r[0], n, lambda: cond(t))
-                t.r[0] = v & 0xffff
+                # the counter is all of r0: with r0l zeroed and junk in r0h
+                # the GPU leaves the threads off and the job never ends
+                # (phone, 2026-11-23); Apple's code zeroes r0 as 32 bits
+                v = mask_update(kind, t.r[0] | t.r[1] << 16, n, lambda: cond(t))
+                t.r[0], t.r[1] = v & 0xffff, (v >> 16) & 0xffff
                 exec_[i] = v == 0
             p += 6
             continue

@@ -203,7 +203,7 @@ in Mesa (`docs/MESA-G10.md`).
 Fields the round trip established (beyond those above):
 
 - **8-bit immediates keep bits 7:6 apart from their operand byte:** B's in
-  bits 45:44 (6-byte forms: fp, iadd, bitop), and in compare-selects B's
+  bits 45:44 (6-byte forms: fp, bitop; **not iadd/isub**, see below), and in compare-selects B's
   in 39:38, X's in 57:56, Y's in 61:60. Seen in clamps:
   `1e .. .. 3f cb .. 3f 30` = "x < 255 ? x : 255" (B = Y = `3f` | 3 << 6).
 - **iadd/isub bit 44** with a register B: B sign-extended (64-bit address
@@ -231,6 +231,13 @@ of imadd (110), byte 7 of a few fp32 compare-selects (26).
 - **Long-form iadd:** byte 7 bits 59:58 are A's immediate bits 7:6
   (`0e 22 00 84 11 80 00 04` = r4 <- #64 + r2), so at least part of byte 7
   in long integer forms is immediate extension, not register extension.
+- **The 6-byte iadd/isub has no immediate bits 7:6** (on the phone,
+  2026-11-23): `0e 08 40 00 05 10`, meant as r1 <- r0 + 64 with the 1 in
+  bit 44, adds 0 on the GPU; bit 44 only sign-extends a register B. An
+  immediate above 63 takes the long form, its bits 7:6 in 61:60 (`0e 10 c4
+  3a 05 82 00 30` = + 250 << 2). Apple's code never has a short iadd with
+  bits 45:44 set and an immediate B; the bitop does keep them there (`7e 02
+  c0 3f 80 30` = and 0xff).
 
 ## Disassembler
 
@@ -274,11 +281,17 @@ compare-select conditions (umin `0f`, umax `17`, imin `2f`).
 ## Control flow (2026-11-23)
 
 The A11 has the M1's execution-mask stack (applegpu's documentation): each
-thread has a counter in **r0l**, a thread is active while it is 0; mask
+thread has a counter in **r0** (all 32 bits, see below), a thread is
+active while it is 0; mask
 instructions update the counters of all threads of the SIMD group and the
 active mask with them, everything else runs on the active threads only.
 Programs start with all threads active; before the first mask instruction
-Apple's code sets `r0 = 0`. Semantics per thread (v = r0l, n = the push
+Apple's code sets `r0 = 0` as 32 bits (`d2 00 00 00 00 00`). That matters
+(on the phone, 2026-11-23): with only r0l zeroed (`12 00 00 00`) and
+leftover bits in r0h, every thread stays off after the first mask
+instruction, never reaches `stop`, and the job never completes; zeroing r0
+as 32 bits, with or without opcode bit 7 (`52`/`d2`), fixes it. Semantics
+per thread (v = r0, n = the push
 count): if: v != 0 -> v + n, else v = cond ? 0 : 1; else: v == 0 -> n,
 v == 1 -> cond ? 0 : 1; while: v < n -> cond ? 0 : n; pop: max(0, v - n).
 `jmp_exec_any` / `jmp_exec_none` (bytes identical to the A12's: `00 c0` /

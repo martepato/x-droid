@@ -80,6 +80,7 @@ source modifiers, 8/16-bit memory, vector loads and stores).
 
 `0003` adds structured control flow: if/else, loops, break and continue,
 using the A11's execution-mask stack (`docs/G10-ISA.md` "Control flow").
+`0004` fixes two encodings the phone showed wrong (below).
 NIR's phis become variables (`nir_convert_from_ssa`). Register allocation
 works on live intervals that cover whole loops when a value is live around
 the back edge. Values copied into registers (uniforms, special registers,
@@ -87,7 +88,7 @@ constants) are reused only in the region they were made in or in regions
 nested inside it, because a copy made in one branch does not exist for the
 threads that ran the other.
 
-**Equivalence tests: 63 of 63 pass** (`tools/re/g10test.py`): fp32
+**Equivalence tests: 63 of 63 pass** offline (`tools/re/g10test.py`): fp32
 arithmetic, immediates, min/max, compare-selects, saturate, floor/rcp/
 rsqrt/log2/exp2, integer add/sub/mul/mad, bit ops, shifts by constants
 and registers, signed and unsigned compares, int <-> float conversions,
@@ -105,7 +106,7 @@ mask instructions are 6 bytes. Not yet: 16-bit fp, more registers than
 32, spilling, and coalescing the copies around variables (our loops are
 larger than Apple's for now).
 
-**Stage 2 prepared (2026-11-23):** `gpu-lab.py try --job xdtest` runs one
+**Stage 2 (2026-11-23):** `gpu-lab.py try --job xdtest` runs one
 of `g10test.py`'s kernels on the phone's GPU through the lab path that
 already runs Apple-compiled kernels (`docs/GPU.md`, lab session 13). The
 binary comes from our compiler (`XD_TEST_APPLE=1`: Apple's). The kernel's
@@ -113,9 +114,35 @@ buffers sit in the output page at +0x1000 per buffer, and the state program
 loads their addresses into uniforms 2i/2i+1. The job uses 64 threads and 8
 register chunks. After the run the output buffer is compared with what the
 emulator computes for the same binary and inputs.
-`scripts/host/gpu-xdtests.sh` runs the whole list. Built and checked
-offline (`gpu-lab.py golden --job xdtest`: state program, main program,
-uniform block and inputs as intended). Not yet run on the phone.
+`scripts/host/gpu-xdtests.sh` runs the whole list (lab boot arguments:
+`xdroid_gfx_kf.enable=1 xdroid_gfx_kf.fender_state=1 cma=160M`).
+
+**On the phone (2026-11-23): our compiler's code runs on the A11's GPU.**
+First run, all 63 kernels: 49 matched the emulator bit for bit. The other
+14 showed three things the emulator had wrong, each confirmed by running
+Apple's binary of the same kernel:
+
+- Every kernel with real control flow (8) never completed: the job's
+  completion markers stayed unwritten and so did the output. The
+  execution-mask counter is all of r0, not r0l. We zeroed r0l only, and
+  the leftover bits in r0h kept every thread off after the first mask
+  instruction, so no thread reached `stop`. Apple zeroes r0 as 32 bits.
+  The same binary with that one instruction changed (`d2`/`52` 6-byte
+  form) matches on the GPU.
+- `t + 64` added 0 (t_fma, vec4): the 6-byte iadd has no immediate bits
+  7:6 (`docs/G10-ISA.md`). Immediates above 63 now take the long form.
+- rcp, rsqrt, log2 and exp2 are within 2 ulp of the exact values the
+  emulator computes; Apple's binaries give the same GPU values as ours.
+  These tests take a GPU-only tolerance (`hw_ulp`).
+
+`mesa/patches/0004` fixes the compiler. The emulator now reads the mask
+counter as 32 bits, treats a `stop` with threads still off as an error
+(the GPU's hang), and reads no immediate bits from a short iadd, so
+the offline tests catch all three. Second run with 0004: the first 28
+kernels match (t_fma, the transcendentals, every float and integer ALU
+test before shifts). The phone was disconnected there, so the other 35
+(shifts, conversions, 8/16-bit memory, vectors, control flow) still need
+a run.
 
 ## Stages, each checked on the phone
 

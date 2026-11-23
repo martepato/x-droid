@@ -45,7 +45,9 @@ N = 64                               # threads per test
 # body: one or more statements; t is the thread index, o the output, a/b/c
 # the inputs. options: dom = input domain ("f" any float in +-100, "fpos"
 # positive float, "i" any 32-bit, "small" 0..31, "u8"/"u16" ranges),
-# ulp = tolerance for float outputs, n = elements per input (default 2N).
+# ulp = tolerance for float outputs, n = elements per input (default 2N),
+# hw_ulp = tolerance on the GPU only (gpu-lab.py xdtest: its rcp, rsqrt, log2
+# and exp2 are within 2 ulp of the exact results the emulator computes).
 TESTS = [
     ("t_fma",     ["float", "float"], "o[t] = fma(a[t + 64], 3.5f, a[t]);", {}),
     ("fadd",      ["float", "float", "float"], "o[t] = a[t] + b[t];", {}),
@@ -62,10 +64,10 @@ TESTS = [
     ("fsel_ge",   ["float", "float", "float"], "o[t] = a[t] >= b[t] ? a[t] : b[t] * 2.0f;", {}),
     ("fsat",      ["float", "float"], "o[t] = clamp(a[t] * 0.01f, 0.0f, 1.0f);", {}),
     ("ffloor",    ["float", "float"], "o[t] = floor(a[t]);", {}),
-    ("frcp",      ["float", "float"], "o[t] = native_recip(a[t]);", {"dom": "fpos"}),
-    ("frsqrt",    ["float", "float"], "o[t] = native_rsqrt(a[t]);", {"dom": "fpos", "rulp": 2}),
-    ("flog2",     ["float", "float"], "o[t] = native_log2(a[t]);", {"dom": "fpos"}),
-    ("fexp2",     ["float", "float"], "o[t] = native_exp2(a[t] * 0.05f);", {}),
+    ("frcp",      ["float", "float"], "o[t] = native_recip(a[t]);", {"dom": "fpos", "hw_ulp": 2}),
+    ("frsqrt",    ["float", "float"], "o[t] = native_rsqrt(a[t]);", {"dom": "fpos", "rulp": 2, "hw_ulp": 2}),
+    ("flog2",     ["float", "float"], "o[t] = native_log2(a[t]);", {"dom": "fpos", "hw_ulp": 2}),
+    ("fexp2",     ["float", "float"], "o[t] = native_exp2(a[t] * 0.05f);", {"hw_ulp": 2}),
     ("iadd",      ["int", "int", "int"], "o[t] = a[t] + b[t];", {"dom": "i"}),
     ("isub",      ["int", "int", "int"], "o[t] = a[t] - b[t];", {"dom": "i"}),
     ("iaddimm",   ["int", "int"], "o[t] = a[t] + 1000;", {"dom": "i"}),

@@ -447,7 +447,9 @@ will be wrong; the point is to see what the firmware does with it, then add
 what it trips over.
 
 Boot arguments for the lab: `xdroid_gfx_kf.enable=1 xdroid_gfx_kf.fender_state=1
-apple_rtkit.dyndbg=+p`.
+apple_rtkit.dyndbg=+p`, and `cma=160M` since the heap grew to 64 MiB
+(2026-11-22): it is allocated from CMA, and with the default 32 MiB pool the
+driver's probe fails with -12 and `/sys/kernel/debug/gfx-kf` is missing.
 
 ### Lab session 1 (2026-11-18): the lab works, init is not picked up
 

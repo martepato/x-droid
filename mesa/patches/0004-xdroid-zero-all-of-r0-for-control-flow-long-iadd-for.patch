@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 09:32:12 +0100
+Subject: [PATCH] xdroid: zero all of r0 for control flow; long iadd for large
+ immediates
+
+Two encodings the A11's GPU reads differently from what the compiler
+assumed, found by running the test kernels on the phone:
+
+- The execution-mask counter is all of r0. With only r0l zeroed, the
+  leftover bits in r0h leave every thread off after the first mask
+  instruction and the job never completes. Zero r0 as 32 bits, as
+  Apple's compiler does.
+- The 6-byte iadd/isub has no immediate bits 7:6 (bit 44 sign-extends a
+  register B only), so an immediate above 63 added 0. Such immediates
+  now take the 8-byte form, with bits 7:6 in 61:60.
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/xd_isel.c |  9 ++++++---
+ src/xdroid/compiler/xd_pack.c | 14 +++++++++++---
+ 2 files changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 5735278..88f695e 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -1235,11 +1235,14 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+    c.parent = calloc(1, sizeof(uint32_t));
+ 
+    if (exec_list_length(&impl->body) != 1) {
+-      /* control flow: r0l is the execution-mask counter, 0 = on */
++      /* control flow: r0 is the execution-mask counter, 0 = on. Zeroed as
++       * 32 bits, as Apple's compiler does: the hardware reads all of r0,
++       * and with only r0l zeroed the junk in r0h leaves every thread off
++       * after the first mask instruction (the job never ends). */
+       s->reserved = 2;
+       struct xd_ins t = {.op = XD_OP_MOV_IMM, .nr_srcs = 1};
+-      t.dst = (xd_ref){.kind = XD_REF_REG, .bits = 16, .index = 0};
+-      t.src[0] = xd_imm(0, 16);
++      t.dst = (xd_ref){.kind = XD_REF_REG, .bits = 32, .index = 0};
++      t.src[0] = xd_imm(0, 32);
+       push(&c, &t);
+    }
+ 
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index a563700..05ad9aa 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -219,9 +219,17 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+                         ((uint64_t)a << 16) | ((uint64_t)b << 24);
+          raw |= (uint64_t)(isize(I->dst) | (isize(I->src[0]) << 2) | (isize(B) << 4))
+                 << 32;
+-         raw |= ((uint64_t)I->shift << 40) |
+-                ((uint64_t)(I->b_sext ? 1 : hi) << 44);
+-         put(out, raw, 6);
++         raw |= ((uint64_t)I->shift << 40) | ((uint64_t)(I->b_sext ? 1 : 0) << 44);
++         /* The short form has no immediate high bits (bit 44 sign-extends a
++          * register B; the GPU reads an immediate 64 as 0): an immediate
++          * above 63 takes the long form, bit 47, with its bits 7:6 in 61:60
++          * (Apple: 0e 10 c4 3a 05 82 00 30 = +1000 as 250 << 2). */
++         if (hi) {
++            raw |= (1ull << 47) | ((uint64_t)hi << 60);
++            put(out, raw, 8);
++         } else {
++            put(out, raw, 6);
++         }
+          break;
+       }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

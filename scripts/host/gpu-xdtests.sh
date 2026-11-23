@@ -2,7 +2,7 @@
 # Run tools/re/g10test.py's kernels, compiled by x-droid's compiler, on the
 # phone's GPU (gpu-lab.py try --job xdtest) and compare each output with the
 # emulator's. Needs the GPU lab (gpu-lab.py: phase 1 kernel with
-# xdroid_gfx_kf.enable=1, console agent). docs/MESA-G10.md, stage 2.
+# xdroid_gfx_kf.enable=1 cma=160M, console agent). docs/MESA-G10.md, stage 2.
 #
 #   scripts/host/gpu-xdtests.sh              all tests
 #   scripts/host/gpu-xdtests.sh t_fma loop   these

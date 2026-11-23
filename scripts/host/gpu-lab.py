@@ -18,9 +18,11 @@
     gpu-lab.py log [-n N]            the driver's kernel log lines
     gpu-lab.py cmd "LINE"            a raw lab command (see the driver)
 
-Needs the phase 1 kernel booted with xdroid_gfx_kf.enable=1 and the console
-server from boot.sh (CONSOLE=agent). Everything goes through console.py, so
-it works the same for a person and for Claude. docs/GPU.md has the plan.
+Needs the phase 1 kernel booted with xdroid_gfx_kf.enable=1 and cma=160M (the
+64 MiB heap comes from CMA; the default 32 MiB pool fails the probe with -12)
+and the console server from boot.sh (CONSOLE=agent). Everything goes through
+console.py, so it works the same for a person and for Claude. docs/GPU.md has
+the plan.
 
 The layout (layout_g10p) is the working hypothesis for the A11's init data;
 it grows as the firmware tells us what it is missing.
@@ -728,7 +730,7 @@ XDTEST = {}
 def xdtest_case():
     """The XD_TEST kernel of tools/re/g10test.py (default t_fma), compiled by
     x-droid's compiler (docs/MESA-G10.md; XD_TEST_APPLE=1: Apple's, if it
-    has no preamble), its random inputs as g10test makes them, and the
+    has no preamble; XD_TEST_BIN=FILE: that binary), its random inputs as g10test makes them, and the
     output the emulator (tools/re/g10emu.py) computes for that binary."""
     if XDTEST:
         return XDTEST
@@ -746,6 +748,8 @@ def xdtest_case():
         code = g10test.apple_binary(name, g10test.metal_source(name, types, body))
         if g10emu.main_offset(code, g10_len):
             sys.exit("ERROR: Apple's %s has a preamble (not supported here)" % name)
+    elif os.environ.get("XD_TEST_BIN"):     # a binary file (hand-edited variants)
+        code = open(os.environ["XD_TEST_BIN"], "rb").read()
     else:
         code = g10test.our_binaries([test[0]])[name]
         if isinstance(code, str):
@@ -792,8 +796,12 @@ def xdtest_check():
                  % (DBG, GPU_BUFFER // 4096, n), timeout=300, quiet=True)
     got = bytes(int(x, 16) for x in out.split())[:n]
     g = case["g10test"]
+    # hw_ulp: the GPU's rcp/rsqrt/log2/exp2 are within 2 ulp of the exact
+    # results the emulator computes (Apple's binaries give the same GPU values)
+    opts = dict(case["opts"])
+    opts["ulp"] = max(opts.get("ulp", 0), opts.get("hw_ulp", 0))
     ok, why = (False, "read %d of %d bytes" % (len(got), n)) if len(got) != n else \
-        g.compare(case["types"], case["opts"], case["expect"], got)
+        g.compare(case["types"], opts, case["expect"], got)
     verdict = "MATCHES THE EMULATOR" if ok else "differs: %s" % why.replace("Apple", "emulator") \
         .replace("ours", "GPU")
     print("xdtest %s (%d bytes of code, %d threads): %s" % (
