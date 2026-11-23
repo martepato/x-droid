@@ -90,12 +90,15 @@ being reachable), and
 coordinates and colours used in place instead of copied. **37 of 37
 pipelines match**, 27 with textures; fragment programs are now close to
 Apple's size (a texture sample: 38 bytes against 34). Not yet:
-interpolation qualifiers, 16-bit varyings, and the driver's side (the
+the driver's side (the
 pipeline state for the varying layout, texture and sampler descriptors).
 
 `0012` adds the last texture forms: compare with an offset or a level,
 gradients on 3D and cube textures, 3D offsets. **43 of 43 pipelines
-match** (33 with textures).
+match** (33 with textures). `0013` reaches all 256 uniform halves.
+`0014` adds interpolation qualifiers (flat, noperspective, centroid,
+sample), 16-bit and integer varyings, and Apple's slot layout rules for
+them: **53 of 53 pipelines match**.
 
 ## The graphics driver (`src/gallium/drivers/xdroid`)
 

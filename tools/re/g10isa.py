@@ -144,8 +144,8 @@ def g10_len(b):
         return 6                                # texture loads 81/83/87 c0 .. .. 00 20
     if op & 0x7f == 0x01:                       # vertex output store, as on the A12
         return 4
-    if op in (0x51, 0x11) and len(b) > 3:       # varying read (perspective 51, linear
-                                                # 11): long form flag
+    if op in (0x51, 0x11, 0x91) and len(b) > 3:  # varying read (perspective 51, linear
+                                                # 11, flat 91): long form flag
         return 8 if b[3] & 0x80 else 4
     if op in (0xc1, 0x58):                      # discard, signal_pix
         return 4

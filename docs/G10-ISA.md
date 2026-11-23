@@ -400,16 +400,23 @@ kernels:
   driver pushes it with the uniform DMA. GLSL's push constants after a
   64-bit address (`{ Vec4s p; mat4 m; }`) land in the same place.
 - **The fragment slot layout is per pipeline** (more pipelines,
-  `tools/re/g10gfx.py`): slot 0 is w when there are varyings, then z when
-  the program reads the position's z, then the varyings in declaration
-  order. fs_mul: w 0, uv 1-2, col 3-6; a colour pipeline that reads z: w
+  `tools/re/g10gfx.py`): slot 0 is w when there are perspective varyings
+  (flat or noperspective ones alone: none), then z when the program reads
+  the position's z, then the varyings in declaration order. fs_mul: w 0, uv 1-2, col 3-6; a colour pipeline that reads z: w
   0, z 1, col 2-5; fs_fragcoord (no varyings): z 0. The driver programs
   the same layout.
-- **Varying reads without perspective:** `11` is `51` without bit 6 (same
-  fields); Apple reads z that way (`11 12 40 00` = r2 <- slot 0). The
-  8-byte form is used for the first read in the program **when there is
-  a w slot** (`11 22 41 80 00 00 10 00` reads z at slot 1 first); without
-  w even the first read is 4 bytes.
+- **Three varying reads, one format:** `51` perspective, `11` without
+  perspective (noperspective, and z: `11 12 40 00` = r2 <- slot 0), `91`
+  flat (one component per read in Apple's code). **A flat read names its
+  destination 4 halves lower** (`91 1a 41 00` writes r5, half 10; Apple
+  never puts one below r2).
+- **The long form** (byte 3 bit 7, 4 more bytes `00 00 FF 00`): FF = `10`
+  on the first read of a pipeline that has varyings (any kind; a pipeline
+  without varyings reads z in 4 bytes), `02` centroid, `01` per-sample
+  position; they combine (`12` = first + centroid).
+- **16-bit varyings** travel as 32-bit floats: the vertex program rounds
+  to fp16 and widens, the fragment program reads them into halves (size
+  bit clear: `51 10 83 80` ...). Integer varyings are flat 32-bit.
 - **Fragment position:** x and y as integers from sr80/sr81 (`get_sr`,
   then u2f and + 0.5), z as above. front_facing is sr62 (`a2 08 3e 00`).
 - **Output:** `wait_pix` (`48 00 c2 00`, `48 0c 00 00`) and the tile store

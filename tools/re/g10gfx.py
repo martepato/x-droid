@@ -41,6 +41,8 @@ struct Q { float4 pos [[position]]; };
 """
 GLSL_VERT_HEAD = """#version 450
 #extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
 layout(buffer_reference, std430) readonly buffer Vec4s { vec4 v[]; };
 layout(buffer_reference, std430) readonly buffer Mat4s { mat4 m; };
 """
@@ -323,6 +325,46 @@ TESTS = [
      "void main() { vec4 q = pc.p.v[gl_VertexIndex]; gl_Position = q + textureLod(t, q.xy, 0.0);\n"
      "   col = pc.p.v[gl_VertexIndex + 1]; }\n",
      COL_IN + FRAG_OUT + "void main() { o = col; }\n", [4 * (N + 1)], {}),
+] + [
+    # interpolation qualifiers and varying types: (name, Metal qualifier,
+    # GLSL qualifier, Metal type, GLSL type, use uv, conversion to float)
+    (name, 6 if uv else 4,
+     "struct W { float4 pos [[position]]; %s; %s col%s; };\n"
+     "vertex W vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]]) {\n"
+     "   W v; v.pos = p[vid]; %s v.col = %s(p[vid + 3]); return v; }\n"
+     % ("float2 uv" if uv else "float pad_", mty, mq, "v.uv = p[vid].xy;" if uv else "", mty),
+     "fragment float4 fs_t(W in [[stage_in]]) { return float4(in.col)%s; }\n"
+     % (" * float4(in.uv, 1, 1)" if uv else ""),
+     PUSH1 + ("layout(location = 0) out vec2 uv;\n" if uv else "") +
+     "layout(location = 1) %s out %s col;\n" % (gq, gty) +
+     "void main() { vec4 q = pc.p.v[gl_VertexIndex]; gl_Position = q; %s col = %s(pc.p.v[gl_VertexIndex + 3]); }\n"
+     % ("uv = q.xy;" if uv else "", gty),
+     ("layout(location = 0) in vec2 uv;\n" if uv else "") +
+     "layout(location = 1) %s in %s col;\n" % (gq, gty) + FRAG_OUT +
+     "void main() { o = vec4(col)%s; }\n" % (" * vec4(uv, 1.0, 1.0)" if uv else ""),
+     [4 * (N + 3)], {})
+    for name, mq, gq, mty, gty, uv in [
+        ("flat", " [[flat]]", "flat", "float4", "vec4", True),
+        ("noper", " [[center_no_perspective]]", "noperspective", "float4", "vec4", True),
+        ("centroid", " [[centroid_perspective]]", "centroid", "float4", "vec4", True),
+        ("sample", " [[sample_perspective]]", "sample", "float4", "vec4", True),
+        ("flatonly", " [[flat]]", "flat", "float4", "vec4", False),
+        ("noperonly", " [[center_no_perspective]]", "noperspective", "float4", "vec4", False),
+        ("centonly", " [[centroid_perspective]]", "centroid", "float4", "vec4", False),
+        ("halfvary", "", "", "half4", "f16vec4", True),  # values: see "halfvals"
+        ("intvary", " [[flat]]", "flat", "int4", "ivec4", True),
+    ]
+] + [
+    ("flatz", 4,
+     "struct W { float4 pos [[position]]; float4 col [[flat]]; };\n"
+     "vertex W vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]]) {\n"
+     "   W v; v.pos = p[vid]; v.col = p[vid + 3]; return v; }\n",
+     "fragment float4 fs_t(W in [[stage_in]]) { return in.col * in.pos.z; }\n",
+     PUSH1 + "layout(location = 1) flat out vec4 col;\n"
+     "void main() { gl_Position = pc.p.v[gl_VertexIndex]; col = pc.p.v[gl_VertexIndex + 3]; }\n",
+     "layout(location = 1) flat in vec4 col;\n" + FRAG_OUT +
+     "void main() { o = col * gl_FragCoord.z; }\n", [4 * (N + 3)], {"zflat": True}),
+] + [
     ("mvp", 4,
      "vertex P vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]],\n"
      "              constant float4x4 &m [[buffer(1)]]) {\n"
@@ -430,8 +472,16 @@ def run_test(t, verbose):
             for _ in range(N)]
     for v in vary:
         v[0] = g10emu.u32f(1.0)                   # the position's w
+        if name == "halfvary":                    # half varyings hold fp16 values
+            for j in range(3, 7):
+                v[j] = g10emu.u32f(g10emu.f16(g10emu.u16f(g10emu.f32(v[j]))))
     # the fragment slot layout (Apple's): 0 = w if there are varyings, then
     # z if the program reads it, then the varyings
+    if opts.get("zflat"):                         # no w (flat only): z at 0
+        for v in vary:
+            for j in range(ncomp, -1, -1):
+                v[j + 1] = v[j]
+            v[0] = g10emu.u32f(rng.random())
     if opts.get("z"):
         for v in vary:
             if ncomp == 0:                        # no varyings, no w: z at 0
