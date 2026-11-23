@@ -1167,6 +1167,18 @@ one-pass reference; the trace shows the first pass cleared, the second
 loading. Depth still starts at 1.0 in each pass (no depth load/store
 yet).
 
+**Tiles reach past the image** (found with `gles-test demo` on the
+panel): background programs run for every pixel of whole 32x32 tiles,
+so at 1125x2436 (77 rows of tiles = 2464 rows) the first load shader
+read about 28 rows past the target's end, unmapped memory: the GPU
+faulted in the background program and the next job never completed
+(the client render wedged; the demo then flipped two stale buffers: a
+frozen frame, a flickering background). 64x64 and 360x780 had passed (no
+overrun, or one inside the buffer's page rounding). The shader now
+clamps the pixel to the last column and row (u7 = `(w - 1) | (h - 1) <<
+16`); `gles-test load-check 6 1125 2436` (alternating buffers, a clear
+pass then a loading pass each frame) is right in every frame.
+
 ## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A

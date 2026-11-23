@@ -29,7 +29,10 @@
  *                                varyings), then glFlush (a second render
  *                                pass, loading the first's pixels) and a
  *                                translucent band blended over them
- *   gles-test demo-shot OUT [T]  one demo frame (360x780) read back
+ *   gles-test demo-shot OUT [T [W H]]
+ *                                one demo frame (360x780) read back
+ *   gles-test load-check [FRAMES] loading passes into two alternating
+ *                                framebuffers, each frame checked
  *   gles-test show SECONDS [/dev/dri/card1]
  *                                a GLSL spinning cube on the whole screen:
  *                                the display's two XRGB8888 dumb buffers
@@ -753,7 +756,10 @@ static void demo_draw(struct demo *d, double t, unsigned w, unsigned h)
    glClearColor(0.45f, 0.1f, 0.35f, 1.0f);
    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
    glDisable(GL_CULL_FACE);
-   glEnable(GL_DEPTH_TEST);
+   if (getenv("DEMO_NODEPTH"))        /* switches for finding faults */
+      glEnable(GL_CULL_FACE);
+   else
+      glEnable(GL_DEPTH_TEST);
    glDepthFunc(GL_LESS);
    glUseProgram(d->cube);
    glBindBuffer(GL_ARRAY_BUFFER, d->vbo);
@@ -767,7 +773,10 @@ static void demo_draw(struct demo *d, double t, unsigned w, unsigned h)
    scene_mvp(-1.3 * t + 0.5, w, h, 0.55f, -0.35f, 0.3f, 0.75f, m);
    glUniformMatrix4fv(d->u_mvp, 1, GL_FALSE, m);
    glDrawArrays(GL_TRIANGLES, 0, 36);
-   glFlush();                          /* the end of the first pass */
+   if (!getenv("DEMO_NOFLUSH"))
+      glFlush();                       /* the end of the first pass */
+   if (getenv("DEMO_NOBAND"))
+      return;
 
    glDisable(GL_DEPTH_TEST);
    glEnable(GL_BLEND);
@@ -781,10 +790,77 @@ static void demo_draw(struct demo *d, double t, unsigned w, unsigned h)
    glDisable(GL_BLEND);
 }
 
-/* one demo frame into a framebuffer object, read back (OUT: RGBA rows) */
-static int demo_shot(const char *out, double t)
+/*
+ * Passes that load, frame after frame, alternating two framebuffers as
+ * the display path does: each frame clears to its own colour, ends the
+ * pass, then draws a quad over the left half in a pass that loads; the
+ * right half must be that frame's colour
+ */
+static int load_check(int frames, unsigned w, unsigned h)
 {
-   const unsigned w = 360, h = 780;
+   GLuint fbo[2], rb[2], qp, qbuf;
+   GLint ok;
+   int bad = 0;
+   static const float quad[12] = { -1, -1, 0, -1, 0, 1, -1, -1, 0, 1, -1, 1 };
+
+   glGenFramebuffers(2, fbo);
+   glGenRenderbuffers(2, rb);
+   for (int i = 0; i < 2; ++i) {
+      glBindRenderbuffer(GL_RENDERBUFFER, rb[i]);
+      glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA4, w, h);
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[i]);
+   }
+   qp = glCreateProgram();
+   glAttachShader(qp, shader(GL_VERTEX_SHADER, "attribute vec2 a_pos;\n"
+                             "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n"));
+   glAttachShader(qp, shader(GL_FRAGMENT_SHADER, "precision mediump float;\n"
+                             "void main() { gl_FragColor = vec4(1.0, 1.0, 1.0, 1.0); }\n"));
+   glBindAttribLocation(qp, 0, "a_pos");
+   glLinkProgram(qp);
+   glGetProgramiv(qp, GL_LINK_STATUS, &ok);
+   if (!ok)
+      die("link (load check)");
+   glUseProgram(qp);
+   glGenBuffers(1, &qbuf);
+   glBindBuffer(GL_ARRAY_BUFFER, qbuf);
+   glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void *)0);
+   glEnableVertexAttribArray(0);
+   glViewport(0, 0, w, h);
+   unsigned char *px = malloc((size_t)w * h * 4);
+   for (int i = 0; i < frames; ++i) {
+      int r = 40 + (20 * i) % 200;
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo[i & 1]);
+      glClearColor(r / 255.0f, 0, 0, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glFlush();
+      glDrawArrays(GL_TRIANGLES, 0, 6);
+      glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      unsigned wrong = 0, got = 0;
+      for (unsigned y = 0; y < h; ++y)
+         for (unsigned x = w * 5 / 8; x < w; ++x)
+            if (abs(px[4 * (w * y + x)] - r) > 1) {
+               if (!wrong)
+                  got = px[4 * (w * y + x)];
+               wrong++;
+            }
+      printf("load-check: frame %d (buffer %d): clear red %d, right half %s", i, i & 1, r,
+             wrong ? "WRONG" : "right");
+      if (wrong)
+         printf(" (%u pixels, first red %u)", wrong, got);
+      printf("\n");
+      fflush(stdout);
+      bad += wrong != 0;
+   }
+   free(px);
+   printf("load-check: %ux%u: %s\n", w, h, bad ? "FAILED" : "all frames right");
+   return bad != 0;
+}
+
+/* one demo frame into a framebuffer object, read back (OUT: RGBA rows) */
+static int demo_shot(const char *out, double t, unsigned w, unsigned h)
+{
    GLuint fbo, rb[2];
    struct demo d;
 
@@ -801,12 +877,13 @@ static int demo_shot(const char *out, double t)
       die("demo-shot: framebuffer incomplete");
    demo_setup(&d);
    demo_draw(&d, t, w, h);
-   static unsigned char px[360 * 780 * 4];
+   unsigned char *px = malloc((size_t)w * h * 4);
    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
    FILE *f = fopen(out, "wb");
    if (!f)
       die("demo-shot: output");
-   fwrite(px, 1, sizeof(px), f);
+   fwrite(px, 1, (size_t)w * h * 4, f);
+   free(px);
    fclose(f);
    printf("gles-test demo-shot: %ux%u at t = %.2f, GL error %#x\n", w, h, t, glGetError());
    return 0;
@@ -985,9 +1062,10 @@ int main(int argc, char **argv)
    int showing = argc > 2 && (!strcmp(argv[1], "show") || demo);
    int suiting = !strcmp(argc > 1 ? argv[1] : "", "suite");
    int shot = argc > 2 && !strcmp(argv[1], "demo-shot");
+   int lcheck = argc > 1 && !strcmp(argv[1], "load-check");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
-   if (argc < 2 || (!tri && !showing && !suiting && !shot && strcmp(argv[1], "clear")) ||
+   if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
                       "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT]\n");
@@ -1031,7 +1109,11 @@ int main(int argc, char **argv)
    if (showing)
       return show(dpy, atof(argv[2]), argc > 3 ? argv[3] : "/dev/dri/card1", demo);
    if (shot)
-      return demo_shot(argv[2], argc > 3 ? atof(argv[3]) : 0.8);
+      return demo_shot(argv[2], argc > 3 ? atof(argv[3]) : 0.8, argc > 4 ? atoi(argv[4]) : 360,
+                       argc > 5 ? atoi(argv[5]) : 780);
+   if (lcheck)
+      return load_check(argc > 2 ? atoi(argv[2]) : 8, argc > 3 ? atoi(argv[3]) : 64,
+                        argc > 4 ? atoi(argv[4]) : 64);
    if (suiting) {
       glViewport(0, 0, W, H);
       return suite(argc > 2 ? argv[2] : NULL);
