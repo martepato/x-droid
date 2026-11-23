@@ -4,6 +4,7 @@
     tools/re/g10test.py               run every test
     tools/re/g10test.py fmin iadd     tests whose name starts with these
     tools/re/g10test.py -v NAME       also print both disassemblies
+    tools/re/g10test.py --names       the test names (for the GPU runs)
 
 Each test kernel is written once (TESTS below: buffer types and a body in
 the C subset OpenCL C and Metal share) and generated in both languages.
@@ -369,6 +370,9 @@ def run(code, bufs):
 
 
 def main():
+    if "--names" in sys.argv:            # for scripts/host/gpu-xdtests.sh
+        print(" ".join(t[0] for t in TESTS))
+        return
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     verbose = "-v" in sys.argv
     tests = [t for t in TESTS if not args or any(t[0].startswith(a) for a in args)]

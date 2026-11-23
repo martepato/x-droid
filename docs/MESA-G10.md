@@ -105,6 +105,18 @@ mask instructions are 6 bytes. Not yet: 16-bit fp, more registers than
 32, spilling, and coalescing the copies around variables (our loops are
 larger than Apple's for now).
 
+**Stage 2 prepared (2026-11-23):** `gpu-lab.py try --job xdtest` runs one
+of `g10test.py`'s kernels on the phone's GPU through the lab path that
+already runs Apple-compiled kernels (`docs/GPU.md`, lab session 13). The
+binary comes from our compiler (`XD_TEST_APPLE=1`: Apple's). The kernel's
+buffers sit in the output page at +0x1000 per buffer, and the state program
+loads their addresses into uniforms 2i/2i+1. The job uses 64 threads and 8
+register chunks. After the run the output buffer is compared with what the
+emulator computes for the same binary and inputs.
+`scripts/host/gpu-xdtests.sh` runs the whole list. Built and checked
+offline (`gpu-lab.py golden --job xdtest`: state program, main program,
+uniform block and inputs as intended). Not yet run on the phone.
+
 ## Stages, each checked on the phone
 
 1. **Compiler, offline:** compute shaders through `xd_compile`, compared

@@ -722,6 +722,85 @@ def job_fb(heap_pa):
     return job_dispatch(heap_pa) + fb_map(heap_pa, FB_L1, rows)
 
 
+XDTEST = {}
+
+
+def xdtest_case():
+    """The XD_TEST kernel of tools/re/g10test.py (default t_fma), compiled by
+    x-droid's compiler (docs/MESA-G10.md; XD_TEST_APPLE=1: Apple's, if it
+    has no preamble), its random inputs as g10test makes them, and the
+    output the emulator (tools/re/g10emu.py) computes for that binary."""
+    if XDTEST:
+        return XDTEST
+    sys.path.insert(0, os.path.join(REPO, "tools", "re"))
+    import random as _random
+    import g10emu
+    import g10test
+    from g10isa import g10_len
+    name = os.environ.get("XD_TEST", "t_fma")
+    test = [t for t in g10test.TESTS if t[0] == name]
+    if not test:
+        sys.exit("ERROR: XD_TEST: no test %r in tools/re/g10test.py" % name)
+    name, types, body, opts = test[0]
+    if os.environ.get("XD_TEST_APPLE") == "1":
+        code = g10test.apple_binary(name, g10test.metal_source(name, types, body))
+        if g10emu.main_offset(code, g10_len):
+            sys.exit("ERROR: Apple's %s has a preamble (not supported here)" % name)
+    else:
+        code = g10test.our_binaries([test[0]])[name]
+        if isinstance(code, str):
+            sys.exit("ERROR: x-droid's compiler: %s" % code)
+    bufs = g10test.gen_inputs(types, opts, _random.Random(name))
+    if len(bufs) > 4 or any(len(b) > 0xf00 for b in bufs):
+        sys.exit("ERROR: %s: buffers do not fit the output page" % name)
+    XDTEST.update(name=name, code=code, bufs=bufs, threads=g10test.N,
+                  expect=g10test.run(code, bufs), types=types, opts=opts, g10test=g10test)
+    return XDTEST
+
+
+def job_xdtest(heap_pa):
+    """A g10test.py kernel on the GPU (stage 2 of docs/MESA-G10.md): the
+    dispatch job with that main program and its buffers in the output page,
+    buffer i at +0x1000 * i (its address in uniforms 2i, 2i + 1, which the
+    state program loads from UBLOCK), XD_THREADS = 64 in XD_GROUP (64)
+    threads per group, XD_MAIN_CHUNKS register chunks (8; more than the
+    kernel needs only costs occupancy). After the run `try` compares the
+    output buffer with the emulator's."""
+    case = xdtest_case()
+    bufs = case["bufs"]
+    out_va = GPU_DATA_VA + GPU_PAGE
+    os.environ.update({"XD_SHADER": "kernel", "XD_KERNEL": case["code"].hex(),
+                       "XD_THREADS": str(case["threads"]),
+                       "XD_GROUP": os.environ.get("XD_GROUP", "64"),
+                       "XD_MAIN_CHUNKS": os.environ.get("XD_MAIN_CHUNKS", "8"),
+                       "XD_ULD_COUNT": str(2 * len(bufs))})
+    lines = job_dispatch(heap_pa)
+    # the output buffer explicitly zeroed (poke_blob skips zero runs)
+    lines += ["heap %#x %s" % (GPU_BUFFER + o, " ".join(["0x0"] * 32))
+              for o in range(0, len(bufs[0]), 128)]
+    for i, b in enumerate(bufs[1:], 1):
+        lines += poke_blob(GPU_BUFFER + 0x1000 * i, bytes(b))
+    ublock = struct.pack("<%dQ" % len(bufs), *[out_va + 0x1000 * i for i in range(len(bufs))])
+    return lines + poke_blob(GPU_BUFFER + UBLOCK, ublock)
+
+
+def xdtest_check():
+    """Read the output buffer back and compare it with the emulator's."""
+    case = xdtest_case()
+    n = len(case["bufs"][0])
+    _, out = run("dd if=%s/heap bs=4096 skip=%d count=1 2>/dev/null | head -c %d | od -An -v -tx1"
+                 % (DBG, GPU_BUFFER // 4096, n), timeout=300, quiet=True)
+    got = bytes(int(x, 16) for x in out.split())[:n]
+    g = case["g10test"]
+    ok, why = (False, "read %d of %d bytes" % (len(got), n)) if len(got) != n else \
+        g.compare(case["types"], case["opts"], case["expect"], got)
+    verdict = "MATCHES THE EMULATOR" if ok else "differs: %s" % why.replace("Apple", "emulator") \
+        .replace("ours", "GPU")
+    print("xdtest %s (%d bytes of code, %d threads): %s" % (
+        case["name"], len(case["code"]), case["threads"], verdict))
+    say("GPU kernel %s: %s" % (case["name"], "OK" if ok else "DIFFERS"))
+
+
 def fb_map(heap_pa, l1, rows=FB_H):
     """Map the framebuffer (rows from the top) at FB_VA through the L1 table
     at heap offset l1 and 1 KiB L2 tables from FB_L2. The PA's offset in its
@@ -1993,13 +2072,15 @@ JOB_DUMPS = {"ta3d": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", HEAP_SCRAT
              "3d": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x20),
                     ("heap", HEAP_SCRATCH + 0x10000, 0x300)],
              "ta": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", HEAP_SCRATCH + 0x10000, 0x300)],
+             "xdtest": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x40)],
              "dispatch": [("heap", HEAP_SCRATCH + 0xd000, 0x20), ("heap", GPU_BUFFER, 0x20),
                           ("heap", HEAP_PAGES + 0x2000 + 0x40 * 14, 0xc0),
                           ("heap", HEAP_FWRINGS, 0x80), ("heap", HEAP_FWRINGS + 0x1000, 0x80),
                           ("heap", HEAP_FWRINGS + 0x2000, 0x80), ("heap", HEAP_EVENTS, 0x40)]}
 
 JOBS = {"fb": job_fb, "wait0": job_wait0, "compute0": job_compute0, "compute2": job_compute2,
-        "dispatch": job_dispatch, "ta": job_ta, "3d": job_3d, "ta3d": job_ta3d}
+        "dispatch": job_dispatch, "ta": job_ta, "3d": job_3d, "ta3d": job_ta3d,
+        "xdtest": job_xdtest}
 JOBS.update({"compute-ring%d" % k: (lambda k=k: job_compute_on(k)) for k in range(13)})
 
 
@@ -2457,6 +2538,8 @@ def main():
             print("compiled kernel: %d threads, %d correct, %s" % (
                 n, n - len(bad) - (n - len(got)), verdict))
             say("GPU kernel, %d threads: %s" % (n, verdict))
+        if args.job == "xdtest":
+            xdtest_check()
         if args.job in ("3d", "ta3d"):
             _, out = run("[ -x /tmp/peek ] && { /tmp/peek 0x204017018; /tmp/peek 0x204017040 2; "
                          "/tmp/peek 0x204010a08; /tmp/peek 0x204015030; }", quiet=True)
