@@ -2414,7 +2414,19 @@ vec2 uv):
   2-3: 3 = smooth, flat = the provoking vertex 0-2) | perspective (bit 4)
   | coefficient register (bits 8-14) | slot (bits 16-22). Three copies,
   one per provoking vertex (`fillVITBuffer`); the PDS-state chunk's last
-  word is the entry count (words after the header).
+  word is the entry count (words after the header). Header bits 8-14 =
+  the components + 1 for the w entry, which exists only with perspective
+  varyings. The source field is 1 + the varying's offset in the vertex's
+  varyings, which Apple's compiler groups perspective, flat,
+  noperspective (`VertexShaderOutIterator` field 2 = that offset in
+  halves, field 3 = interpolation: 1 flat, 2 noperspective); the slot is
+  the fragment program's (declaration order). Flat and noperspective
+  checked on the GPU (2026-11-23, `gpu-vary-check.py`).
+- **PPP varying words** (iOS's vertex variant constructor `0x209eac6f8`
+  from six byte fields of the vertex metadata): word 0 = 32-bit
+  perspective | flat << 8 | noperspective << 16 components; word 1 = the
+  other three fields in bits 8-31 (presumably the 16-bit counts; 0 here,
+  16-bit varyings travel as 32-bit).
 - The vertex launch's bit 36 follows the shader (set for vmain and vcol,
   clear for vbuf and vtex; iOS sets bits 36-37 from the program's size in
   64-byte lines, capped at 3, at `0x209ec8290`); bits 38+ are the main offset (vcol and vtex at

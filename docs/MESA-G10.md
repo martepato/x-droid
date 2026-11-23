@@ -305,9 +305,32 @@ varying; with eight varyings a fixed 2 breaks the image (393 pixels) and
 the count draws it right. The driver takes up to 8 smooth scalar or
 vector varyings, matched by location between the stages. `gles-test
 suite`: the cube's colour split into two vec2, float + vec2 + float,
-float + vec3 and eight floats: all **identical to the reference**. Flat
-and noperspective varyings (the other shade models, no w slot when there
-is no perspective varying) are next.
+float + vec3 and eight floats: all **identical to the reference**.
+
+**Flat and noperspective varyings (2026-11-23, `0029`):** from iOS's
+table code and Apple's metadata for a pipeline with all three kinds
+(compiled on the Mac): a flat varying's word takes the provoking vertex
+as its shade model and no perspective bit, a noperspective one shade 3
+without it; no w entry without perspective varyings. Apple's compiler
+groups the vertex outputs perspective, flat, noperspective; ours now
+does too, and the table's source field points into that layout while the
+fragment slots keep declaration order. The PPP varying word counts the
+three kinds (bits 0-7, 8-15, 16-23; iOS's vertex variant). GL's
+provoking vertex is the last: the PDS-state chunk points at the third
+copy unless the rasterizer asks for the first. A GL vertex shader's
+outputs carry no interpolation, so its variant key takes the fragment
+shader's. **The flat read was wrong in the compiler**: it writes three
+32-bit registers (the value in the third, the two below zeroed), and our
+ascending reads zeroed each other; now a flat read defines all three, and
+the emulator models the zeros. `scripts/host/gpu-vary-check.py` on the
+phone: a quad with a flat colour is identical to the smooth render of
+each triangle's last colour; a perspective triangle (w = 1, 4, 2) with a
+value written noperspective and perspective and a flat pair matches the
+references worked out on the Mac in all 1294 inner pixels (within 1/255;
+the two interpolations differ by up to 82/255 there). OpenGL ES 2.0 has
+no flat varyings, so GL itself waits for an ES 3 context; the GL suite
+and the gallium renders are unchanged (all identical). Not yet: z read
+with varyings (its table entry), centroid and per-sample varyings.
 
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup

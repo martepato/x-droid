@@ -432,9 +432,13 @@ kernels:
   the same layout.
 - **Three varying reads, one format:** `51` perspective, `11` without
   perspective (noperspective, and z: `11 12 40 00` = r2 <- slot 0), `91`
-  flat (one component per read in Apple's code). **A flat read names its
-  destination 4 halves lower** (`91 1a 41 00` writes r5, half 10; Apple
-  never puts one below r2).
+  flat (one component per read in Apple's code). **A flat read writes
+  three 32-bit registers from its destination, the value in the third**
+  (`91 1a 41 00`: r3, r4 zeroed, the value in r5; corrected on the GPU
+  2026-11-23: read into ascending registers, every component but the last
+  came out 0). Apple reads a flat vector's components into descending
+  registers (x into r5, ..., w into r2), so each read's zeros land on
+  registers still to be written.
 - **The long form** (byte 3 bit 7, 4 more bytes `00 00 FF 00`): FF = `10`
   on the first read of a pipeline that has varyings (any kind; a pipeline
   without varyings reads z in 4 bytes), `02` centroid, `01` per-sample

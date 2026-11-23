@@ -247,8 +247,10 @@ def step(t, b, g10_len):
     if op in (0x51, 0x11, 0x91):                    # varying -> registers (51
                                                     # perspective, 11 linear, 91 flat)
         d, cnt, slot = (w0 >> 10) & 0x3f, (b[2] >> 6) or 4, b[2] & 0x3f
-        if op == 0x91:                              # flat: destination 4 halves up
-            d += 4                                  # (Apple's flatfirst, flatonly)
+        if op == 0x91:                              # flat: three 32-bit registers
+            t.put(d, 32, 0)                         # from the destination, the
+            t.put(d + 2, 32, 0)                     # value in the third (the
+            d += 4                                  # first two zero: GPU, 2026-11-23)
         for i in range(cnt):
             v = t.vary[slot + i]                    # fp32 bits
             if w0 & 0x200:
