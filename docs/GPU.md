@@ -1281,7 +1281,9 @@ argument at `u0:u1`).
 
 - **Uniform load** (`addIndirectUniformDMA` with offset 0):
   `0x1b | dest << 9 | count << 21 | base register << 27` (`0x3b` for
-  dest >= 0x80; count 32 = 0). The register holds a *word offset* from a
+  dest >= 0x80; count 32 = 0). dest counts 32-bit uniforms: per chunk of
+  32 the function adds the count to dest and 128 to the byte offset
+  (checked on the GPU with four loads, 2026-11-23). The register holds a *word offset* from a
   fixed base, `0x17_0000_0000` (found by the fault `0x17_0001_0400` for
   `r0 = 0x4100`; the firmware's power-up path writes the `0x17` into
   `GPU+0x11874`, and `0x11` into `GPU+0x1187c`). The layout maps that base
@@ -1917,8 +1919,10 @@ The background program's marker is not written yet.
   (header `0xffff8212`, program `0x74004`); the partial-render pair is at
   `+0x288`. The background pair `{0x22, 0x74084}` follows each.
 - State-program data loads are 8-byte words `opcode | dest << 9 | count <<
-  21 | (address >> 2) << 26` with a full 40-bit address (`0x17` uniforms,
-  `0x13` and `0x03` PBE state). iOS's end-of-tile program: `0x17` 4 dwords
+  21 | (address >> 2) << 26` with a full 40-bit address: `0x03` uniforms
+  (any stage; dest counts 32-bit uniforms), `0x17` texture/image state,
+  `0x13` sampler state (corrected 2026-11-23: fragment uniforms loaded
+  with `0x17` never arrive, with `0x03` they do). iOS's end-of-tile program: `0x17` 4 dwords
   of image descriptor, `0x13` from block `+0xc0` (`000e0000 00000340`),
   `0x03` 4 dwords from `+0xc8` (pointer to `+0xd0` = `2, 1`, then the clear
   colour as f32), fragment launch of agc.eot (3 chunks), `38 00`, jump to a

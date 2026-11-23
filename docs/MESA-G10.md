@@ -272,6 +272,25 @@ lab's cube, and split draws from a first vertex, 8-bit buffer indices,
 16-bit client indices, normalized short positions with byte colours are
 all identical to it.
 
+**GL uniforms up to 512 bytes per stage (2026-11-23, `0027`):** each
+stage's constants go in with one uniform load per 32 words, the
+destination (bit 9) counting 32-bit uniforms: iOS's
+`addIndirectUniformDMA` (`0x209e9b35c`) advances it by each chunk's count
+while the address moves 128 bytes. The resource-count words (the vertex
+program's VDM word, the fragment program's PPP word) say ceil(words / 32)
+in bits 1-3. 512 bytes is what the compiler's uniform operands reach
+(half 255). Fragment uniforms had never run before: the driver loaded them
+with opcode `0x17`, which fills texture state; `0x03` is the uniform load
+in every stage (iOS's vertex programs; the end-of-tile program's clear
+colour, while its image descriptor comes with `0x17` and sampler state
+with `0x13`). The compiler takes GL's mediump conversions (`f2fmp`,
+`i2imp`). `gles-test suite`: a 26-vec4 vertex uniform array (464 bytes of
+push constants, four loads), a 24-vec4 fragment one (three loads), both,
+highp, and a small mediump array, each with terms from every load that
+cancel only when each lands where it belongs: all **identical to the
+reference** cube. Still open: uniforms past 512 bytes and dynamically
+indexed uniform arrays (from memory, not uniform registers).
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,

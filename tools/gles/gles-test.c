@@ -13,7 +13,8 @@
  *   gles-test suite [OUT.rgba]   the cube scene drawn several ways (indexed
  *                                with 8- and 16-bit indices, normalized
  *                                byte colours and short positions, split
- *                                draws from a first vertex); each must
+ *                                draws from a first vertex, uniform
+ *                                arrays past 128 bytes); each must
  *                                equal the reference drawn with floats,
  *                                not indexed; OUT gets the reference
  *   gles-test show SECONDS [/dev/dri/card1]
@@ -318,6 +319,116 @@ static int suite(const char *out)
    BEGIN();
    glDrawArrays(GL_TRIANGLES, 0, 36);
    CHECK("normalized short positions, byte colours");
+
+   /* uniforms past one 128-byte load: the matrix at the end of a 26-vec4
+    * array (the vertex push block is 464 bytes: four loads), terms from
+    * every load that cancel only when each lands where it belongs; the
+    * colour likewise from a 24-vec4 array (384 bytes: three loads). Each
+    * stage alone, then both */
+   static const char *vs_big =
+      "uniform vec4 u[26];\n"
+      "attribute vec3 a_pos;\n"
+      "attribute vec4 a_col;\n"
+      "varying vec4 v_col;\n"
+      "void main() {\n"
+      "   mat4 m = mat4(u[22], u[23], u[24], u[25]);\n"
+      "   gl_Position = m * vec4(a_pos, 1.0) + (u[1] + u[9] + u[16]);\n"
+      "   v_col = a_col;\n"
+      "}\n";
+   static const char *vs_small =
+      "uniform mat4 u_mvp;\n"
+      "attribute vec3 a_pos;\n"
+      "attribute vec4 a_col;\n"
+      "varying vec4 v_col;\n"
+      "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0); v_col = a_col; }\n";
+   static const char *fs_big =
+      "precision mediump float;\n"
+      "uniform vec4 f[24];\n"
+      "varying vec4 v_col;\n"
+      "void main() { gl_FragColor = v_col * f[23] + (f[2] + f[12] - f[20]); }\n";
+   static const char *fs_big_highp =
+      "precision highp float;\n"
+      "uniform vec4 f[24];\n"
+      "varying vec4 v_col;\n"
+      "void main() { gl_FragColor = v_col * f[23] + (f[2] + f[12] - f[20]); }\n";
+   static const char *fs_small_mediump =
+      "precision mediump float;\n"
+      "uniform vec4 g[4];\n"
+      "varying vec4 v_col;\n"
+      "void main() { gl_FragColor = v_col * g[3] + (g[0] + g[1] - g[2]); }\n";
+   static const char *fs_small =
+      "precision mediump float;\n"
+      "varying vec4 v_col;\n"
+      "void main() { gl_FragColor = v_col; }\n";
+   float ua[26][4], fa[24][4];
+   for (int i = 0; i < 26; ++i)          /* the rest: values that would show */
+      for (int k = 0; k < 4; ++k)
+         ua[i][k] = 100.0f + i;
+   for (int i = 0; i < 24; ++i)
+      for (int k = 0; k < 4; ++k)
+         fa[i][k] = 0.5f;
+   static const float u1[4] = {0.25f, 0.5f, -0.25f, 0}, u9[4] = {-0.25f, 0, 0.25f, 0},
+                      u16[4] = {0, -0.5f, 0, 0};
+   static const float f2[4] = {0.25f, 0.5f, 0, 0}, f12[4] = {0.5f, 0.25f, 0.75f, 0},
+                      f20[4] = {0.75f, 0.75f, 0.75f, 0}, f23[4] = {1, 1, 1, 1};
+   memcpy(ua[1], u1, 16);
+   memcpy(ua[9], u9, 16);
+   memcpy(ua[16], u16, 16);
+   memcpy(ua[22], m, 64);
+   memcpy(fa[2], f2, 16);
+   memcpy(fa[12], f12, 16);
+   memcpy(fa[20], f20, 16);
+   memcpy(fa[23], f23, 16);
+   glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STATIC_DRAW);
+   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 28, (void *)0);
+   glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 28, (void *)12);
+   float ga[4][4];
+   memcpy(ga[0], f2, 16);
+   memcpy(ga[1], f12, 16);
+   memcpy(ga[2], f20, 16);
+   memcpy(ga[3], f23, 16);
+   for (int c = 1; c <= 5; ++c) {
+      static const char *names[] = { 0, "vertex uniforms past 128 bytes",
+                                     "fragment uniforms past 128 bytes",
+                                     "both stages past 128 bytes",
+                                     "fragment, highp, past 128 bytes",
+                                     "fragment, mediump, 64 bytes" };
+      const char *fsrc = c == 4 ? fs_big_highp : c == 5 ? fs_small_mediump :
+                         c & 2 ? fs_big : fs_small;
+      GLuint big = glCreateProgram();
+      GLint ok, loc;
+      glAttachShader(big, shader(GL_VERTEX_SHADER, c & 1 ? vs_big : vs_small));
+      glAttachShader(big, shader(GL_FRAGMENT_SHADER, fsrc));
+      glBindAttribLocation(big, 0, "a_pos");
+      glBindAttribLocation(big, 1, "a_col");
+      glLinkProgram(big);
+      glGetProgramiv(big, GL_LINK_STATUS, &ok);
+      if (!ok)
+         die("link (uniform arrays)");
+      glUseProgram(big);
+      if ((loc = glGetUniformLocation(big, "u")) >= 0)
+         glUniform4fv(loc, 26, &ua[0][0]);
+      if ((loc = glGetUniformLocation(big, "u_mvp")) >= 0)
+         glUniformMatrix4fv(loc, 1, GL_FALSE, m);
+      if ((loc = glGetUniformLocation(big, "f")) >= 0)
+         glUniform4fv(loc, 24, &fa[0][0]);
+      if ((loc = glGetUniformLocation(big, "g")) >= 0)
+         glUniform4fv(loc, 4, &ga[0][0]);
+      BEGIN();
+      glDrawArrays(GL_TRIANGLES, 0, 36);
+      CHECK(names[c]);
+      if (getenv("GLES_TEST_DIFF")) {    /* the first pixels that differ */
+         for (int i = 0, n = 0; i < W * H && n < 4; ++i)
+            if (memcmp(got + 4 * i, ref + 4 * i, 4)) {
+               printf("   (%d,%d) got %02x%02x%02x%02x want %02x%02x%02x%02x\n", i % W, i / W,
+                      got[4 * i], got[4 * i + 1], got[4 * i + 2], got[4 * i + 3],
+                      ref[4 * i], ref[4 * i + 1], ref[4 * i + 2], ref[4 * i + 3]);
+               ++n;
+            }
+      }
+      glDeleteProgram(big);
+   }
+   glUseProgram(prog);
 
    printf("suite: %s\n", bad ? "FAILED" : "all identical to the reference");
    return bad != 0;

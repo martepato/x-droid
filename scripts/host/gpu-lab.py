@@ -1251,12 +1251,14 @@ def draw_programs():
     # XD_DRAW_FS_U01=address: the fragment state program first loads u0:u1 =
     # that 64-bit value (a buffer address for compiled shaders that write
     # memory, as Apple's compiler expects buffer(0) there) from stream page
-    # +0x3f8 with the 0x17 uniform load (2 dwords).
+    # +0x3f8 with the 0x17 load (2 dwords). NB: 0x17 fills texture state;
+    # uniforms come with 0x03 (the Mesa driver's fragment uniforms, 0027).
     if os.environ.get("XD_DRAW_FS_U01"):
         ua = GPU_DATA_VA + 0x3f8
         fs = struct.pack("<Q", (0x400017 & ((1 << 26) - 1)) | (ua >> 2) << 26) + fs
     # XD_DRAW_FS_UNIF="f0,f1,...": the fragment state program first loads
-    # u0.. = those floats (from stream page +0x3c0, at most 14 words)
+    # u0.. = those floats (from stream page +0x3c0, at most 14 words; 0x17
+    # as first written, though uniforms need 0x03: see XD_DRAW_FS_U01)
     if os.environ.get("XD_DRAW_FS_UNIF"):
         n = len(os.environ["XD_DRAW_FS_UNIF"].split(","))
         ua = GPU_DATA_VA + 0x3c0
@@ -1676,9 +1678,9 @@ def job_3d(heap_pa, base=0, pb_off=None, slot=None, slot_blk=None, defer=False):
     # = end of tile {0xffff8212, 0x74004}, +0x508/+0x510 = background {0x22,
     # 0x74084}; state programs at USC page 0x74000, data block 0x1500094000).
     # The state programs' data loads are 8-byte words: opcode | dest << 9 |
-    # count << 21 | (address >> 2) << 26 (0x17 uniforms, 0x13 and 0x03 the
-    # PBE state). The clear colour sits only in the end-of-tile block (+0xd0:
-    # 2, 1, r, g, b, a). The end-of-tile program loads the image descriptor
+    # count << 21 | (address >> 2) << 26 (0x03 uniforms, 0x17 the image
+    # descriptor / texture state, 0x13 sampler state). The clear colour sits
+    # only in the end-of-tile block (+0xd0: 2, 1, r, g, b, a). The end-of-tile program loads the image descriptor
     # (+0x00) and that state, starts agc.eot per pixel (`02 00 04 00`, `71 01
     # 00 41 00 74` = emit the tile through the PBE), waits and jumps to a
     # program that only stops. XD_3D_EOT=ios (default) / stop.
