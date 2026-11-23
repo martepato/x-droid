@@ -236,6 +236,13 @@ DRM display stack on the phone (2026-11-22, snowcastle 0003, minigbm-upstream
   frames take 46 ms (median; 90th percentile 89 ms), 71 of 125 slow in
   "issue draw commands", i.e. drawing through SwiftShader on the CPU. Faster
   apps need the GPU (Mesa).
+- The same on the build machine's final kernel (build #7, 2026-11-23; the
+  system images on the phone left as they were, the kernel release
+  unchanged): boot completed in 73 s, no module errors, both planes on
+  crtc-0 with drm_hwcomposer's buffers (zpos 0 and 1). Scrolling Settings:
+  the overlay carries a buffer, 17 of 118 frames needed client
+  composition, no failed commits (since boot: 0 in 2640 frames, 1 failed
+  test commit); 89 % of all pixels since boot scanned out directly.
 
 ## Known gaps for D221 once it boots
 
