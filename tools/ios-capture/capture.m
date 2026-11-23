@@ -10,6 +10,13 @@
 // the clear colour, the texture's GPU address).
 //
 //   capture OUTDIR [W H] [--draw] [--vbuf] [--vary] [--tex] [--load] [--dontcare] [--all] [--fmt rgba8|rgba16f|bgr10a2|r8|...]
+//           [--depth d32|d16|d32s8] [--depth-load] [--depth-dontcare] [--depth-clear Z]
+//
+// --depth attaches a depth texture (private storage): cleared to Z
+// (default 0.5) or loaded (--depth-load), stored or not (--depth-dontcare);
+// with --draw the triangle (at depth 0.25) is depth-tested (less) and
+// written. The depth texture's first values are copied to a buffer and
+// printed after the pass.
 //
 // No Apple code or data; build with tools/ios-capture/build.sh.
 
@@ -29,7 +36,7 @@ static const char *kShader =
     "struct V { float4 pos [[position]]; };\n"
     "vertex V vmain(uint vid [[vertex_id]]) {\n"
     "  float2 p[3] = { float2(-0.5, -0.5), float2(0.5, -0.5), float2(0.0, 0.5) };\n"
-    "  V o; o.pos = float4(p[vid], 0.0, 1.0); return o; }\n"
+    "  V o; o.pos = float4(p[vid], 0.25, 1.0); return o; }\n"
     "vertex V vbuf(uint vid [[vertex_id]], const device float2 *p [[buffer(0)]]) {\n"
     "  V o; o.pos = float4(p[vid], 0.0, 1.0); return o; }\n"
     "fragment half4 fmain(V in [[stage_in]]) { return half4(FCOLOR); }\n"
@@ -98,6 +105,9 @@ int main(int argc, char **argv) {
         const char *dir = argv[1];
         NSUInteger w = 64, h = 64;
         BOOL draw = NO, vbuf = NO, vary = NO, vtex = NO, load = NO, dontcare = NO;
+        MTLPixelFormat dfmt = MTLPixelFormatInvalid;   // --depth
+        BOOL dload = NO, ddontcare = NO;
+        double dclear = 0.5;
         MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;   // --fmt NAME: the render target's format
         NSUInteger bpp = 4;
         int pos = 0;
@@ -117,7 +127,19 @@ int main(int argc, char **argv) {
                 float c[4] = {0};
                 sscanf(argv[++i], "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]);
                 snprintf(g_fcolor, sizeof g_fcolor, "%.6fh, %.6fh, %.6fh, %.6fh", c[0], c[1], c[2], c[3]);
-            } else if (!strcmp(argv[i], "--draw"))
+            } else if (!strcmp(argv[i], "--depth") && i + 1 < argc) {
+                const char *f = argv[++i];
+                if (!strcmp(f, "d32")) dfmt = MTLPixelFormatDepth32Float;
+                else if (!strcmp(f, "d16")) dfmt = MTLPixelFormatDepth16Unorm;
+                else if (!strcmp(f, "d32s8")) dfmt = MTLPixelFormatDepth32Float_Stencil8;
+                else { fprintf(stderr, "unknown depth format %s\n", f); return 1; }
+            } else if (!strcmp(argv[i], "--depth-load"))
+                dload = YES;
+            else if (!strcmp(argv[i], "--depth-dontcare"))
+                ddontcare = YES;
+            else if (!strcmp(argv[i], "--depth-clear") && i + 1 < argc)
+                dclear = atof(argv[++i]);
+            else if (!strcmp(argv[i], "--draw"))
                 draw = YES;
             else if (!strcmp(argv[i], "--vbuf"))       // draw from a vertex buffer (vbuf, buffer 0)
                 draw = vbuf = YES;
@@ -198,6 +220,11 @@ int main(int argc, char **argv) {
                                                          : vbuf ? @"vbuf" : @"vmain"];
             pd.fragmentFunction = [lib newFunctionWithName:vary ? @"fcol" : vtex ? @"ftex" : @"fmain"];
             pd.colorAttachments[0].pixelFormat = fmt;
+            if (dfmt != MTLPixelFormatInvalid) {
+                pd.depthAttachmentPixelFormat = dfmt;
+                if (dfmt == MTLPixelFormatDepth32Float_Stencil8)
+                    pd.stencilAttachmentPixelFormat = dfmt;
+            }
             pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
             if (!pso) {
                 fprintf(stderr, "pipeline: %s\n", err.description.UTF8String);
@@ -212,9 +239,35 @@ int main(int argc, char **argv) {
         rp.colorAttachments[0].loadAction = load ? MTLLoadActionLoad : MTLLoadActionClear;
         rp.colorAttachments[0].storeAction = dontcare ? MTLStoreActionDontCare : MTLStoreActionStore;
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
+        id<MTLTexture> dtex = nil;
+        if (dfmt != MTLPixelFormatInvalid) {
+            MTLTextureDescriptor *dd = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:dfmt width:w height:h mipmapped:NO];
+            dd.usage = MTLTextureUsageRenderTarget;
+            dd.storageMode = MTLStorageModePrivate;
+            dtex = [dev newTextureWithDescriptor:dd];
+            printf("depth texture: format %lu, gpuResourceID 0x%llx\n", (unsigned long)dfmt,
+                   (unsigned long long)dtex.gpuResourceID._impl);
+            rp.depthAttachment.texture = dtex;
+            rp.depthAttachment.loadAction = dload ? MTLLoadActionLoad : MTLLoadActionClear;
+            rp.depthAttachment.storeAction = ddontcare ? MTLStoreActionDontCare : MTLStoreActionStore;
+            rp.depthAttachment.clearDepth = dclear;
+            if (dfmt == MTLPixelFormatDepth32Float_Stencil8) {
+                rp.stencilAttachment.texture = dtex;
+                rp.stencilAttachment.loadAction = dload ? MTLLoadActionLoad : MTLLoadActionClear;
+                rp.stencilAttachment.storeAction = ddontcare ? MTLStoreActionDontCare : MTLStoreActionStore;
+                rp.stencilAttachment.clearStencil = 0x5a;
+            }
+        }
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (draw) {
             [enc setRenderPipelineState:pso];
+            if (dtex) {
+                MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+                dsd.depthCompareFunction = MTLCompareFunctionLess;
+                dsd.depthWriteEnabled = YES;
+                [enc setDepthStencilState:[dev newDepthStencilStateWithDescriptor:dsd]];
+            }
             if (vbuf) {
                 // the capture shader's triangle, then a marker tail to find the buffer
                 static const float v[16] = { -0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f,
@@ -278,6 +331,27 @@ int main(int argc, char **argv) {
         printf("command buffer status %ld, error %s\n", (long)cb.status,
                cb.error ? cb.error.description.UTF8String : "none");
 
+        if (dtex && !ddontcare && dfmt != MTLPixelFormatDepth32Float_Stencil8) {
+            // the stored depth: a row through the middle, copied out by a blit
+            NSUInteger bpr = w * (dfmt == MTLPixelFormatDepth16Unorm ? 2 : 4);
+            id<MTLBuffer> db = [dev newBufferWithLength:bpr * h options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb2 = [q commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb2 blitCommandEncoder];
+            [bl copyFromTexture:dtex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(w, h, 1) toBuffer:db destinationOffset:0
+                     destinationBytesPerRow:bpr destinationBytesPerImage:bpr * h];
+            [bl endEncoding];
+            [cb2 commit];
+            [cb2 waitUntilCompleted];
+            const uint8_t *d = db.contents;
+            printf("depth row 0 [0..3]:");
+            for (int k = 0; k < 4; k++)
+                printf(" %08x", dfmt == MTLPixelFormatDepth16Unorm ? ((const uint16_t *)d)[k]
+                                                                     : ((const uint32_t *)d)[k]);
+            printf("\ndepth centre: %08x\n", dfmt == MTLPixelFormatDepth16Unorm
+                   ? ((const uint16_t *)(d + bpr * (h / 2)))[w / 2]
+                   : ((const uint32_t *)(d + bpr * (h / 2)))[w / 2]);
+        }
         uint32_t px[4] = {0};
         [tex getBytes:px bytesPerRow:w * bpp fromRegion:MTLRegionMake2D(0, 0, 16 / bpp, 1) mipmapLevel:0];
         printf("pixel[0..3] = %08x %08x %08x %08x\n", px[0], px[1], px[2], px[3]);

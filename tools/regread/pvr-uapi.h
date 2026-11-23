@@ -135,7 +135,13 @@ struct x_pvr_apple_render {
 	x_u32 clear_rgba[4];		/* IEEE single bits */
 	x_u32 flags;			/* X_PVR_APPLE_RENDER_* */
 	x_u32 _reserved;
+	x_u64 depth_va;			/* 0036: with the depth flags (an 80-byte command) */
+	x_u32 depth_clear;
+	x_u32 _reserved2;
 };
+
+#define X_PVR_APPLE_RENDER_DEPTH_LOAD	(1 << 1)
+#define X_PVR_APPLE_RENDER_DEPTH_STORE	(1 << 2)
 
 /* tiles start as the target's pixels instead of the clear (xrgb8888; 0035) */
 #define X_PVR_APPLE_RENDER_LOAD	(1 << 0)

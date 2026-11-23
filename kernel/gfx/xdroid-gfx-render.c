@@ -642,7 +642,7 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
 	blk_a[7] = gfx_f32_ratio(16ULL * t->height, 1);
 	blk_a[8] = (mx & 0x3ff) << 16 | (my & 0x3ff);	/* 0x16038 */
 	blk_a[9] = 0;				/* 0x11f70 */
-	blk_a[10] = 0x3f800000;			/* 0x15300 ISP_BGOBJDEPTH 1.0 */
+	blk_a[10] = t->depth_va ? t->depth_clear : 0x3f800000;	/* 0x15300 ISP_BGOBJDEPTH */
 	blk_a[11] = 0x300;			/* 0x15308 ISP_BGOBJVALS */
 	blk_a[12] = 0x1f;			/* 0x15358 */
 	blk_a[13] = 0;
@@ -657,6 +657,20 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
 	blk_b[16] = data_va(MTILE_PAGE);	/* 0x16040: the PM's macro-tile array */
 	blk_b[17] = rgn;			/* 0x16048 ISP_RGN */
 	blk_b[18] = 0x10280;			/* 0x10038 tile_config (process empty tiles) */
+	/*
+	 * A depth buffer (iOS's Depth32Float render passes, user-space captures
+	 * d-*: the record's ZLS words; M1's names from Asahi's driver):
+	 * ISP_ZLS_PIXELS, ISP_ZLSCTL = 0x22000 (a twiddled depth plane) | load
+	 * 0x8000 | store 0x80000, the depth load and store bases. Without one
+	 * the depth lives in the tile only, as before (all 0).
+	 */
+	if (t->depth_va) {
+		blk_b[9] = (t->width - 1) | (u64)(t->height - 1) << 15;	/* 0x15320 */
+		blk_b[11] = 0x22000 | (t->depth_load ? 0x8000 : 0) |
+			    (t->depth_store ? 0x80000 : 0);			/* 0x15318 */
+		blk_b[12] = t->depth_va;				/* 0x15328 */
+		blk_b[13] = t->depth_va;				/* 0x15330 */
+	}
 
 	put_words(heap, blka, blk_a, 15);
 	for (i = 0; i < 20; i++)

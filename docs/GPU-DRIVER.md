@@ -1179,6 +1179,43 @@ clamps the pixel to the last column and row (u7 = `(w - 1) | (h - 1) <<
 16`); `gles-test load-check 6 1125 2436` (alternating buffers, a clear
 pass then a loading pass each frame) is right in every frame.
 
+### K4d: render jobs with a depth buffer (2026-11-23)
+
+Until now the depth test ran in tile memory only: each pass started at
+depth 1.0 and its depth was lost at the end. iOS keeps depth in a
+Depth32Float texture with load/store actions; user-space captures of
+those passes (`tools/ios-capture` gains `--depth d32|d16|d32s8`,
+`--depth-load`, `--depth-dontcare`, `--depth-clear Z`; captures `d-*`:
+clear, store, load, load+store, load without store, a clear of 0.7,
+64x64 to 1125x2436) put the depth words in the render command record
+(post-commit page, record offsets = page - 0x18):
+
+| Page offset | Meaning | Values |
+| --- | --- | --- |
+| `0x2e0` | ISP_ZLSCTL | 0 without depth; `0x22000` cleared, not stored; `0xa2000` stored; `0xaa000` loaded and stored; `0x2a000` loaded, not stored; D16 `\| 0x05000000` |
+| `0x2f8` | ISP_ZLS_PIXELS | `(w-1) \| (h-1) << 15` (`0x4c18464` at 1125x2436) |
+| `0x300`, `0x328`, `0x5b0` | depth buffer | the same address (load and store bases) |
+| `0x4b0` | ISP_BGOBJDEPTH | the clear depth (float; D16 as an integer, `0x7fff` for 0.5) |
+| `0x3a8` | ISP_CTL | `0x4000`; D16 sets bit 18 |
+| `0x4bc`, `0x4c0` | ? | `0x100` (load and store), `0x01000000` (any load): not used yet |
+
+The firmware's 3D block B carries `0x15320` (ISP_ZLS_PIXELS), `0x15318`
+(ISP_ZLSCTL) and `0x15328..0x15340` (depth and stencil load/store bases)
+in Asahi's M1 order; block A carries ISP_BGOBJDEPTH (`0x15300`).
+
+**Patch 0036** writes them for jobs with a depth buffer (the render
+command's 80-byte form). The first full-screen run hung: with these
+registers the store does not use iOS's layout (2x2 groups of tiles, row
+by row: `0xaf8000` bytes at 1125x2436, the size Mesa first allocated)
+but 32x32 tiles in Morton order with the y bit first, over a power of two
+square. Measured with a padded, marked buffer: 1125 x 2436 words written,
+the last in tile 6234 = the Morton index of the last tile (35, 76). The
+buffer now reaches that index (25.5 MB at full screen); the register that
+gives iOS's denser layout is not known yet. Through Mesa: a depth-tested
+frame split into two passes equals the one-pass reference, a clear to 0.0
+makes `GL_LESS` draw nothing, and full-size depth frames (1125x2436,
+360x780, 500x333) complete.
+
 ## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A

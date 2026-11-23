@@ -554,6 +554,30 @@ static int suite(const char *out)
       CHECK("depth: texture upload between draws");
       glDeleteTextures(1, &tex);
    }
+   /* depth across passes: a readback ends the first pass, the second
+    * loads the first's depth (x-droid kernel patch 0036) */
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   glDrawArrays(GL_TRIANGLES, 0, 18);
+   {
+      unsigned char px1[4];
+      glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px1);
+   }
+   glDrawArrays(GL_TRIANGLES, 18, 18);
+   CHECK("depth: kept across two passes");
+   /* the clear depth: 0.0, and nothing passes GL_LESS */
+   glClearDepthf(0.0f);
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   glDrawArrays(GL_TRIANGLES, 0, 36);
+   glClearDepthf(1.0f);
+   read_rgba(got);
+   {
+      unsigned d = 0;
+      for (int i = 0; i < W * H; ++i)
+         d += got[4 * i] || got[4 * i + 1] || got[4 * i + 2];
+      printf("suite: %-34s %s (%u pixels drawn)\n", "depth: cleared to 0.0, nothing drawn",
+             d ? "DIFFERS" : "identical", d);
+      bad += d != 0;
+   }
    glDepthFunc(GL_GREATER);           /* nothing passes against the 1.0 clear */
    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
    glDrawArrays(GL_TRIANGLES, 0, 36);

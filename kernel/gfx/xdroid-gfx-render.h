@@ -31,6 +31,9 @@ struct gfx_target {
 	u32 width, height;	/* render size in pixels */
 	u32 format;		/* GFX_FMT_*: how the pixels are stored */
 	u32 load;		/* 1: tiles start as the target's pixels, not the clear */
+	u64 depth_va;		/* 0, or a depth buffer (32-bit float, 32x32 tiles) */
+	u32 depth_clear;	/* the tiles' depth without a load, IEEE single */
+	u32 depth_load, depth_store;	/* 1: the depth buffer is loaded / stored */
 };
 
 #define GFX_FMT_X2R10G10B10	0	/* B in bits 0-9 (BGR10A2): iBoot's scanout */

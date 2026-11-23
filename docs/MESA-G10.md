@@ -382,6 +382,18 @@ storage lives until the pass ran. No flush, so the tile's depth stays.
 Both cases now equal the reference, each still one pass. Buffers over
 8 MiB written partly mid-pass end the pass instead of being copied.
 
+**Depth kept across passes (2026-11-23, `0033`, kernel `0036`):** a
+depth resource is the render job's depth buffer (32-bit float tiles in
+the store's Morton layout, whatever the GL format; its size from
+`XD_DEPTH_SIZE`). Each pass stores it; a pass loads it unless the depth
+was cleared since, and starts at the clear depth otherwise, so clears to
+any depth work, and a depth-only clear between draws ends the pass (both
+buffers carry over). `gles-test suite`: the depth-tested cube split by a
+readback equals the culled reference (the trace: cleared and stored,
+then loaded and stored), a clear to 0.0 lets nothing pass `GL_LESS`.
+Debug: `XD_DEPTH_PAD=N` allocates N times the depth size, marked, and
+the trace reports how far the store wrote.
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,
