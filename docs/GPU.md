@@ -691,7 +691,13 @@ completes):
   through it (`0x12582`).
 - MMU generations (`0x19cd4`): `T+0x9148` -> per-context generation
   (`0x400000` forces a full invalidation, as on the A10), `X+0x100` -> the
-  firmware's acknowledged generations.
+  firmware's acknowledged generations. On a difference the firmware
+  invalidates that context's page-table caches (read 2026-11-23): a change
+  in bits 22+ / 12-21 / 0-11 picks level 0 / 1 / 2, whose mask (fw table
+  `0x2fc40`: `4` PC, `2` PD, `1` PT) `| context << 3` goes to GPU
+  **`0x17020`**, polled until those bits clear (Rogue's MMU_CTRL_INVAL
+  layout). The global `0x7ff` -> `0x18030` (`0x16288`) does not drop
+  cached page-table entries (GPU-DRIVER.md K4b).
 - **`T+0xb1bc` = 1**: the host's request to initialise the scheduler. The
   power-up path (`0x1c40a`) then installs the data-master handlers from
   `0x2f870..` (`0xc206`, `0x28fc`, `0x73e2`) and clears the flag. Without it

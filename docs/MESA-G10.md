@@ -112,7 +112,39 @@ stores against our 113).
 
 ## The graphics driver (`src/gallium/drivers/xdroid`)
 
-Buffers and textures in GPU memory, the GPU's state (VDM/PPP control
+**First slice (2026-11-23, `0020`): buffers and compute, on the phone.**
+
+- `xd_device.c`: powervr's UAPI (x-droid's kernel interface): the heaps
+  from `DEV_QUERY` (general, USC code, and the PDS heap, the A11's state
+  data heap at `0x17_0000_0000`), one GPU VM per screen, buffer objects
+  CPU-mapped and placed with `util_vma_heap`, synchronous Apple compute
+  jobs.
+- `xd_screen.c`: buffer resources, compute caps (thread groups up to 512,
+  64-bit addresses), our compiler's NIR options.
+- `xd_context.c`: buffer maps, constant buffer 0 as the kernel arguments
+  (argument byte B in uniform half B / 2, up to 128 bytes: one uniform
+  load), `set_global_binding`, `create_compute_state` (`xd_preprocess_nir`
+  + `xd_compile_nir` on NIR as `spirv_to_nir` gives it for OpenCL; kernels
+  that would spill are refused), `launch_grid` with `pvr-compute`'s proven
+  layout: the uniform block in the state data heap, a state program (`mov
+  r0`, word offset; `mov r1`, 0; the indirect uniform load; the start word
+  with the kernel's register chunks; stop) and a CDM stream with one
+  launch. `XD_DEBUG=trace` prints each launch.
+- `xd-cl-run` (test frontend): OpenCL kernels from SPIR-V through the
+  driver. `scripts/host/build-mesa-phone.sh` builds it for the phone's
+  phase-1 userland (aarch64, static, musl from Alpine's packages,
+  Homebrew's clang); `scripts/host/pvr-xdtests.py --gallium` sends it with
+  g10test's module and buffers and compares with the emulator.
+- **On the phone: all 86 test kernels match the emulator through the
+  gallium driver**, after one kernel fix the driver's buffer mapping
+  between jobs exposed (the MMU's page-table caches, `docs/GPU-DRIVER.md`
+  K4b, phase-1 patch 0034).
+- Not yet: textures and images, shared memory, indirect dispatch, more
+  than 128 bytes of arguments, asynchronous jobs and fences, rusticl's NIR
+  (it lowers kernel inputs differently), loader integration (the DRM
+  driver name, EGL).
+
+Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,
 the tile buffer's background and end-of-tile programs, fences. OpenGL ES
@@ -275,7 +307,8 @@ render-target formats.
    shader writes memory. **Done (2026-11-23):** all 86 test kernels from
    our compiler run through powervr's UAPI with Apple compute jobs and
    match the emulator, synchronous and queued (`docs/GPU-DRIVER.md` K4a,
-   `scripts/host/pvr-xdtests.py`).
+   `scripts/host/pvr-xdtests.py`), and through Mesa's gallium driver
+   (`--gallium`, the first driver slice above).
 3. **Rendering:** a triangle, then the cube, through OpenGL ES on the
    display driver (phase-1 Linux).
 4. **Android:** the driver in the LineageOS build (`TARGET_GRAPHICS :=

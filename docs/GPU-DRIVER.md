@@ -27,7 +27,7 @@ userspace (the compiler), not for the kernel.
 | K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube + whole panel: **runs on the phone** (patches 0006-0007 + `m1n1-patches/0001`, 2026-11-22) |
 | K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands; steps K2a-K2d below | **done** (2026-11-22): K2a-K2d run on the phone; renders from userspace through contexts and syncobjs |
 | K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches"); steps K3a-K3d below | **done** (2026-11-22): the A11's pipe is iOS's block-structured UP pipe, not the A9/A10's ADBE; KMS driver `apple-h10p`, the cube full screen at 60 fps without tearing |
-| K4 | The interface Mesa's driver needs, starting with compute (`docs/MESA-G10.md` stage 2): K4a below | K4a **runs on the phone** (2026-11-23): all 86 test kernels through the driver match, synchronous and queued |
+| K4 | The interface Mesa's driver needs, starting with compute (`docs/MESA-G10.md` stage 2): K4a-K4b below | **runs on the phone** (2026-11-23): all 86 test kernels match through the UAPI and through Mesa's gallium driver |
 
 ## K2: the DRM interface
 
@@ -1110,6 +1110,31 @@ DFU boot then kexec):**
 - The phone's busybox `wget --post-file` sends an empty body, so
   `pvr-xdtests.py` reads the results back through the console (base64,
   about 20 s for 155 KB).
+
+### K4b: page-table caches (2026-11-23)
+
+Mesa's gallium driver (`docs/MESA-G10.md`) maps buffers between jobs, which
+no earlier test did (`pvr-compute` and `pvr-cube` map everything before the
+first job). Through it, only the first kernel worked:
+
+- the second job's state program faulted (MMU fault at its fresh page,
+  `0x11_ffff_0000`, whose page-table entry shares a line with the entries
+  the first job had walked), or, when a freed address was mapped again to
+  a new page, the job ran the old page's code with the old uniforms (no
+  output);
+- the page-table pages are written through write-combined mappings and
+  synced for the device (`pvr_mmu_backing_page_sync()`), and the kernel
+  invalidated with `0x7ff` -> `0x18030` before every job: exactly what the
+  firmware's `0x16288` does, so that write is a cache flush, not an MMU
+  page-table invalidation;
+- the firmware's per-context invalidation (`0x19cd4`, GPU.md "MMU
+  generations") writes `level | context << 3` to GPU `0x17020` and waits
+  for the bits to clear; a full one is level mask `4` (PC).
+
+**Patch 0034:** after the `0x7ff` flush, the kernel invalidates all 32
+contexts with `4 | k << 3` (they all hold the client's root). With it all
+86 kernels match through Mesa, and the UAPI runs, `pvr-test` and
+`pvr-cube` still pass; 86 queued jobs take 18.3 ms instead of 16.8.
 
 ## The development loop: kexec instead of DFU (2026-11-22)
 
