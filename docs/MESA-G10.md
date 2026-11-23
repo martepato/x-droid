@@ -78,17 +78,32 @@ bitfield insert/extract and arithmetic shift, conversions, fneg/fabs as
 source modifiers, 8/16-bit memory, vector loads and stores).
 `scripts/host/build-mesa-mac.sh` builds `xd_compile`.
 
-**Equivalence tests: 51 of 51 pass** (`tools/re/g10test.py`): fp32
+`0003` adds structured control flow: if/else, loops, break and continue,
+using the A11's execution-mask stack (`docs/G10-ISA.md` "Control flow").
+NIR's phis become variables (`nir_convert_from_ssa`). Register allocation
+works on live intervals that cover whole loops when a value is live around
+the back edge. Values copied into registers (uniforms, special registers,
+constants) are reused only in the region they were made in or in regions
+nested inside it, because a copy made in one branch does not exist for the
+threads that ran the other.
+
+**Equivalence tests: 63 of 63 pass** (`tools/re/g10test.py`): fp32
 arithmetic, immediates, min/max, compare-selects, saturate, floor/rcp/
 rsqrt/log2/exp2, integer add/sub/mul/mad, bit ops, shifts by constants
 and registers, signed and unsigned compares, int <-> float conversions,
 8/16-bit loads and stores, float4 loads and stores, dot products, bitfield
-extract and insert. Our code is within a few bytes of Apple's for each
-kernel. Building the tests corrected the emulator twice. fma's third source
-keeps an immediate's bits 7:6 in bits 63:62. The long iadd keeps B's in
-bits 61:60: Apple encodes +1000 as `250 << 2`. The convert instruction's
-32-bit destination is byte 4 bit 0, not header bit 8. Not yet: control
-flow, 16-bit fp, more registers than 32, spilling.
+extract and insert, and control flow that diverges within a SIMD group:
+if/else with stores on both sides, nested ifs, loops with per-thread trip
+counts, an fp-condition while, a break inside an if. The emulator runs
+32-thread SIMD groups in lockstep with the M1's mask semantics, and
+registers start with junk, so a read before a write fails the test.
+Building the tests corrected the emulator several times. fma's third
+source keeps an immediate's bits 7:6 in bits 63:62. The long iadd keeps
+B's in bits 61:60: Apple encodes +1000 as `250 << 2`. The convert
+instruction's 32-bit destination is byte 4 bit 0, not header bit 8. The fp
+mask instructions are 6 bytes. Not yet: 16-bit fp, more registers than
+32, spilling, and coalescing the copies around variables (our loops are
+larger than Apple's for now).
 
 ## Stages, each checked on the phone
 

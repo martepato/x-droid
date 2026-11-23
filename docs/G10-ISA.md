@@ -271,11 +271,58 @@ rsqrt `4c`, exp2 `6c`, log2 `64`, floor `04`, sin parts `54`/`74`. Bit
 operations differ in the fifth byte (and `87`, xor `67`, or `e7`), as do the
 compare-select conditions (umin `0f`, umax `17`, imin `2f`).
 
+## Control flow (2026-11-23)
+
+The A11 has the M1's execution-mask stack (applegpu's documentation): each
+thread has a counter in **r0l**, a thread is active while it is 0; mask
+instructions update the counters of all threads of the SIMD group and the
+active mask with them, everything else runs on the active threads only.
+Programs start with all threads active; before the first mask instruction
+Apple's code sets `r0 = 0`. Semantics per thread (v = r0l, n = the push
+count): if: v != 0 -> v + n, else v = cond ? 0 : 1; else: v == 0 -> n,
+v == 1 -> cond ? 0 : 1; while: v < n -> cond ? 0 : n; pop: max(0, v - n).
+`jmp_exec_any` / `jmp_exec_none` (bytes identical to the A12's: `00 c0` /
+`20 c0`, a signed 32-bit offset from the instruction) jump if any / no
+thread is active.
+
+Encodings (6 bytes), fields from pairs with the A12's compilation of the
+same kernels (applegpu decodes the A12 side), and the condition codes from
+kernels with each comparison:
+
+| Instruction | Bytes | Fields |
+|---|---|---|
+| if_icmp | `1e` (header bit 8 clear; set = icmpsel) | A byte 2, B byte 3, byte 4: A 32-bit 1, B 32-bit 2, condition 5:3 (icmpsel's numbering: ueq 0, ult 1, ugt 2, seq 4, slt 5, sgt 6), n 7:6 |
+| while_icmp | `9e` | as if_icmp |
+| pop_exec | `de` | n in byte 4 bits 7:6 |
+| if/else/while_fcmp | `xa` (fp32), `x6` (fp16), selector `(cc << 2) \| 2`: eq `2a`, lt `6a`, gt `aa` | A byte 2, B byte 3 (8-bit float immediates, bits 7:6 in byte 5 bits 5:4), byte 4: the A/B modifiers (as fadd) and the operation in 7:6 (if 0, else 1, while 2, the M1's numbering), byte 5: n in 7:6 |
+
+Header bit 10 inverts the condition (`if_icmp r0l, nseq, ...` = `1e 04`);
+fp masks also invert with bit 8 (`<=` compiles to `aa 01` = !(gt), `>=` to
+`6a 01`), the two compose (Apple's `break` on `v <= 50` is `aa 07`). Bit 9
+is a cache hint (applegpu shows `pop_exec r0l.cache` where the A11 has
+`de 02`). The unconditional forms are fp16 compares of two zero immediates:
+`push_exec r0l, 2` = `26 00 00 00 00 80` (if eq 0.0, 0.0), `else_exec
+r0l, 1` = `26 00 00 00 40 40`, Apple's else for both fp and integer ifs.
+
+Apple's patterns: `if (c) { A } else { B }` = if (n 1), A, else_exec 1, B,
+pop 1, with `jmp_exec_none` over a part no thread runs. A loop = `push_exec
+2`, body, `while (stay) 2`, `jmp_exec_any` back, `pop_exec 2`, guarded by
+an `if ... 1` / `pop 1` when the first iteration is conditional. A `break`
+at the loop's top level is a `while` (the condition to stay, n 2). The fp
+mask form is 6 bytes long. Before this was decoded it read as an 8-byte
+compare-select; the corpus and Apple's driver kernels only contain the
+`26` forms.
+
+x-droid's compiler (`docs/MESA-G10.md`) uses the same instructions. For a
+`break` or `continue` nested in ifs it writes r0l directly on the active
+threads (the number of ifs to its loop + 2 for break, + 1 for continue)
+and recomputes the mask with `pop_exec 0`. ALU writes to r0l do not change
+the mask by themselves.
+
 ## Next
 
-1. The remaining fields: integer result size, the size flags in byte 4,
-   the fp compare conditions, the `x2` class's other members, the A11-only
-   instructions of the driver kernels (`41`, `71`, `11`, `c1`).
-2. An encoder in Mesa: the AGX backend (`src/asahi/compiler`) with the
-   A11's packing (the instruction selection and register allocation carry
-   over; the A11 has 32 full-width registers in this encoding).
+1. The remaining fields: the `x2` class's other members, the A11-only
+   instructions of the driver kernels (`41`, `71`, `11`, `c1`), the long
+   forms' register extension bits (more than 32 registers).
+2. Graphics: vertex and fragment programs (varyings, tile stores, the
+   preamble) for the driver's render path.

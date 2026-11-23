@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
 Date: Mon, 23 Nov 2026 01:30:58 +0100
-Subject: [PATCH 2/2] xdroid: compare-selects, shifts, conversions, vectors,
+Subject: [PATCH 2/3] xdroid: compare-selects, shifts, conversions, vectors,
  8/16-bit memory
 
 Extends x-droid's A11 compiler: fp and integer compare-selects (min/max,

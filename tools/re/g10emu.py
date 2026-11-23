@@ -17,6 +17,7 @@ never passes on an instruction the emulator does not know.
 """
 
 import math
+import random
 import struct
 import sys
 import os
@@ -351,14 +352,119 @@ def step(t, b, g10_len):
     raise Unsupported("instruction %s" % b[:n].hex(" "))
 
 
-def run_program(t, code, start, g10_len, limit=100000):
+SIMD = 32
+ICMP = {0: lambda a, b, sa, sb: a == b, 1: lambda a, b, sa, sb: a < b,
+        2: lambda a, b, sa, sb: a > b, 4: lambda a, b, sa, sb: sa == sb,
+        5: lambda a, b, sa, sb: sa < sb, 6: lambda a, b, sa, sb: sa > sb}
+FCMP = {0: lambda a, b: a == b, 1: lambda a, b: a < b, 2: lambda a, b: a > b}
+
+
+def mask_update(kind, v, n, cond):
+    """The M1's execution-mask stack semantics (applegpu), per thread:
+    v = the thread's r0l, cond() its condition (evaluated only if needed)."""
+    if kind == "pop":
+        return max(0, v - n)
+    if kind == "if":
+        if v != 0:
+            return v + n
+        return v if cond() else 1
+    if kind == "else":
+        if v == 0:
+            return n
+        if v == 1:
+            return 0 if cond() else 1
+        return v
+    if kind == "while":
+        if v < n:
+            return 0 if cond() else n
+        return v
+    raise Unsupported(kind)
+
+
+def mask_instruction(b):
+    """(kind, n, cond(thread)) of an execution-mask instruction, or None.
+    Integer (1e with header bit 8 clear: if; 9e while; de pop): A byte 2, B
+    byte 3, byte 4 = sizes (A 32-bit 1, B 2) | condition << 3 | n << 6,
+    header bit 10 inverts. fp (xa fp32 / x6 fp16, selector (cc << 2) | 2:
+    eq 0, lt 1, gt 2): byte 4 = A/B modifiers | operation << 6 (if 0, else
+    1, while 2), byte 5 = B's immediate bits 7:6 << 4 | n << 6, header
+    bits 8 and 10 both invert. Bit 9 is a cache hint."""
+    op, lo = b[0], b[0] & 0xf
+    if (op == 0x1e and not b[1] & 1) or op in (0x9e, 0xde):
+        if b[1] & ~0x06 or b[5]:
+            raise Unsupported("integer mask form %s" % b[:6].hex(" "))
+        kind = {0x1e: "if", 0x9e: "while", 0xde: "pop"}[op]
+        m = b[4]
+        n, cc, inv = m >> 6, (m >> 3) & 7, bool(b[1] & 4)
+        if cc not in ICMP:
+            raise Unsupported("icmp cc %d" % cc)
+        abits, bbits = (32 if m & 2 else 16), (32 if m & 4 else 16)
+
+        def cond(t):
+            a, bv = t.src(b[2], abits), t.src(b[3], bbits)
+            return ICMP[cc](a, bv, sext(a, abits), sext(bv, bbits)) != inv
+        return kind, n, cond
+    if lo in (0xa, 0x6) and (op >> 4) & 3 == 2:
+        if b[1] & ~0x07 or b[5] & 0xf:
+            raise Unsupported("fp mask form %s" % b[:6].hex(" "))
+        m = b[4]
+        cc, n, kind = op >> 6, b[5] >> 6, m >> 6
+        if cc not in FCMP or kind == 3:
+            raise Unsupported("fp mask %s" % b[:6].hex(" "))
+        kind = ("if", "else", "while")[kind]
+        inv = bool(b[1] & 1) != bool(b[1] & 4)
+        bhi = (b[5] >> 4) & 3
+
+        def cond(t):
+            a = fp_src(t, b[2], bool(m & 4), m & 1, m & 2)
+            bv = fp_src(t, b[3], bool(m & 0x20), m & 8, m & 0x10, imm_hi=bhi)
+            return FCMP[cc](a, bv) != inv
+        return kind, n, cond
+    return None
+
+
+def run_group(threads, code, start, g10_len, limit=1000000):
+    """Run a SIMD group in lockstep: ALU and memory instructions for the
+    active threads, execution-mask instructions and jumps for the group.
+    All threads start active (r0l is not the mask until a mask instruction
+    sets it)."""
+    exec_ = [True] * len(threads)
     p = start
     for _ in range(limit):
-        k = step(t, code[p:], g10_len)
-        if k == 0:
+        b = code[p:]
+        if not b:
+            raise IndexError("ran off the end of the program")
+        op = b[0]
+        if op == 0x08:
+            if b[1] != 0x01:
+                raise Unsupported("trap")
             return
+        if op == 0x20 or (op == 0x00 and b[1] == 0xc0):     # jmp_exec_none / any
+            off = int.from_bytes(b[2:6], "little", signed=True)
+            taken = any(exec_) if op == 0x00 else not any(exec_)
+            p = p + off if taken else p + 6
+            continue
+        mi = mask_instruction(b)
+        if mi:
+            kind, n, cond = mi
+            for i, t in enumerate(threads):
+                v = mask_update(kind, t.r[0], n, lambda: cond(t))
+                t.r[0] = v & 0xffff
+                exec_[i] = v == 0
+            p += 6
+            continue
+        k = g10_len(b)
+        for i, t in enumerate(threads):
+            if exec_[i]:
+                k = step(t, b, g10_len)
+                if k == 0:
+                    raise Unsupported("stop inside the group")
         p += k
     raise RuntimeError("instruction limit")
+
+
+def run_program(t, code, start, g10_len, limit=100000):
+    run_group([t], code, start, g10_len, limit)
 
 
 def main_offset(code, g10_len):
@@ -393,6 +499,13 @@ def run_kernel(code, buffers, threads, g10_len, preamble=None):
     start = main_offset(code, g10_len) if preamble is None else (main_offset(code, g10_len) if preamble else 0)
     if start:
         run_program(Thread(uniforms, mem, {}), code, 0, g10_len)
-    for tid in range(threads):
-        sr = {80: tid, 81: 0, 82: 0, 48: tid % 32, 0: tid // 32}
-        run_program(Thread(uniforms, mem, sr), code, start, g10_len)
+    rng = random.Random(1)
+    for g in range(0, threads, SIMD):
+        group = []
+        for tid in range(g, min(g + SIMD, threads)):
+            sr = {80: tid, 81: 0, 82: 0, 48: tid % SIMD, 0: tid // SIMD}
+            t = Thread(uniforms, mem, sr)
+            # registers start with junk: reading one before writing it fails
+            t.r = [rng.getrandbits(16) for _ in range(256)]
+            group.append(t)
+        run_group(group, code, start, g10_len)

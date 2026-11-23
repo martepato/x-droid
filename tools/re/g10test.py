@@ -96,6 +96,37 @@ TESTS = [
     ("vec4",      ["float4", "float4"], "o[t] = a[t] * 2.0f + a[t + 64];", {}),
     ("dot3",      ["float", "float4", "float4"], "o[t] = dot(a[t].xyz, b[t].xyz);", {"rulp": 64, "ulp": 64}),
     ("bfe",       ["uint", "uint"], "o[t] = (a[t] >> 3) & 0xff;", {"dom": "i"}),
+    # control flow (divergent within a SIMD group)
+    ("if_store",  ["float", "float"],
+     "if (a[t] > 0.0f) o[t] = a[t] * 2.0f; else o[t] = -a[t];", {}),
+    ("if_only",   ["float", "float"], "o[t] = 1.0f; if (a[t] > 10.0f) o[t] = a[t] * 3.0f;", {}),
+    ("if_int",    ["int", "int", "int"],
+     "int x = a[t]; if (x < b[t]) { x = x * 3; o[t] = x; } else { o[t] = b[t] - x; }",
+     {"dom": "i"}),
+    ("nested",    ["float", "float", "float"],
+     "float x = a[t]; if (x > 0.0f) { if (b[t] > 0.0f) o[t] = x + b[t]; "
+     "else o[t] = x - b[t]; } else o[t] = 0.0f;", {}),
+    ("ifelse_f",  ["float", "float"],
+     "if (a[t] > 1.0f) o[t] = a[t] * 3.0f; else o[t + 64] = a[t] - 1.0f;", {}),
+    ("ifelse_i",  ["int", "int", "int"],
+     "if (a[t] < b[t]) o[t] = a[t] + 1; else o[t + 64] = b[t] * 5;", {"dom": "i"}),
+    ("nested2",   ["float", "float", "float"],
+     "if (a[t] > 0.0f) { if (b[t] > 0.0f) o[t] = 1.0f; else o[t + 64] = 2.0f; } "
+     "else o[t + 64] = 3.0f;", {}),
+    ("loop_break", ["float", "float"],
+     "float s = 0.0f; for (uint i = 0; i < 16; ++i) { float v = a[t + i]; "
+     "if (v > 50.0f) break; s += v; } o[t] = s;", {}),
+    ("loop_fcond", ["float", "float"],
+     "float x = a[t]; uint n = 0; while (x > 1.0f) { x = x * 0.5f; ++n; } o[t] = (float)n;",
+     {"dom": "fpos"}),
+    ("loop",      ["float", "float", "uint"],
+     "float s = 0.0f; for (uint i = 0; i < (b[t] & 7); ++i) s += a[t + i]; o[t] = s;",
+     {"dom": ["f", "i"]}),
+    ("loop_const", ["float", "float"],
+     "float s = 0.0f; for (int i = 0; i < 40; ++i) s = s * 0.5f + a[t + i]; o[t] = s;", {}),
+    ("collatz",   ["uint", "uint"],
+     "uint x = (a[t] & 0xffff) + 1; uint n = 0; while (x > 1 && n < 50) "
+     "{ x = (x & 1) ? 3 * x + 1 : x >> 1; ++n; } o[t] = n;", {"dom": "i"}),
     ("bfins",     ["uint", "uint", "uint"], "o[t] = (a[t] & ~0xff0u) | ((b[t] & 0xff) << 4);", {"dom": "i"}),
 ]
 
@@ -276,7 +307,8 @@ def gen_inputs(types, opts, rng):
     dom = opts.get("dom", "f")
     n = opts.get("n", 2 * N)
     bufs = [bytearray(n * SIZES[types[0]])]
-    for ty in types[1:]:
+    doms = dom if isinstance(dom, list) else [dom] * (len(types) - 1)
+    for ty, dom in zip(types[1:], doms):
         lanes = 4 if ty.endswith("4") else 1
         base = ty.rstrip("4")
         vals = []

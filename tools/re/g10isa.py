@@ -160,6 +160,8 @@ def g10_len(b):
         return 6 if op & 0x40 else 4
     if op & 0x1f == 0x02:                       # uniform moves, special registers
         return 4
+    if lo in (0xa, 0x6) and (op >> 4) & 3 == 2:  # fp execution-mask (if/else/while
+        return 6                                # _fcmp): selector (cc << 2) | 2
     if lo == 0xa:                               # fp32 ALU, selector in bits 7:4
         return {0x0: 4, 0x4: 6, 0x8: 6, 0xc: 8}.get(op >> 4, 8)
     if lo == 0x6 and op != 0x26:                # fp16: the fp32 pattern (fmul/fadd seen;

@@ -114,6 +114,47 @@ def a12_decode(b):
     return None
 
 
+MASK_FCC = {0: "eq", 1: "lt", 2: "gt", 3: "cc3"}
+
+
+def mask_decode(b, n):
+    """Execution-mask instructions (docs/G10-ISA.md "Control flow"):
+    (mnemonic, operands) or None. Operands as applegpu prints them: the
+    condition (n... = inverted), A, B, the push/pop count."""
+    op, lo = b[0], b[0] & 0xf
+    if n != 6:
+        return None
+    if (op == 0x1e and not b[1] & 1) or op in (0x9e, 0xde):
+        m = b[4]
+        cnt = m >> 6
+        if op == 0xde:
+            return "pop_exec", "r0l, %d" % cnt
+        cc = ICMP_CC.get((m >> 3) & 7, "cc%d" % ((m >> 3) & 7))
+        if b[1] & 4:
+            cc = "n" + cc
+        name = "if_icmp" if op == 0x1e else "while_icmp"
+        return name, "r0l, %s, %s, %s, %d" % (cc, ireg(b[2], 32 if m & 2 else 16),
+                                             ireg(b[3], 32 if m & 4 else 16), cnt)
+    if lo in (0xa, 0x6) and (op >> 4) & 3 == 2:
+        m = b[4]
+        kind = ("if", "else", "while", "op3")[m >> 6]
+        cnt, bhi = b[5] >> 6, (b[5] >> 4) & 3
+        cc = MASK_FCC[op >> 6]
+        if (b[1] & 1) != ((b[1] >> 2) & 1):
+            cc = "n" + cc
+        size32 = lo == 0xa
+        a = src(b[2], bool(m & 4) and size32, fp=True) + (".abs" if m & 1 else "") + \
+            (".neg" if m & 2 else "")
+        bb = src(b[3], bool(m & 0x20) and size32, bhi, fp=True) + (".abs" if m & 8 else "") + \
+            (".neg" if m & 0x10 else "")
+        if op == 0x26 and b[2] == 0 and b[3] == 0 and not b[1] & 5 and not bhi:
+            return {"if": "push_exec", "else": "else_exec", "while": "while_exec"}.get(
+                kind, kind), "r0l, %d" % cnt
+        return "%s_fcmp%s" % (kind, "" if size32 else "16"), "r0l, %s, %s, %s, %d" % (
+            cc, a, bb, cnt)
+    return None
+
+
 def decode(b):
     """(length, mnemonic, operand string, fields dict) of the instruction at b."""
     n = G.g10_len(b)
@@ -154,6 +195,9 @@ def decode(b):
         if r:
             return n, r[0], r[1], f
         return n, "mem_%02x" % op, b[1:n].hex(" "), f
+    mask = mask_decode(b, n)
+    if mask:
+        return n, mask[0], mask[1], f
     if lo == 0xa or (lo == 0x6 and op != 0x26):
         size32 = lo == 0xa
         sel = op >> 4
@@ -187,15 +231,11 @@ def decode(b):
             cc = FCMP_CC.get(sel >> 1, "cc%x" % sel) if sel & 1 else "cc%x" % sel
             ops = [cc] + ops + [src(b[5], size32, fp=True), src(b[6], size32, fp=True)]
         return n, mn, ", ".join(ops), f
-    if op == 0x26:
-        return n, "push_exec", b[1:n].hex(" "), f
     if lo == 0xe:
         sel = op >> 4
         name = INT_OPS.get(sel, "int%x" % sel)
         f["D"] = (w0 >> 10) & 0x3f
         d = dest(w0)
-        if name == "pop_exec" or (op == 0x1e and not b[1] & 1):
-            return n, ("if_icmp" if op == 0x1e else name), b[1:n].hex(" "), f
         if name == "bitop":
             name = BITOP_TT.get(b[4] >> 4, "bitop%x" % (b[4] >> 4))
         elif name == "bitcount":
