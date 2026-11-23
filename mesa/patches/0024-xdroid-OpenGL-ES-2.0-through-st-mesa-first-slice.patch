@@ -1,0 +1,997 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 20:16:48 +0100
+Subject: [PATCH] xdroid: OpenGL ES 2.0 through st/mesa, first slice
+
+The loader finds the driver: x-droid's kernel exposes the A11 through
+powervr's UAPI, so a "powervr" DRM driver descriptor creates the xdroid
+screen (which refuses anything but the A11's heaps), listed in the
+pipe-loader and linked into libgallium.
+
+The screen offers OpenGL ES 2.0: graphics, NPOT textures, separate blend
+equations, GLSL ES 1.00, triangle lists as the native primitive (Mesa
+converts the others), 16 vertex buffers, packed uniforms, vertex and
+fragment shader caps. The context gets the state st/mesa sets (blend,
+depth/stencil, vertex elements and buffers, viewports, scissors... kept
+or accepted: drawing stays opaque, without depth), a stream uploader,
+resource_release.
+
+xd_gl.c brings st/mesa's NIR into the form x-droid's compiler takes:
+lowered IO (nir_io_has_intrinsics) turned back into variables, stray
+variable IO of internal shaders lowered first, outputs without a slot
+(point size) dropped; packed uniforms (load_uniform) as push constants;
+vertex attributes pulled from their buffers (address and stride in the
+push constants, 32-bit float formats), so a vertex shader is compiled
+per vertex layout.
+
+On the phone (musl, surfaceless EGL, a pbuffer): GL_RENDERER "Apple A11
+(G10)", OpenGL ES 2.0; glClear reads back exactly; a GLSL ES triangle
+scene renders pixel for pixel as Apple's shaders render it.
+
+Generated-by: LLM
+---
+ .../auxiliary/pipe-loader/pipe_loader_drm.c   |   1 +
+ .../auxiliary/target-helpers/drm_helper.h     |  23 ++
+ .../target-helpers/drm_helper_public.h        |   1 +
+ src/gallium/drivers/xdroid/meson.build        |   2 +
+ src/gallium/drivers/xdroid/xd_context.c       |   9 +
+ src/gallium/drivers/xdroid/xd_context.h       |  13 ++
+ src/gallium/drivers/xdroid/xd_draw.c          | 209 ++++++++++++++++--
+ src/gallium/drivers/xdroid/xd_gl.c            | 188 ++++++++++++++++
+ src/gallium/drivers/xdroid/xd_gl.h            |  30 +++
+ src/gallium/drivers/xdroid/xd_screen.c        |  49 +++-
+ src/gallium/drivers/xdroid/xd_state.c         | 155 +++++++++++++
+ src/gallium/targets/dri/meson.build           |   2 +-
+ src/xdroid/compiler/xd_compile.c              |   2 +
+ 13 files changed, 660 insertions(+), 24 deletions(-)
+ create mode 100644 src/gallium/drivers/xdroid/xd_gl.c
+ create mode 100644 src/gallium/drivers/xdroid/xd_gl.h
+ create mode 100644 src/gallium/drivers/xdroid/xd_state.c
+
+diff --git a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+index ee6500e..4085cbc 100644
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+@@ -88,6 +88,7 @@ static const struct drm_driver_descriptor *driver_descriptors[] = {
+    &ethosu_driver_descriptor,
+    &tegra_driver_descriptor,
+    &lima_driver_descriptor,
++   &powervr_driver_descriptor,
+    &zink_driver_descriptor,
+ };
+ 
+diff --git a/src/gallium/auxiliary/target-helpers/drm_helper.h b/src/gallium/auxiliary/target-helpers/drm_helper.h
+index 236b68f..0c13ecc 100644
+--- a/src/gallium/auxiliary/target-helpers/drm_helper.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper.h
+@@ -391,6 +391,29 @@ DRM_DRIVER_DESCRIPTOR(tegra, NULL, 0)
+ DRM_DRIVER_DESCRIPTOR_STUB(tegra)
+ #endif
+ 
++#ifdef GALLIUM_XDROID
++/*
++ * x-droid's driver for the Apple A11: the kernel exposes it through
++ * powervr's UAPI (x-droid's Apple variant of drivers/gpu/drm/imagination),
++ * so the render node's driver name is "powervr"; xd_screen_create() checks
++ * for the A11's heaps and refuses any other powervr device.
++ */
++#include "xdroid/xd_public.h"
++
++static struct pipe_screen *
++pipe_powervr_create_screen(int fd, const struct pipe_screen_config *config)
++{
++   struct pipe_screen *screen;
++
++   screen = xd_screen_create(fd);
++   return screen ? debug_screen_wrap(screen) : NULL;
++}
++DRM_DRIVER_DESCRIPTOR(powervr, NULL, 0)
++
++#else
++DRM_DRIVER_DESCRIPTOR_STUB(powervr)
++#endif
++
+ #ifdef GALLIUM_LIMA
+ #include "lima/drm/lima_drm_public.h"
+ 
+diff --git a/src/gallium/auxiliary/target-helpers/drm_helper_public.h b/src/gallium/auxiliary/target-helpers/drm_helper_public.h
+index fe0e122..35d8b4f 100644
+--- a/src/gallium/auxiliary/target-helpers/drm_helper_public.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper_public.h
+@@ -26,6 +26,7 @@ extern const struct drm_driver_descriptor rocket_driver_descriptor;
+ extern const struct drm_driver_descriptor ethosu_driver_descriptor;
+ extern const struct drm_driver_descriptor tegra_driver_descriptor;
+ extern const struct drm_driver_descriptor lima_driver_descriptor;
++extern const struct drm_driver_descriptor powervr_driver_descriptor;
+ extern const struct drm_driver_descriptor zink_driver_descriptor;
+ extern const struct drm_driver_descriptor kmsro_driver_descriptor;
+ 
+diff --git a/src/gallium/drivers/xdroid/meson.build b/src/gallium/drivers/xdroid/meson.build
+index 396093c..272bcb1 100644
+--- a/src/gallium/drivers/xdroid/meson.build
++++ b/src/gallium/drivers/xdroid/meson.build
+@@ -10,7 +10,9 @@ libxdroidgallium = static_library(
+     'xd_context.c',
+     'xd_device.c',
+     'xd_draw.c',
++    'xd_gl.c',
+     'xd_screen.c',
++    'xd_state.c',
+   ),
+   include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_xdroid],
+   dependencies : [idep_nir, idep_mesautil],
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+index 1eaf847..86ef469 100644
+--- a/src/gallium/drivers/xdroid/xd_context.c
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -32,6 +32,7 @@
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
+ #include "util/u_transfer.h"
++#include "util/u_upload_mgr.h"
+ #include "xd_compiler.h"
+ #include "xd_screen.h"
+ 
+@@ -410,6 +411,9 @@ xd_context_destroy(struct pipe_context *pctx)
+    struct xd_device *dev = xd_dev(pctx);
+ 
+    xd_draw_fini(ctx);
++   xd_state_fini(ctx);
++   if (pctx->stream_uploader)
++      u_upload_destroy(pctx->stream_uploader);
+    for (unsigned i = 0; i < XD_MAX_GLOBALS; ++i)
+       pipe_resource_reference(&ctx->globals[i], NULL);
+    xd_bo_destroy(dev, ctx->usc);
+@@ -435,6 +439,7 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
+    p->texture_map = xd_texture_map;
+    p->texture_unmap = xd_texture_unmap;
+    p->texture_subdata = u_default_texture_subdata;
++   p->resource_release = u_default_resource_release;
+    p->buffer_subdata = u_default_buffer_subdata;
+    p->transfer_flush_region = u_default_transfer_flush_region;
+    p->memory_barrier = xd_memory_barrier;
+@@ -446,5 +451,9 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
+    p->set_global_binding = xd_set_global_binding;
+    p->launch_grid = xd_launch_grid;
+    xd_draw_init(ctx);
++   xd_state_init(ctx);
++   /* frontends and u_vbuf upload vertices and constants through these */
++   p->stream_uploader = u_upload_create_default(p);
++   p->const_uploader = p->stream_uploader;
+    return p;
+ }
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index 1829841..1489679 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -35,6 +35,12 @@ struct xd_context {
+    unsigned cull;                   /* PPP_CTRL cull mode */
+    struct pipe_sampler_view *fs_view; /* fragment texture 0 */
+    uint64_t fs_sampler;             /* fragment sampler 0's words */
++
++   /* GL state (xd_state.c): kept for the draw path, much of it not used yet */
++   struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];
++   unsigned num_vb;
++   struct xd_vertex_elements *ve;
++   struct pipe_viewport_state viewport;
+    struct pipe_resource *target;    /* colour buffer 0 */
+    bool clear;
+    uint32_t clear_rgba[4];
+@@ -53,6 +59,13 @@ xd_dev(struct pipe_context *pctx)
+    return &xd_screen(pctx->screen)->dev;
+ }
+ 
++struct xd_vertex_elements {
++   unsigned count;
++   struct pipe_vertex_element e[PIPE_MAX_ATTRIBS];
++};
++
++void xd_state_init(struct xd_context *ctx);
++void xd_state_fini(struct xd_context *ctx);
+ void xd_draw_init(struct xd_context *ctx);
+ void xd_draw_fini(struct xd_context *ctx);
+ /* submit the recorded pass (draws and clear) as one render job */
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index aaa5393..4d0fd45 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -49,8 +49,16 @@
+ #include "util/u_inlines.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
++#include "util/format/u_format.h"
+ #include "xd_compiler.h"
+ #include "xd_context.h"
++#include "xd_gl.h"
++
++struct xd_variant {
++   uint32_t key;            /* the vertex layout: 3 bits of components per attribute */
++   struct xd_bo *code;
++   unsigned chunks;
++};
+ 
+ struct xd_gfx_shader {
+    mesa_shader_stage stage;
+@@ -58,10 +66,17 @@ struct xd_gfx_shader {
+    unsigned size, chunks;
+    unsigned nvary; /* f32 varying components written (vertex) or read (fragment) */
+    unsigned ntex;  /* textures sampled (fragment) */
++   /* an OpenGL vertex shader (xd_gl.c): compiled per vertex layout */
++   nir_shader *gl_nir;
++   unsigned gl_attribs;
++   struct xd_variant variants[8];
++   unsigned nvariants;
+ };
+ 
+ struct xd_draw {
+    struct xd_gfx_shader *vs, *fs;
++   uint64_t vs_code_va;
++   unsigned vs_chunks;
+    struct xd_cb vcb, fcb;
+    unsigned count, cull;
+    struct pipe_resource *tex; /* referenced until the pass is submitted */
+@@ -111,10 +126,77 @@ count_textures(nir_shader *nir)
+    return n;
+ }
+ 
++/* compile into a USC buffer (consumes nir) */
++static bool
++xd_trace(void)
++{
++   return getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace");
++}
++
++static bool
++xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, struct xd_bo **code, unsigned *size,
++               unsigned *chunks)
++{
++   struct xd_binary bin = {0};
++   bool vertex = nir->info.stage == MESA_SHADER_VERTEX;
++
++   if (xd_trace())
++      fprintf(stderr, "xdroid: compiling the %s shader %s\n", vertex ? "vertex" : "fragment",
++              nir->info.name ? nir->info.name : "");
++
++   xd_preprocess_nir(nir);
++   if (!xd_compile_nir(nir, &bin, NULL) || bin.scratch_bytes) {
++      mesa_loge("xdroid: %s shader cannot be compiled%s", vertex ? "vertex" : "fragment",
++                bin.scratch_bytes ? " (it spills)" : "");
++      ralloc_free(nir);
++      free(bin.code);
++      return false;
++   }
++   ralloc_free(nir);
++   if (xd_trace())
++      fprintf(stderr, "xdroid: compiled: %u bytes, %u register halves\n", bin.size, bin.nr_halves);
++   *code = xd_bo_create(xd_dev(pctx), bin.size, XD_HEAP_USC);
++   if (!*code) {
++      free(bin.code);
++      return false;
++   }
++   memcpy((*code)->map, bin.code, bin.size);
++   *size = bin.size;
++   *chunks = CLAMP(DIV_ROUND_UP(bin.nr_halves, 16), 1, 16);
++   free(bin.code);
++   return true;
++}
++
++/* an OpenGL vertex shader's variant for a vertex layout (NULL: refused) */
++static struct xd_variant *
++xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct xd_vertex_layout *vl)
++{
++   uint32_t key = 0;
++   unsigned size;
++
++   for (unsigned a = 0; a < sh->gl_attribs; ++a)
++      key |= vl->comps[a] << (3 * a);
++   for (unsigned i = 0; i < sh->nvariants; ++i)
++      if (sh->variants[i].key == key)
++         return &sh->variants[i];
++   if (sh->nvariants == ARRAY_SIZE(sh->variants)) {
++      mesa_loge("xdroid: too many vertex layouts for one vertex shader");
++      return NULL;
++   }
++   struct xd_variant *v = &sh->variants[sh->nvariants];
++   nir_shader *nir = nir_shader_clone(NULL, sh->gl_nir);
++
++   xd_gl_prepare(nir, vl);
++   if (!xd_compile_gfx(pctx, nir, &v->code, &size, &v->chunks))
++      return NULL;
++   v->key = key;
++   sh->nvariants++;
++   return v;
++}
++
+ static void *
+ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *cso)
+ {
+-   struct xd_binary bin = {0};
+    struct xd_gfx_shader *sh;
+    nir_shader *nir;
+    unsigned nvary;
+@@ -122,6 +204,53 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+    if (cso->type != PIPE_SHADER_IR_NIR)
+       return NULL;
+    nir = cso->ir.nir;
++
++   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "nir")) {
++      fprintf(stderr, "xdroid: %s shader from the frontend:\n",
++              nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment");
++      nir_print_shader(nir, stderr);
++   }
++   /* OpenGL (st/mesa): lowered IO, packed uniforms (xd_gl.c) */
++   if (nir->info.io_lowered) {
++      if (nir->info.stage == MESA_SHADER_VERTEX) {
++         struct xd_vertex_layout all4 = { 0 };
++         nir_shader *probe;
++
++         sh = CALLOC_STRUCT(xd_gfx_shader);
++         sh->stage = MESA_SHADER_VERTEX;
++         xd_gl_normalize(nir);
++         sh->gl_nir = nir;
++         sh->gl_attribs = xd_gl_vertex_inputs(nir);
++         if (sh->gl_attribs > 10) {
++            mesa_loge("xdroid: %u vertex attributes: at most 10 so far", sh->gl_attribs);
++            ralloc_free(nir);
++            FREE(sh);
++            return NULL;
++         }
++         /* the varyings, from a variant with every attribute complete */
++         all4.count = sh->gl_attribs;
++         for (unsigned a = 0; a < all4.count; ++a)
++            all4.comps[a] = 4;
++         probe = nir_shader_clone(NULL, nir);
++         xd_gl_prepare(probe, &all4);
++         sh->nvary = count_varyings(probe, nir_var_shader_out);
++         ralloc_free(probe);
++         if (sh->nvary != 0 && sh->nvary != 2 && sh->nvary != 4) {
++            mesa_loge("xdroid: %u varying components: only 0, 2 or 4 (one varying) so far",
++                      sh->nvary);
++            ralloc_free(nir);
++            FREE(sh);
++            return NULL;
++         }
++         if (!xd_gl_variant(pctx, sh, &all4)) {
++            ralloc_free(nir);
++            FREE(sh);
++            return NULL;
++         }
++         return sh;
++      }
++      xd_gl_prepare(nir, NULL);
++   }
+    nvary = count_varyings(nir, nir->info.stage == MESA_SHADER_VERTEX ? nir_var_shader_out
+                                                                      : nir_var_shader_in);
+    unsigned ntex = count_textures(nir);
+@@ -136,30 +265,14 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+       ralloc_free(nir);
+       return NULL;
+    }
+-   xd_preprocess_nir(nir);
+-   if (!xd_compile_nir(nir, &bin, NULL) || bin.scratch_bytes) {
+-      mesa_loge("xdroid: %s shader cannot be compiled%s",
+-                nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment",
+-                bin.scratch_bytes ? " (it spills)" : "");
+-      ralloc_free(nir);
+-      free(bin.code);
+-      return NULL;
+-   }
+    sh = CALLOC_STRUCT(xd_gfx_shader);
+    sh->stage = nir->info.stage;
+    sh->nvary = nvary;
+    sh->ntex = ntex;
+-   ralloc_free(nir);
+-   sh->code = xd_bo_create(xd_dev(pctx), bin.size, XD_HEAP_USC);
+-   if (!sh->code) {
+-      free(bin.code);
++   if (!xd_compile_gfx(pctx, nir, &sh->code, &sh->size, &sh->chunks)) {
+       FREE(sh);
+       return NULL;
+    }
+-   memcpy(sh->code->map, bin.code, bin.size);
+-   sh->size = bin.size;
+-   sh->chunks = CLAMP(DIV_ROUND_UP(bin.nr_halves, 16), 1, 16);
+-   free(bin.code);
+    return sh;
+ }
+ 
+@@ -176,6 +289,9 @@ xd_delete_gfx_state(struct pipe_context *pctx, void *cso)
+    if (ctx->fs == sh)
+       ctx->fs = NULL;
+    xd_bo_destroy(xd_dev(pctx), sh->code);
++   for (unsigned i = 0; i < sh->nvariants; ++i)
++      xd_bo_destroy(xd_dev(pctx), sh->variants[i].code);
++   ralloc_free(sh->gl_nir);
+    FREE(sh);
+ }
+ 
+@@ -328,11 +444,17 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+ {
+    struct xd_context *ctx = xd_context(pctx);
+ 
++   if (xd_trace())
++      fprintf(stderr, "xdroid: draw_vbo: vs %p fs %p target %p, mode %u, %u draws, count %u\n",
++              (void *)ctx->vs, (void *)ctx->fs, (void *)ctx->target, info->mode, num_draws,
++              num_draws ? draws[0].count : 0);
+    if (!ctx->vs || !ctx->fs || !ctx->target)
+       return;
+    if (indirect || info->index_size || info->mode != MESA_PRIM_TRIANGLES ||
+        info->instance_count > 1) {
+-      mesa_loge("xdroid: draw not supported yet (only non-indexed triangle lists)");
++      mesa_loge("xdroid: draw not supported yet (only non-indexed triangle lists): indirect %d, "
++                "index size %u, mode %u, instances %u", indirect != NULL, info->index_size,
++                info->mode, info->instance_count);
+       return;
+    }
+    if (ctx->vs->nvary != ctx->fs->nvary) {
+@@ -340,6 +462,48 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+                 ctx->vs->nvary, ctx->fs->nvary);
+       return;
+    }
++   /* an OpenGL vertex shader: its variant for the bound vertex layout, and
++    * the attributes' addresses and strides ahead of the uniforms */
++   uint64_t vs_code_va = ctx->vs->code ? ctx->vs->code->va : 0;
++   unsigned vs_chunks = ctx->vs->chunks;
++   struct xd_cb vcb = ctx->cb[MESA_SHADER_VERTEX];
++   if (ctx->vs->gl_nir) {
++      struct xd_vertex_layout vl = { .count = ctx->vs->gl_attribs };
++      uint8_t blk[XD_CB0_MAX] = {0};
++      unsigned n = ctx->vs->gl_attribs;
++
++      if (!ctx->ve || ctx->ve->count < n || 16 * n + vcb.size > XD_CB0_MAX) {
++         mesa_loge("xdroid: vertex layout missing or push constants over %u bytes "
++                   "(elements %u, attributes %u, uniforms %u bytes)", XD_CB0_MAX,
++                   ctx->ve ? ctx->ve->count : 0, n, vcb.size);
++         return;
++      }
++      for (unsigned a = 0; a < n; ++a) {
++         const struct pipe_vertex_element *e = &ctx->ve->e[a];
++         const struct pipe_vertex_buffer *b = &ctx->vb[e->vertex_buffer_index];
++         uint64_t addr;
++         uint32_t stride = e->src_stride;
++
++         if (!xd_gl_layout_supported((enum pipe_format)e->src_format, &vl.comps[a]) ||
++             e->vertex_buffer_index >= ctx->num_vb || b->is_user_buffer || !b->buffer.resource ||
++             e->instance_divisor) {
++            mesa_loge("xdroid: vertex attribute %u: only 32-bit float formats from buffers so far", a);
++            return;
++         }
++         addr = xd_resource(b->buffer.resource)->bo->va + b->buffer_offset + e->src_offset;
++         memcpy(blk + 16 * a, &addr, 8);
++         memcpy(blk + 16 * a + 8, &stride, 4);
++      }
++      struct xd_variant *v = xd_gl_variant(pctx, ctx->vs, &vl);
++      if (!v)
++         return;
++      vs_code_va = v->code->va;
++      vs_chunks = v->chunks;
++      memcpy(blk + 16 * n, vcb.data, vcb.size);
++      memcpy(vcb.data, blk, 16 * n + vcb.size);
++      vcb.size += 16 * n;
++   }
++
+    if (ctx->fs->ntex && !ctx->fs_view) {
+       mesa_loge("xdroid: the fragment shader samples a texture, but none is bound");
+       return;
+@@ -347,7 +511,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+    for (unsigned i = 0; i < num_draws; ++i) {
+       struct xd_draw d = {
+          .vs = ctx->vs, .fs = ctx->fs,
+-         .vcb = ctx->cb[MESA_SHADER_VERTEX], .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
++         .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
++         .vcb = vcb, .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
+          .count = draws[i].count, .cull = ctx->cull,
+          .sampler = ctx->fs_sampler ? ctx->fs_sampler : XD_SAMPLER_NEAREST_CLAMP,
+       };
+@@ -427,7 +592,7 @@ xd_draw_flush(struct xd_context *ctx)
+       uint8_t *u = (uint8_t *)usc->map + d * USC_PER_DRAW;
+       uint32_t usc_off = (uint32_t)(usc->va - XD_USC_BASE) + d * USC_PER_DRAW;
+       uint32_t vs_prog = usc_off, fs_prog = usc_off + 0x40, varying = usc_off + 0x80;
+-      uint32_t vmain = (uint32_t)(dr->vs->code->va - XD_USC_BASE);
++      uint32_t vmain = (uint32_t)(dr->vs_code_va - XD_USC_BASE);
+       uint32_t fmain = (uint32_t)(dr->fs->code->va - XD_USC_BASE);
+       uint64_t pbase = ppp_base + d * PPP_PER_DRAW;
+       uint8_t *pp = (uint8_t *)stream->map + pbase;
+@@ -442,7 +607,7 @@ xd_draw_flush(struct xd_context *ctx)
+          off += 8;
+       }
+       /* launch bit 36: set by iOS for its vec4-varying pairs, clear otherwise */
+-      put64(u + off, 0x1000f | (uint64_t)(dr->vs->chunks & 0xf) << 4 |
++      put64(u + off, 0x1000f | (uint64_t)(dr->vs_chunks & 0xf) << 4 |
+                      (nv == 4 ? 1ull << 36 : 0) | (uint64_t)(vmain >> 6) << 38);
+       off += 8;
+       u[off++] = 0x08; u[off++] = 0x01;
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+new file mode 100644
+index 0000000..145249a
+--- /dev/null
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -0,0 +1,188 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * OpenGL's shaders (st/mesa's NIR) in the form x-droid's compiler takes,
++ * the one its Vulkan-style test shaders have:
++ *
++ * - uniforms: st/mesa packs them (caps.packed_uniforms) and uploads them as
++ *   constant buffer 0; load_uniform (32-bit slots) becomes
++ *   load_push_constant (bytes), so they land in uniform registers as push
++ *   constants do, after the vertex attributes' block in a vertex shader;
++ * - vertex attributes: the A11's vertex shaders pull their vertices (as
++ *   iOS's do): attribute i's buffer address (u64) and stride (u32) sit in
++ *   the push constants at 16 * i, and each load_input becomes global loads
++ *   at address + vertex_id * stride; 32-bit float formats so far, missing
++ *   components (0, 0, 0, 1) as GL defines them. The shader then depends on
++ *   the formats' component counts: one compiled variant per layout;
++ * - inputs and outputs: st/mesa hands them lowered (nir_io_has_intrinsics);
++ *   the rest are turned back into variables (nir_unlower_io_to_vars), which
++ *   is what x-droid's compiler's preprocessing starts from.
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "compiler/nir/nir.h"
++#include "compiler/nir/nir_builder.h"
++#include "util/format/u_format.h"
++#include "xd_gl.h"
++
++struct uniform_lower {
++   unsigned base_bytes;
++};
++
++static bool
++lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct uniform_lower *ul = data;
++
++   if (intr->intrinsic != nir_intrinsic_load_uniform)
++      return false;
++   b->cursor = nir_before_instr(&intr->instr);
++   /* packed storage: base and offset count 32-bit slots */
++   nir_def *off = nir_imul_imm(b, intr->src[0].ssa, 4);
++   nir_def *v = nir_load_push_constant(b, intr->def.num_components, intr->def.bit_size, off,
++                                       .base = ul->base_bytes + 4 * nir_intrinsic_base(intr),
++                                       .range = 4 * MAX2(nir_intrinsic_range(intr), 1));
++   nir_def_replace(&intr->def, v);
++   return true;
++}
++
++static bool
++lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct xd_vertex_layout *vl = data;
++
++   if (intr->intrinsic != nir_intrinsic_load_input)
++      return false;
++   unsigned a = nir_intrinsic_base(intr), comp = nir_intrinsic_component(intr);
++   unsigned have = a < vl->count ? vl->comps[a] : 0;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *base = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0), .base = 16 * a, .range = 8);
++   nir_def *stride = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 16 * a + 8,
++                                            .range = 4);
++   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul(b, nir_load_vertex_id(b), stride)));
++   nir_def *c[4];
++
++   assert(intr->def.bit_size == 32 && nir_src_as_uint(intr->src[0]) == 0);
++   for (unsigned i = 0; i < intr->def.num_components; ++i) {
++      unsigned k = comp + i;
++
++      if (k < have)
++         c[i] = nir_load_global(b, nir_iadd_imm(b, addr, 4 * k), 4, 1, 32);
++      else
++         c[i] = nir_imm_float(b, k == 3 ? 1.0f : 0.0f);
++   }
++   nir_def_replace(&intr->def, nir_vec(b, c, intr->def.num_components));
++   return true;
++}
++
++/* outputs the driver has no slot for yet: point size, clip vertex, layer... */
++static bool
++drop_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_store_output)
++      return false;
++   gl_varying_slot loc = nir_intrinsic_io_semantics(intr).location;
++   if (b->shader->info.stage == MESA_SHADER_FRAGMENT || loc == VARYING_SLOT_POS ||
++       loc >= VARYING_SLOT_VAR0)
++      return false;
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static bool
++io_deref(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_deref && intr->intrinsic != nir_intrinsic_store_deref)
++      return false;
++   if (nir_deref_mode_is_one_of(nir_src_as_deref(intr->src[0]),
++                                nir_var_shader_in | nir_var_shader_out))
++      *(bool *)data = true;
++   return false;
++}
++
++static int
++vec4_slots(const struct glsl_type *type, bool bindless)
++{
++   return glsl_count_vec4_slots(type, false, bindless);
++}
++
++/*
++ * Everything as lowered IO intrinsics: some of st/mesa's internal shaders
++ * (the fixed-function vertex shader) still reach their inputs and outputs
++ * through variables
++ */
++void
++xd_gl_normalize(nir_shader *nir)
++{
++   bool derefs = false;
++
++   nir_shader_intrinsics_pass(nir, io_deref, nir_metadata_all, &derefs);
++   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace"))
++      fprintf(stderr, "xdroid: %s (%s): IO through variables: %s, io_lowered %d\n",
++              nir->info.name ? nir->info.name : "?",
++              nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment",
++              derefs ? "yes" : "no", nir->info.io_lowered);
++   if (!derefs)
++      return;
++   nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, nir->info.stage);
++   nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, nir->info.stage);
++   NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out, vec4_slots,
++            (nir_lower_io_options)0);
++}
++
++unsigned
++xd_gl_vertex_inputs(const nir_shader *nir)
++{
++   unsigned n = 0;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_intrinsic &&
++                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_input)
++               n = MAX2(n, nir_intrinsic_base(nir_instr_as_intrinsic(instr)) + 1);
++         }
++      }
++   }
++   return n;
++}
++
++bool
++xd_gl_layout_supported(enum pipe_format f, unsigned *comps)
++{
++   const struct util_format_description *d = util_format_description(f);
++
++   if (!d || !util_format_is_float(f) || d->block.bits != 32 * d->nr_channels)
++      return false;
++   *comps = d->nr_channels;
++   return true;
++}
++
++void
++xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl)
++{
++   struct uniform_lower ul = { 0 };
++
++   xd_gl_normalize(nir);
++   if (nir->info.stage == MESA_SHADER_VERTEX) {
++      ul.base_bytes = 16 * xd_gl_vertex_inputs(nir);
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_input, nir_metadata_control_flow,
++               (void *)vl);
++   }
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniform, nir_metadata_control_flow, &ul);
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, drop_output, nir_metadata_control_flow, NULL);
++   /* nir_lower_io leaves the variables' deref_var instructions behind, dead */
++   NIR_PASS(_, nir, nir_opt_dce);
++   /* some of st/mesa's shaders keep their IO variables next to the lowered
++    * intrinsics; the intrinsics are complete, the variables are made anew */
++   nir_foreach_variable_with_modes_safe(var, nir, nir_var_shader_in | nir_var_shader_out)
++      exec_node_remove(&var->node);
++   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "prep"))
++      nir_print_shader(nir, stderr);
++   NIR_PASS(_, nir, nir_unlower_io_to_vars, false);
++   nir->info.io_lowered = false;
++}
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+new file mode 100644
+index 0000000..43e354a
+--- /dev/null
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -0,0 +1,30 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef XD_GL_H
++#define XD_GL_H
++
++#include <stdbool.h>
++
++#include "util/format/u_formats.h"
++
++struct nir_shader;
++
++/* the vertex layout a vertex shader variant is compiled for */
++struct xd_vertex_layout {
++   unsigned count;      /* attributes */
++   unsigned comps[16];  /* components the buffer supplies per attribute */
++};
++
++/* every input and output as lowered IO intrinsics (some st/mesa shaders keep variables) */
++void xd_gl_normalize(struct nir_shader *nir);
++/* attributes a (lowered-IO) vertex shader reads: push-constant bytes 16 * n */
++unsigned xd_gl_vertex_inputs(const struct nir_shader *nir);
++/* vertex formats the pulling supports (32-bit floats), their component count */
++bool xd_gl_layout_supported(enum pipe_format f, unsigned *comps);
++/* st/mesa's NIR (io_lowered) into the form x-droid's compiler takes */
++void xd_gl_prepare(struct nir_shader *nir, const struct xd_vertex_layout *vl);
++
++#endif
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index b54260c..b1c1b7e 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -145,7 +145,7 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
+       return false;
+    if (target == PIPE_BUFFER)
+       return !(bind & ~(PIPE_BIND_GLOBAL | PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
+-                        PIPE_BIND_VERTEX_BUFFER));
++                        PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER));
+    if (target != PIPE_TEXTURE_2D)
+       return false;
+    if (bind & PIPE_BIND_SAMPLER_VIEW)
+@@ -184,6 +184,33 @@ xd_init_caps(struct xd_screen *screen)
+       (struct pipe_shader_caps *)&screen->base.shader_caps[MESA_SHADER_COMPUTE];
+ 
+    caps->compute = true;
++   caps->graphics = true;
++   /* only triangle lists are native so far: Mesa converts other modes into them */
++   caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_TRIANGLES);
++   caps->supported_prim_modes_with_restart = BITFIELD_BIT(MESA_PRIM_TRIANGLES);
++   caps->max_vertex_buffers = 16;
++   caps->max_vertex_element_src_offset = 2047;
++   caps->packed_uniforms = true; /* load_uniform in 32-bit slots: push constants (xd_gl.c) */
++   /* OpenGL ES 2.0 (st/mesa): its required extensions, GLSL ES 1.00 */
++   caps->npot_textures = true;
++   caps->blend_equation_separate = true;
++   caps->glsl_feature_level = 120;
++   caps->glsl_feature_level_compatibility = 120;
++   caps->essl_feature_level = 100;
++   caps->max_texture_2d_size = 4096;
++   caps->max_texture_cube_levels = 1;
++   caps->max_render_targets = 1;
++   caps->max_viewports = 1;
++   caps->max_vertex_attrib_stride = 2048;
++   caps->max_varyings = 8;
++   caps->accelerated = 1;
++   caps->uma = true;
++   caps->max_line_width = 1;
++   caps->max_line_width_aa = 1;
++   caps->max_point_size = 1;
++   caps->max_point_size_aa = 1;
++   caps->max_texture_anisotropy = 1;
++   caps->max_texture_lod_bias = 0;
+    caps->max_constant_buffer_size = 128;   /* the uniform block one load brings in */
+    caps->constant_buffer_offset_alignment = 4;
+    caps->min_map_buffer_alignment = 64;
+@@ -211,6 +238,26 @@ xd_init_caps(struct xd_screen *screen)
+    sc->integers = true;
+    sc->fp16 = true;
+    sc->supported_irs = 1 << PIPE_SHADER_IR_NIR;
++
++   /* vertex and fragment shaders for OpenGL ES 2.0 */
++   for (unsigned st = 0; st < 2; ++st) {
++      struct pipe_shader_caps *g = (struct pipe_shader_caps *)
++         &screen->base.shader_caps[st ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX];
++
++      g->max_instructions = g->max_alu_instructions = 16384;
++      g->max_tex_instructions = g->max_tex_indirections = st ? 16384 : 0;
++      g->max_control_flow_depth = 32;
++      g->max_inputs = st ? 8 : 16;
++      g->max_outputs = st ? 1 : 9;
++      g->max_const_buffer0_size = 4096;
++      g->max_const_buffers = 1;
++      g->max_temps = 128;
++      g->cont_supported = true;
++      g->integers = true;
++      g->fp16 = true;
++      g->max_texture_samplers = g->max_sampler_views = st ? 1 : 0;
++      g->supported_irs = 1 << PIPE_SHADER_IR_NIR;
++   }
+ }
+ 
+ struct pipe_screen *
+diff --git a/src/gallium/drivers/xdroid/xd_state.c b/src/gallium/drivers/xdroid/xd_state.c
+new file mode 100644
+index 0000000..ce0dd63
+--- /dev/null
++++ b/src/gallium/drivers/xdroid/xd_state.c
+@@ -0,0 +1,155 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * The pipe state OpenGL (st/mesa) sets that the draw path does not use yet:
++ * kept (vertex buffers and elements, the viewport) or accepted. Blending,
++ * depth and stencil, scissors, sample masks and clip planes have no
++ * hardware words in the driver so far: drawing is opaque, unclipped, with
++ * no depth buffer (x-droid's docs/MESA-G10.md).
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "util/u_helpers.h"
++#include "util/u_inlines.h"
++#include "util/u_memory.h"
++#include "xd_context.h"
++
++/* a CSO that only needs to exist */
++static void *
++xd_create_dummy(struct pipe_context *pctx, const void *templ)
++{
++   return MALLOC(1);
++}
++
++static void
++xd_bind_dummy(struct pipe_context *pctx, void *cso)
++{
++}
++
++static void
++xd_delete_cso(struct pipe_context *pctx, void *cso)
++{
++   FREE(cso);
++}
++
++static void *
++xd_create_vertex_elements(struct pipe_context *pctx, unsigned count,
++                          const struct pipe_vertex_element *e)
++{
++   struct xd_vertex_elements *ve = CALLOC_STRUCT(xd_vertex_elements);
++
++   ve->count = MIN2(count, PIPE_MAX_ATTRIBS);
++   memcpy(ve->e, e, ve->count * sizeof(*e));
++   return ve;
++}
++
++static bool
++xd_trace(void)
++{
++   return getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace");
++}
++
++static void
++xd_bind_vertex_elements(struct pipe_context *pctx, void *cso)
++{
++   if (xd_trace())
++      fprintf(stderr, "xdroid: bind vertex elements %p (%u)\n", cso,
++              cso ? ((struct xd_vertex_elements *)cso)->count : 0);
++   xd_context(pctx)->ve = cso;
++}
++
++static void
++xd_set_vertex_buffers(struct pipe_context *pctx, unsigned count,
++                      const struct pipe_vertex_buffer *buffers)
++{
++   struct xd_context *ctx = xd_context(pctx);
++
++   if (xd_trace())
++      fprintf(stderr, "xdroid: set %u vertex buffers\n", count);
++   util_set_vertex_buffers_count(ctx->vb, &ctx->num_vb, buffers, count);
++}
++
++static void
++xd_set_viewport_states(struct pipe_context *pctx, unsigned start, unsigned num,
++                       const struct pipe_viewport_state *vp)
++{
++   if (start == 0 && num)
++      xd_context(pctx)->viewport = vp[0];
++}
++
++static void
++xd_set_scissor_states(struct pipe_context *pctx, unsigned start, unsigned num,
++                      const struct pipe_scissor_state *s)
++{
++}
++
++static void
++xd_set_blend_color(struct pipe_context *pctx, const struct pipe_blend_color *c)
++{
++}
++
++static void
++xd_set_stencil_ref(struct pipe_context *pctx, const struct pipe_stencil_ref ref)
++{
++}
++
++static void
++xd_set_sample_mask(struct pipe_context *pctx, unsigned mask)
++{
++}
++
++static void
++xd_set_min_samples(struct pipe_context *pctx, unsigned n)
++{
++}
++
++static void
++xd_set_clip_state(struct pipe_context *pctx, const struct pipe_clip_state *c)
++{
++}
++
++static void
++xd_set_polygon_stipple(struct pipe_context *pctx, const struct pipe_poly_stipple *s)
++{
++}
++
++static void
++xd_texture_barrier(struct pipe_context *pctx, unsigned flags)
++{
++}
++
++void
++xd_state_init(struct xd_context *ctx)
++{
++   struct pipe_context *p = &ctx->base;
++
++   p->create_blend_state = (void *)xd_create_dummy;
++   p->bind_blend_state = xd_bind_dummy;
++   p->delete_blend_state = xd_delete_cso;
++   p->create_depth_stencil_alpha_state = (void *)xd_create_dummy;
++   p->bind_depth_stencil_alpha_state = xd_bind_dummy;
++   p->delete_depth_stencil_alpha_state = xd_delete_cso;
++   p->create_vertex_elements_state = xd_create_vertex_elements;
++   p->bind_vertex_elements_state = xd_bind_vertex_elements;
++   p->delete_vertex_elements_state = xd_delete_cso;
++   p->set_vertex_buffers = xd_set_vertex_buffers;
++   p->set_viewport_states = xd_set_viewport_states;
++   p->set_scissor_states = xd_set_scissor_states;
++   p->set_blend_color = xd_set_blend_color;
++   p->set_stencil_ref = xd_set_stencil_ref;
++   p->set_sample_mask = xd_set_sample_mask;
++   p->set_min_samples = xd_set_min_samples;
++   p->set_clip_state = xd_set_clip_state;
++   p->set_polygon_stipple = xd_set_polygon_stipple;
++   p->texture_barrier = xd_texture_barrier;
++}
++
++void
++xd_state_fini(struct xd_context *ctx)
++{
++   util_set_vertex_buffers_count(ctx->vb, &ctx->num_vb, NULL, 0);
++}
+diff --git a/src/gallium/targets/dri/meson.build b/src/gallium/targets/dri/meson.build
+index 134d7e4..e348482 100644
+--- a/src/gallium/targets/dri/meson.build
++++ b/src/gallium/targets/dri/meson.build
+@@ -59,7 +59,7 @@ libgallium_dri = shared_library(
+     driver_kmsro, driver_v3d, driver_vc4, driver_freedreno, driver_etnaviv,
+     driver_tegra, driver_i915, driver_svga, driver_virgl,
+     driver_panfrost, driver_iris, driver_lima, driver_zink, driver_d3d12,
+-    driver_asahi, driver_crocus, driver_rocket, driver_ethosu
++    driver_asahi, driver_crocus, driver_rocket, driver_ethosu, driver_xdroid
+   ],
+   install : true,
+   name_suffix : libname_suffix,
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+index b70b3a3..85c06ad 100644
+--- a/src/xdroid/compiler/xd_compile.c
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -12,6 +12,8 @@
+ #include "compiler/glsl_types.h"
+ 
+ const nir_shader_compiler_options xd_nir_options = {
++   /* st/mesa hands lowered IO; x-droid's gallium driver unlowers it (xd_gl.c) */
++   .io_options = nir_io_has_intrinsics,
+    .fuse_ffma32 = true,
+    .lower_fdiv = true,
+    .lower_ffract = true,
+-- 
+2.54.0 (Apple Git-157)
+

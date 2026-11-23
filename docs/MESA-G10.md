@@ -209,6 +209,40 @@ vtexcube.vert`), confirmed on the glass (quadrants, checker, border and
 diagonal in place on every face: the size fields hold beyond iOS's 4x4). Not yet: linear filtering and wrapping (the sampler
 words), mipmaps, other sizes and formats, more than one texture.
 
+**OpenGL ES 2.0, first slice (2026-11-23, `0024`): on the phone.** Mesa's
+GL stack (EGL on the surfaceless platform, GLES2, st/mesa, libgallium with
+the driver) built as shared libraries for the phone's musl userland
+(`scripts/host/build-mesa-phone.sh gl`, run with `scripts/host/
+gles-phone.sh`):
+
+- **Loader:** the render node's kernel driver is `powervr` (x-droid's
+  Apple variant of powervr), so a `powervr` DRM driver descriptor creates
+  the xdroid screen, which refuses anything but the A11's heaps.
+- **Caps** for ES2 (graphics, NPOT textures, separate blend equations,
+  GLSL ES 1.00, packed uniforms, 16 vertex buffers, triangle lists as the
+  native primitive: Mesa converts the other modes), and the state hooks
+  st/mesa calls (`xd_state.c`: blend, depth/stencil, scissors and so on
+  are accepted, drawing stays opaque without depth), a stream uploader.
+- **GL's NIR** (`xd_gl.c`): lowered IO turned back into variables (stray
+  variable IO of internal shaders lowered first, dead derefs removed,
+  outputs without a slot such as point size dropped), packed uniforms as
+  push constants, vertex attributes pulled from their buffers (address and
+  stride in the push constants, 32-bit float formats; one vertex shader
+  variant per vertex layout).
+- **Results:** `GL_RENDERER` "Apple A11 (G10)", `GL_VERSION` "OpenGL ES 2.0
+  Mesa 25.3.3"; `glClear` + `glReadPixels` exact (`33 66 cc ff` everywhere
+  for (0.2, 0.4, 0.8, 1)); a GLSL ES 1.00 triangle scene (the lab's plain
+  vertices, attribute + constant colour) **pixel-identical to Apple's
+  render** of the same vertices (`glReadPixels`' rows bottom-up).
+- Debugging on the phone: `gles-test` prints the faulting pc and lr as
+  library + file offset (add the code segment's address minus file offset,
+  `llvm-readelf -l`, before `llvm-symbolizer`); `XD_DEBUG=trace,nir,prep`
+  traces the driver.
+- Not yet: everything listed for the draw path above, plus uniforms over
+  128 bytes with the vertex attributes (one uniform load), integer and
+  normalized vertex formats, `glDrawArrays` from a first vertex other than
+  0, indexed draws, window surfaces (GBM/KMS) and Android.
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,

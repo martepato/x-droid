@@ -3,7 +3,11 @@
 # phase-1 Linux on the Mac: aarch64, statically linked against musl, so the
 # binaries run on the test ramdisk (busybox + musl) without any libraries.
 #
-#   scripts/host/build-mesa-phone.sh
+#   scripts/host/build-mesa-phone.sh        the driver's test tools (static)
+#   scripts/host/build-mesa-phone.sh gl     Mesa's GL stack (EGL, GLES2, libgallium
+#                                           with the driver; shared, musl) and
+#                                           tools/gles/gles-test; run them with
+#                                           scripts/host/gles-phone.sh
 #
 # Writes xd-cl-run and xd-draw in .cache/mesa-lineage/build-phone/src/gallium/
 # drivers/xdroid (scripts/host/pvr-xdtests.py --gallium and
@@ -14,14 +18,16 @@
 # Alpine's mirror. Homebrew's clang compiles against it through a wrapper
 # that hands the linker musl's and compiler-rt's start files explicitly
 # (there is no GCC installation for the target). Needs Homebrew's llvm and
-# lld, meson, ninja and the Mesa venv (scripts/host/build-mesa-mac.sh).
+# lld, meson, ninja and the Mesa venv (scripts/host/build-mesa-mac.sh); the GL
+# build also bison 3 (brew install bison) and fetches libdrm through Mesa's wrap.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 REPO=$PWD
 S=$REPO/.cache/musl-sysroot
 ALPINE=https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64
 PKGS="musl-1.2.6-r3 musl-dev-1.2.6-r3 linux-headers-7.0.0-r1 compiler-rt-22.1.3-r0
-libc++-dev-22.1.3-r0 libc++-static-22.1.3-r0 llvm-libunwind-static-22.1.3-r0"
+libc++-dev-22.1.3-r0 libc++-static-22.1.3-r0 llvm-libunwind-static-22.1.3-r0
+libc++-22.1.3-r0 llvm-libunwind-22.1.3-r0"
 LLVM=/opt/homebrew/opt/llvm/bin
 LLD=/opt/homebrew/opt/lld/bin/ld.lld
 log() { printf '\n==> %s\n' "$*"; }
@@ -35,6 +41,7 @@ for p in $PKGS; do
     tar xzf "$S/apk/$p.apk" -C "$S/root" 2>/dev/null || true
   fi
 done
+ln -sf libunwind.so.1 "$S/root/usr/lib/libunwind.so"
 RT=$S/root/usr/lib/llvm22/lib/clang/22/lib/aarch64-alpine-linux-musl
 [ -f "$RT/libclang_rt.builtins-aarch64.a" ] || { echo "ERROR: compiler-rt missing in $RT" >&2; exit 1; }
 
@@ -46,7 +53,7 @@ R="$S/root"
 RT="$RT"
 CC=$LLVM/clang
 common=(--target=aarch64-linux-musl --sysroot="\$R")
-case "\$(basename "\$0")" in *++*) CC=$LLVM/clang++; common+=(-stdlib=libc++ -nostdinc++ -isystem "\$R/usr/include/c++/v1") ;; esac
+case "\$(basename "\$0")" in *++*) CC=$LLVM/clang++; common+=(-nostdinc++ -isystem "\$R/usr/include/c++/v1") ;; esac
 link=1
 for a in "\$@"; do case "\$a" in -c|-E|-S|-M|-MM) link=0 ;; esac; done
 if [ \$link = 0 ]; then
@@ -62,6 +69,50 @@ exec "\$CC" "\${common[@]}" -fuse-ld=lld --ld-path=$LLD -static -nostartfiles -n
 EOF
 chmod +x "$S/cc-aarch64-musl"
 ln -sf cc-aarch64-musl "$S/c++-aarch64-musl"
+# the dynamic variant (Mesa's GL stack: shared libEGL, libGLESv2, libgallium;
+# the phone's ramdisk has musl's loader /lib/ld-musl-aarch64.so.1)
+cat > "$S/cc-aarch64-musl-dyn" <<EOF
+#!/bin/bash
+# clang for aarch64 Linux with musl, dynamic (written by build-mesa-phone.sh)
+R="$S/root"
+RT="$RT"
+CC=$LLVM/clang
+common=(--target=aarch64-linux-musl --sysroot="\$R" -fPIC)
+case "\$(basename "\$0")" in *++*) CC=$LLVM/clang++; common+=(-nostdinc++ -isystem "\$R/usr/include/c++/v1") ;; esac
+link=1 shared=0
+for a in "\$@"; do case "\$a" in -c|-E|-S|-M|-MM) link=0 ;; -shared) shared=1 ;; esac; done
+if [ \$link = 0 ]; then
+  exec "\$CC" "\${common[@]}" "\$@"
+fi
+cxx=()
+case "\$(basename "\$0")" in *++*) cxx=(-lc++ -lc++abi -lunwind) ;; esac
+start=("\$R/usr/lib/crti.o" "\$RT/clang_rt.crtbegin-aarch64.o")
+[ \$shared = 1 ] || start=("\$R/usr/lib/Scrt1.o" "\${start[@]}" -Wl,-dynamic-linker,/lib/ld-musl-aarch64.so.1)
+exec "\$CC" "\${common[@]}" -fuse-ld=lld --ld-path=$LLD -nostartfiles -nodefaultlibs \\
+  -L"\$R/usr/lib" "\${start[@]}" "\$@" \\
+  "\${cxx[@]}" -lc "\$RT/libclang_rt.builtins-aarch64.a" \\
+  "\$RT/clang_rt.crtend-aarch64.o" "\$R/usr/lib/crtn.o"
+EOF
+chmod +x "$S/cc-aarch64-musl-dyn"
+ln -sf cc-aarch64-musl-dyn "$S/c++-aarch64-musl-dyn"
+cat > "$S/aarch64-musl-dyn.cross" <<EOF
+[binaries]
+c = '$S/cc-aarch64-musl-dyn'
+cpp = '$S/c++-aarch64-musl-dyn'
+ar = '$LLVM/llvm-ar'
+strip = '$LLVM/llvm-strip'
+pkg-config = '/usr/bin/false'
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+
+[properties]
+needs_exe_wrapper = true
+EOF
+
 cat > "$S/aarch64-musl.cross" <<EOF
 [binaries]
 c = '$S/cc-aarch64-musl'
@@ -93,5 +144,27 @@ if [ ! -f "$B/build.ninja" ]; then
     -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dshader-cache=disabled \
     >/dev/null
 fi
-ninja -C "$B" src/gallium/drivers/xdroid/xd-cl-run src/gallium/drivers/xdroid/xd-draw >/dev/null
-file "$B/src/gallium/drivers/xdroid/xd-cl-run" "$B/src/gallium/drivers/xdroid/xd-draw"
+if [ "${1:-}" != gl ]; then
+  ninja -C "$B" src/gallium/drivers/xdroid/xd-cl-run src/gallium/drivers/xdroid/xd-draw >/dev/null
+  file "$B/src/gallium/drivers/xdroid/xd-cl-run" "$B/src/gallium/drivers/xdroid/xd-draw"
+  exit 0
+fi
+
+log "Mesa's GL stack (EGL surfaceless, GLES2, the xdroid gallium driver; shared)"
+export PATH="/opt/homebrew/opt/bison/bin:$PATH"
+G=.cache/mesa-lineage/build-gl
+if [ ! -f "$G/build.ninja" ]; then
+  meson setup "$G" .cache/mesa-lineage/src --cross-file "$S/aarch64-musl-dyn.cross" \
+    -Dbuildtype=debugoptimized -Dgallium-drivers=xdroid -Dvulkan-drivers= -Dplatforms= \
+    -Degl=enabled -Dgles2=enabled -Dgles1=disabled -Dopengl=true -Dglx=disabled -Dgbm=disabled \
+    -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dzlib=disabled -Dzstd=disabled \
+    -Dexpat=disabled -Dxmlconfig=disabled -Dshader-cache=disabled -Dallow-fallback-for=libdrm \
+    -Dlibdrm:intel=disabled -Dlibdrm:radeon=disabled -Dlibdrm:amdgpu=disabled \
+    -Dlibdrm:nouveau=disabled -Dlibdrm:vmwgfx=disabled -Dlibdrm:tests=false \
+    -Dlibdrm:man-pages=disabled -Dlibdrm:valgrind=disabled -Dlibdrm:cairo-tests=disabled >/dev/null
+fi
+ninja -C "$G" >/dev/null
+"$S/cc-aarch64-musl-dyn" -O2 -g -Wall -I.cache/mesa-lineage/src/include -o "$G/gles-test" \
+  tools/gles/gles-test.c -L"$G/src/egl" -L"$G/src/mesa/glapi/es2api" -lEGL -lGLESv2 \
+  -Wl,-rpath-link,"$G/src/gallium/targets/dri" -Wl,-rpath-link,"$G/subprojects/libdrm-2.4.123"
+file "$G/src/gallium/targets/dri/libgallium-25.3.3.so" "$G/gles-test"
