@@ -173,8 +173,8 @@ def texture(t, b, n):
         lod = ("level", t.get(b[6], 16))
     elif mode == 5:
         lod = ("bias", t.get(b[6], 16))
-    elif mode == 4:                                 # gradients: 4 x 32-bit
-        lod = ("grad", tuple(t.get(b[6] + 2 * i, 32) for i in range(4)))
+    elif mode == 4:                                 # gradients: dx, dy interleaved
+        lod = ("grad", tuple(t.get(b[6] + 2 * i, 32) for i in range(2 * len(coords))))
     else:
         raise Unsupported("LOD mode %d" % mode)
     if lod[0] == "level" and lod[1] in (0, 0x8000):  # fp16 or integer zero
@@ -182,12 +182,12 @@ def texture(t, b, n):
     offset = ref = None
     if n == 10:
         kind = b[9]
-        if kind & 0xc0 == 0xc0:
-            raise Unsupported("texture offset with compare")
+        x = b[8] & ~1                               # extra operand group
+        if kind & 0x80:                             # compare reference first,
+            ref = t.get(x, 32)                      # then the offset
+            x += 2
         if kind & 0x40:
-            offset = t.get(b[8] & ~1, 16)
-        if kind & 0x80:
-            ref = t.get(b[8] & ~1, 32)
+            offset = t.get(x, 16)
     gather = (b[4] >> 4) & 3 if b[4] & 0x40 else None
     key = (b[2] & 0xf, b[2] >> 4, dim, flag, icoord, coords, layer, lod, offset, ref, gather)
     k = 0

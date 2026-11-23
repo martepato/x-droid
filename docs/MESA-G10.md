@@ -88,10 +88,13 @@ fills (byte 64, 16 bytes per texture: width, height, depth/layers,
 levels; 4 textures, as uniforms above half 63 are not decoded), and
 coordinates and colours used in place instead of copied. **37 of 37
 pipelines match**, 27 with textures; fragment programs are now close to
-Apple's size (a texture sample: 38 bytes against 34). Not yet: offsets
-with compare, gradients on 3D/cube, interpolation qualifiers, 16-bit
-varyings, and the driver's side (the pipeline state for the varying
-layout, texture and sampler descriptors).
+Apple's size (a texture sample: 38 bytes against 34). Not yet:
+interpolation qualifiers, 16-bit varyings, and the driver's side (the
+pipeline state for the varying layout, texture and sampler descriptors).
+
+`0012` adds the last texture forms: compare with an offset or a level,
+gradients on 3D and cube textures, 3D offsets. **43 of 43 pipelines
+match** (33 with textures).
 
 ## The graphics driver (`src/gallium/drivers/xdroid`)
 

@@ -442,15 +442,17 @@ on ours (`tools/re/g10gfx.py`, 11 texture pipelines):
 | gather | byte 4 bit 6, component in 5:4 | `4f`, `5f` (y), `7f` (w); 4 results |
 | LOD mode | byte 5 bits 2:0 | the M1's: 0 implicit, 2 level from a 16-bit **uniform** (byte 6 its half; Apple's "level 0" and reads point at a uniform the driver keeps 0), 4 gradients, 5 bias, 6 level, in a 16-bit register (fp16, integer for reads) |
 | kill helpers | byte 5 bit 3 | on the program's last texture instruction (the M1's "kill") |
-| long form | byte 5 bit 7 (bit 6 always set) | byte 6 = the LOD register or uniform (half index; gradients: 4 x 32-bit there), `80`, byte 8 = the extra operand (half index \| 1), byte 9 = kind: offset `40`, compare `80`, plus the LOD operand: none `20`, fp16 register or gradients `10`, integer `30` (0 with compare) |
+| long form | byte 5 bit 7 (bit 6 always set) | byte 6 = the LOD register or uniform (half index; gradients there), `80`, byte 8 = the extra operand (half index \| 1; with compare and offset: the reference, then the offset), byte 9 = kind: offset `40`, compare `80`, plus the LOD operand: fp16 register or gradients `10`, integer `30`, none `20`, none with compare `0` (`c0` compare + offset, `90` compare + level, `50` offset + gradients) |
 
-- **Offsets** are packed 4-bit signed values, x in 3:0 and y in 7:4, in a
-  16-bit register (`mov_imm r2l, 0xe1` = (1, -2); (-8, 7) = `0x78`).
+- **Offsets** are packed 4-bit signed values, x in 3:0, y in 7:4, z in
+  11:8, in a 16-bit register (`mov_imm r2l, 0xe1` = (1, -2); (-8, 7) =
+  `0x78`; 3D (1, -1, 2) = `0x2f1`).
 - **Compare** (depth textures): the reference is a 32-bit register (the
   extra operand), one result (mask `01`); gather_compare uses the gather
   bits with it.
-- **Gradients:** dPdx and dPdy interleaved, (dx.x, dy.x, dx.y, dy.y): Apple
-  shuffles `gradient2d(col.xy, col.zw)` into that order.
+- **Gradients:** dPdx and dPdy interleaved, (dx.x, dy.x, dx.y, dy.y) and for
+  3D and cube (dx.z, dy.z) after them: Apple shuffles `gradient2d(col.xy,
+  col.zw)` into that order.
 - **Arrays:** the layer as a 16-bit integer right after the 32-bit
   coordinates, converted with convert mode 4 (float -> 16-bit unsigned,
   Apple's only use of that mode); Apple clamps the layer of reads to the

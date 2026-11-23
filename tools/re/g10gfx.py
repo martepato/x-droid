@@ -271,6 +271,39 @@ TESTS = [
      "   sampler s [[sampler(0)]]) { return t.sample(s, in.col.xyz, level(in.col.w)); }\n",
      GVS_COL3, GFS_COL + "layout(set = 0, binding = 0) uniform samplerCube t;\n" + FRAG_OUT +
      "void main() { o = textureLod(t, col.xyz, col.w); }\n", [4 * (N + 3)], {}),
+    ("texcmpoff", 6, VS_UVCOL[0],
+     FS_TEX % (MD, "return float4(t.sample_compare(s, in.uv, in.col.x, int2(1, -2)));"),
+     VS_UVCOL[1], UV_COL_IN + GD + FRAG_OUT +
+     "void main() { o = vec4(textureOffset(t, vec3(uv, col.x), ivec2(1, -2))); }\n",
+     [4 * (N + 3)], {}),
+    ("texcmplod", 6, VS_UVCOL[0],
+     FS_TEX % (MD, "return float4(t.sample_compare(s, in.uv, in.col.x, level(in.col.y)));"),
+     VS_UVCOL[1], UV_COL_IN + GD + FRAG_OUT +
+     "void main() { o = vec4(textureLod(t, vec3(uv, col.x), col.y)); }\n", [4 * (N + 3)], {}),
+    ("texgradoff", 6, VS_UVCOL[0],
+     FS_TEX % (MT, "return t.sample(s, in.uv, gradient2d(in.col.xy, in.col.zw), int2(2, 3));"),
+     VS_UVCOL[1], UV_COL_IN + GT + FRAG_OUT +
+     "void main() { o = textureGradOffset(t, uv, col.xy, col.zw, ivec2(2, 3)); }\n",
+     [4 * (N + 3)], {}),
+    ("texgrad3d", 6, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], texture3d<float> t [[texture(0)]],\n"
+     "   sampler s [[sampler(0)]]) { return t.sample(s, in.col.xyz,\n"
+     "   gradient3d(float3(in.uv, in.col.w), float3(in.col.w, in.uv))); }\n",
+     VS_UVCOL[1], UV_COL_IN + "layout(set = 0, binding = 0) uniform sampler3D t;\n" + FRAG_OUT +
+     "void main() { o = textureGrad(t, col.xyz, vec3(uv, col.w), vec3(col.w, uv)); }\n",
+     [4 * (N + 3)], {}),
+    ("texgradcube", 6, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], texturecube<float> t [[texture(0)]],\n"
+     "   sampler s [[sampler(0)]]) { return t.sample(s, in.col.xyz,\n"
+     "   gradientcube(float3(in.uv, in.col.w), float3(in.col.w, in.uv))); }\n",
+     VS_UVCOL[1], UV_COL_IN + "layout(set = 0, binding = 0) uniform samplerCube t;\n" + FRAG_OUT +
+     "void main() { o = textureGrad(t, col.xyz, vec3(uv, col.w), vec3(col.w, uv)); }\n",
+     [4 * (N + 3)], {}),
+    ("texoff3d", 4, VS_UVCOL[0],
+     "fragment float4 fs_t(V in [[stage_in]], texture3d<float> t [[texture(0)]],\n"
+     "   sampler s [[sampler(0)]]) { return t.sample(s, in.col.xyz, int3(1, -1, 2)); }\n",
+     GVS_COL3, GFS_COL + "layout(set = 0, binding = 0) uniform sampler3D t;\n" + FRAG_OUT +
+     "void main() { o = textureOffset(t, col.xyz, ivec3(1, -1, 2)); }\n", [4 * (N + 3)], {}),
     ("texsize", 0, VS_POS,
      "fragment float4 fs_t(Q in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
      "   return float4(t.get_width(), t.get_height(), 0, 1); }\n",
