@@ -21,6 +21,11 @@
  *                                the blend worked out on the CPU)); each must
  *                                equal the reference drawn with floats,
  *                                not indexed; OUT gets the reference
+ *   gles-test tex                textured quads against sampling worked out
+ *                                on the CPU: sizes (non-power-of-two, not
+ *                                square), formats, wrap modes, filters,
+ *                                mip levels, glGenerateMipmap, two
+ *                                samplers, eight texture units
  *   gles-test demo SECONDS [/dev/dri/card1]
  *                                show's display path with the latest
  *                                slices in one scene: two interpenetrating
@@ -104,6 +109,12 @@ static void crashed(int sig, siginfo_t *si, void *uc_)
    fprintf(stderr, "gles-test: signal %d at address %p\n", sig, si->si_addr);
    where("pc", uc->uc_mcontext.pc);
    where("lr", uc->uc_mcontext.regs[30]);
+   /* the frame-pointer chain: {previous fp, return address} records */
+   unsigned long *fp = (unsigned long *)uc->uc_mcontext.regs[29];
+   for (int i = 0; i < 16 && fp && ((unsigned long)fp & 7) == 0; ++i) {
+      where("frame", fp[1]);
+      fp = (unsigned long *)fp[0];
+   }
    _exit(128 + sig);
 }
 
@@ -129,6 +140,531 @@ static GLuint shader(GLenum type, const char *src)
       exit(1);
    }
    return s;
+}
+
+/* ---- tex: texturing against sampling worked out on the CPU ---- */
+
+/* a texture's texels as floats, and how GL samples them (2D, level 0 or a
+ * given level's array) */
+struct ref_tex {
+   int w, h;
+   const float *t; /* rgba per texel, row 0 first (t = 0) */
+   GLint wrap_s, wrap_t;
+};
+
+static int ref_wrap(int i, int n, GLint mode)
+{
+   if (mode == GL_REPEAT)
+      return ((i % n) + n) % n;
+   if (mode == GL_MIRRORED_REPEAT) {
+      int p = ((i % (2 * n)) + 2 * n) % (2 * n);
+      return p < n ? p : 2 * n - 1 - p;
+   }
+   return i < 0 ? 0 : i >= n ? n - 1 : i;
+}
+
+static void ref_texel(const struct ref_tex *r, int x, int y, float *o)
+{
+   x = ref_wrap(x, r->w, r->wrap_s);
+   y = ref_wrap(y, r->h, r->wrap_t);
+   memcpy(o, r->t + 4 * (y * r->w + x), 16);
+}
+
+static void ref_sample(const struct ref_tex *r, float u, float v, int linear, float *o)
+{
+   float x = u * r->w, y = v * r->h;
+   if (!linear) {
+      ref_texel(r, (int)floorf(x), (int)floorf(y), o);
+      return;
+   }
+   x -= 0.5f;
+   y -= 0.5f;
+   int x0 = (int)floorf(x), y0 = (int)floorf(y);
+   float fx = x - x0, fy = y - y0, a[4], b[4], c[4], d[4];
+   ref_texel(r, x0, y0, a);
+   ref_texel(r, x0 + 1, y0, b);
+   ref_texel(r, x0, y0 + 1, c);
+   ref_texel(r, x0 + 1, y0 + 1, d);
+   for (int k = 0; k < 4; ++k)
+      o[k] = (a[k] * (1 - fx) + b[k] * fx) * (1 - fy) + (c[k] * (1 - fx) + d[k] * fx) * fy;
+}
+
+static unsigned char to8(float f)
+{
+   return f <= 0 ? 0 : f >= 1 ? 255 : (unsigned char)(f * 255.0f + 0.5f);
+}
+
+static GLuint tex_vbo;
+
+/* a program sampling `nt` textures t0.. at v_uv; `body` sets gl_FragColor */
+static GLuint tex_prog(int nt, const char *body)
+{
+   char fs[2048];
+   int n = snprintf(fs, sizeof(fs), "precision mediump float;\nvarying vec2 v_uv;\n");
+   for (int i = 0; i < nt; ++i)
+      n += snprintf(fs + n, sizeof(fs) - n, "uniform sampler2D t%d;\n", i);
+   snprintf(fs + n, sizeof(fs) - n, "void main() { %s }\n", body);
+   GLuint p = glCreateProgram();
+   GLint ok;
+   glAttachShader(p, shader(GL_VERTEX_SHADER,
+                            "attribute vec2 a_pos;\nattribute vec2 a_uv;\nvarying vec2 v_uv;\n"
+                            "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); v_uv = a_uv; }\n"));
+   glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   glBindAttribLocation(p, 0, "a_pos");
+   glBindAttribLocation(p, 1, "a_uv");
+   glLinkProgram(p);
+   glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok)
+      die("link (tex)");
+   glUseProgram(p);
+   for (int i = 0; i < nt; ++i) {
+      char name[8];
+      snprintf(name, sizeof(name), "t%d", i);
+      glUniform1i(glGetUniformLocation(p, name), i);
+   }
+   return p;
+}
+
+/* the viewport covered by a quad with texture coordinates u0..u1, v0..v1 */
+static void tex_quad(float u0, float v0, float u1, float v1)
+{
+   const float q[24] = { -1, -1, u0, v0, 1, -1, u1, v0, 1, 1, u1, v1,
+                         -1, -1, u0, v0, 1, 1, u1, v1, -1, 1, u0, v1 };
+   glBindBuffer(GL_ARRAY_BUFFER, tex_vbo);
+   glBufferData(GL_ARRAY_BUFFER, sizeof(q), q, GL_STREAM_DRAW);
+   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void *)0);
+   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void *)8);
+   glEnableVertexAttribArray(0);
+   glEnableVertexAttribArray(1);
+   glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+static GLuint mk_tex(int unit, int w, int h, GLenum fmt, GLenum type, const void *data,
+                     GLint minf, GLint magf, GLint ws, GLint wt)
+{
+   GLuint t;
+   glGenTextures(1, &t);
+   glActiveTexture(GL_TEXTURE0 + unit);
+   glBindTexture(GL_TEXTURE_2D, t);
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   glTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, fmt, type, data);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minf);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, magf);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, ws);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wt);
+   return t;
+}
+
+static int tex_bad;
+
+/* the vw x vh viewport's RGB against exp (RGBA bytes, bottom row first) */
+static void tex_check(const char *name, int vw, int vh, const unsigned char *exp, int tol)
+{
+   static unsigned char got[W * H * 4];
+   int off = 0, worst = 0, first = -1;
+   glReadPixels(0, 0, vw, vh, GL_RGBA, GL_UNSIGNED_BYTE, got);
+   for (int i = 0; i < vw * vh; ++i) {
+      int d = 0;
+      for (int k = 0; k < 3; ++k)
+         d = d > abs(got[4 * i + k] - exp[4 * i + k]) ? d : abs(got[4 * i + k] - exp[4 * i + k]);
+      worst = worst > d ? worst : d;
+      if (d > tol) {
+         off++;
+         if (first < 0)
+            first = i;
+      }
+   }
+   printf("tex: %-40s %s (%d of %d pixels off, worst %d/255)\n", name,
+          off ? "DIFFERS" : worst ? "within tolerance" : "identical", off, vw * vh, worst);
+   if (off)
+      printf("   first at (%d,%d): got %02x%02x%02x, want %02x%02x%02x\n", first % vw, first / vw,
+             got[4 * first], got[4 * first + 1], got[4 * first + 2], exp[4 * first],
+             exp[4 * first + 1], exp[4 * first + 2]);
+   tex_bad += off != 0;
+}
+
+/* the reference image of a quad over vw x vh sampling r at u0..u1, v0..v1
+ * (alpha: the texel's alpha into r, g, b, as the alpha shader does) */
+static void tex_expect(unsigned char *exp, int vw, int vh, const struct ref_tex *r, float u0,
+                       float v0, float u1, float v1, int linear, int alpha)
+{
+   for (int y = 0; y < vh; ++y)
+      for (int x = 0; x < vw; ++x) {
+         float o[4];
+         ref_sample(r, u0 + (u1 - u0) * (x + 0.5f) / vw, v0 + (v1 - v0) * (y + 0.5f) / vh,
+                    linear, o);
+         for (int k = 0; k < 3; ++k)
+            exp[4 * (y * vw + x) + k] = to8(alpha ? o[3] : o[k]);
+         exp[4 * (y * vw + x) + 3] = 255;
+      }
+}
+
+static void tex_case(const char *name, const struct ref_tex *r, int vw, int vh, float u0,
+                     float v0, float u1, float v1, int linear, int alpha, int tol)
+{
+   static unsigned char exp[W * H * 4];
+   glViewport(0, 0, vw, vh);
+   glClear(GL_COLOR_BUFFER_BIT);
+   tex_quad(u0, v0, u1, v1);
+   tex_expect(exp, vw, vh, r, u0, v0, u1, v1, linear, alpha);
+   tex_check(name, vw, vh, exp, tol);
+}
+
+static float pat(int x, int y, int k)
+{
+   static const int m[4][3] = { { 37, 11, 5 }, { 13, 29, 3 }, { 7, 17, 41 }, { 23, 5, 19 } };
+   return ((x * m[k][0] + y * m[k][1] + (x ^ y) * m[k][2]) & 255) / 255.0f;
+}
+
+static int tex_suite(void)
+{
+   static unsigned char rgba[64 * 64 * 4], exp[W * H * 4];
+   static float f[64 * 64 * 4];
+   GLuint rgb_p, a_p;
+   char name[64];
+
+   glGenBuffers(1, &tex_vbo);
+   glClearColor(0, 0, 0, 1);
+   rgb_p = tex_prog(1, "gl_FragColor = vec4(texture2D(t0, v_uv).rgb, 1.0);");
+   a_p = tex_prog(1, "gl_FragColor = vec4(texture2D(t0, v_uv).aaa, 1.0);");
+
+   /* sizes, 1:1 and nearest: every texel exact */
+   static const int sizes[][2] = { { 37, 23 }, { 32, 8 }, { 8, 32 }, { 64, 64 }, { 5, 3 },
+                                   { 1, 1 } };
+   for (unsigned s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+      int w = sizes[s][0], h = sizes[s][1];
+      for (int y = 0; y < h; ++y)
+         for (int x = 0; x < w; ++x)
+            for (int k = 0; k < 4; ++k) {
+               f[4 * (y * w + x) + k] = to8(pat(x, y, k)) / 255.0f;
+               rgba[4 * (y * w + x) + k] = to8(pat(x, y, k));
+            }
+      GLuint t = mk_tex(0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba, GL_NEAREST, GL_NEAREST,
+                        GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+      struct ref_tex r = { w, h, f, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE };
+      snprintf(name, sizeof(name), "RGBA8 %dx%d, nearest, rgb", w, h);
+      glUseProgram(rgb_p);
+      tex_case(name, &r, w, h, 0, 0, 1, 1, 0, 0, 0);
+      snprintf(name, sizeof(name), "RGBA8 %dx%d, nearest, alpha", w, h);
+      glUseProgram(a_p);
+      tex_case(name, &r, w, h, 0, 0, 1, 1, 0, 1, 0);
+      glDeleteTextures(1, &t);
+   }
+
+   /* formats (16x16, 1:1): GL's unpacking, each component to 8 bits */
+   static const struct { const char *n; GLenum fmt, type; } fm[] = {
+      { "RGB565", GL_RGB, GL_UNSIGNED_SHORT_5_6_5 },
+      { "RGBA4444", GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4 },
+      { "RGBA5551", GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1 },
+      { "LUMINANCE", GL_LUMINANCE, GL_UNSIGNED_BYTE },
+      { "ALPHA", GL_ALPHA, GL_UNSIGNED_BYTE },
+      { "LUMINANCE_ALPHA", GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE },
+      { "RGB888", GL_RGB, GL_UNSIGNED_BYTE },
+   };
+   for (unsigned i = 0; i < sizeof(fm) / sizeof(fm[0]); ++i) {
+      const int w = 16, h = 16;
+      static unsigned char data[16 * 16 * 4];
+      for (int y = 0; y < h; ++y)
+         for (int x = 0; x < w; ++x) {
+            float *o = f + 4 * (y * w + x);
+            unsigned v = (unsigned)(x * 4111 + y * 7577 + (x ^ y) * 389) * 2654435761u >> 16;
+            unsigned b0 = v & 255, b1 = v >> 8 & 255, b2 = (v * 7) >> 3 & 255;
+            unsigned short *s16 = (unsigned short *)data + (y * w + x);
+            switch (i) {
+            case 0: *s16 = v; o[0] = (v >> 11) / 31.0f; o[1] = (v >> 5 & 63) / 63.0f;
+                    o[2] = (v & 31) / 31.0f; o[3] = 1; break;
+            case 1: *s16 = v; o[0] = (v >> 12) / 15.0f; o[1] = (v >> 8 & 15) / 15.0f;
+                    o[2] = (v >> 4 & 15) / 15.0f; o[3] = (v & 15) / 15.0f; break;
+            case 2: *s16 = v; o[0] = (v >> 11) / 31.0f; o[1] = (v >> 6 & 31) / 31.0f;
+                    o[2] = (v >> 1 & 31) / 31.0f; o[3] = v & 1; break;
+            case 3: data[y * w + x] = b0; o[0] = o[1] = o[2] = b0 / 255.0f; o[3] = 1; break;
+            case 4: data[y * w + x] = b0; o[0] = o[1] = o[2] = 0; o[3] = b0 / 255.0f; break;
+            case 5: data[2 * (y * w + x)] = b0; data[2 * (y * w + x) + 1] = b1;
+                    o[0] = o[1] = o[2] = b0 / 255.0f; o[3] = b1 / 255.0f; break;
+            case 6: data[3 * (y * w + x)] = b0; data[3 * (y * w + x) + 1] = b1;
+                    data[3 * (y * w + x) + 2] = b2; o[0] = b0 / 255.0f; o[1] = b1 / 255.0f;
+                    o[2] = b2 / 255.0f; o[3] = 1; break;
+            }
+         }
+      GLuint t = mk_tex(0, w, h, fm[i].fmt, fm[i].type, data, GL_NEAREST, GL_NEAREST,
+                        GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+      struct ref_tex r = { w, h, f, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE };
+      snprintf(name, sizeof(name), "%s 16x16, rgb", fm[i].n);
+      glUseProgram(rgb_p);
+      tex_case(name, &r, w, h, 0, 0, 1, 1, 0, 0, 1);
+      snprintf(name, sizeof(name), "%s 16x16, alpha", fm[i].n);
+      glUseProgram(a_p);
+      tex_case(name, &r, w, h, 0, 0, 1, 1, 0, 1, 1);
+      glDeleteTextures(1, &t);
+   }
+
+   /* wrapping: coordinates -1..2, two pixels per texel */
+   static const GLint wraps[][2] = { { GL_REPEAT, GL_MIRRORED_REPEAT },
+                                     { GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE },
+                                     { GL_CLAMP_TO_EDGE, GL_REPEAT } };
+   static const int wsz[][2] = { { 8, 8 }, { 6, 5 } };
+   glUseProgram(rgb_p);
+   for (unsigned s = 0; s < 2; ++s)
+      for (unsigned i = 0; i < 3; ++i) {
+         int w = wsz[s][0], h = wsz[s][1];
+         for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+               for (int k = 0; k < 4; ++k) {
+                  f[4 * (y * w + x) + k] = to8(pat(x * 9, y * 13, k)) / 255.0f;
+                  rgba[4 * (y * w + x) + k] = to8(pat(x * 9, y * 13, k));
+               }
+         GLuint t = mk_tex(0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba, GL_NEAREST, GL_NEAREST,
+                           wraps[i][0], wraps[i][1]);
+         struct ref_tex r = { w, h, f, wraps[i][0], wraps[i][1] };
+         static const char *wn[] = { "repeat/mirror", "mirror/clamp", "clamp/repeat" };
+         snprintf(name, sizeof(name), "wrap %s, %dx%d", wn[i], w, h);
+         tex_case(name, &r, 6 * w, 6 * h, -1, -1, 2, 2, 0, 0, 0);
+         glDeleteTextures(1, &t);
+      }
+
+   /* filtering */
+   {
+      const int w = 4, h = 4;
+      for (int i = 0; i < w * h * 4; ++i) {
+         rgba[i] = (unsigned char)(i * 53 + 17);
+         f[i] = rgba[i] / 255.0f;
+      }
+      GLuint t = mk_tex(0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba, GL_LINEAR, GL_LINEAR,
+                        GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+      struct ref_tex r = { w, h, f, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE };
+      tex_case("linear magnification 4x4 -> 64x64", &r, 64, 64, 0, 0, 1, 1, 1, 0, 3);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+      r.wrap_s = r.wrap_t = GL_REPEAT;
+      tex_case("linear magnification, repeat", &r, 64, 64, 0, 0, 1, 1, 1, 0, 3);
+      glDeleteTextures(1, &t);
+   }
+   {
+      const int w = 40, h = 40;
+      for (int y = 0; y < h; ++y)
+         for (int x = 0; x < w; ++x)
+            for (int k = 0; k < 4; ++k) {
+               f[4 * (y * w + x) + k] = to8(pat(x, y, k)) / 255.0f;
+               rgba[4 * (y * w + x) + k] = to8(pat(x, y, k));
+            }
+      struct ref_tex r = { w, h, f, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE };
+      GLuint t = mk_tex(0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba, GL_NEAREST, GL_LINEAR,
+                        GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+      tex_case("minified 40->16, min nearest, mag linear", &r, 16, 16, 0, 0, 1, 1, 0, 0, 0);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      tex_case("minified 40->16, min linear, mag nearest", &r, 16, 16, 0, 0, 1, 1, 1, 0, 3);
+      glDeleteTextures(1, &t);
+   }
+
+   /* mipmaps: each level its own colour */
+   {
+      static const unsigned char lc[6][4] = { { 255, 0, 0, 255 }, { 0, 255, 0, 255 },
+                                              { 0, 0, 255, 255 }, { 255, 255, 0, 255 },
+                                              { 0, 255, 255, 255 }, { 255, 0, 255, 255 } };
+      GLuint t;
+      glGenTextures(1, &t);
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_2D, t);
+      for (int l = 0; l < 6; ++l) {
+         int s = 32 >> l;
+         for (int i = 0; i < s * s; ++i)
+            memcpy(rgba + 4 * i, lc[l], 4);
+         glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+      }
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      static const GLint mf[] = { GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR_MIPMAP_LINEAR };
+      for (int m = 0; m < 2; ++m)
+         for (int l = 0; l < 4; ++l) {
+            int s = 32 >> l;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mf[m]);
+            glViewport(0, 0, s, s);
+            glClear(GL_COLOR_BUFFER_BIT);
+            tex_quad(0, 0, 1, 1);
+            for (int i = 0; i < s * s; ++i)
+               memcpy(exp + 4 * i, lc[l], 4);
+            snprintf(name, sizeof(name), "mip level %d (32 -> %d), %s", l, s,
+                     m ? "trilinear" : "nearest");
+            tex_check(name, s, s, exp, 3);
+         }
+      glDeleteTextures(1, &t);
+   }
+   /* glGenerateMipmap: level 2 = two rounds of 2x2 averages */
+   {
+      const int w = 32, h = 32;
+      static float l1[16 * 16 * 4];
+      for (int y = 0; y < h; ++y)
+         for (int x = 0; x < w; ++x)
+            for (int k = 0; k < 4; ++k)
+               rgba[4 * (y * w + x) + k] = to8(pat(x, y, k));
+      GLuint t = mk_tex(0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba, GL_NEAREST_MIPMAP_NEAREST,
+                        GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+      glGenerateMipmap(GL_TEXTURE_2D);
+      for (int y = 0; y < 16; ++y)
+         for (int x = 0; x < 16; ++x)
+            for (int k = 0; k < 4; ++k) {
+               int s = 0;
+               for (int j = 0; j < 4; ++j)
+                  s += rgba[4 * ((2 * y + j / 2) * w + 2 * x + j % 2) + k];
+               l1[4 * (y * 16 + x) + k] = to8(s / (4 * 255.0f)) / 255.0f;
+            }
+      for (int y = 0; y < 8; ++y)
+         for (int x = 0; x < 8; ++x) {
+            for (int k = 0; k < 4; ++k) {
+               float s = 0;
+               for (int j = 0; j < 4; ++j)
+                  s += l1[4 * ((2 * y + j / 2) * 16 + 2 * x + j % 2) + k];
+               exp[4 * (y * 8 + x) + k] = to8(s / 4);
+            }
+         }
+      glViewport(0, 0, 8, 8);
+      glClear(GL_COLOR_BUFFER_BIT);
+      tex_quad(0, 0, 1, 1);
+      tex_check("glGenerateMipmap, level 2 (32 -> 8)", 8, 8, exp, 1);
+      glDeleteTextures(1, &t);
+   }
+
+   /* two textures, two samplers: t0 nearest/clamp, t1 at 3x the
+    * coordinates with repeat */
+   {
+      static float f1[4 * 4 * 4];
+      static unsigned char d1[4 * 4 * 4];
+      for (int y = 0; y < 8; ++y)
+         for (int x = 0; x < 8; ++x)
+            for (int k = 0; k < 4; ++k) {
+               rgba[4 * (y * 8 + x) + k] = to8(pat(x, y, k));
+               f[4 * (y * 8 + x) + k] = rgba[4 * (y * 8 + x) + k] / 255.0f;
+            }
+      for (int i = 0; i < 64; ++i) {
+         d1[i] = (unsigned char)(i * 97 + 31);
+         f1[i] = d1[i] / 255.0f;
+      }
+      GLuint t0 = mk_tex(0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, rgba, GL_NEAREST, GL_NEAREST,
+                         GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+      GLuint t1 = mk_tex(1, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, d1, GL_NEAREST, GL_NEAREST,
+                         GL_REPEAT, GL_REPEAT);
+      GLuint p = tex_prog(2, "gl_FragColor = vec4(texture2D(t0, v_uv).rg, "
+                             "texture2D(t1, v_uv * 3.0).b, 1.0);");
+      struct ref_tex r0 = { 8, 8, f, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE };
+      struct ref_tex r1 = { 4, 4, f1, GL_REPEAT, GL_REPEAT };
+      glViewport(0, 0, 48, 48);
+      glClear(GL_COLOR_BUFFER_BIT);
+      tex_quad(0, 0, 1, 1);
+      for (int y = 0; y < 48; ++y)
+         for (int x = 0; x < 48; ++x) {
+            float a[4], b[4], u = (x + 0.5f) / 48, v = (y + 0.5f) / 48;
+            ref_sample(&r0, u, v, 0, a);
+            ref_sample(&r1, 3 * u, 3 * v, 0, b);
+            exp[4 * (y * 48 + x)] = to8(a[0]);
+            exp[4 * (y * 48 + x) + 1] = to8(a[1]);
+            exp[4 * (y * 48 + x) + 2] = to8(b[2]);
+         }
+      tex_check("two textures, two samplers", 48, 48, exp, 0);
+      glDeleteProgram(p);
+      glDeleteTextures(1, &t0);
+      glDeleteTextures(1, &t1);
+      glActiveTexture(GL_TEXTURE0);
+   }
+   /* eight texture units, 1x1 each: every one shows in some channel */
+   {
+      GLuint t[8];
+      unsigned char c[8][4];
+      for (int i = 0; i < 8; ++i) {
+         c[i][0] = (unsigned char)(20 + 29 * i);
+         c[i][1] = (unsigned char)(250 - 27 * i);
+         c[i][2] = (unsigned char)(90 + 17 * i);
+         c[i][3] = 255;
+         t[i] = mk_tex(i, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c[i], GL_NEAREST, GL_NEAREST,
+                       GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+      }
+      static const char *bodies[3] = {
+         "gl_FragColor = vec4(texture2D(t0, v_uv).r, texture2D(t1, v_uv).g, "
+         "texture2D(t2, v_uv).b, 1.0) + 0.0 * (texture2D(t3, v_uv) + texture2D(t4, v_uv) + "
+         "texture2D(t5, v_uv) + texture2D(t6, v_uv) + texture2D(t7, v_uv));",
+         "gl_FragColor = vec4(texture2D(t3, v_uv).r, texture2D(t4, v_uv).g, "
+         "texture2D(t5, v_uv).b, 1.0) + 0.0 * (texture2D(t0, v_uv) + texture2D(t1, v_uv) + "
+         "texture2D(t2, v_uv) + texture2D(t6, v_uv) + texture2D(t7, v_uv));",
+         "gl_FragColor = vec4(texture2D(t6, v_uv).r, texture2D(t7, v_uv).g, "
+         "texture2D(t0, v_uv).b, 1.0) + 0.0 * (texture2D(t1, v_uv) + texture2D(t2, v_uv) + "
+         "texture2D(t3, v_uv) + texture2D(t4, v_uv) + texture2D(t5, v_uv));",
+      };
+      static const int src[3][3] = { { 0, 1, 2 }, { 3, 4, 5 }, { 6, 7, 0 } };
+      for (int b = 0; b < 3; ++b) {
+         GLuint p = tex_prog(8, bodies[b]);
+         glViewport(0, 0, 8, 8);
+         glClear(GL_COLOR_BUFFER_BIT);
+         tex_quad(0, 0, 1, 1);
+         for (int i = 0; i < 64; ++i)
+            for (int k = 0; k < 3; ++k)
+               exp[4 * i + k] = c[src[b][k]][k];
+         snprintf(name, sizeof(name), "eight units, textures %d %d %d", src[b][0], src[b][1],
+                  src[b][2]);
+         tex_check(name, 8, 8, exp, 0);
+         glDeleteProgram(p);
+      }
+      glDeleteTextures(8, t);
+      glActiveTexture(GL_TEXTURE0);
+   }
+   /* cube maps: each face's texels through GL's face directions, 1:1
+    * (8x8: faces 128-byte aligned; 64x64: 16 KiB faces) */
+   static const char *dirs[6] = { "vec3(1.0, -tc, -sc)", "vec3(-1.0, -tc, sc)",
+                                  "vec3(sc, 1.0, tc)", "vec3(sc, -1.0, -tc)",
+                                  "vec3(sc, -tc, 1.0)", "vec3(-sc, -tc, -1.0)" };
+   static const int csz[2] = { 8, 64 };
+   for (int s = 0; s < 2; ++s) {
+      const int w = csz[s];
+      static float cf[6][64 * 64 * 4];
+      GLuint t;
+      glGenTextures(1, &t);
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_CUBE_MAP, t);
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+      for (int fc = 0; fc < 6; ++fc) {
+         for (int y = 0; y < w; ++y)
+            for (int x = 0; x < w; ++x)
+               for (int k = 0; k < 4; ++k) {
+                  rgba[4 * (y * w + x) + k] = to8(pat(x + 11 * fc, y + 7 * fc, k));
+                  cf[fc][4 * (y * w + x) + k] = rgba[4 * (y * w + x) + k] / 255.0f;
+               }
+         glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + fc, 0, GL_RGBA, w, w, 0, GL_RGBA,
+                      GL_UNSIGNED_BYTE, rgba);
+      }
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      for (int fc = 0; fc < 6; ++fc) {
+         char fs[512];
+         snprintf(fs, sizeof(fs),
+                  "precision mediump float;\nvarying vec2 v_uv;\nuniform samplerCube c;\n"
+                  "void main() { float sc = 2.0 * v_uv.x - 1.0, tc = 2.0 * v_uv.y - 1.0;\n"
+                  "gl_FragColor = vec4(textureCube(c, %s).rgb, 1.0); }\n", dirs[fc]);
+         GLuint p = glCreateProgram();
+         GLint ok;
+         glAttachShader(p, shader(GL_VERTEX_SHADER,
+                                  "attribute vec2 a_pos;\nattribute vec2 a_uv;\nvarying vec2 v_uv;\n"
+                                  "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); v_uv = a_uv; }\n"));
+         glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+         glBindAttribLocation(p, 0, "a_pos");
+         glBindAttribLocation(p, 1, "a_uv");
+         glLinkProgram(p);
+         glGetProgramiv(p, GL_LINK_STATUS, &ok);
+         if (!ok)
+            die("link (cube)");
+         glUseProgram(p);
+         glUniform1i(glGetUniformLocation(p, "c"), 0);
+         struct ref_tex r = { w, w, cf[fc], GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE };
+         static const char *fn[6] = { "+X", "-X", "+Y", "-Y", "+Z", "-Z" };
+         snprintf(name, sizeof(name), "cube %dx%d, face %s", w, w, fn[fc]);
+         tex_case(name, &r, w, w, 0, 0, 1, 1, 0, 0, 0);
+         glDeleteProgram(p);
+      }
+      glDeleteTextures(1, &t);
+   }
+   printf("tex: %s (GL error %#x)\n", tex_bad ? "FAILED" : "all as expected", glGetError());
+   return tex_bad != 0;
 }
 
 /* ---- show: a GL cube on the screen ---- */
@@ -1274,15 +1810,18 @@ int main(int argc, char **argv)
    struct sigaction sa = { .sa_sigaction = crashed, .sa_flags = SA_SIGINFO };
    sigaction(SIGSEGV, &sa, NULL);
    sigaction(SIGBUS, &sa, NULL);
+   setvbuf(stdout, NULL, _IONBF, 0);
    int tri = argc > 1 && !strcmp(argv[1], "tri");
    int demo = argc > 2 && !strcmp(argv[1], "demo");
    int showing = argc > 2 && (!strcmp(argv[1], "show") || demo);
    int suiting = !strcmp(argc > 1 ? argv[1] : "", "suite");
    int shot = argc > 2 && !strcmp(argv[1], "demo-shot");
    int lcheck = argc > 1 && !strcmp(argv[1], "load-check");
+   int texing = argc > 1 && !strcmp(argv[1], "tex");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
-   if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && strcmp(argv[1], "clear")) ||
+   if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing &&
+                    strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
                       "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT]\n");
@@ -1331,6 +1870,8 @@ int main(int argc, char **argv)
    if (lcheck)
       return load_check(argc > 2 ? atoi(argv[2]) : 8, argc > 3 ? atoi(argv[3]) : 64,
                         argc > 4 ? atoi(argv[4]) : 64);
+   if (texing)
+      return tex_suite();
    if (suiting) {
       glViewport(0, 0, W, H);
       return suite(argc > 2 ? argv[2] : NULL);

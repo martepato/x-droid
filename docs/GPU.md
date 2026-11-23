@@ -2448,6 +2448,40 @@ vec2 uv):
   sampler at +0x18: `000e0000 00c00780` (nearest, clamp; the A10's too).
   Texels are twiddled, Morton order with the y bit first (iOS's upload in
   the dump, as Orchard found on the A10).
+- **Textures and samplers decoded** (2026-11-23, from AGXMetalA11, offline;
+  checked on the GPU by `gles-test tex`, 61 cases):
+  - *Formats*: `AGX::G10::TextureFormatTable::chooseTextureFormatOBJC`
+    returns 96-byte records per `MTLPixelFormat`; they carry Asahi's channel
+    codes (R8G8B8A8 `0x28`, R5G6B5 `0x0b`, R4G4B4A4 `0x0c`, R5G5B5A1 `0x0e`,
+    R8 `0x00`, R8G8 `0x0a`; channel 0 in the lowest bits) and a type (unorm
+    0, snorm 1, float 4).
+  - *Image state* (`ImageStateEncoderGen3<G10>::ImageStateFields`, 24
+    bytes): word 0 = dimension (bits 0-2: 2 2D, 3 2D array, 5 3D, 6 cube)
+    \| twiddled << 3 \| channels << 5 \| type << 12 \| swizzle R, G, B, A
+    << 15, 18, 21, 24 (0-3 a channel, 4 one, 5 zero) \| width - 1 << 27 \|
+    height - 1 << 41 \| levels - 1 << 59 \| mipmapped << 63. Word 1 =
+    address >> 2 (16-byte aligned) \| layers - 1 << 46 (twiddled) or row
+    pitch / 16 - 1 << 46 (linear, with bit 63 and word 2 = the layer stride /
+    16) \| bit 62 (layers 16 KiB aligned) \| sRGB bits 44-45. iOS's
+    `0x0344050a` for RGBA8 is channels `0x28`, type 0, swizzle 0 1 2 3,
+    twiddled, 2D.
+  - *Twiddled levels* (`getLevelOffset`): level l is the level-0 size padded
+    to powers of two and halved l times (at least 1), levels back to back at
+    128-byte alignment. Inside a level the y and x address bits interleave,
+    y first, while both have bits, then the longer side's bits go on top
+    (the masks `agxsTwiddleAddressCommon` builds). A cube's faces each hold
+    the levels; a face is aligned to 16 KiB from 16 KiB up (word 1 bit 62),
+    else to 128 bytes (`getPlaneSize`: the layer size times 6).
+  - *Sampler* (`SamplerStateEncoderGen3<G10>`, 8 bytes): min and max LOD in
+    1/64 (bits 0-9, 10-19, at most 14), max anisotropy log2 20-22, mag
+    linear 23, min linear 25, mip nearest 27 / linear 28, wrap S, T, R at
+    29, 32, 35 (0 clamp to edge, 1 repeat, 2 mirrored repeat, 3 clamp to
+    border), pixel coordinates 38, compare function 39-41 (6 when unused),
+    compare enable 42: Asahi's M1 layout. A plain sampler's upper word is
+    `0x300`; the end-of-tile program's `0x340` adds pixel coordinates.
+  - *Loads* (`ESLStateLoadEncoder::addImageStateDMA` and the sampler's):
+    `opcode | first << 8 | count << 20 | address >> 2 << 26` (count 0 = 64),
+    `0x17` image states 24 bytes apart, `0x13` samplers 8 bytes apart.
 - Apple's fragment shaders end with the store for the pipeline's format
   (`g10-compile.py` compiles for BGRA8: `09 02 .. f0 ff`); the lab keeps
   the iterate/sample code and uses the store for the target format

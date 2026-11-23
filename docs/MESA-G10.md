@@ -418,6 +418,41 @@ a full-screen frame whose second cube is tested against depth reloaded
 from those pages is byte-identical to the one-pass frame, and differs
 from the frame without the depth test (the cubes overlap).
 
+**Textures (2026-11-23, `0037`):** OpenGL ES 2.0's texturing, from iOS's
+words (`docs/GPU.md` "Textures and samplers decoded"):
+- every sampled texture is twiddled, any size up to 4096 (the level padded
+  to powers of two, the image state holding the real size), with its mip
+  levels, in RGBA8 and its orders, RGBX, 565, 4444, 5551, L8, A8, LA8, R8
+  and RG8 (the format's swizzle composed with the view's);
+- samplers: nearest and linear filtering, mipmaps (nearest, linear), repeat,
+  mirrored repeat, clamp to edge and to border, LOD clamps;
+- up to 16 fragment textures and samplers (one load each, iOS's layout);
+- cube maps;
+- `glGenerateMipmap` on the CPU, as a box filter;
+- texture copies (`resource_copy_region`) on the CPU through the maps;
+- linear textures (render targets, imported buffers) sampled through the
+  linear image state.
+
+GL textures come from st/mesa with the render-target bind as well. The
+driver twiddles them, except for the formats it can render into linearly
+(BGRA8, the EGL pbuffer among them). Rendering into a twiddled texture is
+refused with an error, because the render job stores linear images only so
+far. The compiler takes a GL texture's unit from the instruction, as GL
+shaders have no texture variables by then. `gles-test tex` checks 61 cases
+pixel by pixel against sampling worked out on the CPU, all as expected:
+- sizes 37x23, 32x8, 8x32, 64x64, 5x3 and 1x1;
+- seven GL formats;
+- three wrap pairs, power of two and not;
+- linear magnification (within 1/255), and minification with each filter;
+- explicit mip levels, nearest and trilinear;
+- `glGenerateMipmap`;
+- two textures with different samplers;
+- eight units;
+- every face of 8x8 and 64x64 cubes.
+
+`XD_TEX_LINEAR=1` makes one-level textures linear: the same cases all as
+expected. The measured correction was the sampler stride: 8 bytes, not 16.
+
 **16-bit depth (2026-11-23, `0036`, kernel `0038`):** Z16 resources are
 stored as 16-bit unorm instead of 32-bit float: half the size
 (`XD_DEPTH16_SIZE`), the clear depth an integer, the render job told by
