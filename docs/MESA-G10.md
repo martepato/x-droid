@@ -85,7 +85,8 @@ gradients (2D), gathers (with component, offset, compare), 2D arrays,
 levels always in a register (Apple's mode 2 takes its level from a
 uniform), size and level queries from a push-constant block the driver
 fills (byte 64, 16 bytes per texture: width, height, depth/layers,
-levels; 4 textures, as uniforms above half 63 are not decoded), and
+levels; since then at byte 256 for 16 textures, all 256 uniform halves
+being reachable), and
 coordinates and colours used in place instead of copied. **37 of 37
 pipelines match**, 27 with textures; fragment programs are now close to
 Apple's size (a texture sample: 38 bytes against 34). Not yet:

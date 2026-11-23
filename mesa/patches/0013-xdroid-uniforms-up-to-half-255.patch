@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:08:45 +0100
+Subject: [PATCH] xdroid: uniforms up to half 255
+
+The uniform move keeps the uniform's half index bits 7:6 in byte 3 bits
+3:2 (Apple's code for a kernel with 20 buffers: c2 00 00 04 = u64).
+Push constants can now use all 512 bytes; the texture size/level block
+moves to byte 256, room for 16 textures.
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/xd_compile.c  | 2 +-
+ src/xdroid/compiler/xd_compiler.h | 7 +++----
+ src/xdroid/compiler/xd_pack.c     | 6 ++++--
+ 3 files changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+index 37c3ead..a62d699 100644
+--- a/src/xdroid/compiler/xd_compile.c
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -73,7 +73,7 @@ lower_tex_queries(nir_builder *b, nir_instr *instr, void *data)
+    if (ti < 0)
+       return false;
+    nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(tex->src[ti].src));
+-   if (var->data.binding >= 4)
++   if (var->data.binding >= 16)
+       return false; /* left to fail in selection */
+    unsigned base = XD_TEXINFO + 16 * var->data.binding;
+    b->cursor = nir_before_instr(instr);
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index 8133393..ef8da39 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -27,10 +27,9 @@
+ #define XD_LOW_HALVES 64
+ 
+ /* Byte offset of the texture size/level block in the push constants
+- * (xd_compile.c lower_tex_queries; the driver fills it): bytes 64-127, 4
+- * textures, as uniform moves reach halves 0-63 only (higher uniforms: not
+- * decoded) */
+-#define XD_TEXINFO 64
++ * (xd_compile.c lower_tex_queries; the driver fills it): bytes 256-511, 16
++ * bytes for each of 16 textures (uniform halves 128-255) */
++#define XD_TEXINFO 256
+ 
+ enum xd_ref_kind {
+    XD_REF_NONE = 0,
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index e5c84aa..df846fa 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -506,8 +506,10 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+          check(I->src[0].kind == XD_REF_UNIFORM);
+          for (unsigned p = 0; p < parts; ++p) {
+             unsigned d = I->dst.index + 2 * p, u = I->src[0].index + 2 * p;
+-            check(d < XD_NUM_HALVES && u < 64);
+-            put(out, 0x42 | (d << 8) | ((u & 0x3f) << 16), 4);
++            /* the uniform's half index bits 7:6 in byte 3 bits 3:2 (Apple:
++             * c2 00 00 04 = u64, buffers past the 16th) */
++            check(d < 64 && u < 256);
++            put(out, 0x42 | (d << 8) | ((u & 0x3f) << 16) | ((uint64_t)(u >> 6) << 26), 4);
+          }
+          break;
+       }
+-- 
+2.54.0 (Apple Git-157)
+

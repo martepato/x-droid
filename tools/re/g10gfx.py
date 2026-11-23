@@ -72,8 +72,8 @@ VS_POS = ("vertex Q vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer
           "   Q v; v.pos = p[vid]; return v; }\n")
 GVS_POS = PUSH1 + "void main() { gl_Position = pc.p.v[gl_VertexIndex]; }\n"
 # texture sizes: Apple's driver puts width, height in u0, u1 (halves 0-3);
-# ours: push constant byte 64 (half 32): width, height, depth, levels
-TEXINFO = {"uints": [(0, [37, 19]), (32, [37, 19, 1, 6])]}
+# ours: push constant byte 256 (half 128): width, height, depth, levels
+TEXINFO = {"uints": [(0, [37, 19]), (128, [37, 19, 1, 6])]}
 GT = "layout(set = 0, binding = 0) uniform sampler2D t;\n"
 # a small constant buffer: its contents in uniforms (Apple preloads Metal's
 # `constant T &x [[buffer(1)]]` there, from half 8; std430 puts the mat4 at

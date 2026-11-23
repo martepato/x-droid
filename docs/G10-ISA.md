@@ -123,7 +123,10 @@ operands.
     (sr80 `thread_position_in_grid.x` = `10 04`, sr48 = `30 00`), the M1's
     numbering.
   - moves: source in byte 2 (type 0 = uniform: `c2 00 04 00` = mov r0,
-    u2); bit 4 of byte 3 set = the destination is a uniform
+    u2), its half index bits 7:6 in byte 3 bits 3:2 (uniforms up to half
+    255: a kernel with 20 buffers reads buffer 16's address with `c2 00
+    00 04`; a register source above r31 the same way); bit 4 of byte 3
+    set = the destination is a uniform
     (`42 08 40 10` = u4 <- r0). **A register source without that bit is
     not a register copy** (on the phone, 2026-11-23): `42 18 42 00`, meant
     as r12 <- r1, left a wrong value in every kernel that used it. Apple's
