@@ -641,8 +641,20 @@ def job_dispatch(heap_pa):
             0, 0,                    # +0x3c: u64 sequence, must be below *(+0x44)
             fw_va(misc)]             # +0x44: -> u64 counter
     prog = ([0x2000000e, fw_va(stamp + 0xc), 0x11111111] + op41 + [0x101]
-            + [0x2000000e, fw_va(stamp), 0x44444444]
-            + [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0])
+            + [0x2000000e, fw_va(stamp), 0x44444444])
+    if os.environ.get("XD_CD_END", "ios") == "ios":
+        # iOS's tail (encoder 0xfffffff006b944d4): op 42 CDM end (op 41's
+        # launch records, +0x10, cmd+0x10, zero word, +0x34, kill flag; the
+        # stamp address and value; the address after the op), op 0x18 (end
+        # of program, retires the command). With op 43 (XD_CD_END=43, what
+        # every lab job used) the kernel driver's second compute command on
+        # the same firmware boot was consumed but never started.
+        off42 = 4 * len(prog)
+        prog += [0x2a, fw_va(misc + 0x100), 0x5a5a, 0, fw_va(misc + 0x10), 0, 0,
+                 fw_va(stamp + 4), 0x22222222, fw_va(useq + off42 + 0x2c), fw_va(misc + 0x10),
+                 0x40000018]
+    else:
+        prog += [0x2b, 0, 0, fw_va(stamp + 4), 0x22222222, 0, 0, 0]
     keep = [x for x in job_compute2()
             if not x.startswith(("heap %#x " % (cmd + 0x1e8), "heap %#x " % (cmd + 0x1ec),
                                  "heap %#x " % useq, "heap %#x " % (useq + 0xc)))]

@@ -120,7 +120,9 @@ u32 gfx_frame_3d_done(u32 k);
  * a client's CDM control stream (launch words, barriers, the terminate
  * 0x80000000) at stream_va in the client's VM: gpu-lab.py job_dispatch's
  * command and microsequence (stamp, op 41 CDM start, wait for compute done,
- * stamp, op 43 finalize), which ran every g10test kernel on the phone. The
+ * stamp), which ran every g10test kernel on the phone, with iOS's tail
+ * (op 42 CDM end, op 0x18 end of program) instead of the lab's op 43
+ * finalize, after which no second command ran on the same firmware boot. The
  * client's stream, state programs, shaders, uniforms and buffers are all
  * its own; the command needs no GPU mappings of the kernel's.
  *

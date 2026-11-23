@@ -245,16 +245,18 @@ scripts/host/phone-session.sh run        # 86 kernels, 4 renders; report in logs
   changed, and in the emulator our mains give Apple's vertex outputs on
   the job's own data and Apple's tile values.
 
-Not covered until the driver: spilling (scratch memory), textures beyond
-the lab's 4x4 RGBA8, the other render-target formats.
+Not covered until the driver: spilling (scratch memory; no test kernel
+spills since `0017`), textures beyond the lab's 4x4 RGBA8, the other
+render-target formats.
 
 **Result on the phone (2026-11-23):**
 
 - **Compute: 85 of 86 kernels match the emulator** on the GPU, the
   r32-and-up kernels (regs48, sel40, mad40, ...) and the compare-select
-  immediates included. The one miss is `spill160`, the only kernel that
-  spills: it reads back zeros because the lab sets up no scratch memory
-  (expected; the GPU carried on with the next job).
+  immediates included. The one miss, `spill160`, read back zeros. It was
+  put down to missing scratch memory, wrongly: it no longer spills since
+  `0017`, and through the driver it matches (stage 2 below); the lab-side
+  cause is not looked into.
 - **Graphics: all four render modes pixel-identical** to Apple's shaders
   (plain, per-vertex colour, texture, cube with depth and culling), after
   one fix the GPU found: the colour mode first differed in 13 of 124
@@ -270,7 +272,10 @@ the lab's 4x4 RGBA8, the other render-target formats.
    with Apple's output.
 2. **Compute on the phone** (phase-1 Linux, kexec loop): the kernel
    interface's buffers, VMs and compute submits on our driver; a compiled
-   shader writes memory.
+   shader writes memory. **Done (2026-11-23):** all 86 test kernels from
+   our compiler run through powervr's UAPI with Apple compute jobs and
+   match the emulator, synchronous and queued (`docs/GPU-DRIVER.md` K4a,
+   `scripts/host/pvr-xdtests.py`).
 3. **Rendering:** a triangle, then the cube, through OpenGL ES on the
    display driver (phase-1 Linux).
 4. **Android:** the driver in the LineageOS build (`TARGET_GRAPHICS :=

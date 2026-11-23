@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
-Date: Mon, 23 Nov 2026 18:25:05 +0100
+Date: Mon, 23 Nov 2026 18:41:27 +0100
 Subject: [PATCH] drm/imagination: x-droid: Apple A11: compute jobs from
  userspace
 
@@ -14,20 +14,22 @@ render does. Synchronous without a context; queued on a compute
 context's entity (CREATE_CONTEXT now also makes Apple compute contexts)
 with sync operations and fences otherwise, on the same device-wide
 scheduler as renders. The compute queue and command are set up at
-firmware init, independent of the self-test.
+firmware init, independent of the self-test. A job that does not
+complete logs what the firmware wrote (stamps, op 41's words, ring and
+event indices, the GPU MMU's fault registers).
 
 The A11 has no PDS: the PDS code/data heap moves to 0x17_0000_0000 as
 the state data heap, the base of the state programs' indirect uniform
 loads (GPU+0x11874), so a client's state program can load its uniforms
 as the lab's did.
 ---
- drivers/gpu/drm/imagination/pvr_apple.c   | 172 ++++++++++++++++------
+ drivers/gpu/drm/imagination/pvr_apple.c   | 201 +++++++++++++++++-----
  drivers/gpu/drm/imagination/pvr_apple.h   |  30 +++-
  drivers/gpu/drm/imagination/pvr_context.c |   5 +-
- 3 files changed, 159 insertions(+), 48 deletions(-)
+ 3 files changed, 188 insertions(+), 48 deletions(-)
 
 diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
-index 087b180ba..b67da241b 100644
+index 087b180ba..a004be1da 100644
 --- a/drivers/gpu/drm/imagination/pvr_apple.c
 +++ b/drivers/gpu/drm/imagination/pvr_apple.c
 @@ -130,6 +130,7 @@ struct pvr_apple {
@@ -85,7 +87,7 @@ index 087b180ba..b67da241b 100644
  static_assert(sizeof(struct pvr_apple_render) == 64);
  
  /* Check a render job's command stream; fill the target it describes. */
-@@ -1197,12 +1184,68 @@ static int pvr_apple_render(struct pvr_apple *apple, struct pvr_vm_context *vm_c
+@@ -1197,12 +1184,97 @@ static int pvr_apple_render(struct pvr_apple *apple, struct pvr_vm_context *vm_c
  	return err;
  }
  
@@ -104,6 +106,34 @@ index 087b180ba..b67da241b 100644
 +	    c->stream_va % 16 || !pvr_find_heap_containing(pvr_dev, c->stream_va, 16))
 +		return -EINVAL;
 +	return 0;
++}
++
++/*
++ * After a compute job that did not complete: what the firmware wrote. The
++ * stamps (0x11111111 started, 0x44444444 after compute done, 0x22222222
++ * finalized, the completion record), op 41's words (its zero words, the
++ * counter, the launch records), ring 2's and the event ring's indices, the
++ * in-flight count and the GPU MMU's fault registers.
++ */
++static void pvr_apple_compute_dump(struct pvr_apple *apple)
++{
++	const u32 S = GFX_COMPUTE_BASE, cmd = S + 0x4000, stamp = S + 0xd000, misc = S + 0x10000;
++	const u32 *h = apple->heap;
++
++	dev_err(apple->dev, "compute: stamps %08x %08x %08x %08x %08x, cmd +0x274 %08x +0x2bc %08x\n",
++		h[(stamp + 0xc) / 4], h[stamp / 4], h[(stamp + 4) / 4], h[(stamp + 8) / 4],
++		h[(stamp + 0x10) / 4], h[(cmd + 0x274) / 4], h[(cmd + 0x2bc) / 4]);
++	dev_err(apple->dev, "compute: counter %08x %08x, zero words %08x %08x %08x %08x, launch %*ph\n",
++		h[misc / 4], h[(misc + 4) / 4], h[(misc + 0x10) / 4], h[(misc + 0x14) / 4],
++		h[(misc + 0x18) / 4], h[(misc + 0x1c) / 4], 0x30, apple->heap + misc + 0x100);
++	dev_err(apple->dev, "compute: ring 2 idx %*ph, events %08x/%08x, in flight %08x\n",
++		0x28, apple->heap + GFX_RING_IDX(2), h[(GFX_EVENT_IDX + 0x20) / 4],
++		h[GFX_EVENT_IDX / 4], h[HEAP_X_INFLIGHT / 4]);
++	dev_err(apple->dev, "compute: cmd %*ph, ctx %08x fence %08x %08x\n", 0x20, apple->heap + cmd,
++		h[(S + 0x8000) / 4], h[(S + 0xe000) / 4], h[(S + 0xe008) / 4]);
++	dev_err(apple->dev, "compute: GPU MMU fault %08x status %08x info %08x va>>8 %08x\n",
++		pvr_cr_read32(apple->pvr_dev, 0x17018), pvr_cr_read32(apple->pvr_dev, 0x17028),
++		pvr_cr_read32(apple->pvr_dev, 0x17040), pvr_cr_read32(apple->pvr_dev, 0x17044));
 +}
 +
 +static int pvr_apple_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx,
@@ -136,6 +166,7 @@ index 087b180ba..b67da241b 100644
 +			apple->wedged = true;
 +			dev_err(apple->dev, "client compute job (run %u, stream %#llx) did not complete: %d\n",
 +				k, stream_va, err);
++			pvr_apple_compute_dump(apple);
 +		} else {
 +			dev_dbg(apple->dev, "client compute job (run %u): %lld us\n", k, us);
 +		}
@@ -154,7 +185,7 @@ index 087b180ba..b67da241b 100644
  	struct gfx_target t;
  	u32 rgba[4];
  	u64 stream_va, target_va;
-@@ -1215,7 +1258,7 @@ static const char *pvr_apple_fence_driver_name(struct dma_fence *fence)
+@@ -1215,7 +1287,7 @@ static const char *pvr_apple_fence_driver_name(struct dma_fence *fence)
  
  static const char *pvr_apple_fence_timeline_name(struct dma_fence *fence)
  {
@@ -163,7 +194,7 @@ index 087b180ba..b67da241b 100644
  }
  
  static const struct dma_fence_ops pvr_apple_fence_ops = {
-@@ -1243,7 +1286,9 @@ static struct dma_fence *pvr_apple_run_job(struct drm_sched_job *sched_job)
+@@ -1243,7 +1315,9 @@ static struct dma_fence *pvr_apple_run_job(struct drm_sched_job *sched_job)
  		       ++apple->fence_seqno);
  
  	err = sched_job->s_fence->finished.error;	/* a failed dependency, a killed entity */
@@ -174,7 +205,7 @@ index 087b180ba..b67da241b 100644
  		err = pvr_apple_render(apple, job->vm_ctx, &job->t, job->rgba, job->stream_va,
  				       job->target_va);
  	if (err)
-@@ -1295,7 +1340,7 @@ static int pvr_apple_sched_init(struct pvr_apple *apple)
+@@ -1295,7 +1369,7 @@ static int pvr_apple_sched_init(struct pvr_apple *apple)
  	return err;
  }
  
@@ -183,7 +214,7 @@ index 087b180ba..b67da241b 100644
  int pvr_apple_context_init(struct pvr_context *ctx)
  {
  	struct pvr_apple *apple = ctx->pvr_dev->apple;
-@@ -1327,10 +1372,14 @@ void pvr_apple_context_fini(struct pvr_context *ctx)
+@@ -1327,10 +1401,14 @@ void pvr_apple_context_fini(struct pvr_context *ctx)
  	ctx->apple_entity = NULL;
  }
  
@@ -202,7 +233,7 @@ index 087b180ba..b67da241b 100644
  {
  	struct drm_pvr_sync_op *sync_ops = NULL;
  	struct pvr_apple_job *job;
-@@ -1341,7 +1390,8 @@ static int pvr_apple_queue_render(struct pvr_device *pvr_dev, struct pvr_file *p
+@@ -1341,7 +1419,8 @@ static int pvr_apple_queue_render(struct pvr_device *pvr_dev, struct pvr_file *p
  	ctx = pvr_context_lookup(pvr_file, args->context_handle);
  	if (!ctx)
  		return -EINVAL;
@@ -212,7 +243,7 @@ index 087b180ba..b67da241b 100644
  		err = -EINVAL;
  		goto out_put_ctx;
  	}
-@@ -1358,10 +1408,15 @@ static int pvr_apple_queue_render(struct pvr_device *pvr_dev, struct pvr_file *p
+@@ -1358,10 +1437,15 @@ static int pvr_apple_queue_render(struct pvr_device *pvr_dev, struct pvr_file *p
  	}
  	job->apple = pvr_dev->apple;
  	job->vm_ctx = pvr_vm_context_get(ctx->vm_ctx);
@@ -232,7 +263,7 @@ index 087b180ba..b67da241b 100644
  
  	err = drm_sched_job_init(&job->base, ctx->apple_entity, 1, NULL,
  				 from_pvr_file(pvr_file)->client_id);
-@@ -1405,30 +1460,34 @@ static int pvr_apple_queue_render(struct pvr_device *pvr_dev, struct pvr_file *p
+@@ -1405,30 +1489,34 @@ static int pvr_apple_queue_render(struct pvr_device *pvr_dev, struct pvr_file *p
   * @pvr_file: The client.
   * @args: The ioctl's arguments.
   *
@@ -279,7 +310,7 @@ index 087b180ba..b67da241b 100644
  	struct pvr_apple_render r;
  	struct drm_pvr_job job;
  	struct gfx_target t;
-@@ -1440,6 +1499,29 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+@@ -1440,6 +1528,29 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
  				    args->jobs.stride);
  	if (err)
  		return err;
@@ -309,7 +340,7 @@ index 087b180ba..b67da241b 100644
  	if (job.type != DRM_PVR_JOB_TYPE_GEOMETRY || job.flags ||
  	    job.hwrt.set_handle || job.hwrt.data_index || job.cmd_stream_len != sizeof(r))
  		return -EINVAL;
-@@ -1452,7 +1534,7 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+@@ -1452,7 +1563,7 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
  	if (job.context_handle) {
  		if (r.vm_context_handle)
  			return -EINVAL;

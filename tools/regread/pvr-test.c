@@ -6,11 +6,12 @@
  *   pvr-test [/dev/dri/renderD128]
  *
  * Queries the GPU and its heaps, creates a VM context and a buffer object,
- * writes the buffer through its CPU mapping, maps it into the VM in two
- * heaps, checks that mappings outside the heaps and over the kernel's GPU
- * addresses are refused, unmaps, destroys everything, and checks that the
- * job ioctls not translated yet are still refused. Prints each step; exits
- * 1 at the first unexpected result.
+ * writes the buffer through its CPU mapping, maps it into the VM in three
+ * heaps (general, USC code, state data), checks that mappings outside the
+ * heaps and over the kernel's GPU addresses are refused, unmaps, creates
+ * and destroys a render and a compute context (K2c-4, K4a), checks that a
+ * transfer context is refused, and destroys everything. Prints each step;
+ * exits 1 at the first unexpected result.
  *
  * Freestanding: raw aarch64 Linux syscalls, no libc, static.
  */
@@ -156,16 +157,32 @@ static void run(int argc, char **argv)
 
 	step("VM_MAP at the general heap's base", vm_map(vm.handle, bo.handle, heaps[0].base), 0);
 	step("VM_MAP at the USC code heap's base", vm_map(vm.handle, bo.handle, heaps[2].base), 0);
+	step("VM_MAP at the state data heap's base (PDS heap, 0x17_0000_0000)",
+	     heaps[1].base == 0x1700000000ULL ? vm_map(vm.handle, bo.handle, heaps[1].base) : -1, 0);
 	step("VM_MAP at GPU VA 0x15_0000_0000 (kernel data pages, outside the heaps)",
 	     vm_map(vm.handle, bo.handle, 0x1500000000ULL), -EINVAL);
 	step("VM_MAP at GPU VA 0x11_0000_0000 (kernel shader page, outside the heaps)",
 	     vm_map(vm.handle, bo.handle, 0x1100000000ULL), -EINVAL);
 	step("VM_UNMAP general heap", vm_unmap(vm.handle, heaps[0].base), 0);
 	step("VM_UNMAP USC code heap", vm_unmap(vm.handle, heaps[2].base), 0);
+	step("VM_UNMAP state data heap", vm_unmap(vm.handle, heaps[1].base), 0);
 
-	ctx.type = 0;		/* render */
-	ctx.vm_context_handle = vm.handle;
-	step("CREATE_CONTEXT (not translated yet)", xioctl(X_IOCTL_PVR_CREATE_CONTEXT, &ctx), -EOPNOTSUPP);
+	/* Apple contexts (K2c-4, K4a): render and compute, no transfer */
+	for (i = 0; i < 3; i++) {
+		static const char *const what[3] = { "CREATE_CONTEXT render", "CREATE_CONTEXT compute",
+						     "CREATE_CONTEXT transfer (none on the A11)" };
+		struct x_pvr_destroy_context_args dc = { 0, 0 };
+		long err;
+
+		ctx.type = i;
+		ctx.vm_context_handle = vm.handle;
+		err = xioctl(X_IOCTL_PVR_CREATE_CONTEXT, &ctx);
+		step(what[i], err, i < 2 ? 0 : -EINVAL);
+		if (!err) {
+			dc.handle = ctx.handle;
+			step("DESTROY_CONTEXT", xioctl(X_IOCTL_PVR_DESTROY_CONTEXT, &dc), 0);
+		}
+	}
 
 	sys6(SYS_munmap, map, BO_SIZE, 0, 0, 0, 0);
 	cl.handle = bo.handle;

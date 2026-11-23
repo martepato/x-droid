@@ -14,12 +14,12 @@ over the USB network (the Mac is 172.16.42.2) and runs with
 `pvr-compute run` (one synchronous job per kernel) or, with --queue,
 `pvr-compute queue` (all queued at once on a compute context). The results
 come back the same way (wget --post-file), or through the console
-(base64) if the phone's wget cannot post.
+(base64) when the phone's wget posts nothing (its busybox does).
 
 Needs: the phone in Linux on a kernel with Apple compute jobs (phase-1
 patches 0032-0033) and pvr-compute in its ramdisk, the console server, the
-USB network. spill160 needs scratch memory, which compute jobs do not set
-up yet: its output is expected to stay zero.
+USB network. Compute jobs set up no scratch memory yet: a kernel that
+spills would fail (none of the test kernels does).
 """
 import base64
 import http.server
@@ -33,7 +33,6 @@ import threading
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 HOST, PORT = "172.16.42.2", 8643
-NEEDS_SCRATCH = {"spill160"}
 
 
 def load_lab():
@@ -130,7 +129,7 @@ def main():
                   % (url, mode, url), timeout=1200)
     print("\n".join(l for l in log.splitlines() if l.strip() and not l.startswith("[")))
     results = Server.posted.get("/results.bin")
-    if results is None:
+    if not results:     # busybox's wget posted an empty body on the phone
         print("(results not posted: fetching them through the console)")
         b64 = console("base64 /tmp/results.bin", timeout=600)
         results = base64.b64decode("".join(l.strip() for l in b64.splitlines()
@@ -148,11 +147,9 @@ def main():
             ok, why = g.compare(c["types"], opts, c["expect"], got)
             verdict = "MATCHES THE EMULATOR" if ok else "differs: %s" % why.replace(
                 "Apple", "emulator").replace("ours", "GPU")
-        if not ok and c["name"] in NEEDS_SCRATCH:
-            verdict += " (expected: needs scratch memory)"
         print("%-10s %s" % (c["name"], verdict))
         good += ok
-        bad += not ok and c["name"] not in NEEDS_SCRATCH
+        bad += not ok
     print("== %d match, %d do not (%s, through the driver)" % (good, len(cases) - good, mode))
     sys.exit(1 if bad else 0)
 

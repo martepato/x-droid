@@ -841,7 +841,7 @@ the common path (`0xf42c`) adds 4 for the op word.
 | 16 / 17 | load 32 / 64 bits from memory into the register file |
 | 21 / 23 / 30 | compare / add immediate / conditional relative jump |
 | 34-42 | large ops with many pointers (data-master starts, presumably) |
-| 43 | **finalize**, 0x20 bytes: retires the command (`0x13814`) and stores `[+0x10]` at address `[+0x0c]` |
+| 43 | **finalize**, 0x20 bytes: retires the command (`0x13814`) and stores `[+0x10]` at address `[+0x0c]`; a compute command ended with it leaves the next compute command on the same firmware boot taken from the ring but never started (2026-11-23, GPU-DRIVER.md K4a): end with op 42 + op 0x18 as iOS |
 | 44 | touches GPU registers around `0x18030` after `0x12732` |
 | 2, 7, 13, 18-20, 28, 29, 40 | invalid: "Unknown SKU command type" |
 

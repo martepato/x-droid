@@ -976,7 +976,8 @@ void gfx_frame_3d(u8 *heap, u32 k)
  * gpu-lab.py job_compute2 + job_dispatch, at heap offset base: the queue
  * (base), its command ring (+0x3000), the type-3 command (+0x4000), its
  * scheduling entries (+0x6000), context state (+0x8000) and context chain
- * (+0x9000..), the microsequence (+0xc000), stamps (+0xd000), fence words
+ * (+0x9000..), the microsequence (+0xc000; iOS's tail: op 42, op 0x18),
+ * stamps (+0xd000), fence words
  * (+0xe000, +0xf000) and op 41's counter, zero words and launch records
  * (+0x10000).
  */
@@ -984,7 +985,7 @@ void gfx_compute_init(u8 *heap, u32 base, u32 ent)
 {
 	const u32 S = base, q = S, cmd = S + 0x4000, ctx = S + 0x8000, useq = S + 0xc000;
 	const u32 stamp = S + 0xd000, misc = S + 0x10000;
-	u32 prog[40], n = 0;
+	u32 prog[48], n = 0, off42;
 
 #define W(v) (prog[n++] = (u32)(v))
 #define ST(o, v) do { W(0x2000000e); W(gfx_fw_va(stamp + (o))); W(v); } while (0)
@@ -1003,8 +1004,18 @@ void gfx_compute_init(u8 *heap, u32 base, u32 ent)
 	W(gfx_fw_va(misc));			/* +0x44: -> u64 counter (1) */
 	W(0x101);				/* wait: compute done */
 	ST(0, 0x44444444);
-	/* op 43: finalize (retires the command), stores 0x22222222 */
-	W(0x2b); W(0); W(0); W(gfx_fw_va(stamp + 4)); W(0x22222222); W(0); W(0); W(0);
+	/*
+	 * op 42: CDM end (iOS's encoder 0xfffffff006b944d4; op 41's launch
+	 * records, cmd+0x10, zero word, +0x34 and kill flag again, the stamp
+	 * address and value, the address after the op), then op 0x18 (end of
+	 * program: retires the command). The lab's op 43 (a finalize that also
+	 * retires) left the next compute command consumed but never started.
+	 */
+	off42 = 4 * n;
+	W(0x2a); W(gfx_fw_va(misc + 0x100)); W(0x5a5a); W(0); W(gfx_fw_va(misc + 0x10)); W(0);
+	W(0); W(gfx_fw_va(stamp + 4)); W(0x22222222); W(gfx_fw_va(useq + off42 + 0x2c));
+	W(gfx_fw_va(misc + 0x10));
+	W(0x40000018);
 #undef ST
 #undef W
 

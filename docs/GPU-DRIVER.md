@@ -27,7 +27,7 @@ userspace (the compiler), not for the kernel.
 | K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube + whole panel: **runs on the phone** (patches 0006-0007 + `m1n1-patches/0001`, 2026-11-22) |
 | K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands; steps K2a-K2d below | **done** (2026-11-22): K2a-K2d run on the phone; renders from userspace through contexts and syncobjs |
 | K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches"); steps K3a-K3d below | **done** (2026-11-22): the A11's pipe is iOS's block-structured UP pipe, not the A9/A10's ADBE; KMS driver `apple-h10p`, the cube full screen at 60 fps without tearing |
-| K4 | The interface Mesa's driver needs, starting with compute (`docs/MESA-G10.md` stage 2): K4a below | K4a built and host-tested (2026-11-23), not yet on the phone |
+| K4 | The interface Mesa's driver needs, starting with compute (`docs/MESA-G10.md` stage 2): K4a below | K4a **runs on the phone** (2026-11-23): all 86 test kernels through the driver match, synchronous and queued |
 
 ## K2: the DRM interface
 
@@ -1024,15 +1024,16 @@ scaled layers.
 Stage 2 of `docs/MESA-G10.md`: compiled kernels run through the driver
 instead of the lab. Everything comes from the lab's proven compute job
 (`gpu-lab.py job_dispatch` / `job_xdtest`, 85 of 86 g10test kernels on the
-GPU); nothing new is decoded.
+GPU), except the microsequence's tail, which follows iOS's encoder (below).
 
 - **What the client supplies** (as for renders, K2c-3): the CDM control
   stream (launch words, `0xc0000160`, the terminate `0x80000000`), the
   state programs and kernels in its USC code heap, the uniform data, the
   buffers. **What the kernel keeps:** the firmware's compute command on
   work ring 2 (queue, type-3 command, the microsequence: stamp, op 41 CDM
-  start, wait for compute done `0x101`, stamp, op 43 finalize, completion
-  record). The command needs no GPU pages of the kernel's.
+  start, wait for compute done `0x101`, stamp, op 42 CDM end, op 0x18 end
+  of program, completion record). The command needs no GPU pages of the
+  kernel's.
 - **Job format:** `SUBMIT_JOBS`, type `DRM_PVR_JOB_TYPE_COMPUTE`, command
   stream `struct pvr_apple_compute` (32 bytes, `pvr_apple.h`): magic
   `XDC1`, the VM, the stream's GPU address. Synchronous without a context,
@@ -1061,10 +1062,10 @@ GPU); nothing new is decoded.
   `g10test.py`'s kernels (x-droid's compiler), serves it over the USB
   network, runs it and compares each output with the emulator's.
 - **Open:** scratch memory for spilling (the compute command does not set
-  it up; spill160's output stays zero), whether the CDM reads past the
-  terminate (the lab mapped the rest of the stream's 2 MiB; clients keep
-  mapped memory after the stream), jobs longer than the 1 s completion
-  timeout.
+  it up; no test kernel spills since `0017`), whether the CDM reads past
+  the terminate (the lab mapped the rest of the stream's 2 MiB; clients
+  keep mapped memory after the stream), jobs longer than the 1 s
+  completion timeout.
 
 **Running K4a:** the kernel with patches through 0033, booted with
 `powervr.apple_enable=1 powervr.apple_selftest=1 cma=160M nr_cpus=1`, then
@@ -1075,8 +1076,40 @@ scripts/host/pvr-xdtests.py           # one job per kernel
 scripts/host/pvr-xdtests.py --queue   # all queued on a compute context
 ```
 
-Expected: every kernel `MATCHES THE EMULATOR` except spill160, and
-`pvr-test`, `pvr-cube` and `pvr-cube queue` still pass.
+Expected: every kernel `MATCHES THE EMULATOR`, and `pvr-test`, `pvr-cube`
+and `pvr-cube queue` still pass.
+
+**K4a on the phone (2026-11-23, patches 0001-0033, Mac-built kernel, the
+DFU boot then kexec):**
+
+- **The first compute job through the driver ran at once** (t_fma, 219 us),
+  **the second never started.** The timeout dump showed why it was not a
+  mapping or shader problem: no stamp at all (not even the program's
+  first), ring 2's index at 2 (the firmware had taken the entry), no MMU
+  fault, nothing in flight. The lab had always ended the program with op
+  43 and restarted the firmware before each kernel, so it never ran two
+  compute commands on one boot. iOS's encoder ends it with **op 42** (CDM
+  end, 0x2c bytes: op 41's launch records, `+0x10` word, `cmd+0x10`, zero
+  word, `+0x34` and kill flag again, the stamp address and value at
+  `+0x1c/+0x20`, the address after the op at `+0x24`) and **op 0x18**, the
+  same start/end/end-of-program shape the tiler's command already uses.
+  With that tail (lab and C alike, host test identical) every later
+  command runs: op 43 retires the command but leaves the compute channel
+  taken.
+- **All 86 g10test kernels match the emulator through the driver**, one
+  synchronous job each (`== 86 match, 0 do not (run, through the
+  driver)`), and again all queued at once on a compute context, the last
+  signalling a syncobj: signalled after 16.8 ms for the 86 jobs.
+- spill160 matches too: since `0017` it does not spill (no scratch
+  accesses in its code). Its zero output in the lab session that morning
+  has another, lab-side cause, not looked into.
+- After 170+ compute jobs, `pvr-test` (now also checking render and compute
+  contexts and the state data heap), `pvr-cube` and `pvr-cube queue` pass on
+  the same boot: compute and render jobs share the firmware and the
+  scheduler.
+- The phone's busybox `wget --post-file` sends an empty body, so
+  `pvr-xdtests.py` reads the results back through the console (base64,
+  about 20 s for 155 KB).
 
 ## The development loop: kexec instead of DFU (2026-11-22)
 
