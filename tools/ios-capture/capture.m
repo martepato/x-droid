@@ -11,12 +11,19 @@
 //
 //   capture OUTDIR [W H] [--draw] [--vbuf] [--vary] [--tex] [--load] [--dontcare] [--all] [--fmt rgba8|rgba16f|bgr10a2|r8|...]
 //           [--depth d32|d16|d32s8] [--depth-load] [--depth-dontcare] [--depth-clear Z]
+//           [--depth-pattern SCALE] [--stencil-half] [--stencil-test]
 //
 // --depth attaches a depth texture (private storage): cleared to Z
 // (default 0.5) or loaded (--depth-load), stored or not (--depth-dontcare);
 // with --draw the triangle (at depth 0.25) is depth-tested (less) and
 // written. The depth texture's first values are copied to a buffer and
-// printed after the pass.
+// printed after the pass. --depth-pattern SCALE: instead of the triangle a
+// full-screen draw writes every pixel's index times SCALE as its depth
+// (depth test always), so the captured depth memory shows where each pixel
+// is stored. --stencil-half (d32s8): the stencil is cleared to 0x5a, and a
+// quad over the left half replaces it with 0xa5. --stencil-test (d32s8):
+// the triangle is drawn with stencil compare equal to 0x5a, then
+// increment-wrap on pass, invert on depth fail, replace on stencil fail.
 //
 // No Apple code or data; build with tools/ios-capture/build.sh.
 
@@ -51,7 +58,20 @@ static const char *kShader =
     "vertex VT vtex(uint vid [[vertex_id]], const device float4 *v [[buffer(0)]]) {\n"
     "  VT o; o.pos = float4(v[vid].xy, 0.0, 1.0); o.uv = v[vid].zw; return o; }\n"
     "fragment half4 ftex(VT in [[stage_in]], texture2d<half> t [[texture(0)]],\n"
-    "                    sampler s [[sampler(0)]]) { return t.sample(s, in.uv); }\n";
+    "                    sampler s [[sampler(0)]]) { return t.sample(s, in.uv); }\n"
+    // --depth-pattern: every pixel's index (y * w + x) * scale as its depth
+    "vertex V vfull(uint vid [[vertex_id]]) {\n"
+    "  float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
+    "  V o; o.pos = float4(p[vid], 0.5, 1.0); return o; }\n"
+    "struct PO { half4 c [[color(0)]]; float d [[depth(any)]]; };\n"
+    "fragment PO fpat(V in [[stage_in]], constant float2 &ws [[buffer(0)]]) {\n"
+    "  uint x = uint(in.pos.x), y = uint(in.pos.y);\n"
+    "  PO o; o.c = half4(0.0h, 0.0h, 1.0h, 1.0h); o.d = float(y * uint(ws.x) + x) * ws.y; return o; }\n"
+    // --stencil-half: a quad over the left half
+    "vertex V vhalf(uint vid [[vertex_id]]) {\n"
+    "  float2 p[6] = { float2(-1.0, -1.0), float2(0.0, -1.0), float2(0.0, 1.0),\n"
+    "                  float2(-1.0, -1.0), float2(0.0, 1.0), float2(-1.0, 1.0) };\n"
+    "  V o; o.pos = float4(p[vid], 0.5, 1.0); return o; }\n";
 static char g_fcolor[128] = "0.0h, 1.0h, 0.0h, 1.0h";   // --fcolor r,g,b,a
 
 static int g_all = 0;   // --all: also every other readable+writable region
@@ -106,8 +126,8 @@ int main(int argc, char **argv) {
         NSUInteger w = 64, h = 64;
         BOOL draw = NO, vbuf = NO, vary = NO, vtex = NO, load = NO, dontcare = NO;
         MTLPixelFormat dfmt = MTLPixelFormatInvalid;   // --depth
-        BOOL dload = NO, ddontcare = NO;
-        double dclear = 0.5;
+        BOOL dload = NO, ddontcare = NO, shalf = NO, stest = NO;
+        double dclear = 0.5, dscale = 0;
         MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;   // --fmt NAME: the render target's format
         NSUInteger bpp = 4;
         int pos = 0;
@@ -139,6 +159,13 @@ int main(int argc, char **argv) {
                 ddontcare = YES;
             else if (!strcmp(argv[i], "--depth-clear") && i + 1 < argc)
                 dclear = atof(argv[++i]);
+            else if (!strcmp(argv[i], "--depth-pattern") && i + 1 < argc) {
+                dscale = atof(argv[++i]);
+                draw = YES;
+            } else if (!strcmp(argv[i], "--stencil-half"))
+                shalf = draw = YES;
+            else if (!strcmp(argv[i], "--stencil-test"))
+                stest = draw = YES;
             else if (!strcmp(argv[i], "--draw"))
                 draw = YES;
             else if (!strcmp(argv[i], "--vbuf"))       // draw from a vertex buffer (vbuf, buffer 0)
@@ -216,9 +243,11 @@ int main(int argc, char **argv) {
                 return 1;
             }
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-            pd.vertexFunction = [lib newFunctionWithName:vary ? @"vcol" : vtex ? @"vtex"
+            pd.vertexFunction = [lib newFunctionWithName:dscale ? @"vfull" : shalf ? @"vhalf"
+                                                         : vary ? @"vcol" : vtex ? @"vtex"
                                                          : vbuf ? @"vbuf" : @"vmain"];
-            pd.fragmentFunction = [lib newFunctionWithName:vary ? @"fcol" : vtex ? @"ftex" : @"fmain"];
+            pd.fragmentFunction = [lib newFunctionWithName:dscale ? @"fpat" : vary ? @"fcol"
+                                                           : vtex ? @"ftex" : @"fmain"];
             pd.colorAttachments[0].pixelFormat = fmt;
             if (dfmt != MTLPixelFormatInvalid) {
                 pd.depthAttachmentPixelFormat = dfmt;
@@ -264,9 +293,29 @@ int main(int argc, char **argv) {
             [enc setRenderPipelineState:pso];
             if (dtex) {
                 MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
-                dsd.depthCompareFunction = MTLCompareFunctionLess;
+                dsd.depthCompareFunction = dscale || shalf ? MTLCompareFunctionAlways
+                                                           : MTLCompareFunctionLess;
                 dsd.depthWriteEnabled = YES;
+                if (shalf || stest) {
+                    MTLStencilDescriptor *st = [MTLStencilDescriptor new];
+                    st.stencilCompareFunction = shalf ? MTLCompareFunctionAlways
+                                                      : MTLCompareFunctionEqual;
+                    st.depthStencilPassOperation = shalf ? MTLStencilOperationReplace
+                                                         : MTLStencilOperationIncrementWrap;
+                    st.depthFailureOperation = MTLStencilOperationInvert;
+                    st.stencilFailureOperation = MTLStencilOperationReplace;
+                    st.readMask = 0xff;
+                    st.writeMask = 0xff;
+                    dsd.frontFaceStencil = st;
+                    dsd.backFaceStencil = st;
+                }
                 [enc setDepthStencilState:[dev newDepthStencilStateWithDescriptor:dsd]];
+                if (shalf || stest)
+                    [enc setStencilReferenceValue:shalf ? 0xa5 : 0x5a];
+            }
+            if (dscale) {
+                float ws[2] = { (float)w, (float)dscale };
+                [enc setFragmentBytes:ws length:sizeof ws atIndex:0];
             }
             if (vbuf) {
                 // the capture shader's triangle, then a marker tail to find the buffer
@@ -311,7 +360,7 @@ int main(int argc, char **argv) {
                 [enc setFragmentTexture:tx atIndex:0];
                 [enc setFragmentSamplerState:ss atIndex:0];
             }
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:shalf ? 6 : 3];
         }
         [enc endEncoding];
         {   // the encoded command buffer, before the driver submits it

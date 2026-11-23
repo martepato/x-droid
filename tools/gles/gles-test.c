@@ -578,6 +578,126 @@ static int suite(const char *out)
              d ? "DIFFERS" : "identical", d);
       bad += d != 0;
    }
+   /* stencil: a quad over the left half writes 1 (no colour), the cube is
+    * then drawn where the stencil equals 1; once in one pass, once with a
+    * readback between (the stencil plane stored and loaded, patch 0037) */
+   {
+      GLuint sp = glCreateProgram(), sbuf;
+      GLint sok;
+      static const float half[12] = { -1, -1, 0, -1, 0, 1, -1, -1, 0, 1, -1, 1 };
+      glAttachShader(sp, shader(GL_VERTEX_SHADER, "attribute vec2 a_pos;\n"
+                                "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n"));
+      glAttachShader(sp, shader(GL_FRAGMENT_SHADER, "precision mediump float;\n"
+                                "void main() { gl_FragColor = vec4(1.0); }\n"));
+      glBindAttribLocation(sp, 0, "a_pos");
+      glLinkProgram(sp);
+      glGetProgramiv(sp, GL_LINK_STATUS, &sok);
+      if (!sok)
+         die("link (stencil quad)");
+      glGenBuffers(1, &sbuf);
+      glBindBuffer(GL_ARRAY_BUFFER, sbuf);
+      glBufferData(GL_ARRAY_BUFFER, sizeof(half), half, GL_STATIC_DRAW);
+      glDisable(GL_DEPTH_TEST);
+      glEnable(GL_CULL_FACE);          /* the depth section turned it off */
+      for (int c = 0; c < 2; ++c) {
+         glClearStencil(0);
+         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+         glEnable(GL_STENCIL_TEST);
+         glStencilFunc(GL_ALWAYS, 1, 0xff);
+         glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+         glUseProgram(sp);
+         glBindBuffer(GL_ARRAY_BUFFER, sbuf);
+         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void *)0);
+         glDisableVertexAttribArray(1);
+         glDrawArrays(GL_TRIANGLES, 0, 6);
+         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         if (c == 1) {
+            unsigned char px1[4];
+            glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px1);
+         }
+         glStencilFunc(GL_EQUAL, 1, 0xff);
+         glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+         glUseProgram(prog);
+         glBindBuffer(GL_ARRAY_BUFFER, vbo);
+         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 28, (void *)0);
+         glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 28, (void *)12);
+         glEnableVertexAttribArray(1);
+         glDrawArrays(GL_TRIANGLES, 0, 36);
+         glDisable(GL_STENCIL_TEST);
+         read_rgba(got);
+         unsigned d = 0;
+         for (int i = 0; i < W * H; ++i) {
+            static const unsigned char clr[4] = { 0, 0, 0, 255 };
+            const unsigned char *want = i % W < W / 2 ? ref + 4 * i : clr;
+            d += memcmp(got + 4 * i, want, 4) != 0;
+         }
+         unsigned dl = 0, drawn_r = 0;
+         for (int i = 0; i < W * H; ++i) {
+            if (i % W < W / 2)
+               dl += memcmp(got + 4 * i, ref + 4 * i, 4) != 0;
+            else
+               drawn_r += got[4 * i] || got[4 * i + 1] || got[4 * i + 2];
+         }
+         for (int i = 0; i < W * H && getenv("STENCIL_PROBE"); ++i)
+            if (i % W < W / 2 && memcmp(got + 4 * i, ref + 4 * i, 4)) {
+               printf("   first left difference at %d,%d: got %02x%02x%02x%02x, reference %02x%02x%02x%02x\n",
+                      i % W, i / W, got[4 * i], got[4 * i + 1], got[4 * i + 2], got[4 * i + 3],
+                      ref[4 * i], ref[4 * i + 1], ref[4 * i + 2], ref[4 * i + 3]);
+               break;
+            }
+         printf("suite: %-34s %s (%u pixels differ: left %u, right drawn %u)\n",
+                c ? "stencil: mask across two passes" : "stencil: mask from a quad",
+                d ? "DIFFERS" : "identical", d, dl, drawn_r);
+         bad += d != 0;
+      }
+      /* STENCIL_PROBE: the cube under each compare function against a
+       * stencil of 1 on the left, 0 on the right (which halves draw) */
+      if (getenv("STENCIL_PROBE")) {
+         static const struct { GLenum f; GLint ref; const char *n; } pr[] = {
+            { GL_ALWAYS, 1, "always" }, { GL_NEVER, 1, "never" }, { GL_EQUAL, 0, "equal 0" },
+            { GL_EQUAL, 1, "equal 1" }, { GL_NOTEQUAL, 1, "notequal 1" },
+            { GL_LESS, 0, "0 < s" }, { GL_GREATER, 0, "0 > s" }, { GL_EQUAL, 2, "equal 2" },
+            { GL_EQUAL, 255, "equal 255" }, { GL_LEQUAL, 1, "1 <= s" },
+         };
+         for (unsigned k = 0; k < sizeof(pr) / sizeof(pr[0]); ++k) {
+            glClearStencil(0);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+            glEnable(GL_STENCIL_TEST);
+            glStencilFunc(GL_ALWAYS, 1, 0xff);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+            glUseProgram(sp);
+            glBindBuffer(GL_ARRAY_BUFFER, sbuf);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void *)0);
+            glDisableVertexAttribArray(1);
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glStencilFunc(pr[k].f, pr[k].ref, 0xff);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+            glUseProgram(prog);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 28, (void *)0);
+            glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 28, (void *)12);
+            glEnableVertexAttribArray(1);
+            glDrawArrays(GL_TRIANGLES, 0, 36);
+            glDisable(GL_STENCIL_TEST);
+            read_rgba(got);
+            unsigned l = 0, r = 0;
+            for (int i = 0; i < W * H; ++i)
+               if (got[4 * i] || got[4 * i + 1] || got[4 * i + 2]) {
+                  if (i % W < W / 2)
+                     l++;
+                  else
+                     r++;
+               }
+            printf("stencil-probe: %-11s left drawn %4u, right drawn %4u\n", pr[k].n, l, r);
+         }
+      }
+      glDeleteProgram(sp);
+      glDisable(GL_CULL_FACE);
+      glEnable(GL_DEPTH_TEST);
+   }
    glDepthFunc(GL_GREATER);           /* nothing passes against the 1.0 clear */
    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
    glDrawArrays(GL_TRIANGLES, 0, 36);
@@ -893,10 +1013,14 @@ static int demo_shot(const char *out, double t, unsigned w, unsigned h)
    glBindRenderbuffer(GL_RENDERBUFFER, rb[0]);
    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA4, w, h);
    glBindRenderbuffer(GL_RENDERBUFFER, rb[1]);
-   glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+   /* DEMO_STENCIL: a packed depth-stencil buffer (GL_OES_packed_depth_stencil) */
+   glRenderbufferStorage(GL_RENDERBUFFER, getenv("DEMO_STENCIL") ? 0x88F0 : GL_DEPTH_COMPONENT16,
+                         w, h);
    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[0]);
    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+   if (getenv("DEMO_STENCIL"))
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
       die("demo-shot: framebuffer incomplete");
    demo_setup(&d);
@@ -1108,7 +1232,7 @@ int main(int argc, char **argv)
 
    const EGLint cattr[] = {
       EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-      EGL_DEPTH_SIZE, 16,
+      EGL_DEPTH_SIZE, 16, EGL_STENCIL_SIZE, 8,
       EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE,
    };
    EGLConfig cfg;

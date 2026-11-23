@@ -394,6 +394,17 @@ then loaded and stored), a clear to 0.0 lets nothing pass `GL_LESS`.
 Debug: `XD_DEPTH_PAD=N` allocates N times the depth size, marked, and
 the trace reports how far the store wrote.
 
+**Stencil (2026-11-23, `0034`, kernel `0037`):** packed depth-stencil
+formats get a stencil plane after the depth plane; each pass stores it
+and loads it unless cleared since (clear values 0-255). The stencil state
+becomes Rogue's ISPB per face (gallium's ops mapped to Rogue's order:
+increment/decrement-wrap and invert differ), the reference in ISPA's low
+byte, ISPCTL's two-sided bit. `gles-test suite`: a quad over the left half
+writes 1 with colour writes off, the cube drawn where the stencil equals
+1 matches the reference there and leaves the right half cleared, in one
+pass and across two; `STENCIL_PROBE=1` draws the cube under each compare
+function (all as expected). Full-screen depth-stencil frames complete.
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,

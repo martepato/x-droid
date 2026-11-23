@@ -1216,6 +1216,47 @@ frame split into two passes equals the one-pass reference, a clear to 0.0
 makes `GL_LESS` draw nothing, and full-size depth frames (1125x2436,
 360x780, 500x333) complete.
 
+### K4e: iOS's depth layouts, stencil (2026-11-23)
+
+A second iOS round (captures `p-*`, `s-*`; the capture tool gains
+`--depth-pattern SCALE`, `--stencil-half`, `--stencil-test`):
+
+- **iOS's depth layout, pixel by pixel**: a full-screen draw writing
+  every pixel's index as its depth (2^-24 per index for Depth32Float,
+  1/65535 for Depth16Unorm) maps each memory word to its pixel. Depth is
+  stored in 16 KiB pages, row by row (pitch = the width in pages), Morton
+  order with the y bit first inside a page: 64x64 pixels for 32-bit, 64x128
+  for 16-bit (at 160x64, tile x 4 lands in block 8, where a single Morton
+  square would put it at 32). This is Asahi's "GPU" tiling on M1, against
+  its "twiddled" one (a Morton square), which is what the kernel's store
+  writes.
+- **What does not select iOS's layout** (each measured with the marked
+  buffer at 360x780: the store still ended at the Morton square's
+  `0x1ca1c0`, not the pages' `0x138000`): ISP_CTL `0x4000` (iOS's; register
+  read back), ZLSCTL bits 0, 1, 5 and 1 \| 5 (M1's tiling bits), the depth
+  address in `0x15310` (read back). The registers ISP_ZLS_PIXELS, ISP_ZLSCTL
+  and the bases read back as written. iOS's kernel builder takes all depth
+  words from the record as our kernel writes them, so the switch is most
+  likely a field of the firmware's 3D command outside the register blocks:
+  open.
+- **Stencil (Depth32Float_Stencil8)**: ISP_ZLSCTL adds stencil load
+  `0x4000` and store `0x40000` (`0xe2000` stored, `0xee000` loaded and
+  stored, `0x2e000` loaded only) with `0xc0000000` in the upper word; the
+  stencil plane follows the depth plane at the next 16 KiB, one byte per
+  pixel (32x32-byte tiles); ISP_BGOBJVALS = `0x300` \| the clear value.
+  The stencil test (full-memory capture of a stencil-tested draw): the ISP
+  chunk `0000001f 000c0000 00020f5a 04aeffff 00020f5a 04aeffff` = Rogue's
+  ISPB exactly (compare 25-27, stencil-fail / depth-fail / pass ops at
+  22/19/16 in Rogue's enum, read and write masks), the reference in ISPA's
+  low byte, ISPCTL's two-sided bit 19 with it.
+- **D16**: ISP_ZLSCTL `| 0x05000000`, ISP_CTL bit 18, the clear as an
+  integer; not used yet (GL depth stays 32-bit float).
+
+**Patch 0037** adds the stencil plane to the render job. With the
+kernel's store (Morton tiles) the plane takes one byte per pixel in the
+depth plane's tile order, measured at 1125x2436: 2740500 bytes, inside a
+quarter of the depth plane.
+
 ## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A

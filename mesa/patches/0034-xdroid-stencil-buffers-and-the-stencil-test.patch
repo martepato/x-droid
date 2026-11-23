@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 22:39:04 +0100
+Subject: [PATCH] xdroid: stencil buffers and the stencil test
+
+Packed depth-stencil formats get a stencil plane after the depth plane
+(x-droid kernel patch 0037), stored by every pass and loaded unless
+cleared since. The stencil state goes into Rogue's ISPB per face (as
+iOS's: compare, stencil-fail / depth-fail / pass ops, masks; gallium's
+wrap and invert ops mapped to Rogue's order), the reference into ISPA's
+low byte, and ISPCTL's two-sided bit. The trace prints each draw's ISP
+words, and with XD_DEPTH_PAD the stencil plane's extent and values.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.h |  3 +-
+ src/gallium/drivers/xdroid/xd_device.c  |  3 +-
+ src/gallium/drivers/xdroid/xd_device.h  | 19 ++++++-
+ src/gallium/drivers/xdroid/xd_draw.c    | 67 +++++++++++++++++++++++--
+ src/gallium/drivers/xdroid/xd_screen.c  |  6 +++
+ src/gallium/drivers/xdroid/xd_screen.h  |  3 ++
+ src/gallium/drivers/xdroid/xd_state.c   |  3 +-
+ 7 files changed, 94 insertions(+), 10 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index f1e6304..713ab07 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -50,7 +50,8 @@ struct xd_context {
+    bool has_viewport;               /* set by the frontend (GL); else the whole target */
+    struct pipe_blend_state *blend;  /* colour buffer 0's blending (fragment code) */
+    float blend_color[4];
+-   struct pipe_depth_stencil_alpha_state *dsa; /* the depth test (ISP words) */
++   struct pipe_depth_stencil_alpha_state *dsa; /* the depth and stencil tests (ISP words) */
++   struct pipe_stencil_ref stencil_ref;
+    bool has_zs;                     /* a depth buffer is bound */
+    struct pipe_resource *zs;        /* it (loaded and stored by each pass) */
+    struct pipe_resource *target;    /* colour buffer 0 */
+diff --git a/src/gallium/drivers/xdroid/xd_device.c b/src/gallium/drivers/xdroid/xd_device.c
+index 5eaae51..5742df8 100644
+--- a/src/gallium/drivers/xdroid/xd_device.c
++++ b/src/gallium/drivers/xdroid/xd_device.c
+@@ -245,7 +245,8 @@ xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r)
+       .cmd_stream = (uintptr_t)&cmd,
+       /* the 64-byte command unless there is a depth buffer (kernels before
+        * patch 0036 take only that) */
+-      .cmd_stream_len = r->flags & (XD_RENDER_DEPTH_LOAD | XD_RENDER_DEPTH_STORE)
++      .cmd_stream_len = r->flags & (XD_RENDER_DEPTH_LOAD | XD_RENDER_DEPTH_STORE |
++                                    XD_RENDER_STENCIL_LOAD | XD_RENDER_STENCIL_STORE)
+                            ? sizeof(cmd) : offsetof(struct xd_apple_render, depth_va),
+    };
+    struct drm_pvr_ioctl_submit_jobs_args args = {
+diff --git a/src/gallium/drivers/xdroid/xd_device.h b/src/gallium/drivers/xdroid/xd_device.h
+index f5e759c..ab155d9 100644
+--- a/src/gallium/drivers/xdroid/xd_device.h
++++ b/src/gallium/drivers/xdroid/xd_device.h
+@@ -67,13 +67,16 @@ struct xd_apple_render {
+    /* x-droid kernel patch 0036: sent only with the depth flags */
+    uint64_t depth_va;      /* 32-bit float depth, 32x32 tiles */
+    uint32_t depth_clear;   /* IEEE single bits */
+-   uint32_t _reserved2;
++   uint32_t stencil_clear; /* 0-255 (patch 0037) */
+ };
+ 
+ /* the depth buffer: tiles load their depth from it (else depth_clear) and
+  * store it back */
+ #define XD_RENDER_DEPTH_LOAD  (1u << 1)
+ #define XD_RENDER_DEPTH_STORE (1u << 2)
++/* the stencil plane after the depth plane (x-droid kernel patch 0037) */
++#define XD_RENDER_STENCIL_LOAD  (1u << 3)
++#define XD_RENDER_STENCIL_STORE (1u << 4)
+ /* its size: 32x32 tiles of 4 KiB in Morton order, the y bit first (as the
+  * render job stores them, measured), up to the last tile's index */
+ static inline uint64_t
+@@ -87,6 +90,20 @@ XD_DEPTH_SIZE(unsigned w, unsigned h)
+    return (m + 1) * 4096;
+ }
+ 
++/* the stencil plane: after the depth plane at the next 16 KiB, a byte per
++ * pixel (the depth tiles at 1 KiB) */
++static inline uint64_t
++XD_STENCIL_OFFSET(unsigned w, unsigned h)
++{
++   return (XD_DEPTH_SIZE(w, h) + 16383) & ~16383ull;
++}
++
++static inline uint64_t
++XD_STENCIL_SIZE(unsigned w, unsigned h)
++{
++   return XD_DEPTH_SIZE(w, h) / 4;
++}
++
+ /* tiles start as the target's pixels instead of the clear colour (BGRA8;
+  * x-droid kernel patch 0035) */
+ #define XD_RENDER_LOAD (1u << 0)
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index d61b9ce..d0e9482 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -96,7 +96,9 @@ struct xd_draw {
+    bool flat_last;            /* flat varyings from the triangle's last vertex */
+    uint64_t fs_code_va;
+    unsigned fs_chunks;
+-   uint32_t ispa;             /* ISP word A (front and back): depth test, pass type */
++   uint32_t ispa[2];          /* ISP words A, B and control (front, back): depth and */
++   uint32_t ispb[2];          /* stencil tests, pass type */
++   uint32_t ispctl;
+    float depth[2];            /* the viewport's z: translate, scale */
+    struct pipe_resource *tex; /* referenced until the pass is submitted */
+    struct pipe_resource *ib;  /* the index buffer an OpenGL vertex shader reads, likewise */
+@@ -599,7 +601,7 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
+ {
+    struct xd_context *ctx = xd_context(pctx);
+ 
+-   if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)))
++   if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)))
+       return;
+    if (scissor)
+       mesa_logw("xdroid: scissored clears not supported yet: clearing everything");
+@@ -613,6 +615,10 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
+       z->depth_valid = false;     /* the next pass starts at this depth */
+       z->depth_clear = fui(depth);
+    }
++   if ((buffers & PIPE_CLEAR_STENCIL) && ctx->zs && xd_resource(ctx->zs)->stencil) {
++      xd_resource(ctx->zs)->stencil_valid = false;
++      xd_resource(ctx->zs)->stencil_clear = stencil & 0xff;
++   }
+    if (!(buffers & PIPE_CLEAR_COLOR0))
+       return;
+    ctx->clear = true;
+@@ -750,10 +756,32 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+    uint32_t ispa = 0x0f00 | (dtest ? dsa->depth_func : PIPE_FUNC_ALWAYS) << 17 |
+                    (dtest && dsa->depth_writemask ? 0 : 1u << 21) | (translucent ? 1u << 24 : 0);
+ 
++   /*
++    * The stencil test (Rogue's ISPB, as iOS's: compare bits 25-27 in
++    * PIPE_FUNC order, ops on stencil fail / depth fail / pass at 22, 19, 16,
++    * read mask 8-15, write mask 0-7; the reference in ISPA's low byte;
++    * ISPCTL's two-sided bit 19 with it). Gallium's ops in Rogue's order:
++    * the wrapping ones and invert differ.
++    */
++   static const uint8_t sop[8] = { 0, 1, 2, 3, 4, 6, 7, 5 };
++   uint32_t ispas[2] = { ispa, ispa }, ispbs[2] = { 0x0e000000, 0x0e000000 }, ispctl = 0x40000;
++   if (ctx->zs && xd_resource(ctx->zs)->stencil && dsa && dsa->stencil[0].enabled) {
++      for (unsigned f = 0; f < 2; ++f) {
++         const struct pipe_stencil_state *st = &dsa->stencil[f && dsa->stencil[1].enabled ? 1 : 0];
++         unsigned ref = ctx->stencil_ref.ref_value[f && dsa->stencil[1].enabled ? 1 : 0];
++
++         ispas[f] |= ref & 0xff;
++         ispbs[f] = st->func << 25 | sop[st->fail_op] << 22 | sop[st->zfail_op] << 19 |
++                    sop[st->zpass_op] << 16 | st->valuemask << 8 | st->writemask;
++      }
++      ispctl |= 1u << 19;
++   }
++
+    for (unsigned i = 0; i < num_draws; ++i) {
+       struct xd_draw d = {
+          .vs = ctx->vs, .fs = ctx->fs,
+-         .fs_code_va = fs_code_va, .fs_chunks = fs_chunks, .ispa = ispa,
++         .fs_code_va = fs_code_va, .fs_chunks = fs_chunks,
++         .ispa = { ispas[0], ispas[1] }, .ispb = { ispbs[0], ispbs[1] }, .ispctl = ispctl,
+          .depth = { ctx->has_viewport ? ctx->viewport.translate[2] : 0.0f,
+                     ctx->has_viewport ? ctx->viewport.scale[2] : 1.0f },
+          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
+@@ -944,6 +972,9 @@ xd_draw_flush(struct xd_context *ctx)
+       memcpy(u + off, FS58, 4); off += 4;
+       u[off++] = 0x08; u[off++] = 0x01;
+       assert(off <= 0x80); /* texture 16 + uniforms 32 + launch 8 + 6 bytes */
++      if (xd_trace())
++         fprintf(stderr, "xdroid: draw %u: ISP ctl %08x, front %08x %08x, back %08x %08x\n", d,
++                 dr->ispctl, dr->ispa[0], dr->ispb[0], dr->ispa[1], dr->ispb[1]);
+       if (xd_trace()) {
+          fprintf(stderr, "xdroid: draw %u: vertex constants %u bytes, fragment %u bytes; "
+                  "fragment state program:", d, dr->vcb.size, dr->fcb.size);
+@@ -972,7 +1003,7 @@ xd_draw_flush(struct xd_context *ctx)
+            fs_prog | 1 << 2, nv ? vt : 0, nv ? vt_words - 1 : 0 },
+          { 0x00020000, (4 + nv) << 24 | 0x010000 },
+          /* ISPCTL (back words present), ISPA/ISPB front, ISPA/ISPB back */
+-         { 0x0000001f, 0x00040000, dr->ispa, 0x0e000000, dr->ispa, 0x0e000000 },
++         { 0x0000001f, dr->ispctl, dr->ispa[0], dr->ispb[0], dr->ispa[1], dr->ispb[1] },
+          /* the viewport (a0, m0 per axis): GL's, else the whole target y-down, as the lab */
+          { 0x00000c00, 0x80000000 | (tx - 1), ty - 1,
+            fui(dr->has_viewport ? dr->vp[0] : W / 2.0f), fui(dr->has_viewport ? dr->vp[1] : W / 2.0f),
+@@ -1034,6 +1065,10 @@ xd_draw_flush(struct xd_context *ctx)
+          r.flags |= XD_RENDER_DEPTH_STORE | (zs->depth_valid ? XD_RENDER_DEPTH_LOAD : 0);
+          r.depth_va = zs->bo->va;
+          r.depth_clear = zs->depth_clear;
++         if (zs->stencil) {
++            r.flags |= XD_RENDER_STENCIL_STORE | (zs->stencil_valid ? XD_RENDER_STENCIL_LOAD : 0);
++            r.stencil_clear = zs->stencil_clear;
++         }
+       }
+       if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace"))
+          fprintf(stderr, "xdroid: render pass: %u draws into %ux%u at %#" PRIx64
+@@ -1055,9 +1090,12 @@ xd_draw_flush(struct xd_context *ctx)
+       }
+       if (!err && zs && (r.flags & XD_RENDER_DEPTH_STORE))
+          zs->depth_valid = true;
++      if (!err && zs && (r.flags & XD_RENDER_STENCIL_STORE))
++         zs->stencil_valid = true;
+       if (zs && getenv("XD_DEPTH_PAD")) {   /* how far the store wrote */
+          const uint32_t *m = zs->bo->map;
+-         uint64_t n = zs->bo->size / 4, last = 0, count = 0;
++         uint64_t n = XD_DEPTH_SIZE(zs->base.width0, zs->base.height0) *
++                      atoi(getenv("XD_DEPTH_PAD")) / 4, last = 0, count = 0;
+          for (uint64_t i = 0; i < n; ++i)
+             if (m[i] != 0xabababab) {
+                last = i;
+@@ -1066,6 +1104,25 @@ xd_draw_flush(struct xd_context *ctx)
+          fprintf(stderr, "xdroid: depth store: %" PRIu64 " words written, the last at byte %#"
+                  PRIx64 " (expected size %#" PRIx64 ", buffer %#" PRIx64 ")\n", count,
+                  4 * last + 4, XD_DEPTH_SIZE(W, H), zs->bo->size);
++         if (zs->stencil) {   /* the stencil plane's bytes */
++            const uint8_t *b = (const uint8_t *)zs->bo->map;
++            uint64_t s0 = XD_STENCIL_OFFSET(W, H), s1 = n * 4, sl = 0, sc = 0;
++            uint64_t hist[256] = {0};
++            for (uint64_t i = s0; i < s1; ++i)
++               if (b[i] != 0xab) {
++                  sl = i;
++                  sc++;
++                  hist[b[i]]++;
++               }
++            fprintf(stderr, "xdroid: stencil values:");
++            for (unsigned v = 0; v < 256; ++v)
++               if (hist[v])
++                  fprintf(stderr, " %#x x%" PRIu64, v, hist[v]);
++            fprintf(stderr, "\n");
++            fprintf(stderr, "xdroid: stencil store: %" PRIu64 " bytes written from %#" PRIx64
++                    ", the last at %#" PRIx64 " (expected end %#" PRIx64 ")\n", sc, s0, sl + 1,
++                    s0 + XD_STENCIL_SIZE(W, H));
++         }
+       }
+       if (err)
+          mesa_loge("xdroid: render job failed: %d", err);
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index b2b0db8..5ea6ec1 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "util/format/u_format.h"
+ #include "xd_screen.h"
+ 
+ #include <stdlib.h>
+@@ -90,6 +91,11 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
+       /* the render job loads and stores depth as 32-bit floats in iOS's
+        * tiled layout (x-droid kernel patch 0036), whatever the format */
+       size = XD_DEPTH_SIZE(templ->width0, templ->height0);
++      if (util_format_has_stencil(util_format_description(templ->format))) {
++         res->stencil = true;
++         size = XD_STENCIL_OFFSET(templ->width0, templ->height0) +
++                XD_STENCIL_SIZE(templ->width0, templ->height0);
++      }
+       if (getenv("XD_DEPTH_PAD"))     /* finding faults: more room, marked */
+          size *= atoi(getenv("XD_DEPTH_PAD"));
+       res->depth_clear = 0x3f800000;
+diff --git a/src/gallium/drivers/xdroid/xd_screen.h b/src/gallium/drivers/xdroid/xd_screen.h
+index 3af607f..78bf891 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.h
++++ b/src/gallium/drivers/xdroid/xd_screen.h
+@@ -29,6 +29,9 @@ struct xd_resource {
+    /* depth buffers (32-bit float, 32x32 tiles, whatever the format): */
+    bool depth_valid;     /* the memory holds depth a pass stored */
+    uint32_t depth_clear; /* else the depth a pass starts at (IEEE single) */
++   bool stencil;         /* a stencil plane follows (Z24S8 and the like) */
++   bool stencil_valid;
++   uint8_t stencil_clear;
+ };
+ 
+ /*
+diff --git a/src/gallium/drivers/xdroid/xd_state.c b/src/gallium/drivers/xdroid/xd_state.c
+index b00e854..569253c 100644
+--- a/src/gallium/drivers/xdroid/xd_state.c
++++ b/src/gallium/drivers/xdroid/xd_state.c
+@@ -40,8 +40,6 @@ xd_bind_blend(struct pipe_context *pctx, void *cso)
+ static void *
+ xd_create_dsa(struct pipe_context *pctx, const struct pipe_depth_stencil_alpha_state *s)
+ {
+-   if (s->stencil[0].enabled)
+-      mesa_logw("xdroid: stencil test not supported yet: ignored");
+    return mem_dup(s, sizeof(*s));
+ }
+ 
+@@ -113,6 +111,7 @@ xd_set_blend_color(struct pipe_context *pctx, const struct pipe_blend_color *c)
+ static void
+ xd_set_stencil_ref(struct pipe_context *pctx, const struct pipe_stencil_ref ref)
+ {
++   xd_context(pctx)->stencil_ref = ref;
+ }
+ 
+ static void
+-- 
+2.54.0 (Apple Git-157)
+

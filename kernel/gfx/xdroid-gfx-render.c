@@ -643,7 +643,7 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
 	blk_a[8] = (mx & 0x3ff) << 16 | (my & 0x3ff);	/* 0x16038 */
 	blk_a[9] = 0;				/* 0x11f70 */
 	blk_a[10] = t->depth_va ? t->depth_clear : 0x3f800000;	/* 0x15300 ISP_BGOBJDEPTH */
-	blk_a[11] = 0x300;			/* 0x15308 ISP_BGOBJVALS */
+	blk_a[11] = 0x300 | (t->stencil_va ? t->stencil_clear : 0);	/* 0x15308 ISP_BGOBJVALS */
 	blk_a[12] = 0x1f;			/* 0x15358 */
 	blk_a[13] = 0;
 	blk_a[14] = 0;
@@ -670,6 +670,17 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
 			    (t->depth_store ? 0x80000 : 0);			/* 0x15318 */
 		blk_b[12] = t->depth_va;				/* 0x15328 */
 		blk_b[13] = t->depth_va;				/* 0x15330 */
+	}
+	/*
+	 * A stencil plane (iOS's Depth32Float_Stencil8: ISP_ZLSCTL | load
+	 * 0x4000 | store 0x40000, with 0xc0000000 in its upper word; the clear
+	 * value in ISP_BGOBJVALS' low byte; the stencil load and store bases)
+	 */
+	if (t->stencil_va) {
+		blk_b[11] |= (t->stencil_load ? 0x4000 : 0) | (t->stencil_store ? 0x40000 : 0) |
+			     0xc0000000ULL << 32;
+		blk_b[14] = t->stencil_va;				/* 0x15338 */
+		blk_b[15] = t->stencil_va;				/* 0x15340 */
 	}
 
 	put_words(heap, blka, blk_a, 15);
