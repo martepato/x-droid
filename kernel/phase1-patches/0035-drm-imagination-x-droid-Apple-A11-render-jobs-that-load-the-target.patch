@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 21:27:48 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: render jobs that load
+ the target
+
+A render job can now start from the target's pixels instead of the clear
+colour (PVR_APPLE_RENDER_LOAD in the former reserved word, xrgb8888
+targets): what a GL driver needs when one frame takes several passes.
+
+iOS's load pass (user-space capture of a Metal load action) differs from
+its clear only in the background program's pixel shader; its state
+program loads the same descriptor and state. The kernel's load background
+loads those, then the target's address and pitch into u4-u6, and starts a
+pixel shader that reads the target's pixel at the tile position (sr80/81)
+from memory and stores it to the tile: x-droid's compiler's code for
+kernel/gfx/shaders/bgload.frag, without the pixel waits Apple's
+background programs do not have. Written only for load frames, so the
+default job keeps the golden layout.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c |  7 +++-
+ drivers/gpu/drm/imagination/pvr_apple.h |  6 ++-
+ drivers/soc/apple/xdroid-gfx-kf-core.c  |  2 +-
+ drivers/soc/apple/xdroid-gfx-render.c   | 54 ++++++++++++++++++++++++-
+ drivers/soc/apple/xdroid-gfx-render.h   |  1 +
+ 5 files changed, 65 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index 87900ed91..be88bb7d8 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -1003,7 +1003,7 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
+ 	const u32 clear_rgba[4] = { gfx_f32_ratio(6, 10), gfx_f32_ratio(2, 10),
+ 				    gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
+ 	struct pvr_apple *apple = pvr_dev->apple;
+-	struct gfx_target t;
++	struct gfx_target t = {};
+ 	bool selftest = false;
+ 	size_t fb_size = 0;
+ 	u32 mvp[16];
+@@ -1152,6 +1152,8 @@ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_a
+ 	u64 target_size = (u64)r->stride_px * 4 * r->height;
+ 
+ 	if (r->magic != PVR_APPLE_RENDER_MAGIC || r->format >= GFX_FMT_COUNT || r->_reserved ||
++	    (r->flags & ~PVR_APPLE_RENDER_LOAD) ||
++	    ((r->flags & PVR_APPLE_RENDER_LOAD) && r->format != GFX_FMT_XRGB8888) ||
+ 	    !r->width || r->width > PVR_APPLE_RENDER_MAX_W ||
+ 	    !r->height || r->height > PVR_APPLE_RENDER_MAX_H ||
+ 	    r->stride_px < r->width || r->stride_px % 4 || r->stride_px > 4096 ||
+@@ -1165,6 +1167,7 @@ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_a
+ 	t->width = r->width;
+ 	t->height = r->height;
+ 	t->format = r->format;
++	t->load = !!(r->flags & PVR_APPLE_RENDER_LOAD);
+ 	return 0;
+ }
+ 
+@@ -1547,7 +1550,7 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+ 	struct pvr_apple_compute c;
+ 	struct pvr_apple_render r;
+ 	struct drm_pvr_job job;
+-	struct gfx_target t;
++	struct gfx_target t = {};
+ 	int err;
+ 
+ 	if (args->jobs.count != 1 || !args->jobs.stride)
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.h b/drivers/gpu/drm/imagination/pvr_apple.h
+index 7238a609e..1d2f19d47 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.h
++++ b/drivers/gpu/drm/imagination/pvr_apple.h
+@@ -57,9 +57,13 @@ struct pvr_apple_render {
+ 	__u32 stride_px;		/* target row pitch in pixels, a multiple of 4 */
+ 	__u32 format;			/* 0: x2r10g10b10, 1: xrgb8888 (GFX_FMT_*) */
+ 	__u32 clear_rgba[4];		/* background colour, IEEE single bits */
+-	__u64 _reserved;		/* 0 */
++	__u32 flags;			/* PVR_APPLE_RENDER_* */
++	__u32 _reserved;		/* 0 */
+ };
+ 
++/* tiles start as the target's pixels instead of the clear colour (xrgb8888) */
++#define PVR_APPLE_RENDER_LOAD	(1 << 0)
++
+ /*
+  * The command stream of an Apple compute job (version 1): SUBMIT_JOBS with
+  * one job of type DRM_PVR_JOB_TYPE_COMPUTE, no flags, and this as its
+diff --git a/drivers/soc/apple/xdroid-gfx-kf-core.c b/drivers/soc/apple/xdroid-gfx-kf-core.c
+index 64dbd555f..597ab249c 100644
+--- a/drivers/soc/apple/xdroid-gfx-kf-core.c
++++ b/drivers/soc/apple/xdroid-gfx-kf-core.c
+@@ -653,7 +653,7 @@ static int gfx_kf_selftest(struct gfx_kf *kf)
+ 	const u32 cube_rgba[4] = { gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1),
+ 				   gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
+ 	const u32 want = 0xe66337ff;
+-	struct gfx_target t;
++	struct gfx_target t = {};
+ 	u32 mvp[16];
+ 	s64 ta_us, d3_us;
+ 	u32 px[3], *fb;
+diff --git a/drivers/soc/apple/xdroid-gfx-render.c b/drivers/soc/apple/xdroid-gfx-render.c
+index b9c24fdae..4c90a2cf5 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.c
++++ b/drivers/soc/apple/xdroid-gfx-render.c
+@@ -110,6 +110,36 @@ static const u8 PACK_F16[8] = { 0x48, 0x00, 0xc2, 0x00, 0x48, 0x0c, 0x00, 0x00 }
+ static const u8 FS58[4] = { 0x58, 0xf3, 0x02, 0x00 };
+ /* iOS's varying block for one vec4 varying (capture v-vary64) */
+ static const u8 VARYING_VEC4[12] = { 0x05, 0x05, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x1f, 0x01, 0x01, 0x00 };
++/*
++ * The load background program's pixel shader (USC LOAD_FMAIN): the
++ * target's XRGB8888 pixel at the tile pixel (sr80/81), read from memory
++ * (address in u4:u5, pitch in pixels in u6) and stored to the tile, x-droid's
++ * compiler's code for kernel/gfx/shaders/bgload.frag without the two
++ * pixel waits before the store (Apple's background programs have none).
++ */
++static const u8 BG_LOAD[] = {
++	0x62, 0x00, 0x11, 0x04, 0xbe, 0x00, 0x0a, 0x40, 0x61, 0x00, 0x8a, 0x01,
++	0x40, 0x20, 0x04, 0x00, 0xbe, 0x00, 0x08, 0x40, 0x21, 0x00, 0x62, 0x02,
++	0x10, 0x04, 0xbe, 0x08, 0x0a, 0x42, 0x61, 0x00, 0x8a, 0x09, 0x42, 0x20,
++	0x04, 0x00, 0xbe, 0x08, 0x08, 0x42, 0x21, 0x00, 0x42, 0x04, 0x0c, 0x00,
++	0x8e, 0x00, 0x40, 0x44, 0x0d, 0x00, 0x0e, 0x00, 0x40, 0x42, 0x15, 0x00,
++	0x42, 0x02, 0x08, 0x00, 0x42, 0x04, 0x0a, 0x00, 0x0e, 0x00, 0x42, 0x40,
++	0x1a, 0x12, 0x05, 0x01, 0x00, 0x05, 0x00, 0xc0, 0x12, 0x00, 0x38, 0x00,
++	0x6e, 0x08, 0x00, 0x40, 0x05, 0x80, 0x10, 0x00, 0x6e, 0x10, 0x00, 0x40,
++	0x05, 0x80, 0x08, 0x00, 0x6e, 0x18, 0x00, 0x40, 0x05, 0x80, 0x18, 0x00,
++	0x7e, 0x00, 0x40, 0x3f, 0x83, 0x30, 0x7e, 0x08, 0x42, 0x3f, 0x83, 0x30,
++	0x7e, 0x10, 0x44, 0x3f, 0x83, 0x30, 0xbe, 0x20, 0x0a, 0x46, 0x61, 0x00,
++	0xbe, 0x28, 0x0a, 0x40, 0x61, 0x00, 0xbe, 0x30, 0x0a, 0x42, 0x61, 0x00,
++	0xbe, 0x38, 0x0a, 0x44, 0x61, 0x00, 0x52, 0x10, 0x81, 0x80, 0x80, 0x3b,
++	0x4a, 0x19, 0x48, 0x50, 0x24, 0x00, 0x52, 0x08, 0x81, 0x80, 0x80, 0x3b,
++	0x4a, 0x11, 0x4a, 0x48, 0x24, 0x00, 0x52, 0x08, 0x81, 0x80, 0x80, 0x3b,
++	0x4a, 0x01, 0x4c, 0x48, 0x24, 0x00, 0x52, 0x08, 0x81, 0x80, 0x80, 0x3b,
++	0x4a, 0x09, 0x4e, 0x48, 0x24, 0x00, 0x09, 0x02, 0x00, 0x00, 0x00, 0x00,
++	0xf2, 0xff, 0x08, 0x01,
++};
++#define LOAD_PROG	0x140	/* its state program */
++#define LOAD_FMAIN	0x2000
++#define LOAD_DATA	0x700	/* in the end-of-tile data block: address, pitch */
+ #define DRAW_VS_PROG	0x600	/* USC offsets of the draw's programs */
+ #define DRAW_FS_PROG	0x640
+ #define DRAW_VARYING	0x680
+@@ -615,7 +645,7 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
+ 	memset(blk_b, 0, sizeof(blk_b));
+ 	blk_b[0] = 0xa000;			/* 0x10008 utile_config */
+ 	blk_b[1] = 0x22;			/* 0x15368/0x15370: background */
+-	blk_b[2] = 0x100 | 1 << 2;
++	blk_b[2] = (t->load ? LOAD_PROG : 0x100) | 1 << 2;
+ 	blk_b[3] = 0x88;			/* 0x10018 */
+ 	blk_b[4] = data_va(11);			/* 0x15108 scissor base */
+ 	blk_b[5] = data_va(12);			/* 0x15100 depth-bias base */
+@@ -644,6 +674,28 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
+ 	put32(p, 0x08, (u32)(pbe_va >> 4));
+ 	put32(p, 0x0c, (u32)((pbe_va >> 36) | pitch));
+ 	fmt_regs(heap, t);
++
++	/*
++	 * A load instead of a clear: the background state program loads what
++	 * the clear's does (iOS's load pass, capture v-load64, differs only in
++	 * the pixel shader), then the target's address and pitch into u4-u6,
++	 * and starts BG_LOAD. Written only for such frames: the default job
++	 * stays the golden layout.
++	 */
++	if (t->load) {
++		const u64 D = data_va(EOT_PAGE);
++
++		p = heap + SHADER;
++		put64(p, LOAD_PROG, ld(0x1000017, D + 0x4c0));
++		put64(p, LOAD_PROG + 0x08, ld(0x600003, D + 0x640));
++		put64(p, LOAD_PROG + 0x10, ld(0x800003 | 4 << 9, D + LOAD_DATA));
++		put64(p, LOAD_PROG + 0x18, frag_launch(LOAD_FMAIN, 2));
++		memcpy(p + LOAD_PROG + 0x20, G10_STOP, 2);
++		memcpy(p + LOAD_FMAIN, BG_LOAD, sizeof(BG_LOAD));
++		put64(heap + EOT_HEAP, LOAD_DATA, pbe_va);
++		put32(heap + EOT_HEAP, LOAD_DATA + 8, t->stride_px);
++		put32(heap + EOT_HEAP, LOAD_DATA + 12, 0);
++	}
+ }
+ 
+ static void job_3d(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 rgba[4],
+diff --git a/drivers/soc/apple/xdroid-gfx-render.h b/drivers/soc/apple/xdroid-gfx-render.h
+index e55c2a1f7..e7e3e11db 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.h
++++ b/drivers/soc/apple/xdroid-gfx-render.h
+@@ -30,6 +30,7 @@ struct gfx_target {
+ 	u32 rows;		/* rows mapped for the GPU */
+ 	u32 width, height;	/* render size in pixels */
+ 	u32 format;		/* GFX_FMT_*: how the pixels are stored */
++	u32 load;		/* 1: tiles start as the target's pixels, not the clear */
+ };
+ 
+ #define GFX_FMT_X2R10G10B10	0	/* B in bits 0-9 (BGR10A2): iBoot's scanout */
+-- 
+2.54.0 (Apple Git-157)
+

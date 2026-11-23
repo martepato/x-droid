@@ -30,6 +30,7 @@ struct gfx_target {
 	u32 rows;		/* rows mapped for the GPU */
 	u32 width, height;	/* render size in pixels */
 	u32 format;		/* GFX_FMT_*: how the pixels are stored */
+	u32 load;		/* 1: tiles start as the target's pixels, not the clear */
 };
 
 #define GFX_FMT_X2R10G10B10	0	/* B in bits 0-9 (BGR10A2): iBoot's scanout */

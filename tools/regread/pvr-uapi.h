@@ -133,8 +133,12 @@ struct x_pvr_apple_render {
 	x_u32 stride_px;
 	x_u32 format;			/* 0: x2r10g10b10, 1: xrgb8888 */
 	x_u32 clear_rgba[4];		/* IEEE single bits */
-	x_u64 _reserved;
+	x_u32 flags;			/* X_PVR_APPLE_RENDER_* */
+	x_u32 _reserved;
 };
+
+/* tiles start as the target's pixels instead of the clear (xrgb8888; 0035) */
+#define X_PVR_APPLE_RENDER_LOAD	(1 << 0)
 
 /*
  * x-droid's Apple compute job (version 1), the command stream of a compute

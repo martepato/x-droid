@@ -1136,6 +1136,37 @@ contexts with `4 | k << 3` (they all hold the client's root). With it all
 86 kernels match through Mesa, and the UAPI runs, `pvr-test` and
 `pvr-cube` still pass; 86 queued jobs take 18.3 ms instead of 16.8.
 
+### K4c: render jobs that load the target (2026-11-23)
+
+A GL frame can take more than one render pass (a readback, a texture
+the pass samples being rewritten), and each pass cleared its tiles: the
+earlier passes' pixels were lost. iOS's user-space capture of a Metal
+load action (`v-load64`, from `ios-capture-set.sh`) against its clear
+(`v-c64`): the render records differ only in the background program
+pointer (`0x74044` instead of `0x74084`), and the two background state
+programs load the same data (8 words of image descriptor `1fe3050a 7e0
+50000000 201`, no address in it; 3 words: a pointer to `{0, 10020300}`),
+then launch different pixel shaders (USC `0xdc0` and `0xe40`). The load
+shader's page was not captured, and the driver's precompiled `bgo_uber`
+(`ds.g10p`) is a 176 KiB table-driven program, so the kernel brings its
+own: `kernel/gfx/shaders/bgload.frag` compiled by x-droid's compiler,
+reading the target's pixel at the tile position (sr80/81, as Apple's
+background code reads it) with a device load (Apple's background code
+loads memory too) and storing it to the tile. Its two pixel waits are
+left out (Apple's background programs have none).
+
+**Patch 0035:** `PVR_APPLE_RENDER_LOAD` in the render command's flags
+(the former reserved word; xrgb8888 only). The kernel's load state
+program at USC `0x140` loads the clear's descriptor and state, then the
+target's address and pitch into u4-u6 (`0x03 | 4 << 9`, 4 words), and
+starts the shader at `0x2000`; the background register points at it.
+Written only for load frames, so the default job keeps the golden layout
+(`tools/gfx-layout-test`: identical). Through Mesa (`gles-test suite`):
+a frame drawn as two passes, a readback between them, equals the
+one-pass reference; the trace shows the first pass cleared, the second
+loading. Depth still starts at 1.0 in each pass (no depth load/store
+yet).
+
 ## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A

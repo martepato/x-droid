@@ -358,6 +358,20 @@ colour matches the blend computed on the CPU in every pixel (worst
 between draws, depth kept across passes (load/store), stencil, logic
 ops, the 16-bit tile read (packed, not exercised).
 
+**Passes that continue the image (2026-11-23, `0031`, kernel `0035`):**
+a pass that does not start with a clear asks the kernel to load the
+target (`XD_RENDER_LOAD`; an older kernel refuses it and the driver
+clears as before, once warned), so a frame split by a readback keeps
+its pixels: `gles-test suite`'s two-pass cube equals the one-pass
+reference. Uploads to a texture no recorded draw samples no longer end
+the pass, so the tile's depth survives them (the depth-tested cube with
+a `glTexSubImage2D` between its draws: one pass, identical). Depth still
+does not survive a pass that does end: loading and storing it (ZLS)
+needs an iOS capture of a depth load/store pass first (Orchard's A10
+notes: iOS's ZLS words alone left stores incomplete). Also open: a
+buffer rewritten between recorded draws (buffer maps never wait for the
+pass, so a draw recorded earlier reads the new contents).
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,

@@ -14,7 +14,8 @@
  *                                with 8- and 16-bit indices, normalized
  *                                byte colours and short positions, split
  *                                draws from a first vertex, uniform
- *                                arrays past 128 bytes, the colour split
+ *                                arrays past 128 bytes, two passes (the
+ *                                second loading the first's pixels), the colour split
  *                                across several varyings, depth tested
  *                                instead of culled, blended quads (against
  *                                the blend worked out on the CPU)); each must
@@ -278,6 +279,17 @@ static int suite(const char *out)
       fclose(f);
    }
 
+   /* two passes: a readback between the draws ends the first pass, so the
+    * second starts without a clear and must load the target's pixels */
+   BEGIN();
+   glDrawArrays(GL_TRIANGLES, 0, 18);
+   {
+      unsigned char px1[4];
+      glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px1);
+   }
+   glDrawArrays(GL_TRIANGLES, 18, 18);
+   CHECK("two passes (the second loads)");
+
    /* split draws, the second from vertex 6 */
    BEGIN();
    glDrawArrays(GL_TRIANGLES, 6, 30);
@@ -493,6 +505,22 @@ static int suite(const char *out)
    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
    glDrawArrays(GL_TRIANGLES, 0, 36);
    CHECK("depth: unculled cube, GL_LESS");
+   /* a texture upload between the draws must not end the pass (the depth
+    * lives in the tile) */
+   {
+      GLuint tex;
+      static unsigned char texels[4 * 4 * 4];
+      glGenTextures(1, &tex);
+      glBindTexture(GL_TEXTURE_2D, tex);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+      glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      glDrawArrays(GL_TRIANGLES, 0, 18);
+      memset(texels, 0x80, sizeof(texels));
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+      glDrawArrays(GL_TRIANGLES, 18, 18);
+      CHECK("depth: texture upload between draws");
+      glDeleteTextures(1, &tex);
+   }
    glDepthFunc(GL_GREATER);           /* nothing passes against the 1.0 clear */
    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
    glDrawArrays(GL_TRIANGLES, 0, 36);
