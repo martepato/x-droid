@@ -2405,8 +2405,19 @@ vec2 uv):
 | Varying block (USC memory; G10's counterpart of the A10's DOUTI program) | - | `05 05 00 00 0c 00 00 00 1f 01 01 00` x3 | `03 03 00 00 0c 00 00 00 1d 01 01 00` x3 |
 | Fragment launch | `0x9051f` | bit 15 set | bit 15 set |
 
+- **The varying block decoded** (2026-11-23, from iOS's
+  `ProgramVaryingTable::updateVaryingTable` `0x209ef3e3c`; checked on the
+  GPU with up to eight varyings): header (bits 0-6 and 8-14: 1 + varying
+  components), then one word per fragment iteration: the position's w
+  `0x0c` (slot in bits 16-22); z `0x10c`/`0x12c` (device-dependent) |
+  slot << 16; a varying = components - 1 (bits 0-1) | shade model (bits
+  2-3: 3 = smooth, flat = the provoking vertex 0-2) | perspective (bit 4)
+  | coefficient register (bits 8-14) | slot (bits 16-22). Three copies,
+  one per provoking vertex (`fillVITBuffer`); the PDS-state chunk's last
+  word is the entry count (words after the header).
 - The vertex launch's bit 36 follows the shader (set for vmain and vcol,
-  clear for vbuf and vtex); bits 38+ are the main offset (vcol and vtex at
+  clear for vbuf and vtex; iOS sets bits 36-37 from the program's size in
+  64-byte lines, capped at 3, at `0x209ec8290`); bits 38+ are the main offset (vcol and vtex at
   USC `0x140`, found in the dumps).
 - **Texture binding**: the fragment state program first loads the texture
   state (`17 00 10 00 | addr >> 2 << 26`) and the sampler (`13 00 10 18 |

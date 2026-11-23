@@ -291,6 +291,24 @@ cancel only when each lands where it belongs: all **identical to the
 reference** cube. Still open: uniforms past 512 bytes and dynamically
 indexed uniform arrays (from memory, not uniform registers).
 
+**Several varyings (2026-11-23, `0028`):** the varying table decoded from
+iOS's `ProgramVaryingTable::updateVaryingTable` (`0x209ef3e3c`) and
+`fillVITBuffer` (`0x209ef47b8`): a header (bits 0-6 and 8-14: 1 + the
+varying components), the position's w (`0x0c`), then one word per
+varying: components - 1 (bits 0-1), shade model (bits 2-3: 3 smooth, a
+flat varying's provoking vertex otherwise), perspective (bit 4),
+coefficient register (bits 8-14) and slot (bits 16-22), both 1 + the
+components before it. Three copies, one per provoking vertex. iOS's
+one-vec4 and one-vec2 blocks come out of the formula word for word. The
+PDS-state chunk's last word is the table's entry count: iOS's `2` with one
+varying; with eight varyings a fixed 2 breaks the image (393 pixels) and
+the count draws it right. The driver takes up to 8 smooth scalar or
+vector varyings, matched by location between the stages. `gles-test
+suite`: the cube's colour split into two vec2, float + vec2 + float,
+float + vec3 and eight floats: all **identical to the reference**. Flat
+and noperspective varyings (the other shade models, no w slot when there
+is no perspective varying) are next.
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,

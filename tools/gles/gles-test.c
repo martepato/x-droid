@@ -14,7 +14,8 @@
  *                                with 8- and 16-bit indices, normalized
  *                                byte colours and short positions, split
  *                                draws from a first vertex, uniform
- *                                arrays past 128 bytes); each must
+ *                                arrays past 128 bytes, the colour split
+ *                                across several varyings); each must
  *                                equal the reference drawn with floats,
  *                                not indexed; OUT gets the reference
  *   gles-test show SECONDS [/dev/dri/card1]
@@ -427,6 +428,59 @@ static int suite(const char *out)
             }
       }
       glDeleteProgram(big);
+   }
+   glUseProgram(prog);
+
+   /* several varyings: the colour split across them, put together again */
+   static const char *vary_vs[] = {
+      "uniform mat4 u_mvp;\nattribute vec3 a_pos;\nattribute vec4 a_col;\n"
+      "varying vec2 v_a;\nvarying vec2 v_b;\n"
+      "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0); v_a = a_col.xy; v_b = a_col.zw; }\n",
+      "uniform mat4 u_mvp;\nattribute vec3 a_pos;\nattribute vec4 a_col;\n"
+      "varying float v_a;\nvarying vec2 v_b;\nvarying float v_c;\n"
+      "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0);\n"
+      "   v_a = a_col.x; v_b = a_col.yz; v_c = a_col.w; }\n",
+      "uniform mat4 u_mvp;\nattribute vec3 a_pos;\nattribute vec4 a_col;\n"
+      "varying float v_w;\nvarying vec3 v_xyz;\n"
+      "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0); v_w = a_col.w; v_xyz = a_col.xyz; }\n",
+      /* eight: each channel once and doubled (exact: halves and quarters) */
+      "uniform mat4 u_mvp;\nattribute vec3 a_pos;\nattribute vec4 a_col;\n"
+      "varying float v0, v1, v2, v3, v4, v5, v6, v7;\n"
+      "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0);\n"
+      "   v0 = a_col.x; v1 = a_col.y; v2 = a_col.z; v3 = a_col.w;\n"
+      "   v4 = a_col.x * 2.0; v5 = a_col.y * 2.0; v6 = a_col.z * 2.0; v7 = a_col.w * 2.0; }\n",
+   };
+   static const char *vary_fs[] = {
+      "precision mediump float;\nvarying vec2 v_a;\nvarying vec2 v_b;\n"
+      "void main() { gl_FragColor = vec4(v_a, v_b); }\n",
+      "precision mediump float;\nvarying float v_a;\nvarying vec2 v_b;\nvarying float v_c;\n"
+      "void main() { gl_FragColor = vec4(v_a, v_b, v_c); }\n",
+      "precision mediump float;\nvarying float v_w;\nvarying vec3 v_xyz;\n"
+      "void main() { gl_FragColor = vec4(v_xyz, v_w); }\n",
+      "precision mediump float;\nvarying float v0, v1, v2, v3, v4, v5, v6, v7;\n"
+      "void main() { gl_FragColor = vec4(v0, v1, v2, v3) * 0.5 + vec4(v4, v5, v6, v7) * 0.25; }\n",
+   };
+   static const char *vary_names[] = { "varyings: two vec2",
+                                       "varyings: float, vec2, float",
+                                       "varyings: float, vec3",
+                                       "varyings: eight floats" };
+   for (int c = 0; c < 4; ++c) {
+      GLuint vp = glCreateProgram();
+      GLint ok;
+      glAttachShader(vp, shader(GL_VERTEX_SHADER, vary_vs[c]));
+      glAttachShader(vp, shader(GL_FRAGMENT_SHADER, vary_fs[c]));
+      glBindAttribLocation(vp, 0, "a_pos");
+      glBindAttribLocation(vp, 1, "a_col");
+      glLinkProgram(vp);
+      glGetProgramiv(vp, GL_LINK_STATUS, &ok);
+      if (!ok)
+         die("link (varyings)");
+      glUseProgram(vp);
+      glUniformMatrix4fv(glGetUniformLocation(vp, "u_mvp"), 1, GL_FALSE, m);
+      BEGIN();
+      glDrawArrays(GL_TRIANGLES, 0, 36);
+      CHECK(vary_names[c]);
+      glDeleteProgram(vp);
    }
    glUseProgram(prog);
 
