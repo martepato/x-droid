@@ -144,6 +144,41 @@ stores against our 113).
   (it lowers kernel inputs differently), loader integration (the DRM
   driver name, EGL).
 
+**Rendering, first slice (2026-11-23, `0021`): clear and draw, on the
+phone.** `xd_draw.c`: a pass (a clear, then draws into colour buffer 0)
+becomes one render job of the kernel interface (K2c-3: the kernel's tiler
+and 3D commands clear the target and store it). The VDM stream, its PPP
+state, the state programs and the varying blocks are the lab's (iOS's
+words for these shader pairs; the kernel's `gfx_cube_draw()` is the same
+in C):
+
+- per draw: the vertex state (the vertex state program: push constants
+  with uniform load `0x03`, the launch with the shader's register chunks,
+  bit 36 for a vec4 varying as iOS sets it; output count 4 + varyings),
+  seven PPP state blocks (varying components; `0xffff8002` with the
+  fragment state program, whose push constants use load `0x17`, and the
+  varying block; OUTPUT_SEL `(4 + n) << 24 | 0x10000`; ISP words; region
+  clip and viewport from the target size; PPP_CTRL with the cull mode;
+  `{0x20, 0}`), an index list without index buffer; then the PPP
+  terminate and the stream terminate;
+- gallium: vertex and fragment shader states through our compiler
+  (Vulkan-style: push constants, buffer references, vertex pulling),
+  rasterizer (cull mode: 1 culls clockwise triangles, the lab's case; 2
+  and 3 by analogy, unchecked), framebuffer, clear, `draw_vbo`
+  (non-indexed triangle lists), flush, linear BGRA8/BGRX8 render targets
+  with `texture_map`;
+- `xd-draw` + `scripts/host/gpu-draw-check.py`: the lab's modes rendered
+  through the driver on the phone, compared with Apple's shaders' renders
+  of the same mode from the lab (whose target is twiddled: Morton order, y
+  bit first; the kernel's render job stores linearly). **All four are
+  pixel-identical**: plain triangles (124 pixels), per-vertex colour, the
+  cube with back faces culled (1267 pixels), and a pass with two draws.
+- Not yet: other varying layouts (only none, or one of 2 or 4 floats: the
+  blocks captured from iOS), textures and samplers, depth, blending,
+  indexed and instanced draws, passes that keep the target's contents
+  (the kernel's render job always clears), the GL/EGL frontend (st/mesa's
+  NIR: uniforms, vertex attributes) and the loader.
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,
@@ -310,7 +345,9 @@ render-target formats.
    `scripts/host/pvr-xdtests.py`), and through Mesa's gallium driver
    (`--gallium`, the first driver slice above).
 3. **Rendering:** a triangle, then the cube, through OpenGL ES on the
-   display driver (phase-1 Linux).
+   display driver (phase-1 Linux). **Started (2026-11-23):** the lab's
+   triangles and cube through the gallium driver, pixel-identical to
+   Apple's (`0021`); OpenGL ES itself is next.
 4. **Android:** the driver in the LineageOS build (`TARGET_GRAPHICS :=
    mesa` with our gallium driver), the GPU driver in the Android kernel,
    buffers shared with the display through PRIME (minigbm,

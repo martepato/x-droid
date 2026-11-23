@@ -5,8 +5,9 @@
 #
 #   scripts/host/build-mesa-phone.sh
 #
-# Writes .cache/mesa-lineage/build-phone/src/gallium/drivers/xdroid/xd-cl-run
-# (scripts/host/pvr-xdtests.py --gallium sends it to the phone).
+# Writes xd-cl-run and xd-draw in .cache/mesa-lineage/build-phone/src/gallium/
+# drivers/xdroid (scripts/host/pvr-xdtests.py --gallium and
+# scripts/host/gpu-draw-check.py send them to the phone).
 #
 # The sysroot (.cache/musl-sysroot/root) comes from Alpine's aarch64 packages
 # (musl, its headers, Linux headers, libc++, compiler-rt), fetched once from
@@ -92,5 +93,5 @@ if [ ! -f "$B/build.ninja" ]; then
     -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dshader-cache=disabled \
     >/dev/null
 fi
-ninja -C "$B" src/gallium/drivers/xdroid/xd-cl-run >/dev/null
-file "$B/src/gallium/drivers/xdroid/xd-cl-run"
+ninja -C "$B" src/gallium/drivers/xdroid/xd-cl-run src/gallium/drivers/xdroid/xd-draw >/dev/null
+file "$B/src/gallium/drivers/xdroid/xd-cl-run" "$B/src/gallium/drivers/xdroid/xd-draw"
