@@ -171,10 +171,13 @@ def step(t, b, g10_len):
             val = t.get(b[2] & 0x3f, bits)
             for i in range(max(1, bits // 16)):
                 t.u[d + i] = (val >> (16 * i)) & 0xffff
-        else:                                       # mov from uniform/register
+        else:                                       # mov from a uniform
             s = b[2]
-            val = t.uget(s & 0x3f, bits) if s >> 6 == 0 else t.get(s & 0x3f, bits)
-            t.put(d, bits, val)
+            if s >> 6 != 0:
+                # not a register copy on the GPU (phone, 2026-11-23); Apple's
+                # code never has it
+                raise Unsupported("x2 move from a register %s" % b[:4].hex(" "))
+            t.put(d, bits, t.uget(s & 0x3f, bits))
         return n
 
     if op & 0x7f in (0x05, 0x45):                   # device load / store

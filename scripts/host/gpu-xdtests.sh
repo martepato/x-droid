@@ -15,6 +15,14 @@ pass=0; fail=0
 for t in "${tests[@]}"; do
   line=$(XD_TEST=$t python3 scripts/host/gpu-lab.py try --job xdtest 2>&1 | grep -E '^xdtest |ERROR|crashed' | tail -1)
   echo "$t: ${line:-no result}"
-  case "$line" in *"MATCHES THE EMULATOR"*) pass=$((pass + 1));; *) fail=$((fail + 1));; esac
+  case "$line" in
+    *"MATCHES THE EMULATOR"*) pass=$((pass + 1));;
+    *"no answer from the phone"*|*"no console server"*)
+      left=("${tests[@]:$((pass + fail))}")
+      echo "== the phone stopped answering at $t; $pass matched, $fail did not before it"
+      echo "== rerun the rest: scripts/host/gpu-xdtests.sh ${left[*]}"
+      exit 1;;
+    *) fail=$((fail + 1));;
+  esac
 done
 echo "== $pass match, $fail do not"

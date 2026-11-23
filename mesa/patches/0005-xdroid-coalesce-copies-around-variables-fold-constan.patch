@@ -1,0 +1,347 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 09:40:52 +0100
+Subject: [PATCH] xdroid: coalesce copies around variables; fold constants like
+ Apple
+
+- xd_opt.c: copy coalescing after selection. A read of a variable (t =
+  mov x) uses x directly when nothing writes x before t's last use; a
+  write (x = mov v) has v's instruction write x when v has no other use.
+  Both only over straight code (no label, jump or mask instruction in
+  between), where program order is execution order for every thread.
+- A constant on the left of a comparison becomes an immediate on the
+  right with the mirrored condition (ult/ugt, slt/sgt; fp lt/gt, ge/le,
+  the selectors of Apple's fc_gt and fc_le kernels).
+- x * (2^k + 1), k <= 4: x + (x << k), as Apple's compiler does for x * 3.
+
+Loops shrink by 12-22 % (collatz 258 -> 202 bytes, loop 200 -> 176,
+Apple 174; loop_break 900 -> 780, Apple 866). All 63 equivalence tests
+pass.
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/meson.build   |   1 +
+ src/xdroid/compiler/xd_compile.c  |   1 +
+ src/xdroid/compiler/xd_compiler.h |   5 +-
+ src/xdroid/compiler/xd_isel.c     |  63 +++++++++++++
+ src/xdroid/compiler/xd_opt.c      | 152 ++++++++++++++++++++++++++++++
+ 5 files changed, 221 insertions(+), 1 deletion(-)
+ create mode 100644 src/xdroid/compiler/xd_opt.c
+
+diff --git a/src/xdroid/compiler/meson.build b/src/xdroid/compiler/meson.build
+index b467456..3b7beb6 100644
+--- a/src/xdroid/compiler/meson.build
++++ b/src/xdroid/compiler/meson.build
+@@ -7,6 +7,7 @@ libxdroid_compiler = static_library(
+     'xd_compile.c',
+     'xd_isel.c',
+     'xd_ra.c',
++    'xd_opt.c',
+     'xd_pack.c',
+     'xd_print.c',
+   ),
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+index c6941bf..1187559 100644
+--- a/src/xdroid/compiler/xd_compile.c
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -107,6 +107,7 @@ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
+    bool ok = xd_select(nir, &s);
+ 
+    if (ok) {
++      xd_coalesce(&s);
+       xd_insert_waits(&s);
+       if (debug) {
+          fprintf(debug, "-- selected\n");
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index 4dafdc9..8a95804 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -115,7 +115,7 @@ struct xd_shader {
+    uint8_t *ssa_bits;  /* size of each SSA value */
+    uint32_t *ssa_reg;  /* after allocation: its first half */
+    unsigned max_half;  /* registers used, in halves */
+-   unsigned reserved;  /* halves 0..reserved-1 not allocated (r0l: the
++   unsigned reserved;  /* halves 0..reserved-1 not allocated (r0: the
+                         * execution-mask counter in shaders with control
+                         * flow) */
+    unsigned nr_labels;
+@@ -142,6 +142,9 @@ bool xd_select(nir_shader *nir, struct xd_shader *s);
+ bool xd_allocate(struct xd_shader *s);
+ void xd_insert_waits(struct xd_shader *s);
+ 
++/* xd_opt.c */
++void xd_coalesce(struct xd_shader *s);
++
+ /* xd_pack.c */
+ bool xd_pack(struct xd_shader *s, struct util_dynarray *out);
+ 
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 88f695e..ed648c5 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -348,6 +348,46 @@ is_int_cmp(nir_op op)
+           op == nir_op_ieq || op == nir_op_ine;
+ }
+ 
++/* The condition with A and B swapped: integer ult 1 / ugt 2, slt 5 / sgt
++ * 6 (eq stays); fp compare-select selectors lt 3 / gt 5, ge b / le d (as
++ * Apple's fc_gt and fc_le kernels), fp mask conditions lt 1 / gt 2. A
++ * constant on the left becomes an immediate on the right, as Apple's
++ * compiler does. */
++static unsigned
++mirror_icc(unsigned cc)
++{
++   switch (cc) {
++   case 1: return 2;
++   case 2: return 1;
++   case 5: return 6;
++   case 6: return 5;
++   default: return cc;
++   }
++}
++
++static unsigned
++mirror_fsel(unsigned sel)
++{
++   switch (sel) {
++   case 0x3: return 0x5;
++   case 0x5: return 0x3;
++   case 0xb: return 0xd;
++   case 0xd: return 0xb;
++   default: return sel;
++   }
++}
++
++static bool
++swap_operands(struct val **a, struct val **b)
++{
++   if ((*a)->kind != VAL_CONST || (*b)->kind == VAL_CONST)
++      return false;
++   struct val *t = *a;
++   *a = *b;
++   *b = t;
++   return true;
++}
++
+ /* D = cc(A, B) ? X : Y */
+ static unsigned
+ emit_cmpsel(struct isel *c, bool fp, unsigned cc, xd_ref A, xd_ref B, struct val *x,
+@@ -384,6 +424,8 @@ emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y, unsi
+          /* selector = (M1 condition << 1) | 1: eq 1, lt 3, ge b */
+          unsigned sel = cmp->op == nir_op_flt ? 0x3 : cmp->op == nir_op_fge ? 0xb : 0x1;
+          swap ^= cmp->op == nir_op_fneu;
++         if (swap_operands(&a, &b))
++            sel = mirror_fsel(sel);
+          xd_ref A = fp_operand(c, a, false, user), B = fp_operand(c, b, true, user);
+          return emit_cmpsel(c, true, sel, A, B, swap ? y : x, swap ? x : y, bits, user);
+       }
+@@ -397,6 +439,8 @@ emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y, unsi
+       case nir_op_ieq: cc = 4; break;
+       default: cc = 4; swap = !swap; break; /* ine */
+       }
++      if (swap_operands(&a, &b))
++         cc = mirror_icc(cc);
+       xd_ref A = reg_of(c, a, user), B = int_operand(c, b, true, user);
+       return emit_cmpsel(c, false, cc, A, B, swap ? y : x, swap ? x : y, bits, user);
+    }
+@@ -672,6 +716,21 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+ 
+    case nir_op_imul:
+       if (bits == 32) {
++         /* x * (2^k + 1) = x + (x << k), k <= 4: one add, as Apple's
++          * compiler does for x * 3 */
++         struct val *a = srcv, *b = get(c, &alu->src[1], user);
++         swap_operands(&a, &b);
++         if (b->kind == VAL_CONST && a->kind != VAL_CONST) {
++            uint32_t m = (uint32_t)b->value - 1;
++            if (m >= 2 && m <= 16 && util_is_power_of_two_nonzero(m)) {
++               xd_ref x = reg_of(c, a, user);
++               struct xd_ins t = {.op = XD_OP_IADD, .nr_srcs = 2, .shift = util_logbase2(m)};
++               t.src[0] = x;
++               t.src[1] = x;
++               set_ssa(c, def, push_def(c, &t, 32));
++               return;
++            }
++         }
+          struct xd_ins t = {.op = XD_OP_IMUL, .nr_srcs = 2};
+          t.src[0] = reg_of(c, srcv, user);
+          t.src[1] = reg_of(c, get(c, &alu->src[1], user), user);
+@@ -1030,6 +1089,8 @@ emit_cond_mask(struct isel *c, struct val *cond, enum xd_mask_kind kind, unsigne
+          t.mask_fp = true;
+          t.cc = cmp->op == nir_op_flt || cmp->op == nir_op_fge ? 1 : 0;
+          t.inv = cmp->op == nir_op_fge || cmp->op == nir_op_fneu;
++         if (swap_operands(&a, &b) && t.cc == 1)
++            t.cc = 2;
+          t.src[0] = fp_operand(c, a, false, user);
+          t.src[1] = fp_operand(c, b, true, user);
+       } else {
+@@ -1041,6 +1102,8 @@ emit_cond_mask(struct isel *c, struct val *cond, enum xd_mask_kind kind, unsigne
+          case nir_op_ieq: t.cc = 4; break;
+          default: t.cc = 4; t.inv = true; break; /* ine */
+          }
++         if (swap_operands(&a, &b))
++            t.cc = mirror_icc(t.cc);
+          t.src[0] = reg_of(c, a, user);
+          t.src[1] = b->kind == VAL_CONST && b->value < 0x40 ? xd_imm(b->value, 32)
+                                                             : reg_of(c, b, user);
+diff --git a/src/xdroid/compiler/xd_opt.c b/src/xdroid/compiler/xd_opt.c
+new file mode 100644
+index 0000000..2733202
+--- /dev/null
++++ b/src/xdroid/compiler/xd_opt.c
+@@ -0,0 +1,152 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Copy coalescing on the selected code, before waits and register
++ * allocation. NIR's phi webs become variables (nir_convert_from_ssa) that
++ * selection reads and writes through moves: t = mov x for every read,
++ * x = mov v for every write. Most of these moves are not needed:
++ *
++ *  - read copy t = mov x: x itself can stand for t when t is written only
++ *    here and nothing between the move and t's last use writes x;
++ *  - write copy x = mov v: v's instruction can write x directly when v is
++ *    written once, read only by the move, and nothing between v's
++ *    instruction and the move reads or writes x.
++ *
++ * "Between" is a straight stretch of code: no label, jump or mask
++ * instruction in it. Then the order in the program is the order of
++ * execution for every thread, and every thread that runs one end runs the
++ * other.
++ */
++
++#include "xd_compiler.h"
++
++static bool
++is_cf(const struct xd_ins *I)
++{
++   return I->op == XD_OP_MASK || I->op == XD_OP_JMP_ANY || I->op == XD_OP_JMP_NONE ||
++          I->op == XD_OP_LABEL;
++}
++
++static bool
++reads(const struct xd_ins *I, unsigned v)
++{
++   for (unsigned i = 0; i < I->nr_srcs; ++i)
++      if (I->src[i].kind == XD_REF_SSA && I->src[i].index == v)
++         return true;
++   return false;
++}
++
++static bool
++writes(const struct xd_ins *I, unsigned v)
++{
++   return I->dst.kind == XD_REF_SSA && I->dst.index == v;
++}
++
++/* a plain copy of a whole value into another of the same size */
++static bool
++whole_copy(const struct xd_ins *I)
++{
++   return I->op == XD_OP_MOV && I->nr_srcs == 1 && I->dst.kind == XD_REF_SSA &&
++          I->src[0].kind == XD_REF_SSA && I->dst.offset == 0 && I->src[0].offset == 0 &&
++          !I->src[0].neg && !I->src[0].abs && I->dst.bits == I->src[0].bits &&
++          I->dst.index != I->src[0].index;
++}
++
++static void
++rename_reads(struct xd_ins *ins, unsigned from, unsigned to, unsigned n, unsigned start)
++{
++   for (unsigned k = start; k < n; ++k)
++      for (unsigned i = 0; i < ins[k].nr_srcs; ++i)
++         if (ins[k].src[i].kind == XD_REF_SSA && ins[k].src[i].index == from)
++            ins[k].src[i].index = to;
++}
++
++void
++xd_coalesce(struct xd_shader *s)
++{
++   unsigned n = util_dynarray_num_elements(&s->ins, struct xd_ins);
++   struct xd_ins *ins = util_dynarray_begin(&s->ins);
++   unsigned *defs = calloc(s->nr_ssa, sizeof(unsigned));
++   unsigned *uses = calloc(s->nr_ssa, sizeof(unsigned));
++   int *last_use = malloc(s->nr_ssa * sizeof(int));
++   bool *dead = calloc(n, sizeof(bool));
++
++   for (unsigned v = 0; v < s->nr_ssa; ++v)
++      last_use[v] = -1;
++   for (unsigned k = 0; k < n; ++k) {
++      if (ins[k].dst.kind == XD_REF_SSA)
++         defs[ins[k].dst.index]++;
++      for (unsigned i = 0; i < ins[k].nr_srcs; ++i)
++         if (ins[k].src[i].kind == XD_REF_SSA) {
++            uses[ins[k].src[i].index]++;
++            last_use[ins[k].src[i].index] = k;
++         }
++   }
++
++   /* read copies: t = mov x, t stands in for x until its last use */
++   for (unsigned k = 0; k < n; ++k) {
++      struct xd_ins *I = &ins[k];
++      if (!whole_copy(I))
++         continue;
++      unsigned t = I->dst.index, x = I->src[0].index;
++      if (defs[t] != 1 || last_use[t] < 0)
++         continue;
++      bool ok = true;
++      /* x may be written by t's last user itself: sources are read before
++       * the destination is written */
++      for (int j = k + 1; j <= last_use[t] && ok; ++j)
++         ok = !is_cf(&ins[j]) && (!writes(&ins[j], x) || j == last_use[t]);
++      if (!ok)
++         continue;
++      rename_reads(ins, t, x, last_use[t] + 1, k + 1);
++      uses[x] += uses[t];
++      last_use[x] = MAX2(last_use[x], last_use[t]);
++      uses[t] = 0;
++      defs[t] = 0;
++      dead[k] = true;
++      uses[x]--; /* the move's own read */
++   }
++
++   /* write copies: x = mov v, v's instruction writes x */
++   for (unsigned k = 0; k < n; ++k) {
++      struct xd_ins *I = &ins[k];
++      if (dead[k] || !whole_copy(I))
++         continue;
++      unsigned x = I->dst.index, v = I->src[0].index;
++      if (defs[v] != 1 || uses[v] != 1)
++         continue;
++      int d = -1;
++      bool ok = true;
++      for (int j = k - 1; j >= 0 && ok; --j) {
++         if (dead[j])
++            continue;
++         if (writes(&ins[j], v)) {
++            d = j;
++            break;
++         }
++         ok = !is_cf(&ins[j]) && !reads(&ins[j], x) && !writes(&ins[j], x);
++      }
++      /* the defining instruction must write all of v (not one component of
++       * a vector); it may read x itself */
++      if (!ok || d < 0 || ins[d].dst.offset != 0 || ins[d].dst.bits != I->dst.bits)
++         continue;
++      ins[d].dst.index = x;
++      defs[x]++;
++      defs[v] = 0;
++      uses[v] = 0;
++      dead[k] = true;
++   }
++
++   /* drop the coalesced moves */
++   unsigned w = 0;
++   for (unsigned k = 0; k < n; ++k)
++      if (!dead[k])
++         ins[w++] = ins[k];
++   s->ins.size = w * sizeof(struct xd_ins);
++
++   free(defs);
++   free(uses);
++   free(last_use);
++   free(dead);
++}
+-- 
+2.54.0 (Apple Git-157)
+

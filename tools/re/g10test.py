@@ -100,6 +100,20 @@ TESTS = [
     ("dot3",      ["float", "float4", "float4"], "o[t] = dot(a[t].xyz, b[t].xyz);", {"rulp": 64, "ulp": 64}),
     ("bfe",       ["uint", "uint"], "o[t] = (a[t] >> 3) & 0xff;", {"dom": "i"}),
     # control flow (divergent within a SIMD group)
+    # fp16: Apple's half kernels (corpus k_hadd, k_h_fma, ...) as tests
+    ("hadd",      ["half", "half", "half"], "o[t] = a[t] + b[t];", {}),
+    ("hsub",      ["half", "half", "half"], "o[t] = a[t] - b[t];", {}),
+    ("hmul",      ["half", "half", "half"], "o[t] = a[t] * b[t];", {}),
+    ("hfma",      ["half", "half", "half", "half"], "o[t] = fma(a[t], b[t], c[t]);", {}),
+    ("himm",      ["half", "half"], "o[t] = a[t] * (half)0.5f + (half)2.0f;", {}),
+    ("hmin",      ["half", "half", "half"], "o[t] = fmin(a[t], b[t]);", {}),
+    ("hneg",      ["half", "half"], "o[t] = -fabs(a[t]);", {}),
+    ("hsel",      ["half", "half", "half"], "o[t] = a[t] < b[t] ? a[t] : b[t] * (half)3.0f;", {}),
+    ("f2h",       ["half", "float"], "o[t] = (half)a[t];", {}),
+    ("h2f",       ["float", "half", "half"], "o[t] = (float)a[t] + (float)b[t];", {}),
+    ("hloop",     ["half", "half"],
+     "half x = a[t]; uint n = 0; while (x > (half)1.0f && n < 20) { x = x * (half)0.75f; ++n; } "
+     "o[t] = x;", {}),
     ("if_store",  ["float", "float"],
      "if (a[t] > 0.0f) o[t] = a[t] * 2.0f; else o[t] = -a[t];", {}),
     ("if_only",   ["float", "float"], "o[t] = 1.0f; if (a[t] > 10.0f) o[t] = a[t] * 3.0f;", {}),
@@ -133,7 +147,7 @@ TESTS = [
     ("bfins",     ["uint", "uint", "uint"], "o[t] = (a[t] & ~0xff0u) | ((b[t] & 0xff) << 4);", {"dom": "i"}),
 ]
 
-SIZES = {"float": 4, "int": 4, "uint": 4, "uchar": 1, "ushort": 2, "short": 2,
+SIZES = {"half": 2, "float": 4, "int": 4, "uint": 4, "uchar": 1, "ushort": 2, "short": 2,
          "char": 1, "float4": 16, "uint4": 16, "int4": 16}
 
 
@@ -144,8 +158,9 @@ def kname(name):
 def cl_source(name, types, body):
     args = ["global %s *o" % types[0]] + ["global const %s *%s" % (ty, "abc"[i])
                                           for i, ty in enumerate(types[1:])]
-    return ("kernel void %s(%s)\n{\n   uint t = get_global_id(0);\n   %s\n}\n"
-            % (kname(name), ", ".join(args), body))
+    pragma = "#pragma OPENCL EXTENSION cl_khr_fp16 : enable\n" if "half" in types else ""
+    return ("%skernel void %s(%s)\n{\n   uint t = get_global_id(0);\n   %s\n}\n"
+            % (pragma, kname(name), ", ".join(args), body))
 
 
 def metal_source(name, types, body):
@@ -169,6 +184,7 @@ C_PRELUDE = r"""
 typedef unsigned int uint;
 typedef unsigned short ushort;
 typedef unsigned char uchar;
+typedef _Float16 half;
 typedef float float4 __attribute__((ext_vector_type(4)));
 typedef float float3 __attribute__((ext_vector_type(3)));
 typedef float float2 __attribute__((ext_vector_type(2)));
@@ -180,10 +196,13 @@ typedef uint uint4 __attribute__((ext_vector_type(4)));
 static uint g_t;
 static uint get_global_id(int d) { (void)d; return g_t; }
 O float fabs_(float x) { return fabsf(x); }
+O half fabs_(half x) { return (half)fabsf(x); }
 #define fabs fabs_
 O float fma_(float a, float b, float c) { return fmaf(a, b, c); }
+O half fma_(half a, half b, half c) { return (half)fmaf(a, b, c); }
 #define fma fma_
 O float fmin_(float a, float b) { return fminf(a, b); }
+O half fmin_(half a, half b) { return (half)fminf(a, b); }
 O float fmax_(float a, float b) { return fmaxf(a, b); }
 #define fmin fmin_
 #define fmax fmax_
@@ -233,8 +252,8 @@ def ref_binary(tests):
     if not os.path.exists(exe):
         with open(c, "w") as f:
             f.write(text)
-        subprocess.run(["/usr/bin/clang", "-O0", "-ffp-contract=off", "-w", "-o", exe, c],
-                       check=True)
+        subprocess.run(["/usr/bin/clang", "-O0", "-ffp-contract=off",
+                        "-Xclang", "-ffloat16-excess-precision=none", "-w", "-o", exe, c], check=True)
     return exe
 
 
@@ -316,6 +335,10 @@ def gen_inputs(types, opts, rng):
         base = ty.rstrip("4")
         vals = []
         for _ in range(n * lanes):
+            if base == "half":
+                vals.append(struct.pack("<e", rng.uniform(0.01, 100) if dom == "fpos"
+                                        else rng.uniform(-100, 100)))
+                continue
             if base == "float":
                 if dom == "fpos":
                     x = rng.uniform(0.01, 100)
@@ -332,31 +355,33 @@ def gen_inputs(types, opts, rng):
     return bufs
 
 
-def ulp_diff(x, y):
+def ulp_diff(x, y, sign=0x80000000):
     def key(u):
-        return u if u < 0x80000000 else 0x80000000 - u
+        return u if u < sign else sign - u
     return abs(key(x) - key(y))
 
 
 def compare(types, opts, ref, got):
     base = types[0].rstrip("4")
-    if base != "float":
+    if base not in ("float", "half"):
         return ref == got, "" if ref == got else first_diff(ref, got, SIZES[base])
     tol = opts.get("ulp", 0)
+    size, fmt, sign = (4, "<II", 0x80000000) if base == "float" else (2, "<HH", 0x8000)
     worst = 0
-    for i in range(0, len(ref), 4):
-        x, y = struct.unpack("<II", ref[i:i + 4] + got[i:i + 4])
+    for i in range(0, len(ref), size):
+        x, y = struct.unpack(fmt, ref[i:i + size] + got[i:i + size])
         if x != y:
-            worst = max(worst, ulp_diff(x, y))
+            worst = max(worst, ulp_diff(x, y, sign))
     return worst <= tol, ("" if worst <= tol else
-                          "max %d ulp; %s" % (worst, first_diff(ref, got, 4, f=True)))
+                          "max %d ulp; %s" % (worst, first_diff(ref, got, size, f=True)))
 
 
 def first_diff(ref, got, size, f=False):
     for i in range(0, len(ref), size):
         if ref[i:i + size] != got[i:i + size]:
             if f:
-                a, b = struct.unpack("<f", ref[i:i + 4])[0], struct.unpack("<f", got[i:i + 4])[0]
+                fmt = "<f" if size == 4 else "<e"
+                a, b = struct.unpack(fmt, ref[i:i + size])[0], struct.unpack(fmt, got[i:i + size])[0]
             else:
                 a, b = (int.from_bytes(ref[i:i + size], "little"),
                         int.from_bytes(got[i:i + size], "little"))
@@ -382,7 +407,9 @@ def main():
         sys.exit("xd_compile missing: run scripts/host/build-mesa-mac.sh")
     subprocess.run(["ninja", "-C", os.path.join(MESA, "build"),
                     "src/xdroid/compiler/xd_compile"], check=True, stdout=subprocess.DEVNULL,
-                   env=dict(os.environ, PATH=LLVM + ":/opt/homebrew/bin:" + os.environ["PATH"]))
+                   # the venv's Python (mako) for a reconfigure after a meson change
+                   env=dict(os.environ, PATH=os.path.join(REPO, ".cache/mesa/venv/bin") + ":" +
+                            LLVM + ":/opt/homebrew/bin:" + os.environ["PATH"]))
     ours = our_binaries(tests)
     refexe = ref_binary(tests)
     counts = {}

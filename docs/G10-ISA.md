@@ -124,7 +124,18 @@ operands.
     numbering.
   - moves: source in byte 2 (type 0 = uniform: `c2 00 04 00` = mov r0,
     u2); bit 4 of byte 3 set = the destination is a uniform
-    (`42 08 40 10` = u4 <- r0).
+    (`42 08 40 10` = u4 <- r0). **A register source without that bit is
+    not a register copy** (on the phone, 2026-11-23): `42 18 42 00`, meant
+    as r12 <- r1, left a wrong value in every kernel that used it. Apple's
+    code never copies registers this way (nor at all in the corpus); x-droid's
+    compiler copies with `iadd d, s, #0`.
+- **fp16 class (`x6`):** the fp32 layout (`xa`) with 16-bit arithmetic:
+  fadd16 `86 02 c1 c0 00 00`, fmul16 `46`, fmadd16 `c6`, fcmpsel16
+  (`76` = ltn), 8-bit float immediates as in fp32 (`46 02 c0 20 00 00` =
+  x * 0.5). The fp32 class takes 16-bit sources (their size bits in byte 4
+  clear) and writes a 16-bit result with header bit 8 clear: Apple's
+  half <-> float conversions are `fadd32 r0l, r0, -0` (`8a 02 c0 00 04
+  20`) and `fadd32 r0, r0h, r0l`. Our fp16 kernels match on the phone.
 - **Source types** are the M1's hint field: 1 register, 2 cache, 3
   discard, 0 immediate (counted over all ALU code: type 1 is the most
   common). No uniform type occurs in ALU sources: uniforms always go
@@ -331,6 +342,38 @@ x-droid's compiler (`docs/MESA-G10.md`) uses the same instructions. For a
 threads (the number of ifs to its loop + 2 for break, + 1 for continue)
 and recomputes the mask with `pop_exec 0`. ALU writes to r0l do not change
 the mask by themselves.
+
+## Graphics I/O, first look (2026-11-23)
+
+From the corpus's render pipelines (`tools/re/g10-corpus/render.metal`,
+`g10isa.py fs_X.vs fs_X.fs`). applegpu does not decode the A12's forms of
+the varying instructions either, so these fields come from varying the
+kernels:
+
+- **Vertex inputs:** vertex_id arrives in **r5** and instance_id in **r6**
+  (plus the base instance from u4: `c2 08 08 00`, `iadd r4, r4, r6`), no
+  instruction reads them; buffer 0's address is u0_u1. `vid + 3` is `0e 22
+  03 8a 11 00` (iadd r4, #3, r5).
+- **Vertex outputs:** `01 RR SS 80` (4 bytes) per 32-bit component: the
+  register in byte 1 (header layout: bits 15:10, bit 8 = 32-bit), the
+  output slot in byte 2 as `0x40 | n` (position in slots 0-3, then the
+  varyings in declaration order), bit 7 of byte 0 on the last output
+  (`81 09 45 80`). Half varyings go out as 32-bit components.
+- **Varyings in the fragment program:** `51 DD SS FF` (4 bytes; 8 bytes
+  with byte 3 bit 7, which Apple uses on the first one: `51 02 01 80 00
+  00 10 00`). Byte 1: the destination (`02` = r0 as 32-bit components,
+  `00` = r0l as halves), byte 2: the slot in bits 5:0 (components after
+  position, the first varying at 1) and the component count in bits 7:6
+  (0 = 4, 1 = 1, 2 = 2: fs_col `01`, fs_discard's uv.x `41`, fs_uv `81`;
+  fs_mul reads col at slot 1 and uv at `85`).
+- **Fragment position:** x and y as integers from sr80/sr81 (`get_sr`,
+  then u2f and + 0.5), z with `11 12 40 00` (4 bytes: r2 <- z).
+  front_facing is sr62 (`a2 08 3e 00`).
+- **Output:** `wait_pix` (`48 00 c2 00`, `48 0c 00 00`) and the tile store
+  `09 02 00 00 00 00 f2 ff`, byte-identical to the A12's (applegpu:
+  st_tile); byte 6 bit 1 = 32-bit source registers (fs_half: `f0 ff`).
+- **discard:** `c1 fe 00 23` and `58 01 00 00` between the waits, then
+  the varying read again (`51 02 03 00`).
 
 ## Next
 

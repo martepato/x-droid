@@ -80,7 +80,11 @@ source modifiers, 8/16-bit memory, vector loads and stores).
 
 `0003` adds structured control flow: if/else, loops, break and continue,
 using the A11's execution-mask stack (`docs/G10-ISA.md` "Control flow").
-`0004` fixes two encodings the phone showed wrong (below).
+`0004` fixes two encodings the phone showed wrong (below). `0005`
+coalesces the copies around variables (loops 12-22 % smaller, `loop` 176
+bytes against Apple's 174) and folds constants as Apple does (a constant
+on the left of a comparison, x * 3 as x + (x << 1)). `0006` copies
+registers with iadd and adds 16-bit floats.
 NIR's phis become variables (`nir_convert_from_ssa`). Register allocation
 works on live intervals that cover whole loops when a value is live around
 the back edge. Values copied into registers (uniforms, special registers,
@@ -88,7 +92,7 @@ constants) are reused only in the region they were made in or in regions
 nested inside it, because a copy made in one branch does not exist for the
 threads that ran the other.
 
-**Equivalence tests: 63 of 63 pass** offline (`tools/re/g10test.py`): fp32
+**Equivalence tests: all pass** offline (74 since 0006) (`tools/re/g10test.py`): fp32
 arithmetic, immediates, min/max, compare-selects, saturate, floor/rcp/
 rsqrt/log2/exp2, integer add/sub/mul/mad, bit ops, shifts by constants
 and registers, signed and unsigned compares, int <-> float conversions,
@@ -102,9 +106,8 @@ Building the tests corrected the emulator several times. fma's third
 source keeps an immediate's bits 7:6 in bits 63:62. The long iadd keeps
 B's in bits 61:60: Apple encodes +1000 as `250 << 2`. The convert
 instruction's 32-bit destination is byte 4 bit 0, not header bit 8. The fp
-mask instructions are 6 bytes. Not yet: 16-bit fp, more registers than
-32, spilling, and coalescing the copies around variables (our loops are
-larger than Apple's for now).
+mask instructions are 6 bytes. Not yet: more registers than 32 and
+spilling.
 
 **Stage 2 (2026-11-23):** `gpu-lab.py try --job xdtest` runs one
 of `g10test.py`'s kernels on the phone's GPU through the lab path that
@@ -138,11 +141,15 @@ Apple's binary of the same kernel:
 `mesa/patches/0004` fixes the compiler. The emulator now reads the mask
 counter as 32 bits, treats a `stop` with threads still off as an error
 (the GPU's hang), and reads no immediate bits from a short iadd, so
-the offline tests catch all three. Second run with 0004: the first 28
-kernels match (t_fma, the transcendentals, every float and integer ALU
-test before shifts). The phone was disconnected there, so the other 35
-(shifts, conversions, 8/16-bit memory, vectors, control flow) still need
-a run.
+the offline tests catch all three.
+
+Second run, with 0004 and 0005 (copy coalescing): 58 of 63. The five
+others (vec4 and four loops) all had register copies, and the x2-class
+register move we used for them is not a copy on the GPU (Apple never uses
+it). `0006` copies with `iadd d, s, #0`, and the emulator rejects the old
+form. **With 0006 all 74 kernels match on the GPU in one run** (the 63
+and 11 new fp16 kernels: 16-bit float arithmetic, compares, conversions,
+a half loop), bit for bit apart from the 2-ulp transcendentals.
 
 ## Stages, each checked on the phone
 
