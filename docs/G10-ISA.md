@@ -224,6 +224,14 @@ Still missing in the round trip: bit 25 of the fp single-operand form
 (360 instructions), bit 60 of fp16 compare-selects (190), bits 43 and 62
 of imadd (110), byte 7 of a few fp32 compare-selects (26).
 
+## From comparing our compiler with Apple's (2026-11-23)
+
+- **fma takes an 8-bit float immediate as B**, its bits 7:6 in bits 61:60
+  (`ca 11 c4 0c 04 c6 04 10` = `fmadd32 r2, r2, 3.5, r3`).
+- **Long-form iadd:** byte 7 bits 59:58 are A's immediate bits 7:6
+  (`0e 22 00 84 11 80 00 04` = r4 <- #64 + r2), so at least part of byte 7
+  in long integer forms is immediate extension, not register extension.
+
 ## Disassembler
 
 `tools/re/g10dis.py FILE [OFFSET]` / `--hex "..."` disassembles A11 code

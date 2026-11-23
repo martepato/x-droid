@@ -60,6 +60,19 @@ the tile buffer's background and end-of-tile programs, fences. OpenGL ES
 features as Android needs them (SurfaceFlinger's RenderEngine, Skia in
 apps), not the whole API at once.
 
+## Status
+
+**Stage 1 started (2026-11-23):** `mesa/patches/0001` (1 357 lines) is the
+compiler's first slice: straight-line compute kernels with kernel
+arguments, the thread index, 64-bit address arithmetic, fp32 and integer
+ALU, global loads and stores. `scripts/host/build-mesa-mac.sh` builds it and
+compiles `mesa/tests/*.cl` (clang -> SPIR-V -> NIR -> A11). First result:
+`t_fma` (`o[t] = fma(a[t + 64], 3.5, a[t])`) compiles to 80 bytes that
+match Apple's compilation of the same kernel in meaning (Apple: 86 bytes,
+the same instructions with a different schedule; the fma is the same
+instruction, `ca .. .. 0c 04 .. 04 10`, apart from registers and Apple's
+discard hints).
+
 ## Stages, each checked on the phone
 
 1. **Compiler, offline:** compute shaders through `xd_compile`, compared

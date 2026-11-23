@@ -177,6 +177,10 @@ def decode(b):
         f["A"], f["B"] = b[2] & 0x3f, b[3] & 0x3f
         ops = [d, a, bb]
         if base == "fmadd":         # C in byte 5, its modifiers in byte 6 (neg 1, 32-bit 2)
+            if b[3] >> 6 == 0:      # an immediate B keeps bits 7:6 in 61:60
+                bb = (src(b[3], False, (b[7] >> 4) & 3, fp=True) +
+                      (".abs" if mods & 0x08 else "") + (".neg" if mods & 0x10 else ""))
+                ops[2] = bb
             ops.append(src(b[5], bool(b[6] & 0x04), fp=True) + (".abs" if b[6] & 0x01 else "") +
                        (".neg" if b[6] & 0x02 else ""))
         elif base == "fcmpsel":
