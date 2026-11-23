@@ -257,6 +257,21 @@ faces culled) on the whole panel: **1125x2436 at 60 frames per second,
 right way up, all faces, back faces culled). Window surfaces of their own
 (GBM, Android's) are the next platform step.
 
+**GL vertex fetch (2026-11-23, `0026`):** vertex pulling in full. Push
+constants: a draw block (index buffer address, first vertex or index,
+base vertex), then 16 bytes per attribute, then the uniforms. The vertex
+is `vertex_id` + first, or the index read from the index buffer (8/16/32
+bits; client indices uploaded) + base vertex: indexed draws without the
+hardware's index lists (no vertex reuse yet). Attributes: floats 16/32,
+integers 8/16/32 normalized, scaled or pure, any channel order (others
+refused for vertex buffers, so u_vbuf translates them). The compiler
+converts small integers through 32 bits (sign-extension as a shift
+pair). `gles-test suite` on the phone: the GL cube (GLSL, uniform matrix,
+two attributes, culling) is **pixel-identical to Apple's render** of the
+lab's cube, and split draws from a first vertex, 8-bit buffer indices,
+16-bit client indices, normalized short positions with byte colours are
+all identical to it.
+
 Next, for OpenGL ES: the GPU's state (VDM/PPP control
 streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,

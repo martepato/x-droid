@@ -1,0 +1,528 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 20:29:17 +0100
+Subject: [PATCH] xdroid: GL vertex fetch: formats, first vertex, indexed draws
+
+Vertex pulling for OpenGL vertex shaders in full: a draw block in the
+push constants (index buffer address, first vertex or index, base
+vertex) ahead of the attributes; the vertex is vertex_id plus the first
+vertex, or the index the shader reads from the index buffer (8/16/32
+bits, buffers or uploaded client memory) plus the base vertex, so
+indexed draws and draws from any first vertex need nothing new from the
+hardware (no vertex reuse yet). Each attribute channel is loaded at its
+size and converted: floats of 16 and 32 bits, integers of 8, 16 and 32
+bits normalized, scaled or pure, any channel order; is_format_supported
+refuses the rest for vertex buffers, so u_vbuf translates them. Variants
+are keyed by the whole vertex layout and index size.
+
+The compiler converts 8- and 16-bit integers through 32 bits after the
+last optimisation (zero-extension as Apple's, sign-extension as a shift
+pair); its OpenCL and graphics suites still pass.
+
+On the phone the cube scene through GL (GLSL, a uniform matrix, two
+attributes, culling) is pixel-identical to Apple's render of the lab's
+cube, and drawn from a first vertex, with 8-bit buffer and 16-bit client
+indices, and with normalized short positions and byte colours it is
+identical to that.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_draw.c   | 108 ++++++++++++++++---------
+ src/gallium/drivers/xdroid/xd_gl.c     | 104 ++++++++++++++++++++----
+ src/gallium/drivers/xdroid/xd_gl.h     |  13 +--
+ src/gallium/drivers/xdroid/xd_screen.c |   8 +-
+ src/xdroid/compiler/xd_compile.c       |  33 ++++++++
+ 5 files changed, 206 insertions(+), 60 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index a56dfb4..c97e24c 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -46,6 +46,7 @@
+ 
+ #include "compiler/nir/nir.h"
+ #include "util/log.h"
++#include "util/u_helpers.h"
+ #include "util/u_inlines.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+@@ -55,7 +56,7 @@
+ #include "xd_gl.h"
+ 
+ struct xd_variant {
+-   uint32_t key;            /* the vertex layout: 3 bits of components per attribute */
++   struct xd_vertex_layout key;
+    struct xd_bo *code;
+    unsigned chunks;
+ };
+@@ -80,6 +81,7 @@ struct xd_draw {
+    struct xd_cb vcb, fcb;
+    unsigned count, cull;
+    struct pipe_resource *tex; /* referenced until the pass is submitted */
++   struct pipe_resource *ib;  /* the index buffer an OpenGL vertex shader reads, likewise */
+    uint64_t sampler;
+    bool has_viewport;
+    float vp[4];               /* GL's viewport: translate x, scale x, translate y, scale y */
+@@ -173,13 +175,10 @@ xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, struct xd_bo **code,
+ static struct xd_variant *
+ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct xd_vertex_layout *vl)
+ {
+-   uint32_t key = 0;
+    unsigned size;
+ 
+-   for (unsigned a = 0; a < sh->gl_attribs; ++a)
+-      key |= vl->comps[a] << (3 * a);
+    for (unsigned i = 0; i < sh->nvariants; ++i)
+-      if (sh->variants[i].key == key)
++      if (!memcmp(&sh->variants[i].key, vl, sizeof(*vl)))
+          return &sh->variants[i];
+    if (sh->nvariants == ARRAY_SIZE(sh->variants)) {
+       mesa_loge("xdroid: too many vertex layouts for one vertex shader");
+@@ -191,7 +190,7 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct
+    xd_gl_prepare(nir, vl);
+    if (!xd_compile_gfx(pctx, nir, &v->code, &size, &v->chunks))
+       return NULL;
+-   v->key = key;
++   v->key = *vl;
+    sh->nvariants++;
+    return v;
+ }
+@@ -215,7 +214,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+    /* OpenGL (st/mesa): lowered IO, packed uniforms (xd_gl.c) */
+    if (nir->info.io_lowered) {
+       if (nir->info.stage == MESA_SHADER_VERTEX) {
+-         struct xd_vertex_layout all4 = { 0 };
++         struct xd_vertex_layout all4;
+          nir_shader *probe;
+ 
+          sh = CALLOC_STRUCT(xd_gfx_shader);
+@@ -230,9 +229,10 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+             return NULL;
+          }
+          /* the varyings, from a variant with every attribute complete */
++         memset(&all4, 0, sizeof(all4));
+          all4.count = sh->gl_attribs;
+          for (unsigned a = 0; a < all4.count; ++a)
+-            all4.comps[a] = 4;
++            all4.format[a] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+          probe = nir_shader_clone(NULL, nir);
+          xd_gl_prepare(probe, &all4);
+          sh->nvary = count_varyings(probe, nir_var_shader_out);
+@@ -452,11 +452,11 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+               num_draws ? draws[0].count : 0);
+    if (!ctx->vs || !ctx->fs || !ctx->target)
+       return;
+-   if (indirect || info->index_size || info->mode != MESA_PRIM_TRIANGLES ||
+-       info->instance_count > 1) {
+-      mesa_loge("xdroid: draw not supported yet (only non-indexed triangle lists): indirect %d, "
+-                "index size %u, mode %u, instances %u", indirect != NULL, info->index_size,
+-                info->mode, info->instance_count);
++   if (indirect || info->mode != MESA_PRIM_TRIANGLES || info->instance_count > 1 ||
++       info->primitive_restart || (info->index_size && !ctx->vs->gl_nir)) {
++      mesa_loge("xdroid: draw not supported yet: indirect %d, mode %u, instances %u, restart %d, "
++                "indexed %u (indexed draws: OpenGL vertex shaders only)", indirect != NULL,
++                info->mode, info->instance_count, info->primitive_restart, info->index_size);
+       return;
+    }
+    if (ctx->vs->nvary != ctx->fs->nvary) {
+@@ -464,20 +464,32 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+                 ctx->vs->nvary, ctx->fs->nvary);
+       return;
+    }
+-   /* an OpenGL vertex shader: its variant for the bound vertex layout, and
+-    * the attributes' addresses and strides ahead of the uniforms */
++   if (ctx->fs->ntex && !ctx->fs_view) {
++      mesa_loge("xdroid: the fragment shader samples a texture, but none is bound");
++      return;
++   }
++
++   /*
++    * An OpenGL vertex shader: its variant for the bound vertex layout and
++    * index size; push constants = the draw block (index buffer, first
++    * vertex or index, base vertex), the attributes' addresses and strides,
++    * then the uniforms (xd_gl.c)
++    */
+    uint64_t vs_code_va = ctx->vs->code ? ctx->vs->code->va : 0;
+    unsigned vs_chunks = ctx->vs->chunks;
+-   struct xd_cb vcb = ctx->cb[MESA_SHADER_VERTEX];
++   uint8_t attrs[16 * 16] = {0};
++   unsigned n = ctx->vs->gl_attribs;
+    if (ctx->vs->gl_nir) {
+-      struct xd_vertex_layout vl = { .count = ctx->vs->gl_attribs };
+-      uint8_t blk[XD_CB0_MAX] = {0};
+-      unsigned n = ctx->vs->gl_attribs;
++      struct xd_vertex_layout vl;
+ 
+-      if (!ctx->ve || ctx->ve->count < n || 16 * n + vcb.size > XD_CB0_MAX) {
++      memset(&vl, 0, sizeof(vl));
++      vl.count = n;
++      vl.index_size = info->index_size;
++      if (!ctx->ve || ctx->ve->count < n ||
++          16 + 16 * n + ctx->cb[MESA_SHADER_VERTEX].size > XD_CB0_MAX) {
+          mesa_loge("xdroid: vertex layout missing or push constants over %u bytes "
+                    "(elements %u, attributes %u, uniforms %u bytes)", XD_CB0_MAX,
+-                   ctx->ve ? ctx->ve->count : 0, n, vcb.size);
++                   ctx->ve ? ctx->ve->count : 0, n, ctx->cb[MESA_SHADER_VERTEX].size);
+          return;
+       }
+       for (unsigned a = 0; a < n; ++a) {
+@@ -486,35 +498,30 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+          uint64_t addr;
+          uint32_t stride = e->src_stride;
+ 
+-         if (!xd_gl_layout_supported((enum pipe_format)e->src_format, &vl.comps[a]) ||
++         vl.format[a] = (enum pipe_format)e->src_format;
++         if (!xd_gl_vertex_format_supported(vl.format[a]) ||
+              e->vertex_buffer_index >= ctx->num_vb || b->is_user_buffer || !b->buffer.resource ||
+              e->instance_divisor) {
+-            mesa_loge("xdroid: vertex attribute %u: only 32-bit float formats from buffers so far", a);
++            mesa_loge("xdroid: vertex attribute %u (%s) not supported yet", a,
++                      util_format_name(vl.format[a]));
+             return;
+          }
+          addr = xd_resource(b->buffer.resource)->bo->va + b->buffer_offset + e->src_offset;
+-         memcpy(blk + 16 * a, &addr, 8);
+-         memcpy(blk + 16 * a + 8, &stride, 4);
++         memcpy(attrs + 16 * a, &addr, 8);
++         memcpy(attrs + 16 * a + 8, &stride, 4);
+       }
+       struct xd_variant *v = xd_gl_variant(pctx, ctx->vs, &vl);
+       if (!v)
+          return;
+       vs_code_va = v->code->va;
+       vs_chunks = v->chunks;
+-      memcpy(blk + 16 * n, vcb.data, vcb.size);
+-      memcpy(vcb.data, blk, 16 * n + vcb.size);
+-      vcb.size += 16 * n;
+    }
+ 
+-   if (ctx->fs->ntex && !ctx->fs_view) {
+-      mesa_loge("xdroid: the fragment shader samples a texture, but none is bound");
+-      return;
+-   }
+    for (unsigned i = 0; i < num_draws; ++i) {
+       struct xd_draw d = {
+          .vs = ctx->vs, .fs = ctx->fs,
+          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
+-         .vcb = vcb, .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
++         .vcb = ctx->cb[MESA_SHADER_VERTEX], .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
+          .count = draws[i].count, .cull = ctx->cull,
+          .sampler = ctx->fs_sampler ? ctx->fs_sampler : XD_SAMPLER_NEAREST_CLAMP,
+          .has_viewport = ctx->has_viewport,
+@@ -522,8 +529,35 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+                  ctx->viewport.translate[1], ctx->viewport.scale[1] },
+       };
+ 
+-      if (draws[i].start || draws[i].count < 3)
+-         continue; /* the index list counts from vertex 0 */
++      if (draws[i].count < 3)
++         continue;
++      if (ctx->vs->gl_nir) {
++         uint8_t blk[XD_CB0_MAX] = {0};
++         uint64_t ib_va = 0;
++         uint32_t first = draws[i].start;
++         int32_t base = info->index_size ? draws[i].index_bias : 0;
++
++         if (info->index_size) {
++            unsigned off = 0;
++
++            if (info->has_user_indices) {
++               if (!util_upload_index_buffer(pctx, info, &draws[i], &d.ib, &off, 4))
++                  continue;
++            } else {
++               pipe_resource_reference(&d.ib, info->index.resource);
++            }
++            ib_va = xd_resource(d.ib)->bo->va + off;
++         }
++         memcpy(blk, &ib_va, 8);
++         memcpy(blk + 8, &first, 4);
++         memcpy(blk + 12, &base, 4);
++         memcpy(blk + 16, attrs, 16 * n);
++         memcpy(blk + 16 + 16 * n, d.vcb.data, d.vcb.size);
++         d.vcb.size += 16 + 16 * n;
++         memcpy(d.vcb.data, blk, d.vcb.size);
++      } else if (draws[i].start) {
++         continue; /* the hardware's index list counts from vertex 0 */
++      }
+       if (ctx->fs->ntex)
+          pipe_resource_reference(&d.tex, ctx->fs_view->texture);
+       util_dynarray_append(&ctx->draws, struct xd_draw, d);
+@@ -717,8 +751,10 @@ xd_draw_flush(struct xd_context *ctx)
+ out:
+    xd_bo_destroy(dev, usc);
+    xd_bo_destroy(dev, stream);
+-   util_dynarray_foreach(&ctx->draws, struct xd_draw, dr)
++   util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
+       pipe_resource_reference(&dr->tex, NULL);
++      pipe_resource_reference(&dr->ib, NULL);
++   }
+    util_dynarray_clear(&ctx->draws);
+    ctx->clear = false;
+ }
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index 145249a..463fc15 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -10,11 +10,15 @@
+  *   load_push_constant (bytes), so they land in uniform registers as push
+  *   constants do, after the vertex attributes' block in a vertex shader;
+  * - vertex attributes: the A11's vertex shaders pull their vertices (as
+- *   iOS's do): attribute i's buffer address (u64) and stride (u32) sit in
+- *   the push constants at 16 * i, and each load_input becomes global loads
+- *   at address + vertex_id * stride; 32-bit float formats so far, missing
+- *   components (0, 0, 0, 1) as GL defines them. The shader then depends on
+- *   the formats' component counts: one compiled variant per layout;
++ *   iOS's do). Push constants: a draw block (the index buffer's address,
++ *   the first vertex or index, the base vertex), then attribute i's buffer
++ *   address (u64) and stride (u32) at 16 + 16 * i. The vertex is vertex_id
++ *   plus the first vertex, or for an indexed draw the index the shader
++ *   reads from the index buffer plus the base vertex (no vertex reuse yet);
++ *   each channel is loaded at its size and converted (floats 16/32,
++ *   integers 8/16/32 normalized, scaled or pure, any channel order),
++ *   missing components (0, 0, 0, 1) as GL defines them. The shader then
++ *   depends on the formats and the index size: one variant per layout;
+  * - inputs and outputs: st/mesa hands them lowered (nir_io_has_intrinsics);
+  *   the rest are turned back into variables (nir_unlower_io_to_vars), which
+  *   is what x-droid's compiler's preprocessing starts from.
+@@ -50,6 +54,55 @@ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    return true;
+ }
+ 
++/* one channel of a vertex attribute, converted to 32 bits as the format says */
++static nir_def *
++load_channel(nir_builder *b, nir_def *addr, const struct util_format_channel_description *ch)
++{
++   nir_def *raw = nir_load_global(b, nir_iadd_imm(b, addr, ch->shift / 8), ch->size / 8, 1,
++                                  ch->size);
++
++   switch (ch->type) {
++   case UTIL_FORMAT_TYPE_FLOAT:
++      return ch->size == 32 ? raw : nir_f2f32(b, raw);
++   case UTIL_FORMAT_TYPE_UNSIGNED: {
++      nir_def *v = nir_u2u32(b, raw);
++      if (ch->normalized)
++         return nir_fmul_imm(b, nir_u2f32(b, v), 1.0 / (double)((1ull << ch->size) - 1));
++      return ch->pure_integer ? v : nir_u2f32(b, v);
++   }
++   case UTIL_FORMAT_TYPE_SIGNED: {
++      nir_def *v = nir_i2i32(b, raw);
++      if (ch->normalized)
++         return nir_fmax(b, nir_fmul_imm(b, nir_i2f32(b, v),
++                                         1.0 / (double)((1ull << (ch->size - 1)) - 1)),
++                         nir_imm_float(b, -1.0f));
++      return ch->pure_integer ? v : nir_i2f32(b, v);
++   }
++   default:
++      UNREACHABLE("vertex format checked by xd_gl_vertex_format_supported");
++   }
++}
++
++/*
++ * The vertex this invocation stands for: vertex_id from the first vertex
++ * (push constants +8), or the index read from the index buffer (+0) at
++ * vertex_id from the first index, plus the base vertex (+12).
++ */
++static nir_def *
++pulled_vertex(nir_builder *b, unsigned index_size)
++{
++   nir_def *n = nir_iadd(b, nir_load_vertex_id(b),
++                         nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 8, .range = 4));
++
++   if (!index_size)
++      return n;
++   nir_def *ib = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0), .base = 0, .range = 8);
++   nir_def *idx = nir_load_global(b, nir_iadd(b, ib, nir_u2u64(b, nir_imul_imm(b, n, index_size))),
++                                  index_size, 1, 8 * index_size);
++   return nir_iadd(b, nir_u2u32(b, idx),
++                   nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 12, .range = 4));
++}
++
+ static bool
+ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+@@ -58,22 +111,28 @@ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    if (intr->intrinsic != nir_intrinsic_load_input)
+       return false;
+    unsigned a = nir_intrinsic_base(intr), comp = nir_intrinsic_component(intr);
+-   unsigned have = a < vl->count ? vl->comps[a] : 0;
++   enum pipe_format f = a < vl->count ? vl->format[a] : PIPE_FORMAT_NONE;
++   const struct util_format_description *d = util_format_description(f);
++   bool integer = f != PIPE_FORMAT_NONE && util_format_is_pure_integer(f);
+    b->cursor = nir_before_instr(&intr->instr);
+-   nir_def *base = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0), .base = 16 * a, .range = 8);
+-   nir_def *stride = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 16 * a + 8,
++   nir_def *base = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0), .base = 16 + 16 * a,
++                                          .range = 8);
++   nir_def *stride = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 16 + 16 * a + 8,
+                                             .range = 4);
+-   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul(b, nir_load_vertex_id(b), stride)));
++   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul(b, pulled_vertex(b, vl->index_size),
++                                                           stride)));
+    nir_def *c[4];
+ 
+    assert(intr->def.bit_size == 32 && nir_src_as_uint(intr->src[0]) == 0);
+    for (unsigned i = 0; i < intr->def.num_components; ++i) {
+-      unsigned k = comp + i;
++      unsigned k = comp + i, sw = d ? d->swizzle[k] : PIPE_SWIZZLE_0;
+ 
+-      if (k < have)
+-         c[i] = nir_load_global(b, nir_iadd_imm(b, addr, 4 * k), 4, 1, 32);
++      if (sw <= PIPE_SWIZZLE_W)
++         c[i] = load_channel(b, addr, &d->channel[sw]);
++      else if (sw == PIPE_SWIZZLE_1 || (!d && k == 3))
++         c[i] = integer ? nir_imm_int(b, 1) : nir_imm_float(b, 1.0f);
+       else
+-         c[i] = nir_imm_float(b, k == 3 ? 1.0f : 0.0f);
++         c[i] = nir_imm_int(b, 0);
+    }
+    nir_def_replace(&intr->def, nir_vec(b, c, intr->def.num_components));
+    return true;
+@@ -152,13 +211,24 @@ xd_gl_vertex_inputs(const nir_shader *nir)
+ }
+ 
+ bool
+-xd_gl_layout_supported(enum pipe_format f, unsigned *comps)
++xd_gl_vertex_format_supported(enum pipe_format f)
+ {
+    const struct util_format_description *d = util_format_description(f);
+ 
+-   if (!d || !util_format_is_float(f) || d->block.bits != 32 * d->nr_channels)
++   if (!d || d->layout != UTIL_FORMAT_LAYOUT_PLAIN || d->block.width != 1 ||
++       d->block.bits > 128 || d->nr_channels > 4)
+       return false;
+-   *comps = d->nr_channels;
++   for (unsigned c = 0; c < d->nr_channels; ++c) {
++      const struct util_format_channel_description *ch = &d->channel[c];
++
++      if (ch->type == UTIL_FORMAT_TYPE_VOID)
++         continue;
++      if (ch->shift % 8 || (ch->size != 8 && ch->size != 16 && ch->size != 32) ||
++          (ch->type == UTIL_FORMAT_TYPE_FLOAT && ch->size == 8) ||
++          (ch->type != UTIL_FORMAT_TYPE_FLOAT && ch->type != UTIL_FORMAT_TYPE_UNSIGNED &&
++           ch->type != UTIL_FORMAT_TYPE_SIGNED))
++         return false;
++   }
+    return true;
+ }
+ 
+@@ -169,7 +239,7 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl)
+ 
+    xd_gl_normalize(nir);
+    if (nir->info.stage == MESA_SHADER_VERTEX) {
+-      ul.base_bytes = 16 * xd_gl_vertex_inputs(nir);
++      ul.base_bytes = 16 + 16 * xd_gl_vertex_inputs(nir);
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_input, nir_metadata_control_flow,
+                (void *)vl);
+    }
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+index 43e354a..373179c 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.h
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -12,18 +12,19 @@
+ 
+ struct nir_shader;
+ 
+-/* the vertex layout a vertex shader variant is compiled for */
++/* the vertex layout a vertex shader variant is compiled for (compared whole) */
+ struct xd_vertex_layout {
+-   unsigned count;      /* attributes */
+-   unsigned comps[16];  /* components the buffer supplies per attribute */
++   unsigned count;                /* attributes */
++   enum pipe_format format[16];   /* per attribute */
++   unsigned index_size;           /* 0 (not indexed), 1, 2 or 4 bytes */
+ };
+ 
+ /* every input and output as lowered IO intrinsics (some st/mesa shaders keep variables) */
+ void xd_gl_normalize(struct nir_shader *nir);
+-/* attributes a (lowered-IO) vertex shader reads: push-constant bytes 16 * n */
++/* attributes a (lowered-IO) vertex shader reads: push-constant bytes 16 + 16 * n */
+ unsigned xd_gl_vertex_inputs(const struct nir_shader *nir);
+-/* vertex formats the pulling supports (32-bit floats), their component count */
+-bool xd_gl_layout_supported(enum pipe_format f, unsigned *comps);
++/* vertex formats the pulling converts (others: u_vbuf translates them first) */
++bool xd_gl_vertex_format_supported(enum pipe_format f);
+ /* st/mesa's NIR (io_lowered) into the form x-droid's compiler takes */
+ void xd_gl_prepare(struct nir_shader *nir, const struct xd_vertex_layout *vl);
+ 
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 1341050..df367ed 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -14,6 +14,7 @@
+ #include "drm-uapi/drm.h"
+ #include "frontend/winsys_handle.h"
+ #include "xd_compiler.h"
++#include "xd_gl.h"
+ #include "xd_public.h"
+ 
+ static const char *
+@@ -144,9 +145,14 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
+ {
+    if (sample_count > 1)
+       return false;
+-   if (target == PIPE_BUFFER)
++   if (target == PIPE_BUFFER) {
++      /* vertex formats the pulling converts; Mesa's u_vbuf translates the others */
++      if ((bind & PIPE_BIND_VERTEX_BUFFER) && format != PIPE_FORMAT_NONE &&
++          !xd_gl_vertex_format_supported(format))
++         return false;
+       return !(bind & ~(PIPE_BIND_GLOBAL | PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
+                         PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER));
++   }
+    if (target != PIPE_TEXTURE_2D)
+       return false;
+    if (bind & PIPE_BIND_SAMPLER_VIEW)
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+index 85c06ad..03dee19 100644
+--- a/src/xdroid/compiler/xd_compile.c
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -140,6 +140,38 @@ fold_input_f2f16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    return true;
+ }
+ 
++/*
++ * Conversions from 8- and 16-bit integers through 32 bits: the instruction
++ * selection zero-extends (0 + x, as Apple's compiler does) and converts
++ * 32-bit integers to floats; sign-extension is a shift pair. Run after the
++ * last optimisation, which would fold them back (vertex attributes of
++ * normalized and scaled formats, xdroid's gallium driver).
++ */
++static bool
++lower_small_int_convert(nir_builder *b, nir_alu_instr *alu, void *data)
++{
++   unsigned n = alu->src[0].src.ssa->bit_size;
++   bool sign = alu->op == nir_op_i2f32 || alu->op == nir_op_i2i32;
++
++   if ((alu->op != nir_op_i2f32 && alu->op != nir_op_u2f32 && alu->op != nir_op_i2i32 &&
++        alu->op != nir_op_u2u32) || (n != 8 && n != 16) || alu->def.bit_size != 32)
++      return false;
++   if (alu->op == nir_op_u2u32 && n == 16)
++      return false; /* selected directly */
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def *x = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0));
++   if (n == 8)
++      x = nir_iand_imm(b, x, 0xff);
++   if (sign)
++      x = nir_ishr_imm(b, nir_ishl_imm(b, x, 32 - n), 32 - n);
++   if (alu->op == nir_op_i2f32)
++      x = nir_i2f32(b, x);
++   else if (alu->op == nir_op_u2f32)
++      x = nir_u2f32(b, x);
++   nir_def_replace(&alu->def, x);
++   return true;
++}
++
+ /* OpenCL's global offset: not supported by this driver, always 0 */
+ static bool
+ lower_base_global_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+@@ -207,6 +239,7 @@ xd_preprocess_nir(nir_shader *nir)
+    optimize(nir);
+    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+    optimize(nir);
++   NIR_PASS(_, nir, nir_shader_alu_pass, lower_small_int_convert, nir_metadata_control_flow, NULL);
+    if (nir->info.stage == MESA_SHADER_FRAGMENT)
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_input_f2f16,
+                nir_metadata_control_flow, NULL);
+-- 
+2.54.0 (Apple Git-157)
+

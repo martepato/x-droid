@@ -10,6 +10,12 @@
  *                                from an attribute, a constant colour
  *                                (1, 0.06, 0.94, 1: the lab's plain mode)
  *
+ *   gles-test suite [OUT.rgba]   the cube scene drawn several ways (indexed
+ *                                with 8- and 16-bit indices, normalized
+ *                                byte colours and short positions, split
+ *                                draws from a first vertex); each must
+ *                                equal the reference drawn with floats,
+ *                                not indexed; OUT gets the reference
  *   gles-test show SECONDS [/dev/dri/card1]
  *                                a GLSL spinning cube on the whole screen:
  *                                the display's two XRGB8888 dumb buffers
@@ -141,13 +147,13 @@ static void mat_mul(float r[16], const float a[16], const float b[16])
    memcpy(r, t, sizeof(t));
 }
 
-/* the lab's cube (gpu-lab.py cube_mvp), y flipped for a framebuffer object
- * scanned out top row first, column-major */
-static void cube_mvp(double t, unsigned w, unsigned h, float m[16])
+/* the lab's cube (gpu-lab.py cube_mvp), column-major; flip: y flipped for a
+ * framebuffer object scanned out top row first */
+static void cube_mvp_f(double t, unsigned w, unsigned h, int flip, float m[16])
 {
    const float n = 1, f = 10, sx = 0.8f * sqrtf(4.5f * 4.5f - 3) / sqrtf(3);
    const float cy = cosf(t), sy = sinf(t), cx = cosf(0.7f * t), sxr = sinf(0.7f * t);
-   const float proj[16] = { sx, 0, 0, 0, 0, -sx * w / h, 0, 0, 0, 0, f / (n - f), -1,
+   const float proj[16] = { sx, 0, 0, 0, 0, (flip ? -1 : 1) * sx * w / h, 0, 0, 0, 0, f / (n - f), -1,
                             0, 0, n * f / (n - f), 0 };
    const float view[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -4.5f, 1 };
    const float ry[16] = { cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1 };
@@ -156,6 +162,11 @@ static void cube_mvp(double t, unsigned w, unsigned h, float m[16])
    mat_mul(m, ry, rx);
    mat_mul(m, view, m);
    mat_mul(m, proj, m);
+}
+
+static void cube_mvp(double t, unsigned w, unsigned h, float m[16])
+{
+   cube_mvp_f(t, w, h, 1, m);
 }
 
 /* 36 vertices: x y z, r g b a (the lab's cube_tris) */
@@ -180,6 +191,136 @@ static void cube_verts(float *out)
          out[n++] = faces[fc][2]; out[n++] = faces[fc][3]; out[n++] = faces[fc][4]; out[n++] = 1;
       }
    }
+}
+
+/* ---- suite: the cube scene drawn several ways ---- */
+
+static GLuint cube_program(GLint *u_mvp)
+{
+   GLuint prog = glCreateProgram();
+   GLint ok;
+
+   glAttachShader(prog, shader(GL_VERTEX_SHADER,
+                               "uniform mat4 u_mvp;\n"
+                               "attribute vec3 a_pos;\n"
+                               "attribute vec4 a_col;\n"
+                               "varying vec4 v_col;\n"
+                               "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0); v_col = a_col; }\n"));
+   glAttachShader(prog, shader(GL_FRAGMENT_SHADER,
+                               "precision mediump float;\n"
+                               "varying vec4 v_col;\n"
+                               "void main() { gl_FragColor = v_col; }\n"));
+   glBindAttribLocation(prog, 0, "a_pos");
+   glBindAttribLocation(prog, 1, "a_col");
+   glLinkProgram(prog);
+   glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+   if (!ok)
+      die("link");
+   *u_mvp = glGetUniformLocation(prog, "u_mvp");
+   return prog;
+}
+
+static void read_rgba(unsigned char *px)
+{
+   glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px);
+}
+
+static int suite(const char *out)
+{
+   static float v[36 * 7];
+   static unsigned char ref[W * H * 4], got[W * H * 4];
+   GLint u_mvp;
+   GLuint prog = cube_program(&u_mvp), vbo, ibo;
+   float m[16];
+   int bad = 0;
+
+   cube_verts(v);
+   cube_mvp_f(0.6, W, H, 0, m);   /* the lab's cube at t = 0.6 */
+   glUseProgram(prog);
+   glUniformMatrix4fv(u_mvp, 1, GL_FALSE, m);
+   glEnable(GL_CULL_FACE);
+   glCullFace(GL_BACK);
+   glFrontFace(GL_CCW);
+   glGenBuffers(1, &vbo);
+   glGenBuffers(1, &ibo);
+   glEnableVertexAttribArray(0);
+   glEnableVertexAttribArray(1);
+   glClearColor(0, 0, 0, 1);
+
+#define BEGIN() do { glClear(GL_COLOR_BUFFER_BIT); } while (0)
+#define CHECK(name) do { \
+      read_rgba(got); \
+      unsigned d = 0; \
+      for (int i = 0; i < W * H; ++i) d += memcmp(got + 4 * i, ref + 4 * i, 4) != 0; \
+      printf("suite: %-34s %s (%u pixels differ)\n", name, d ? "DIFFERS" : "identical", d); \
+      bad += d != 0; \
+   } while (0)
+
+   /* the reference: floats, not indexed */
+   glBindBuffer(GL_ARRAY_BUFFER, vbo);
+   glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STATIC_DRAW);
+   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 28, (void *)0);
+   glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 28, (void *)12);
+   BEGIN();
+   glDrawArrays(GL_TRIANGLES, 0, 36);
+   read_rgba(ref);
+   unsigned drawn = 0;
+   for (int i = 0; i < W * H; ++i)
+      drawn += memcmp(ref + 4 * i, ref, 4) != 0;
+   printf("suite: reference (floats, glDrawArrays)      %u pixels drawn\n", drawn);
+   if (out) {
+      FILE *f = fopen(out, "wb");
+      fwrite(ref, 1, sizeof(ref), f);
+      fclose(f);
+   }
+
+   /* split draws, the second from vertex 6 */
+   BEGIN();
+   glDrawArrays(GL_TRIANGLES, 6, 30);
+   glDrawArrays(GL_TRIANGLES, 0, 6);
+   CHECK("glDrawArrays from first vertex 6");
+
+   /* 8-bit indices in a buffer */
+   unsigned char i8[36];
+   for (int i = 0; i < 36; ++i)
+      i8[i] = i;
+   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+   glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(i8), i8, GL_STATIC_DRAW);
+   BEGIN();
+   glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_BYTE, 0);
+   CHECK("glDrawElements, 8-bit indices");
+
+   /* 16-bit client-memory indices into a reversed vertex buffer */
+   static float rv[36 * 7];
+   unsigned short i16[36];
+   for (int i = 0; i < 36; ++i) {
+      memcpy(rv + 7 * (35 - i), v + 7 * i, 28);
+      i16[i] = 35 - i;
+   }
+   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+   glBufferData(GL_ARRAY_BUFFER, sizeof(rv), rv, GL_STATIC_DRAW);
+   BEGIN();
+   glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, i16);
+   CHECK("glDrawElements, 16-bit user indices");
+
+   /* normalized byte colours, normalized short positions */
+   struct { short p[3], pad; unsigned char c[4]; } nv[36];
+   for (int i = 0; i < 36; ++i) {
+      for (int k = 0; k < 3; ++k)
+         nv[i].p[k] = v[7 * i + k] > 0 ? 32767 : -32767;
+      nv[i].pad = 0;
+      for (int k = 0; k < 4; ++k)
+         nv[i].c[k] = v[7 * i + 3 + k] > 0.5f ? 255 : 0;
+   }
+   glBufferData(GL_ARRAY_BUFFER, sizeof(nv), nv, GL_STATIC_DRAW);
+   glVertexAttribPointer(0, 3, GL_SHORT, GL_TRUE, sizeof(nv[0]), (void *)0);
+   glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(nv[0]), (void *)8);
+   BEGIN();
+   glDrawArrays(GL_TRIANGLES, 0, 36);
+   CHECK("normalized short positions, byte colours");
+
+   printf("suite: %s\n", bad ? "FAILED" : "all identical to the reference");
+   return bad != 0;
 }
 
 static int show(EGLDisplay dpy, double seconds, const char *card_path)
@@ -336,9 +477,10 @@ int main(int argc, char **argv)
    sigaction(SIGBUS, &sa, NULL);
    int tri = argc > 1 && !strcmp(argv[1], "tri");
    int showing = argc > 2 && !strcmp(argv[1], "show");
+   int suiting = !strcmp(argc > 1 ? argv[1] : "", "suite");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
-   if (argc < 2 || (!tri && !showing && strcmp(argv[1], "clear")) || (tri && argc < 3)) {
+   if (argc < 2 || (!tri && !showing && !suiting && strcmp(argv[1], "clear")) || (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card]\n");
       return 1;
    }
@@ -378,6 +520,10 @@ int main(int argc, char **argv)
 
    if (showing)
       return show(dpy, atof(argv[2]), argc > 3 ? argv[3] : "/dev/dri/card1");
+   if (suiting) {
+      glViewport(0, 0, W, H);
+      return suite(argc > 2 ? argv[2] : NULL);
+   }
    glViewport(0, 0, W, H);
    if (!tri) {
       glClearColor(0.2f, 0.4f, 0.8f, 1.0f);
