@@ -153,11 +153,11 @@ are cheap to find on phase 1 and expensive to debug under Android.
      gl_FragCoord (`0050`);
    - **dEQP-GLES2 runs on the phone** (`scripts/host/build-deqp-phone.sh`,
      `tools/deqp/deqp-run.sh`; `docs/MESA-G10.md` "dEQP-GLES2"). The
-     first run passed 74% of the 17165 must-pass cases. With `0051` and
-     `0052` it passes 96% (16468): 169 fail, 72 crash (63 of them depth
-     textures), 4 hang the GPU on purpose (long jobs), 449 not supported.
-   Next: depth textures, the compiler's remaining bugs, the long-job
-   timeout, the Skia corpus.
+     first run passed 74% of the 17165 must-pass cases; with Mesa `0051`
+     to `0055` and kernel `0048` it passes 97% (16675, 99.8% of the
+     supported ones). No case crashes or hangs; 32 fail, most of them
+     cube maps (11).
+   Next: the Skia shader corpus; the remaining dEQP cases as they matter.
 
 **Exit:** several concurrent clients run clean; a deliberately hung render
 leaves the GPU usable; dEQP-GLES2's pass rate is known and the corpus of

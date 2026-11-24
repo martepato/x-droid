@@ -933,6 +933,11 @@ phase-1 Linux and run on the phone against the AOSP must-pass list
 | --- | --- | --- | --- | --- | --- |
 | first (Mesa `0050`) | 12765 (74%) | 3871 | 73 | 3 | 449 |
 | Mesa `0052` | 16468 (96%) | 169 | 72 | 4 | 449 |
+| Mesa `0055`, kernel `0048` | 16675 (97%) | 32 | 0 | 0 | 454 |
+
+The last run is 99.8% of the cases the driver supports, and it ran in
+one process: nothing crashed or hung. The `0056` fix for wide points
+came after it and passes all 18 point cases.
 
 What the first run found (`0051`, `0052`):
 - **Every shader with integers or booleans failed to compile.**
@@ -950,23 +955,45 @@ What the first run found (`0051`, `0052`):
   hardware's front words are for clockwise triangles (619
   depth_stencil cases).
 
-**Left (Mesa `0052`):**
-- **Depth textures (63 crashes):** st/mesa always advertises
-  GL_OES_depth_texture, the driver cannot sample depth formats, and
-  `glTexImage2D(GL_DEPTH_COMPONENT)` asserts.
-- **Compiler (about 100 cases):**
-  - shaders.random, indexing, operator: "value used but never written",
-    a few out of registers, one `decl_reg`;
-  - vertex_arrays.multiple_attributes (37): vertex formats.
-- **Smaller groups:**
-  - texture specification and mipmaps (12);
-  - `copyteximage2d` crashes (4);
-  - clip_control crashes (5);
-  - uniform_api.value (4);
-  - wide points at the clip edge (4).
-- **flush_finish (4 GPU hangs):** these cases render for longer than the
-  kernel's 1 s job timeout on purpose. The timeout is too short for long
-  legitimate jobs.
+What the second round found (Mesa `0053` to `0056`, kernel `0048`):
+- **Depth textures** (63 crashes): st/mesa advertises
+  GL_OES_depth_texture in every ES 2 context. The sampler now reads the
+  depth plane itself. Its 32x32 Morton tiles, in the texture twiddle's
+  order, are a twiddled R32 float (R16 unorm) image. Uploads convert
+  into it, and a plane that was only cleared is filled before it is read.
+  `gles-test builtins` samples uploaded and rendered depth.
+- **pipe->blit** was missing, so glCopyTexImage2D called NULL. It is now
+  a CPU blit.
+- **Unaligned vertex attributes** (37): GLES allows any stride. A stride
+  of 17 needs byte loads, selected by a bit per attribute in the
+  vertex-layout key.
+- **The fp16 input fold stopped early** (24): removing a convert ended
+  the pass's walk, so later inputs rounded differently. Mediump compares
+  of equal values failed.
+- **Undefined values** (36): a vector written per component in a loop
+  read a register before any write. They are now 0.
+- **texture2DProj** (33) sampled the undivided coordinates; the projector
+  is now divided out in the shader.
+- **Wide points** now clip at the viewport (4).
+- **The job timeout** is 5 s (kernel `0048`): flush_finish rendered past
+  1 s on purpose.
+
+**Left (32 after `0055`, 28 after `0056`):**
+- **Cube maps (11):**
+  - linear filtering across mip levels (6);
+  - sub-image uploads and copies into faces under 16 KiB, which come out
+    wrong at the small levels (5). These depend on the order cases run in.
+- **Single cases:**
+  - texture2DProj in fragment shaders: wrong mip level at primitive
+    edges (4);
+  - samplerCube uniforms in structs (4);
+  - gl_FragCoord (2);
+  - blending with SRC_ALPHA_SATURATE and dst-alpha one (2);
+  - fragment_ops interaction (2);
+  - random all_features (2);
+  - a dynamic gl_FragData index (1).
+- **Warnings, not failures:** line interpolation (2 QualityWarning) and
+  flush_finish timing (2 CompatibilityWarning).
 
 ## Stages, each checked on the phone
 

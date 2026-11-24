@@ -1,0 +1,57 @@
+From 6cf1a1ba6d07d1fce2ff244dda365535161a4841 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 00:36:57 +0100
+Subject: [PATCH 54/54] xdroid: compiler: fold every fp16 input read
+
+fold_input_f2f16 reads a 32-bit fragment input used only as fp16 into
+halves directly, as Apple's code does. It removed each convert as it
+went, often the instruction right after the read, which the pass's walk
+held as the next one: the walk ended there. Later inputs of the same
+shader stayed 32-bit reads with a convert, which rounds differently
+from the interpolator's halves. dEQP's mediump compares of equal values
+then came out wrong (24 float_compare cases). The pass now only rewrites
+the converts' uses; DCE removes them.
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/xd_compile.c | 15 +++++++++------
+ 1 file changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+index 5265661..f37fa5a 100644
+--- a/src/xdroid/compiler/xd_compile.c
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -138,11 +138,12 @@ fold_input_f2f16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    nir_intrinsic_set_dest_type(h, nir_type_float16);
+    b->cursor = nir_after_instr(&intr->instr);
+    nir_builder_instr_insert(b, &h->instr);
+-   nir_foreach_use_safe(src, &intr->def) {
+-      nir_alu_instr *cvt = nir_instr_as_alu(nir_src_parent_instr(src));
+-      nir_def_replace(&cvt->def, &h->def);
+-   }
+-   nir_instr_remove(&intr->instr);
++   /* the converts' uses only: removing them here (often the next
++    * instruction) cut the pass's walk short, and later inputs were read as
++    * 32 bits and converted, rounding differently from the halves read
++    * before them (dEQP's mediump compares of equal values); DCE follows */
++   nir_foreach_use_safe(src, &intr->def)
++      nir_def_rewrite_uses(&nir_instr_as_alu(nir_src_parent_instr(src))->def, &h->def);
+    return true;
+ }
+ 
+@@ -389,9 +390,11 @@ xd_preprocess_nir(nir_shader *nir)
+    NIR_PASS(_, nir, nir_shader_alu_pass, widen_select16, nir_metadata_control_flow, NULL);
+    NIR_PASS(_, nir, nir_shader_alu_pass, lower_mixed_convert, nir_metadata_control_flow, NULL);
+    NIR_PASS(_, nir, nir_shader_alu_pass, lower_small_int_convert, nir_metadata_control_flow, NULL);
+-   if (nir->info.stage == MESA_SHADER_FRAGMENT)
++   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_input_f2f16,
+                nir_metadata_control_flow, NULL);
++      NIR_PASS(_, nir, nir_opt_dce);
++   }
+ 
+    /* phis to registers (copied in and out by the instruction selection) */
+    NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
+-- 
+2.54.0 (Apple Git-157)
+

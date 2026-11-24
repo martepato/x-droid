@@ -1903,6 +1903,121 @@ static int builtin_suite(void)
                    got, ref, NULL);
    }
    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   /* depth textures (GL_OES_depth_texture): an uploaded pattern sampled
+    * (32- and 16-bit), then depth rendered into a depth texture and
+    * sampled; red = the depth at the pixel */
+   {
+      GLuint sp = uni_prog(vs_quad, "precision highp float;\nvarying vec4 v_col;\n"
+                           "uniform sampler2D t;\n"
+                           "void main() { gl_FragColor = vec4(texture2D(t, gl_FragCoord.xy / 64.0).r,"
+                           " 0.0, 0.0, 1.0); }\n");
+      GLuint dt;
+      static unsigned char got[W * H * 4], ref[W * H * 4];
+      static uint32_t d32[W * H];
+      static uint16_t d16[W * H];
+      glGenTextures(1, &dt);
+      for (int k = 0; k < 3; ++k) {
+         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         glBindTexture(GL_TEXTURE_2D, dt);
+         if (k < 2) {
+            for (int i = 0; i < W * H; ++i) {
+               const int x = i % W, y = i / W, v = (x * 4 + y * 7) % 256;
+               d32[i] = (uint32_t)((double)v / 255.0 * 4294967295.0);
+               d16[i] = (uint16_t)(v * 257);
+            }
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, W, H, 0, GL_DEPTH_COMPONENT,
+                         k ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, k ? (void *)d16 : (void *)d32);
+         } else {
+            /* render: a quad whose depth runs from 0 (left) to 1 (right) */
+            GLuint dfb, dcb;
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, W, H, 0, GL_DEPTH_COMPONENT,
+                         GL_UNSIGNED_INT, NULL);
+            glGenFramebuffers(1, &dfb);
+            glBindFramebuffer(GL_FRAMEBUFFER, dfb);
+            glGenRenderbuffers(1, &dcb);
+            glBindRenderbuffer(GL_RENDERBUFFER, dcb);
+            glRenderbufferStorage(GL_RENDERBUFFER, 0x8058 /* GL_RGBA8_OES */, W, H);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, dcb);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, dt, 0);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+               die("builtins: depth texture framebuffer incomplete");
+            GLuint zp = uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\n"
+                                 "void main() { gl_Position = vec4(a_pos, a_pos.x, 1.0); }\n",
+                                 "precision mediump float;\n"
+                                 "void main() { gl_FragColor = vec4(1.0); }\n");
+            (void)zp;
+            glClearDepthf(1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_ALWAYS);
+            prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+            glDisable(GL_DEPTH_TEST);
+            glDepthFunc(GL_LESS);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteFramebuffers(1, &dfb);
+            glDeleteRenderbuffers(1, &dcb);
+         }
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+         glUseProgram(sp);
+         glUniform1i(glGetUniformLocation(sp, "t"), 0);
+         glClearColor(0, 0, 0, 1);
+         glClear(GL_COLOR_BUFFER_BIT);
+         prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+         prim_read(got);
+         for (int i = 0; i < W * H; ++i) {
+            const int x = i % W, y = i / W;
+            unsigned char *r = ref + 4 * i;
+            /* rendered: z = NDC x at the pixel centre, depth = (z + 1) / 2 */
+            r[0] = k < 2 ? (x * 4 + y * 7) % 256 : (unsigned char)((x + 0.5f) / W * 255 + 0.5f);
+            r[1] = 0; r[2] = 0; r[3] = 255;
+         }
+         for (int i = 0; i < W * H * 4; ++i)
+            if (abs(got[i] - ref[i]) <= (k == 2 ? 2 : 1) || i % 4 == 3)
+               ref[i] = got[i];
+         prim_compare(k == 2 ? "depth texture: rendered, then sampled"
+                      : k ? "depth texture: 16-bit upload sampled"
+                          : "depth texture: 32-bit upload sampled", got, ref, NULL);
+      }
+      glDeleteTextures(1, &dt);
+   }
+   /* mediump varyings read by component (dEQP's float_compare cases):
+    * v_col = (0.1, 0.2, 0.3, 0.4); first .w and .y straight out, then
+    * lessThan(v.wy, v.zw) = (false, true) into green and blue */
+   for (int k = 0; k < 3; ++k) {
+      /* k = 2: dEQP's own shaders (two mediump vec4 varyings, one read
+       * as halves) */
+      static const char *vs2 =
+         "attribute vec2 a_pos;\nattribute vec4 a_col;\n"
+         "varying mediump vec4 v_in0;\nvarying mediump vec4 v_in1;\n"
+         "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); v_in0 = a_col;\n"
+         "v_in1 = a_col.wzyx; }\n";
+      GLuint p = k == 2 ? uni_prog(vs2, "varying mediump vec4 v_in0;\nvarying mediump vec4 v_in1;\n"
+                                   "void main() { mediump vec2 in0 = v_in0.wy;\n"
+                                   "mediump vec2 in1 = v_in1.yx;\nbvec2 res = bvec2(0.0);\n"
+                                   "res = lessThan(in0, in1);\n"
+                                   "mediump vec4 color = vec4(0.0, 0.0, 0.0, 1.0);\n"
+                                   "color.yz = vec2(res);\ngl_FragColor = color; }\n")
+                : uni_prog(vs_quad, k == 0
+                          ? "varying mediump vec4 v_col;\n"
+                            "void main() { mediump vec2 a = v_col.wy;\n"
+                            "gl_FragColor = vec4(a.x, a.y, 0.0, 1.0); }\n"
+                          : "varying mediump vec4 v_col;\n"
+                            "void main() { mediump vec2 a = v_col.wy; mediump vec2 c = v_col.zw;\n"
+                            "bvec2 r = lessThan(a, c);\n"
+                            "mediump vec4 o = vec4(0.0, 0.0, 0.0, 1.0); o.yz = vec2(r);\n"
+                            "gl_FragColor = o; }\n");
+      (void)p;
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      /* k = 2: in0 = (0.4, 0.2), in1 = v_in1.yx = (0.3, 0.4): (false, true) */
+      const float e0[3] = { 0.4f, 0.2f, 0 }, e1[3] = { 0, 0, 1 };
+      uni_check(k == 2 ? "dEQP's mediump lessThan, two varyings"
+                : k ? "mediump lessThan(v.wy, v.zw)" : "mediump varying components .wy",
+                k ? e1 : e0, 0, 0, W, H);
+   }
    /* masked clears (dEQP color_clear.masked_*): a full clear, then 30
     * clears of random colours through random colour masks, read back once
     * (k = 0) or after every clear (k = 1) */

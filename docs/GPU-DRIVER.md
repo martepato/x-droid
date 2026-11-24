@@ -1695,6 +1695,11 @@ come from the two problems below.
   frames at 8.8 ms, builtins/uniforms/points 9/9) passes on the same
   kernel, then one more hang round.
 
+**The timeout (patch 0048).** A job counted as hung after 1 s, which
+dEQP-GLES2's flush_finish cases exceed on purpose (four false "hangs").
+`powervr.apple_job_timeout_ms` (default 5000) now sets it, and a long
+wait polls every 200-500 us after its first 2 ms.
+
 Not covered: a firmware that crashes outright (RTKit's crash handler). The
 same restart path should apply, since RTKit is re-initialized when the
 firmware is crashed, but no reproducer exists yet.
