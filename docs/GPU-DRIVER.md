@@ -1017,6 +1017,163 @@ position updates in 10 s (59.96/s); primary flips unchanged (59.96/s).
 the scaler (from iOS's code, `+0xb0`-`+0x134`) if drm_hwcomposer wants
 scaled layers.
 
+### K3f: the colour stages (2026-11-24)
+
+**Symptom.** Under phase 1 the panel showed colours paler than the same
+frame read back offscreen and viewed on the Mac (`gles-test showcase`).
+The GPU's pixels were right. The difference is in the display pipe:
+patches 0024-0031 program only the layers, and the colour stages stay
+as iBoot leaves them.
+
+**The pipe's blocks** (iOS 16.7.16, `AppleMobileDispH10P`, read from the
+kernelcache file). `UPPipe_H10P::init` (`0xfffffff005c73c4c`) allocates
+each block from its kalloc type view (`site.UPBlock_*` at
+`0xfffffff006e0a2c0` + `0x40 * k`) and keeps it in the pipe object. The
+register ranges come from the constant offsets each block's methods pass
+to the stream helpers (read `0xfffffff005c6752c`, write
+`0xfffffff005c6755c`, bulk write `0xfffffff005c6758c(stream, reg, words,
+count, 1, 1)`):
+
+| Block | Pipe object | disp0 + | iBoot's state (phone, `regread`) |
+| --- | --- | --- | --- |
+| Dither_v3 | `+0x1bd8` | `0x4c000` | `0x4c004` = 0 |
+| GenPipe_v2 x2 | `+0x1b90`, `+0x1b98` | `0x50000`, `0x58000` | K3a, K3e |
+| Blend_v1 | `+0x1ba0` | `0x60000` | K3e |
+| ColorManager_v1 | `+0x1ba8` | `0x64000`, 3D LUT RAM `0x68000` | control `0x64004` = **`0x1`** |
+| AAP_v8 | `+0x1bb8` | `0x70000`, `0x72000` | off (`0x70004` = 0) |
+| DPB_v3 | `+0x1bc0` | `0x74000` | off (`0x74004` = 0) |
+| WPC_v4 | `+0x1bc8` | `0x78000`, 2D gains `0x7a000` | control `0x78004` = `0xb` |
+| PRC_v2 | `+0x1bd0` | `0x7c000`, `0x7e000` | off (`0x7c004` = 0) |
+
+ABG_v4 (`+0x1bb0`), VFTG (`+0x1be0`), CDFD, DSC, SPLR, SPLC, BICS and
+SPUC are not colour stages.
+
+**ColorManager** (`UPBlock_ColorManager_v1`, vtable
+`0xfffffff006e00728`, code `0xfffffff005c877fc`-`0xfffffff005c890e8`). Its
+swap programming (`0xfffffff005c8804c`) writes the control word
+`0x64004` and then each enabled stage. Register order matches the order
+the stages run in:
+
+| Bit of `0x64004` | Stage | Registers |
+| --- | --- | --- |
+| 0 | the block (0: bypassed) | |
+| 3 | matrix A | `0x64008` 3 pre-offsets (1.0 = 2^24), `0x64014` 3x3 (1.0 = `0x1000`), `0x64038` 3 post-offsets |
+| 4 | degamma | `0x6404c` + `0x284 * c`: 161 entries per channel c, out 1.0 = 2^30 |
+| 5 | 3D LUT | `0x64044` = 1, then `0x1e7b` words into `0x68000` |
+| 6 | matrix B | `0x647d8` 3 pre-offsets (1.0 = 2^30), `0x647e4` 3x3 (1.0 = `0x1000`, signed), `0x64808` 3 post-offsets |
+| (always, with bit 0) | engamma | `0x64814` + `0x380 * c`: 224 entries per channel, out 1.0 = `0x4000`; end points `0x65294` + 4c |
+
+- **The control word** (`0xfffffff005c87f1c`) depends on the pipe's
+  colour mode (pipe vtable `+0x928`). Mode 0, the normal one, gives
+  **`0x31`** (`0x71` while a matrix handler is active, `0x9` or `0x1` in
+  a special case). Mode 1 gives `0x30` or `0x31`, mode 2 gives `0x31` or
+  `0x21`.
+- **Matrices** are built in floats, then converted by
+  `0xfffffff005cbae24`. The format word is `frac_bits << 16 | int_bits`:
+  the coefficients use `0xc0004` (1.0 = `0x1000`), the offsets `0x180002`
+  (A) or `0x1e0002` (B). Negative values are written as 32-bit two's
+  complement.
+- **LUTs** are built by `0xfffffff005ccd4d4` from a transfer function and
+  a segment table. Each segment table lists (first index, input) pairs,
+  with input 1.0 = 2^20. The builder (`0xfffffff005ccd10c`) interpolates
+  the input for each entry, evaluates the function, and stores
+  `f(x) * max + 0.5`, clamped to `bits`. The functions sit in a table at
+  `0xfffffff006e06840`. Emulated under Unicorn (`tools/re`, ten
+  functions):
+  - 0 = sRGB encode, 1 = sRGB decode (both extended past 1.0);
+  - 2 = identity, 8 = gamma 2.2, 9 = gamma 2.4;
+  - 3/4 and 7 = other curves, 5/6 = PQ.
+- **The degamma** is function 1 over 161 entries (segments `0 -> 0`,
+  `0x80 -> 1.0`, `0x9f -> 32.0`, `0xa0 -> 64.0`; max `0x40000000`, 31
+  bits). Entries 0-128 cover 0..1 in steps of 1/128. Entries 129-160
+  saturate at `0x7fffffff`. iOS loads it once (`0xfffffff005c882f8`).
+- **The engamma** is function 0 over 224 entries plus an end point, on a
+  floating-point-like grid: 64 steps of 2^-11 up to 1/32, then 32 steps
+  per octave up to 1.0. iOS does not compute it: `read_engamma`
+  (`0xfffffff005c87d18`) reads iBoot's table back at boot and keeps it.
+  In one mode (`0xfffffff005c87fb8`) it writes `0x4000 - v`.
+- **The 3D LUT** (`0xfffffff005c882f8`) is 17^3 points of 4 x 16 bits.
+  Each grid point goes through a float 3x4 matrix (`0xfffffff005c88a98`),
+  then is looked up in one of the kext's static per-panel tables. The
+  table is picked by `color-accuracy-index`, through a list at
+  `0xfffffff006e009f8`. So in mode `0x31` the chain is sRGB decode ->
+  gamut map with panel correction -> sRGB encode.
+
+**WPC** (`UPBlock_WPC_v4`, code from `0xfffffff005c81c14`): the panel
+calibration after the ColorManager. Control `0x78004`:
+- bit 0: the block;
+- bit 1: a 3x3 matrix, `0x78214` 3 pre-offsets, `0x78220` 9 coefficients
+  (1.0 = `0x1000`), `0x78244` 3 post-offsets;
+- bit 2: temperature compensation, `0x78250` and `0x78260`;
+- bit 3: 2D uniformity, grids at `0x78334` and 18 x 18 gains at
+  `0x7a000`, `0x7a510`, `0x7aa20`.
+
+Two single-channel LUTs are always used with bit 0:
+- a degamma at `0x78010`: 128 entries plus an end point at `0x78210`,
+  1.0 = `0x40000`;
+- an engamma at `0x78450`: 224 entries plus an end point at `0x787d0`,
+  1.0 = `0x3fff`.
+
+`read_gamma` (`0xfffffff005c81d64`) reads both back from iBoot, like the
+ColorManager's engamma. Read on the phone:
+- the degamma is the sRGB decode (1/128 -> 159, 0.5 -> 56139 = 0.2142),
+  with an end point of 262289 (1.0006);
+- the engamma is the same sRGB encode as the ColorManager's;
+- the matrix is `0xf7e 0x8 0x7a / 0x26 0x1016 -0x3c / 0x2 0x11 0xfed`:
+  close to identity, a white-point correction, not a gamut map;
+- the offsets are 0, and 2D uniformity is on.
+
+So **the WPC expects sRGB-encoded input** and returns sRGB-encoded output
+for the panel.
+
+**Where the panel calibration comes from:**
+- iBoot's WPC state: the gamma tables, the white-point matrix and the
+  uniformity gains. iOS keeps it.
+- The ADT property `primary-calibration-matrix` is the string
+  `syscfg/DPCl` in the IPSW's device tree. iBoot fills it from the
+  phone's syscfg, and `MatrixHandler` uses it.
+- `gamma-calibration-lut` belongs to the PRC (`0x7c000`, off under iBoot).
+- `color-accuracy-index` picks the ColorManager's 3D LUT table.
+
+**What iBoot leaves (and why colours are pale).** ColorManager control
+`0x1`: the block is on with only the engamma, and that engamma is iOS's
+sRGB encode. It matches function 0 at the grid points within 1 LSB
+(`0x64818` = 103 = 12.92 x 2^-11 x 0x4000, end point `0x3fff`). The
+degamma LUTs are 0 and their bit is clear. So every sRGB pixel is
+encoded a second time before the WPC decodes it once: mid grey 0.5
+arrives as 0.735 and dark tones are lifted. That is the washed-out look.
+iBoot's own boot screen (white on black) does not show it.
+
+**The fix** (patch 0042, `h10p_drv.colour`, default 2):
+- At probe, load iOS's sRGB decode into the three degamma LUTs. The
+  values are function 1 at i/128, computed by emulating iOS's builder,
+  so entry 128 = `0x40000000` and entries 129-160 = `0x7fffffff`.
+- With `colour=2`, load an sRGB -> Display P3 matrix (D65, linear light)
+  into matrix B: `3369 727 0 / 136 3960 0 / 70 297 3729`, rows summing to
+  `0x1000`, offsets 0. Control becomes `0x51`; `colour=1` gives `0x11`
+  (decode only: sRGB shown in the panel's native gamut).
+- Leave iBoot's engamma and the whole WPC alone, as iOS does.
+- Skip all of it if the state is not iBoot's (control not 1, or the
+  engamma not the sRGB curve).
+- Parking (shutdown, kexec) restores control `0x1`.
+
+The ColorManager registers are double-buffered like the layers. On the
+phone with `peek`, control `0x11` read back as `0x1` until the next swap
+commit (an fbdev cursor blink), then as `0x11`. The LUT RAM takes MMIO
+writes. So the first commit after probe switches all stages at once.
+
+**Approximations:**
+- Matrix B stands in for iOS's 3D LUT. It maps sRGB onto nominal
+  Display P3 (the panel's gamut after the WPC's correction) but leaves
+  out the per-panel table.
+- The P3 primaries are assumed, not read from the panel.
+
+**Open:**
+- The 3D LUT itself: the static tables, which index this panel has, and
+  the matrix chain `0xfffffff005c88e10` composes.
+- `DPCl` from the live ADT.
+- The same patch for the Android kernel.
+
 ## K4: what Mesa's driver needs
 
 ### K4a: compute jobs from userspace (2026-11-23)
