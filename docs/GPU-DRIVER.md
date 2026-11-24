@@ -1184,9 +1184,34 @@ writes. So the first commit after probe switches all stages at once.
   out the per-panel table.
 - The P3 primaries are assumed, not read from the panel.
 
+**PRC is not a colour stage** (checked next, from the kext). `UPBlock_PRC_v2`
+(code from `0xfffffff005c713dc`):
+- Control `0x7c004`; a 64-word default table at `0x7c010` (from
+  `0xfffffff004f81970`); four 384-word tables at `0x7e000`, `0x7e618`,
+  `0x7ec48`, `0x7f248`, each with 6 words after it; `0xc3` and `0x21`
+  words at `0x7fa60` and `0x7fb6c`.
+- The data is a versioned blob (version 2, `set_LUTs`/`get_LUTs`) taken
+  from the panel's EDT dictionary under the key `gamma-calibration-lut`.
+- The same code reads `first-frame-response-threshold` and
+  `FFR_table_index`, and logs "Disabling overdrive (missing EDT data)".
+
+So PRC is the OLED's overdrive (first-frame response): it changes pixel
+transitions, not static colours. The IPSW's device tree has no
+`gamma-calibration-lut`. Under iBoot PRC is off, which only matters for
+motion.
+
+That accounts for every colour block between the layers and the panel.
+With patch 0042, Linux's pipe differs from iOS's only by the
+ColorManager's per-panel 3D LUT. That LUT should make a small
+difference, not a pale one. Still outside the pipe:
+- the panel's brightness: no backlight device in phase 1, so it stays at
+  iBoot's level;
+- the panel's own registers, set over DSI by iBoot;
+- the viewing comparison itself.
+
 **Open:**
-- The pale look: the PRC block and its `gamma-calibration-lut`, then the
-  panel side.
+- The pale look: the panel side (brightness, DSI settings) and what
+  exactly looks pale (lifted blacks, or weak colours).
 - The 3D LUT itself: the static tables, which index this panel has, and
   the matrix chain `0xfffffff005c88e10` composes.
 - `DPCl` from the live ADT.
