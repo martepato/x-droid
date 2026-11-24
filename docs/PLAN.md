@@ -53,8 +53,10 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
 - **Exit:** Android usable by touch with Wi-Fi.
 
 ### Phase 4: GPU
-- Port Orchard's A10 driver to A11: firmware extraction, kernel driver, Mesa
-  Vulkan, ANGLE for GLES. Highest risk and most reverse engineering.
+- Originally planned as a port of Orchard's A10 Vulkan stack with GLES
+  through ANGLE. x-droid built its own instead: an A11 kernel driver and a
+  Mesa GLES 2 driver, complete on phase-1 Linux (`GPU-DRIVER.md`,
+  `MESA-G10.md`). Bringing it to Android: [ANDROID-GPU.md](ANDROID-GPU.md).
 - **Exit:** hardware-accelerated SurfaceFlinger.
 
 ### Phase 5: phone features
