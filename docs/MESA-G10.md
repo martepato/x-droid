@@ -505,7 +505,11 @@ their earlier md5s again.
   are 01UV sprites, lines are lines), one pixel wide (GLES 2's aliased
   minimum). A point draw's vertex shader gets a size of 1.0 stored after
   the varyings, which the PPP reads with OUTPUT_SEL bit 18. Draws with
-  fewer vertices than one primitive are skipped.
+  fewer vertices than one primitive are skipped. (Until `0042` the screen
+  still advertised triangle lists only, so st/mesa converted strips, fans,
+  line strips and loops into lists first and the tests below ran on that
+  conversion. With the modes advertised they reach the GPU natively, as
+  the driver trace shows, and pass the same tests.)
 - **The scissor test.** Each draw's rectangle goes into a table in the
   stream's tail, which kernel patch 0041 hands to the render job. A
   rectangle used again keeps its entry. The draw's ISPDBSC word picks it
