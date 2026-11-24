@@ -44,7 +44,18 @@ struct gfx_target {
 #define GFX_FMT_X2R10G10B10	0	/* B in bits 0-9 (BGR10A2): iBoot's scanout */
 #define GFX_FMT_XRGB8888	1	/* bytes B, G, R, X (BGRA8) */
 #define GFX_FMT_RGBA8		2	/* bytes R, G, B, A */
-#define GFX_FMT_COUNT		3
+/* 16-bit packed, named from the lowest bits up (gallium's names) */
+#define GFX_FMT_B5G6R5		3
+#define GFX_FMT_A4B4G4R4	4	/* GL's 4444: R in the top bits */
+#define GFX_FMT_A1B5G5R5	5	/* GL's 5551: R in the top bits, A in bit 0 */
+#define GFX_FMT_B5G5R5A1	6
+#define GFX_FMT_COUNT		7
+
+/* bytes per pixel */
+static inline u32 gfx_fmt_bpp(u32 format)
+{
+	return format >= GFX_FMT_B5G6R5 ? 2 : 4;
+}
 
 /* IEEE single-precision bits of num / den (num, den > 0), round to nearest even */
 u32 gfx_f32_ratio(u64 num, u64 den);

@@ -471,6 +471,32 @@ all identical. The full-screen demo frames are byte-identical to before.
 Drawing into 565, 4444 and 5551 textures is still refused, since their
 PBE and tile formats are not known yet.
 
+**Drawing into 565, 4444 and 5551 (2026-11-24, `0039`, kernel `0040`):**
+B5G6R5, A4B4G4R4 (GL's 4444), A1B5G5R5 (GL's 5551) and B5G5R5A1 are render
+targets, as textures (twiddled) and as renderbuffers (linear).
+- **The kernel's end-of-tile store only copies bytes** (docs/GPU-DRIVER.md
+  K4h). So the fragment shader packs the pixel and stores its two bytes as
+  unorm8 values k / 255 through the ordinary 8-bit tile store, which is
+  exact (`lower_pack16` in xd_gl.c, after nir_lower_blend).
+- **Tile reads unpack** the two bytes (blending, colour masks).
+- **The clear colour** is packed the same way.
+- **A1B5G5R5 can be sampled** too: channel code `0x0d`, as iOS samples
+  A1BGR5Unorm.
+- **The compiler** converts an fp32 colour component stored among halves,
+  instead of copying its low bits.
+
+`gles-test tex` now has 95 cases, all as expected:
+- gradients drawn into 565, 4444 and 5551 textures and into a linear 565
+  renderbuffer, each in one pass and in two (the second loading);
+- a 565 clear;
+- blending onto 565.
+
+They use 36x22, so no pixel meets a rounding tie (k + 0.5), where GL lets
+either neighbour be right. `load-check` and `demo-shot` now use RGBA8
+renderbuffers. Their GL_RGBA4 ones are real 4444 now and quantize to 4
+bits, while the tests check loading, not formats. The demo frames match
+their earlier md5s again.
+
 **16-bit depth (2026-11-23, `0036`, kernel `0038`):** Z16 resources are
 stored as 16-bit unorm instead of 32-bit float: half the size
 (`XD_DEPTH16_SIZE`), the clear depth an integer, the render job told by

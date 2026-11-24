@@ -2486,6 +2486,15 @@ vec2 uv):
     twiddle follows the level's own size padded to powers of two (iOS hands
     its twiddle copy and its PBE the level's size); the level offsets still
     pad level 0 and halve it.
+  - *The end-of-tile descriptor on iOS* (captures `g-*`, 2026-11-24) is a
+    texture image state (ImageStateEncoderGen3's layout: RGBA8 64x64 =
+    `fb44050a 00007e01 40000000 5`), read with PBE selector 2; only the
+    background descriptor (`+0x4c0`) uses the PBE layout below. The lab's
+    "iOS selects (0, 2, 0, 2)" were this image state read as a PBE word.
+    In our job the hardware reads the PBE layout there (the image state
+    hangs it), as a byte copier: for a two-byte format, byte 0 = tile byte
+    selector + R's select, byte 1 = selector + G's; it converts nothing
+    (docs/GPU-DRIVER.md K4h).
   - *PBE* (`PBEStateEncoderGen4<G10>`): word 0 = dimension \| twiddled << 3
     \| channels << 5 \| type << 12 \| swizzle 2 bits per component from bit
     15 \| width - 1 << 23 \| height - 1 << 37; word 1 = address >> 4 \| row

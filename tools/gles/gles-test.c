@@ -815,8 +815,170 @@ static int tex_suite(void)
       glDeleteProgram(grad);
    }
 
+   /* drawing into the 16-bit packed formats: textures and a linear 565
+    * renderbuffer; the gradient quantized to each component's bits */
+   {
+      GLuint grad = tex_prog(0, "gl_FragColor = vec4(v_uv, 0.5, 1.0);");
+      GLuint blendp = tex_prog(0, "gl_FragColor = vec4(v_uv.x, 1.0 - v_uv.y, 0.25, 0.5);");
+      GLuint fbo;
+      glGenFramebuffers(1, &fbo);
+      struct { const char *n; GLenum fmt, type; int bits[3], rb, split, blend, clear; } r16[] = {
+         { "RGB565 texture 36x22", GL_RGB, GL_UNSIGNED_SHORT_5_6_5, { 5, 6, 5 }, 0, 0, 0, 0 },
+         { "RGB565 texture, two passes", GL_RGB, GL_UNSIGNED_SHORT_5_6_5, { 5, 6, 5 }, 0, 1, 0, 0 },
+         { "RGB565 texture, cleared", GL_RGB, GL_UNSIGNED_SHORT_5_6_5, { 5, 6, 5 }, 0, 0, 0, 1 },
+         { "RGB565 texture, blended", GL_RGB, GL_UNSIGNED_SHORT_5_6_5, { 5, 6, 5 }, 0, 0, 1, 0 },
+         { "RGBA4444 texture 36x22", GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, { 4, 4, 4 }, 0, 0, 0, 0 },
+         { "RGBA4444 texture, two passes", GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, { 4, 4, 4 }, 0, 1, 0, 0 },
+         { "RGBA5551 texture 36x22", GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, { 5, 5, 5 }, 0, 0, 0, 0 },
+         { "RGBA5551 texture, two passes", GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, { 5, 5, 5 }, 0, 1, 0, 0 },
+         { "RGB565 renderbuffer 36x22", 0x8D62 /* GL_RGB565 */, 0, { 5, 6, 5 }, 1, 0, 0, 0 },
+         { "RGB565 renderbuffer, two passes", 0x8D62, 0, { 5, 6, 5 }, 1, 1, 0, 0 },
+      };
+      /* 36x22: the gradient never meets a rounding tie (k + 0.5) at 4, 5 or
+       * 6 bits, where GL lets either neighbour be right */
+      const int lw = 36, lh = 22;
+      for (unsigned i = 0; i < sizeof(r16) / sizeof(r16[0]); ++i) {
+         GLuint t = 0, rb = 0;
+         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+         if (r16[i].rb) {
+            glGenRenderbuffers(1, &rb);
+            glBindRenderbuffer(GL_RENDERBUFFER, rb);
+            glRenderbufferStorage(GL_RENDERBUFFER, r16[i].fmt, lw, lh);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+         } else {
+            glGenTextures(1, &t);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, t);
+            glTexImage2D(GL_TEXTURE_2D, 0, r16[i].fmt, lw, lh, 0, r16[i].fmt, r16[i].type, NULL);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+         }
+         GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+         if (st != GL_FRAMEBUFFER_COMPLETE) {
+            printf("tex: %-40s DIFFERS (framebuffer incomplete %#x)\n", r16[i].n, st);
+            tex_bad++;
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteTextures(1, &t);
+            glDeleteRenderbuffers(1, &rb);
+            continue;
+         }
+         glViewport(0, 0, lw, lh);
+         const float cc[3] = { 0.25f, 0.5f, 0.75f };
+         glClearColor(cc[0], cc[1], cc[2], 1);
+         glClear(GL_COLOR_BUFFER_BIT);
+         glClearColor(0, 0, 0, 1);
+         glUseProgram(r16[i].blend ? blendp : grad);
+         if (r16[i].blend) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+         }
+         if (r16[i].clear) {
+            /* nothing drawn */
+         } else if (r16[i].split) {
+            const float q[24] = { -1, -1, 0, 0, 0, -1, 0.5f, 0, 0, 1, 0.5f, 1,
+                                  -1, -1, 0, 0, 0, 1, 0.5f, 1, -1, 1, 0, 1 };
+            const float q2[24] = { 0, -1, 0.5f, 0, 1, -1, 1, 0, 1, 1, 1, 1,
+                                   0, -1, 0.5f, 0, 1, 1, 1, 1, 0, 1, 0.5f, 1 };
+            unsigned char px[4];
+            glBindBuffer(GL_ARRAY_BUFFER, tex_vbo);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(q), q, GL_STREAM_DRAW);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void *)0);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void *)8);
+            glEnableVertexAttribArray(0);
+            glEnableVertexAttribArray(1);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(q2), q2, GL_STREAM_DRAW);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void *)0);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void *)8);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+         } else {
+            tex_quad(0, 0, 1, 1);
+         }
+         glDisable(GL_BLEND);
+         /* the expected: each component quantized to its bits, as GL's
+          * unorm conversion rounds */
+         for (int y = 0; y < lh; ++y)
+            for (int x = 0; x < lw; ++x) {
+               float u = (x + 0.5f) / lw, v = (y + 0.5f) / lh, c[3];
+               if (r16[i].clear) {
+                  c[0] = cc[0]; c[1] = cc[1]; c[2] = cc[2];
+               } else if (r16[i].blend) {
+                  const float s[3] = { u, 1 - v, 0.25f };
+                  for (int k = 0; k < 3; ++k) {
+                     float m = (float)((1 << r16[i].bits[k]) - 1);
+                     float d = floorf(cc[k] * m + 0.5f) / m; /* the cleared colour stored */
+                     c[k] = s[k] * 0.5f + d * 0.5f;
+                  }
+               } else {
+                  c[0] = u; c[1] = v; c[2] = 0.5f;
+               }
+               for (int k = 0; k < 3; ++k) {
+                  float m = (float)((1 << r16[i].bits[k]) - 1);
+                  exp[4 * (y * lw + x) + k] = to8(floorf(c[k] * m + 0.5f) / m);
+               }
+               exp[4 * (y * lw + x) + 3] = 255;
+            }
+         snprintf(name, sizeof(name), "into %s, read back", r16[i].n);
+         tex_check(name, lw, lh, exp, 1);
+         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         if (t) {
+            glViewport(0, 0, lw, lh);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glUseProgram(rgb_p);
+            tex_quad(0, 0, 1, 1);
+            snprintf(name, sizeof(name), "into %s, sampled", r16[i].n);
+            tex_check(name, lw, lh, exp, 1);
+         }
+         glDeleteTextures(1, &t);
+         glDeleteRenderbuffers(1, &rb);
+      }
+      glDeleteFramebuffers(1, &fbo);
+      glDeleteProgram(grad);
+      glDeleteProgram(blendp);
+   }
+
    printf("tex: %s (GL error %#x)\n", tex_bad ? "FAILED" : "all as expected", glGetError());
    return tex_bad != 0;
+}
+
+/* ---- tilecheck: one pixel's raw bytes after a constant-colour draw into
+ * an RGBA8 texture (with XD_TILE_F16=1 and the kernel's PBE overrides: the
+ * tile's layout) ---- */
+
+static int tile_check(void)
+{
+   GLuint t, fbo;
+   unsigned char px[4 * 4];
+
+   glGenBuffers(1, &tex_vbo);
+   glGenTextures(1, &t);
+   glBindTexture(GL_TEXTURE_2D, t);
+   if (getenv("TILE_FMT") && !strcmp(getenv("TILE_FMT"), "565"))
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 32, 32, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+   else if (getenv("TILE_FMT") && !strcmp(getenv("TILE_FMT"), "4444"))
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 32, 32, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, NULL);
+   else if (getenv("TILE_FMT") && !strcmp(getenv("TILE_FMT"), "5551"))
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 32, 32, 0, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, NULL);
+   else
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 32, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glGenFramebuffers(1, &fbo);
+   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+   glViewport(0, 0, 32, 32);
+   glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+   glClear(GL_COLOR_BUFFER_BIT);
+   tex_prog(0, "gl_FragColor = vec4(0.25, 0.5, 0.75, 1.0);");
+   tex_quad(0, 0, 1, 1);
+   glReadPixels(4, 4, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   printf("tilecheck: pixels (4..7,4):");
+   for (int i = 0; i < 16; ++i)
+      printf("%s%02x", i % 4 ? "" : " ", px[i]);
+   printf("\n");
+   return 0;
 }
 
 /* ---- show: a GL cube on the screen ---- */
@@ -1708,7 +1870,7 @@ static int load_check(int frames, unsigned w, unsigned h)
    glGenRenderbuffers(2, rb);
    for (int i = 0; i < 2; ++i) {
       glBindRenderbuffer(GL_RENDERBUFFER, rb[i]);
-      glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA4, w, h);
+      glRenderbufferStorage(GL_RENDERBUFFER, 0x8058 /* GL_RGBA8_OES */, w, h);
       glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
       glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[i]);
    }
@@ -1768,7 +1930,7 @@ static int demo_shot(const char *out, double t, unsigned w, unsigned h)
    glGenFramebuffers(1, &fbo);
    glGenRenderbuffers(2, rb);
    glBindRenderbuffer(GL_RENDERBUFFER, rb[0]);
-   glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA4, w, h);
+   glRenderbufferStorage(GL_RENDERBUFFER, 0x8058 /* GL_RGBA8_OES */, w, h);
    glBindRenderbuffer(GL_RENDERBUFFER, rb[1]);
    /* DEMO_STENCIL: a packed depth-stencil buffer (GL_OES_packed_depth_stencil) */
    glRenderbufferStorage(GL_RENDERBUFFER, getenv("DEMO_STENCIL") ? 0x88F0 : GL_DEPTH_COMPONENT16,
@@ -1970,9 +2132,10 @@ int main(int argc, char **argv)
    int shot = argc > 2 && !strcmp(argv[1], "demo-shot");
    int lcheck = argc > 1 && !strcmp(argv[1], "load-check");
    int texing = argc > 1 && !strcmp(argv[1], "tex");
+   int tiling = argc > 1 && !strcmp(argv[1], "tilecheck");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
-   if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing &&
+   if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling &&
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
@@ -2024,6 +2187,8 @@ int main(int argc, char **argv)
                         argc > 4 ? atoi(argv[4]) : 64);
    if (texing)
       return tex_suite();
+   if (tiling)
+      return tile_check();
    if (suiting) {
       glViewport(0, 0, W, H);
       return suite(argc > 2 ? argv[2] : NULL);

@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 01:08:42 +0100
+Subject: [PATCH] xdroid: drawing into 565, 4444 and 5551
+
+The render job draws into the 16-bit packed formats (x-droid kernel patch
+0040), textures (twiddled) and renderbuffers (linear) alike: B5G6R5,
+A4B4G4R4 (GL's 4444), A1B5G5R5 (GL's 5551) and B5G5R5A1. The end-of-tile
+store only copies tile bytes, so the fragment shader packs the pixel
+itself and stores its two bytes as unorm8 values k / 255 through the
+ordinary 8-bit tile store (exact); a read of the tile (blending, colour
+masks) unpacks them, and the clear colour is packed the same way.
+A1B5G5R5 can be sampled too (channel code 0x0d, as iOS's A1BGR5Unorm).
+Linear render targets get rows of 16-byte multiples for any pixel size.
+
+The compiler converts an fp32 colour component stored among halves
+(and fp32 constants there) instead of copying its low bits.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_draw.c    |  33 ++++++-
+ src/gallium/drivers/xdroid/xd_gl.c      | 111 ++++++++++++++++++++++++
+ src/gallium/drivers/xdroid/xd_gl.h      |   9 ++
+ src/gallium/drivers/xdroid/xd_screen.c  |   6 +-
+ src/gallium/drivers/xdroid/xd_screen.h  |  20 ++++-
+ src/gallium/drivers/xdroid/xd_texture.c |   1 +
+ src/gallium/drivers/xdroid/xd_texture.h |   3 +-
+ src/xdroid/compiler/xd_isel.c           |  10 ++-
+ 8 files changed, 183 insertions(+), 10 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 5a51bab..c44f778 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -270,6 +270,13 @@ xd_trace(void)
+    return getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace");
+ }
+ 
++/* a colour buffer's tile format (XD_TILE_*) */
++static unsigned
++xd_target_tile(enum pipe_format f)
++{
++   return xd_format_rt16(f) ? XD_TILE_PACK16 : XD_TILE_8;
++}
++
+ static bool
+ xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, struct xd_bo **code, unsigned *size,
+                unsigned *chunks)
+@@ -787,11 +794,19 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+       if (ctx->blend->logicop_enable)
+          mesa_logw("xdroid: logic ops not supported yet: ignored");
+    }
++   /* a 16-bit packed target: the shader packs its pixel (xd_gl.c), a
++    * variant even without blending */
++   bk.tile = xd_target_tile(ctx->target->format);
++   if (bk.tile != XD_TILE_8)
++      bk.format = ctx->target->format;
+    bool translucent = false;
+-   if (bk.on && ctx->fs->gl_fs) {
++   if ((bk.on || bk.tile != XD_TILE_8) && ctx->fs->gl_fs) {
+       if (!xd_gl_fs_variant(pctx, ctx->fs, &bk, &fs_code_va, &fs_chunks))
+          return;
+-      translucent = true;
++      translucent = bk.on;
++   } else if (bk.tile != XD_TILE_8) {
++      mesa_loge("xdroid: a 16-bit colour buffer: OpenGL fragment shaders only so far");
++      return;
+    } else if (bk.on) {
+       mesa_logw("xdroid: blending: OpenGL fragment shaders only so far");
+    }
+@@ -1111,7 +1126,7 @@ xd_draw_flush(struct xd_context *ctx)
+          .target_va = rt->bo->va,
+          .width = W,
+          .height = H,
+-         .stride_px = rt->stride / 4,
++         .stride_px = rt->stride / util_format_get_blocksize(ctx->target->format),
+          .format = 1,
+       };
+ 
+@@ -1121,6 +1136,13 @@ xd_draw_flush(struct xd_context *ctx)
+          memcpy(r.clear_rgba, ctx->clear_rgba, sizeof(r.clear_rgba));
+       else
+          r.flags = XD_RENDER_LOAD;
++      /* a 16-bit packed target: the clear colour as the pixel's two bytes
++       * in the tile (xd_gl.c) */
++      if (ctx->clear && xd_format_rt16(ctx->target->format)) {
++         const float c[4] = { uif(ctx->clear_rgba[0]), uif(ctx->clear_rgba[1]),
++                              uif(ctx->clear_rgba[2]), uif(ctx->clear_rgba[3]) };
++         xd_gl_pack16_clear(ctx->target->format, c, r.clear_rgba);
++      }
+       /* a twiddled texture: its level (and cube face), RGBA8 or BGRA8 */
+       if (rt->twiddled) {
+          r.target_va = rt->bo->va + rt->level_offset[ctx->target_level] +
+@@ -1128,10 +1150,13 @@ xd_draw_flush(struct xd_context *ctx)
+          r.stride_px = 0;
+          r.flags |= XD_RENDER_TWIDDLED;
+       }
+-      /* the byte order: RGBA8 (kernel patch 0039) or BGRA8 */
++      /* the byte order: RGBA8 (kernel patch 0039) or BGRA8; the 16-bit
++       * packed formats (patch 0040) */
+       if (ctx->target->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+           ctx->target->format == PIPE_FORMAT_R8G8B8X8_UNORM)
+          r.format = 2;
++      if (xd_format_rt16(ctx->target->format))
++         r.format = xd_format_rt16(ctx->target->format);
+       /* the depth buffer: loaded unless cleared since, stored for the next
+        * pass */
+       struct xd_resource *zs = ctx->zs ? xd_resource(ctx->zs) : NULL;
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index 0eeddf3..e3a577d 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -32,6 +32,9 @@
+ #include "compiler/nir/nir_builder.h"
+ #include "compiler/nir/nir_lower_blend.h"
+ #include "util/format/u_format.h"
++#include "util/log.h"
++#include "util/rounding.h"
++#include "util/u_math.h"
+ #include "xd_gl.h"
+ 
+ struct uniform_lower {
+@@ -282,6 +285,111 @@ lower_blend(nir_shader *nir, const struct xd_blend_key *bk)
+             (void *)bk);
+ }
+ 
++/*
++ * The 16-bit packed colour buffers (565, 4444, 5551): the render job's
++ * end-of-tile store copies tile bytes (the PBE's selects pick bytes; it
++ * converts nothing), so the shader packs the pixel itself and stores its
++ * two bytes as unorm8 values k / 255 through the ordinary 8-bit tile store
++ * (exact); a read of the tile (blending, colour masks) unpacks them.
++ */
++static void
++pack16_layout(enum pipe_format f, unsigned shift[4], unsigned bits[4])
++{
++   const struct util_format_description *d = util_format_description(f);
++
++   for (unsigned c = 0; c < 4; ++c) {
++      unsigned s = d->swizzle[c];
++      bits[c] = s <= PIPE_SWIZZLE_W ? d->channel[s].size : 0;
++      shift[c] = s <= PIPE_SWIZZLE_W ? d->channel[s].shift : 0;
++   }
++}
++
++static bool
++lower_pack16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const enum pipe_format f = *(const enum pipe_format *)data;
++   unsigned shift[4], bits[4];
++
++   pack16_layout(f, shift, bits);
++   if (intr->intrinsic == nir_intrinsic_store_output) {
++      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++      if (sem.location != FRAG_RESULT_COLOR && sem.location != FRAG_RESULT_DATA0)
++         return false;
++      b->cursor = nir_before_instr(&intr->instr);
++      nir_def *v = intr->src[0].ssa;
++      const unsigned bs = v->bit_size;
++      nir_def *c = nir_f2f32(b, nir_pad_vector_imm_int(b, v, 0, 4));
++      nir_def *p = nir_imm_int(b, 0);
++      for (unsigned k = 0; k < 4; ++k) {
++         if (!bits[k] || k < nir_intrinsic_component(intr) ||
++             k >= nir_intrinsic_component(intr) + v->num_components)
++            continue;
++         nir_def *ch = nir_channel(b, c, k - nir_intrinsic_component(intr));
++         /* rounded: + 0.5, truncated (the compiler has no fround_even) */
++         nir_def *u = nir_f2u32(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fsat(b, ch),
++                                                               (1u << bits[k]) - 1), 0.5));
++         p = nir_ior(b, p, nir_ishl_imm(b, u, shift[k]));
++      }
++      nir_def *lo = nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, p, 0xff)), 1.0 / 255.0);
++      nir_def *hi = nir_fmul_imm(b, nir_u2f32(b, nir_ushr_imm(b, p, 8)), 1.0 / 255.0);
++      nir_def *out = nir_vec4(b, lo, hi, nir_imm_float(b, 0), nir_imm_float(b, 0));
++      if (bs != 32)
++         out = nir_f2fN(b, out, bs);
++      nir_src_rewrite(&intr->src[0], out);
++      nir_intrinsic_set_component(intr, 0);
++      nir_intrinsic_set_write_mask(intr, 0xf);
++      intr->num_components = 4;
++      return true;
++   }
++   if (intr->intrinsic == nir_intrinsic_load_output &&
++       nir_intrinsic_io_semantics(intr).fb_fetch_output) {
++      if (intr->def.num_components != 4 || nir_intrinsic_component(intr)) {
++         mesa_loge("xdroid: a partial colour read of a 16-bit target is not supported yet");
++         return false;
++      }
++      b->cursor = nir_after_instr(&intr->instr);
++      nir_def *x = nir_f2f32(b, &intr->def);
++      nir_def *lo = nir_f2u32(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_channel(b, x, 0), 255), 0.5));
++      nir_def *hi = nir_f2u32(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_channel(b, x, 1), 255), 0.5));
++      nir_def *p = nir_ior(b, lo, nir_ishl_imm(b, hi, 8));
++      nir_def *ch[4];
++      for (unsigned k = 0; k < 4; ++k) {
++         if (!bits[k]) {
++            ch[k] = nir_imm_float(b, k == 3 ? 1.0f : 0.0f);
++            continue;
++         }
++         const unsigned m = (1u << bits[k]) - 1;
++         ch[k] = nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, p, shift[k]), m)),
++                              1.0 / m);
++      }
++      nir_def *v = nir_vec(b, ch, 4);
++      if (intr->def.bit_size != 32)
++         v = nir_f2fN(b, v, intr->def.bit_size);
++      nir_def_rewrite_uses_after(&intr->def, v);
++      return true;
++   }
++   return false;
++}
++
++void
++xd_gl_pack16_clear(enum pipe_format f, const float rgba[4], uint32_t out[4])
++{
++   unsigned shift[4], bits[4];
++   uint32_t p = 0;
++
++   pack16_layout(f, shift, bits);
++   for (unsigned k = 0; k < 4; ++k) {
++      if (bits[k]) {
++         float v = CLAMP(rgba[k], 0.0f, 1.0f) * ((1u << bits[k]) - 1);
++         p |= (uint32_t)_mesa_roundevenf(v) << shift[k];
++      }
++   }
++   out[0] = fui((p & 0xff) / 255.0f);
++   out[1] = fui((p >> 8) / 255.0f);
++   out[2] = 0;
++   out[3] = 0;
++}
++
+ void
+ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct xd_blend_key *bk)
+ {
+@@ -290,6 +398,9 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
+    xd_gl_normalize(nir);
+    if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on)
+       lower_blend(nir, bk);
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->tile == XD_TILE_PACK16)
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_pack16, nir_metadata_control_flow,
++               (void *)&bk->format);
+    if (nir->info.stage == MESA_SHADER_VERTEX) {
+       ul.base_bytes = 16 + 16 * xd_gl_vertex_inputs(nir);
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_input, nir_metadata_control_flow,
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+index e99355b..f74d87d 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.h
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -33,8 +33,17 @@ struct xd_blend_key {
+    unsigned colormask;                         /* 4 bits, R first */
+    enum pipe_format format;                    /* colour buffer 0 */
+    float color[4];                             /* the blend constant */
++   unsigned tile;                              /* XD_TILE_*: its tile format */
+ };
+ 
++/* a colour buffer's tile: 8-bit (and 10-bit), or the 16-bit packed formats'
++ * pixel as two unorm8 bytes the shader packs (xd_gl.c) */
++#define XD_TILE_8      0
++#define XD_TILE_PACK16 3
++
++/* a 16-bit packed format's clear colour as the two bytes in the tile */
++void xd_gl_pack16_clear(enum pipe_format f, const float rgba[4], uint32_t out[4]);
++
+ /* every input and output as lowered IO intrinsics (some st/mesa shaders keep variables) */
+ void xd_gl_normalize(struct nir_shader *nir);
+ /* attributes a (lowered-IO) vertex shader reads: push-constant bytes 16 + 16 * n */
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 59f5df4..fe09d0a 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -126,7 +126,8 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
+          size *= atoi(getenv("XD_DEPTH_PAD"));
+       res->depth_clear = res->depth16 ? 0xffff : 0x3f800000;
+    } else if (templ->target != PIPE_BUFFER) {
+-      res->stride = ALIGN_POT(templ->width0, 4) * 4;
++      /* rows of 16-byte multiples (the PBE's pitch unit) */
++      res->stride = ALIGN_POT(templ->width0 * util_format_get_blocksize(templ->format), 16);
+       size = (uint64_t)res->stride * templ->height0;
+    }
+    /* depth (and stencil): the tile layout's pages only (XD_DEPTH_PAD, for
+@@ -157,7 +158,8 @@ xd_resource_from_handle(struct pipe_screen *pscreen, const struct pipe_resource
+ 
+    if (whandle->type != WINSYS_HANDLE_TYPE_FD || templ->target != PIPE_TEXTURE_2D ||
+        !xd_format_renderable(templ->format) || whandle->offset ||
+-       whandle->stride % 16 || whandle->stride < templ->width0 * 4)
++       whandle->stride % 16 ||
++       whandle->stride < templ->width0 * util_format_get_blocksize(templ->format))
+       return NULL;
+    res = CALLOC_STRUCT(xd_resource);
+    if (!res)
+diff --git a/src/gallium/drivers/xdroid/xd_screen.h b/src/gallium/drivers/xdroid/xd_screen.h
+index 43332d0..f309062 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.h
++++ b/src/gallium/drivers/xdroid/xd_screen.h
+@@ -38,12 +38,28 @@ struct xd_resource {
+    uint8_t stencil_clear;
+ };
+ 
+-/* the render-target formats the kernel's render job stores (its format 1: BGRA8) */
++/* the 16-bit packed colour buffers (kernel patch 0040): the kernel's format
++ * code (0: none) */
++static inline unsigned
++xd_format_rt16(enum pipe_format f)
++{
++   switch (f) {
++   case PIPE_FORMAT_B5G6R5_UNORM: return 3;
++   case PIPE_FORMAT_A4B4G4R4_UNORM: return 4;
++   case PIPE_FORMAT_A1B5G5R5_UNORM: return 5;
++   case PIPE_FORMAT_B5G5R5A1_UNORM: return 6;
++   default: return 0;
++   }
++}
++
++/* the render-target formats the kernel's render job stores (formats 1 BGRA8,
++ * 2 RGBA8, 3-6 the 16-bit packed ones) */
+ static inline bool
+ xd_format_renderable(enum pipe_format f)
+ {
+    return f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM ||
+-          f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_R8G8B8X8_UNORM;
++          f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_R8G8B8X8_UNORM ||
++          xd_format_rt16(f);
+ }
+ 
+ /* every submission is synchronous so far: a fence is always signalled */
+diff --git a/src/gallium/drivers/xdroid/xd_texture.c b/src/gallium/drivers/xdroid/xd_texture.c
+index 5dde559..e0d8f77 100644
+--- a/src/gallium/drivers/xdroid/xd_texture.c
++++ b/src/gallium/drivers/xdroid/xd_texture.c
+@@ -62,6 +62,7 @@ static const struct xd_tex_format formats[] = {
+    { PIPE_FORMAT_R5G5B5A1_UNORM, 0x0e, 0, 2 },
+    { PIPE_FORMAT_B5G5R5A1_UNORM, 0x0e, 0, 2 },
+    { PIPE_FORMAT_B5G5R5X1_UNORM, 0x0e, 0, 2 },
++   { PIPE_FORMAT_A1B5G5R5_UNORM, 0x0d, 0, 2 }, /* A1R5G5B5: alpha in bit 0 */
+    { PIPE_FORMAT_R8_UNORM, 0x00, 0, 1 },
+    { PIPE_FORMAT_A8_UNORM, 0x00, 0, 1 },
+    { PIPE_FORMAT_L8_UNORM, 0x00, 0, 1 },
+diff --git a/src/gallium/drivers/xdroid/xd_texture.h b/src/gallium/drivers/xdroid/xd_texture.h
+index 5344bef..7594d49 100644
+--- a/src/gallium/drivers/xdroid/xd_texture.h
++++ b/src/gallium/drivers/xdroid/xd_texture.h
+@@ -65,7 +65,8 @@ static inline bool
+ xd_format_rt_twiddled(enum pipe_format f)
+ {
+    return f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_R8G8B8X8_UNORM ||
+-          f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM;
++          f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM ||
++          xd_format_rt16(f);
+ }
+ 
+ struct xd_sampler_view {
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 8b1df43..1fdef9e 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -2020,8 +2020,16 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+          struct val *v = c.color[i];
+          struct xd_ins t = {.nr_srcs = 1};
+          if (!v || v->kind == VAL_CONST) {
++            uint32_t k = v ? (uint32_t)v->value : 0;
++            if (v && v->bits == 32 && cbits == 16)
++               k = _mesa_float_to_half(uif(k));
+             t.op = XD_OP_MOV_IMM;
+-            t.src[0] = xd_imm(v ? (uint32_t)v->value : 0, cbits);
++            t.src[0] = xd_imm(k, cbits);
++         } else if (v->bits == 32 && cbits == 16) {
++            t.op = XD_OP_FADD; /* an fp32 component among halves: converted */
++            t.nr_srcs = 2;
++            t.src[0] = fp_operand(&c, v, false, NULL);
++            t.src[1] = xd_imm(0x80, 32);
+          } else {
+             t.op = XD_OP_MOV;
+             t.src[0] = reg_of(&c, v, NULL);
+-- 
+2.54.0 (Apple Git-157)
+

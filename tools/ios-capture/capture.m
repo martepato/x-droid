@@ -142,6 +142,10 @@ int main(int argc, char **argv) {
                 else if (!strcmp(f, "r8")) { fmt = MTLPixelFormatR8Unorm; bpp = 1; }
                 else if (!strcmp(f, "rg16f")) fmt = MTLPixelFormatRG16Float;
                 else if (!strcmp(f, "r32f")) fmt = MTLPixelFormatR32Float;
+                else if (!strcmp(f, "b5g6r5")) { fmt = MTLPixelFormatB5G6R5Unorm; bpp = 2; }
+                else if (!strcmp(f, "abgr4")) { fmt = MTLPixelFormatABGR4Unorm; bpp = 2; }
+                else if (!strcmp(f, "a1bgr5")) { fmt = MTLPixelFormatA1BGR5Unorm; bpp = 2; }
+                else if (!strcmp(f, "bgr5a1")) { fmt = MTLPixelFormatBGR5A1Unorm; bpp = 2; }
                 else { fprintf(stderr, "unknown format %s\n", f); return 1; }
             } else if (!strcmp(argv[i], "--fcolor") && i + 1 < argc) {
                 float c[4] = {0};

@@ -146,6 +146,8 @@ struct x_pvr_apple_render {
 #define X_PVR_APPLE_RENDER_STENCIL_STORE	(1 << 4)
 #define X_PVR_APPLE_RENDER_DEPTH_16	(1 << 5)	/* 0038: 16-bit unorm depth */
 #define X_PVR_APPLE_RENDER_TWIDDLED	(1 << 6)	/* 0039: a twiddled texture level */
+/* formats: 0 x2r10g10b10, 1 xrgb8888, 2 rgba8 (0039), 3 b5g6r5, 4 a4b4g4r4,
+ * 5 a1b5g5r5, 6 b5g5r5a1 (0040: 2 bytes per pixel) */
 
 /* tiles start as the target's pixels instead of the clear (xrgb8888; 0035) */
 #define X_PVR_APPLE_RENDER_LOAD	(1 << 0)

@@ -1328,6 +1328,50 @@ Each is read back and also sampled into the window, matching within
 1/255. The EGL pbuffer itself is a twiddled texture now, and the GL suite
 on it is all identical.
 
+### K4h: render jobs into 16-bit formats (2026-11-24)
+
+GLES 2's 565, 4444 and 5551 are renderable, and st/mesa makes those
+textures render targets.
+- **iOS's compiler** writes halves for these attachments: an F16 tile
+  store, `89 00 .. f0 ff`, with `70 ff` for 565. That was checked by
+  compiling one fragment shader per pixel format with `g10-compile.py`.
+- **iOS's passes** were captured at 64x64 for B5G6R5, ABGR4, A1BGR5,
+  BGR5A1 and RGBA8 (`g-*`, `capture.m --fmt`). They differ only in the
+  end-of-tile block:
+  - the PBE word (565 `0x6e`, otherwise `0x8e`);
+  - the background state (565 `0x0c020e00`, otherwise `0x10020e00`);
+  - the background descriptor;
+  - the end-of-tile descriptor, which is a texture image state there
+    (width - 1 at bit 27, height - 1 at bit 41, 3-bit swizzles: 565
+    (B,G,R,1)), read with PBE selector 2.
+
+  The render record, the stream and the state programs are identical
+  across formats.
+- **On our job neither layout works.** With iOS's words, 4444 and 5551
+  store zeros. The image-state descriptor hangs the job, with or without
+  iOS's isp_ctl, `0x15048` and `0x11f70`.
+- **Our PBE, measured.** Runtime overrides of the descriptor and the
+  selector (removed again) made the store a probe. The PBE copies tile
+  bytes and converts nothing. For a two-byte format, byte 0 is tile byte
+  selector + R's select and byte 1 is selector + G's. Drawing halves into
+  an RGBA8 target with the plain descriptor read back `00 34 00 38`, the
+  raw halves.
+
+**Patch 0040** therefore keeps the 8-bit tile for formats 3-6 (b5g6r5,
+a4b4g4r4, a1b5g5r5, b5g5r5a1):
+- The client's shader packs the pixel into the tile's first two bytes
+  (Mesa `0039`).
+- The PBE copies them, with R5G6B5's two-byte size and selects 0, 1.
+- Targets are 2 bytes per pixel, linear (pitch a multiple of 16 bytes) or
+  twiddled.
+- The load shader is generic: per-component shifts and widths, 16- or
+  32-bit pixels, the colour written from halves. For these formats it puts
+  the two bytes back.
+
+The shader needs 34 register halves, so it launches with 3 chunks; with 2,
+every loading pass hung the GPU (found by bisecting `gles-test tex` down
+to its first loading pass).
+
 ## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A
