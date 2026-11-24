@@ -92,9 +92,18 @@ GLES 2 driver instead.
 3. **The Android Common Kernel (GKI).** Only realistic once A-series
    support works as modules on a generic kernel; not for the first draft.
 
-**Recommendation: 1 and 2 together.** A standalone driver repository built
-against Hoolock's kernel, with Orchard's few device drivers carried until
-they are upstream. Decision pending (2026-11-24).
+**Decision (2026-11-24): option 1 now, the kernel base later.**
+- **x-droid's GPU and display drivers become standalone modules.** That
+  makes the kernel underneath interchangeable: the same modules build
+  against Orchard's tree or Hoolock's.
+- **The Android build stays on Orchard's tree for now.** It works today
+  (touchscreen, brightness, PCIe) and is actively maintained. snowcastle
+  stays the device configuration, which keeps the LineageOS side on its
+  trajectory.
+- **Moving to Hoolock (option 2) gets revisited** when Orchard's device
+  drivers reach Hoolock, or when snowcastle's expectations and Orchard's
+  tree drift apart. With our drivers as modules, the switch is then a
+  rebuild rather than a port.
 
 ## Stages
 
@@ -149,10 +158,10 @@ Skia shaders compiles.
 
 ### 2. The kernel driver in Android's kernel
 
-1. **Package the GPU driver for Android's kernel**, as the decision above
-   says: standalone modules (option 1), or patches folded into
-   `kernel/android-patches` the way 0007 folds the display driver. The
-   pieces either way:
+1. **Package the GPU driver as standalone modules** (the decision above),
+   built against Orchard's tree into `vendor_dlkm` like `linux-apfs-rw`,
+   with the display driver (today folded in as `kernel/android-patches`
+   0007) following. The pieces:
    - `drivers/soc/apple/xdroid-gfx-*`, the GPU library: render and compute
      jobs, layout, shaders;
    - the A11 parts of `drivers/gpu/drm/imagination` (`pvr_apple.c/.h` with
