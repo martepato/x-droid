@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 20:08:26 +0100
+Subject: [PATCH] drm: x-droid: h10p: bypass iBoot's ColorManager
+
+Colours on the panel were pale and black showed as grey. The pipe's
+ColorManager (iOS's UPBlock_ColorManager_v1, disp0 + 0x64000) sits
+between the blend block and iBoot's panel calibration (the WPC,
++ 0x78000), which expects sRGB-encoded input: sRGB decode, a white-point
+matrix, uniformity gains, sRGB encode. iBoot leaves the ColorManager's
+control word 0x64004 at 0x1: the block on with only its engamma, which
+holds iOS's sRGB encode. Every pixel was therefore sRGB-encoded a second
+time (8/255 reached the WPC as about 49/255).
+
+Bit 0 of the control word is the block itself; iOS writes values with it
+clear (0x30) in one of its modes. The driver now writes 0 when it finds
+iBoot's 0x1, so the WPC gets the buffer's values. Held on the panel with
+the showcase running: with 0 the background (8, 8, 13) is black and the
+colours are full; with iBoot's 0x1 they are grey and pale. The register
+is double-buffered: the first swap commit takes it. Parking restores 0x1
+for the next kernel. h10p_drv.colour_bypass=0 keeps iBoot's setting.
+---
+ drivers/gpu/drm/h10p/h10p_drv.c | 59 ++++++++++++++++++++++++++++++---
+ 1 file changed, 55 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
+index 53acf162c..69cdcf56f 100644
+--- a/drivers/gpu/drm/h10p/h10p_drv.c
++++ b/drivers/gpu/drm/h10p/h10p_drv.c
+@@ -176,6 +176,27 @@ static unsigned int abgr_format = H10P_FMT_XBGR8888;
+ module_param(abgr_format, uint, 0644);
+ MODULE_PARM_DESC(abgr_format, "format word for ABGR8888/XBGR8888 (bring-up: the next flip uses it)");
+ 
++/*
++ * The ColorManager (iOS's UPBlock_ColorManager_v1, disp0 + 0x64000) sits
++ * between the blend block and iBoot's panel calibration (the WPC, + 0x78000:
++ * sRGB decode, a white-point matrix, uniformity gains, sRGB encode), which
++ * expects sRGB-encoded pixels. Its stages are switched on by bits of
++ * 0x64004; bit 0 is the block, and with it clear the block is bypassed (iOS
++ * writes 0x30 in one of its modes). iBoot leaves 0x1: the block on with
++ * only its engamma, iOS's sRGB encode, so every pixel was sRGB-encoded a
++ * second time before the WPC (dark grey 8/255 showed as about 49/255): grey
++ * blacks and pale colours. The driver bypasses the block, so the WPC gets
++ * the buffer's sRGB values; seen on the panel, black is black again. The
++ * register is double-buffered like the layers': the first swap commit takes
++ * it. docs/GPU-DRIVER.md K3f.
++ */
++#define H10P_CM_CTRL		0x64004
++#define H10P_CM_ON		BIT(0)
++
++static bool colour_bypass = true;
++module_param(colour_bypass, bool, 0444);
++MODULE_PARM_DESC(colour_bypass, "bypass the ColorManager iBoot leaves on (0: keep iBoot's, pale colours)");
++
+ #define H10P_ALIGN		64		/* plane base and stride */
+ #define H10P_BUS_LIMIT		SZ_4G
+ #define H10P_WIDTH_MM		62
+@@ -205,6 +226,8 @@ struct h10p {
+ 	u32 boot_stride;
+ 	u32 boot_format;
+ 	u32 layer_ctrl;		/* iBoot's layer control word, restored on enable */
++	u32 cm_boot;		/* iBoot's ColorManager control word, restored when parking */
++	u32 cm_ctrl;
+ 	bool layer_off;
+ 	u32 width;
+ 	u32 height;
+@@ -467,9 +490,31 @@ static void h10p_layer_off(struct h10p *h)
+ 	h->layer_off = true;
+ }
+ 
+-/* Show iBoot's surface again, cleared to black, in iBoot's format. */
++/* Bypass the ColorManager (see H10P_CM_CTRL) if it is in iBoot's state. */
++static void h10p_colour_init(struct h10p *h)
++{
++	u32 ctrl = readl(h->regs + H10P_CM_CTRL);
++
++	/* an earlier kernel that did not park leaves 0: iBoot's word is 0x1 */
++	h->cm_boot = ctrl ? ctrl : H10P_CM_ON;
++	h->cm_ctrl = ctrl;
++	if (!colour_bypass || !ctrl)
++		return;
++	if (ctrl != H10P_CM_ON) {
++		dev_warn(h->drm.dev, "ColorManager not as iBoot leaves it (%#x): left alone\n", ctrl);
++		return;
++	}
++	h->cm_ctrl = 0;
++	writel(h->cm_ctrl, h->regs + H10P_CM_CTRL);
++}
++
++/*
++ * Show iBoot's surface again, cleared to black, in iBoot's format, with
++ * iBoot's ColorManager setting.
++ */
+ static void h10p_park(struct h10p *h)
+ {
++	bool colour_back = h->cm_ctrl != h->cm_boot;
+ 	u32 tag;
+ 
+ 	if (!h->boot_black) {
+@@ -477,7 +522,11 @@ static void h10p_park(struct h10p *h)
+ 		wmb();	/* publish the write-combined stores before the swap */
+ 		h->boot_black = true;
+ 	}
+-	if (!h->layer_off && !h->ov_on && h->cur_base == h->boot_base &&
++	if (colour_back) {
++		writel(h->cm_boot, h->regs + H10P_CM_CTRL);
++		h->cm_ctrl = h->cm_boot;
++	}
++	if (!colour_back && !h->layer_off && !h->ov_on && h->cur_base == h->boot_base &&
+ 	    h->cur_format == h->boot_format && readl(h->regs + H10P_LAYER_BASE) == h->boot_base)
+ 		return;
+ 
+@@ -1151,6 +1200,7 @@ static int h10p_probe(struct platform_device *pdev)
+ 	ret = h10p_adopt(h);
+ 	if (ret)
+ 		goto put_fb;
++	h10p_colour_init(h);
+ 
+ 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(36));
+ 	if (ret)
+@@ -1188,8 +1238,9 @@ static int h10p_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	drm_info(&h->drm, "%ux%u, iBoot's layer at %#llx (stride %u), swap tag %u\n",
+-		 h->width, h->height, h->dram_base + h->boot_base, h->boot_stride, h->tag);
++	drm_info(&h->drm, "%ux%u, iBoot's layer at %#llx (stride %u), swap tag %u, colour %#x\n",
++		 h->width, h->height, h->dram_base + h->boot_base, h->boot_stride, h->tag,
++		 h->cm_ctrl);
+ 	drm_client_setup(&h->drm, NULL);
+ 
+ 	return 0;
+-- 
+2.54.0 (Apple Git-157)
+
