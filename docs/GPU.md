@@ -2415,7 +2415,10 @@ vec2 uv):
   adds one to both header counts and moves every varying's coefficient
   source up by one (z is coefficient 1), and needs OUTPUT_SEL's
   tsp_unclamped_z_pres (bit 21), as Mesa's PowerVR driver sets it: the
-  TSP's data is then w, z, the varyings; a varying = components - 1 (bits 0-1) | shade model (bits
+  TSP's data is then w, z, the varyings. A point sprite's coordinate
+  (gl_PointCoord) is `0x4d | slot << 16` (two components, smooth,
+  point-sprite bit 6, no coefficient) and adds 2 to the header's slot
+  count only (iOS's input type 5; checked on the GPU 2026-11-24); a varying = components - 1 (bits 0-1) | shade model (bits
   2-3: 3 = smooth, flat = the provoking vertex 0-2) | perspective (bit 4)
   | coefficient register (bits 8-14) | slot (bits 16-22). Three copies,
   one per provoking vertex (`fillVITBuffer`); the PDS-state chunk's last

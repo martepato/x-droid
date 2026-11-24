@@ -615,6 +615,33 @@ On the phone:
   - gl_PointCoord;
   - colour masks on 565 and 4444.
 
+**Point sizes and gl_PointCoord (2026-11-24, `0044`):** particles.
+- **gl_PointSize** reaches the PPP: it is stored after the varyings, as
+  OUTPUT_SEL bit 18 tells the PPP. The vertex shader clamps it to 1..511,
+  Mesa's PowerVR driver's range, which the screen now advertises
+  (`GL_ALIASED_POINT_SIZE_RANGE` 1..511). A shader that writes none draws
+  1-pixel points.
+- **gl_PointCoord** is the sprite's own coordinate. The varying table gets
+  iOS's point-sprite entry (`0x4d | slot << 16`: two components, smooth,
+  bit 6, no coefficient register; the header's slot count + 2;
+  `updateVaryingTable`'s type 5, PowerVR's `pointsprite` DOUTI). It sits
+  in two slots after the varyings, which the compiler reads without
+  perspective. The table is built for it even when there are no other
+  varyings.
+- **Orientation.** Points are SPRITE_01UV (4) or SPRITE_10UV (2) as
+  st/mesa's `sprite_coord_mode` asks, so (0, 0) is GL's top left in the
+  default framebuffer and in FBOs.
+
+`gles-test points` on the phone, all identical to GL's rule worked out on
+the CPU (the pixels whose centres lie in the size-by-size square around
+the point):
+- sizes 1, 2, 3, 4, 7, 8, 16 and 31, odd ones on pixel centres and even
+  ones on corners;
+- four sizes in one draw;
+- size 0 drawn as 1, and size 1000 clamped to cover the surface;
+- gl_PointCoord across a 16-pixel point in the default framebuffer and in
+  an FBO.
+
 **16-bit depth (2026-11-23, `0036`, kernel `0038`):** Z16 resources are
 stored as 16-bit unorm instead of 32-bit float: half the size
 (`XD_DEPTH16_SIZE`), the clear depth an integer, the render job told by

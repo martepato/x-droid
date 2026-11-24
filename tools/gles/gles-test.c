@@ -1961,6 +1961,134 @@ static int builtin_suite(void)
    return prim_bad != 0;
 }
 
+/* ---- points: gl_PointSize and gl_PointCoord against GL's rule ---- */
+
+/* the pixels a point of size sz at (x, y) covers: centres inside the
+ * square [x - sz/2, x + sz/2) on both axes (GL's non-antialiased points) */
+static void pt_fill(unsigned char *ref, float x, float y, float sz, const unsigned char *rgb)
+{
+   for (int j = 0; j < H; ++j)
+      for (int i = 0; i < W; ++i)
+         if (i + 0.5f >= x - sz / 2 && i + 0.5f < x + sz / 2 && j + 0.5f >= y - sz / 2 &&
+             j + 0.5f < y + sz / 2)
+            memcpy(ref + 4 * (j * W + i), rgb, 3);
+}
+
+static int point_suite(void)
+{
+   static unsigned char got[W * H * 4], ref[W * H * 4];
+   static const unsigned char green[3] = { 0, 255, 0 };
+   glGenBuffers(1, &prim_vbo);
+   glViewport(0, 0, W, H);
+   glClearColor(0, 0, 0, 1);
+   /* the size from the colour attribute's alpha * 64 */
+   GLuint ps = uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+                        "void main() { gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+                        "gl_PointSize = a_col.a * 64.0; v_col = vec4(a_col.rgb, 1.0); }\n",
+                        "precision mediump float;\nvarying vec4 v_col;\n"
+                        "void main() { gl_FragColor = v_col; }\n");
+   GLint range[2] = { 0, 0 };
+   glGetIntegerv(GL_ALIASED_POINT_SIZE_RANGE, range);
+   printf("points: GL_ALIASED_POINT_SIZE_RANGE %d..%d\n", range[0], range[1]);
+
+   /* one size per draw, odd sizes on pixel centres, even on corners */
+   static const int sizes[] = { 1, 2, 3, 4, 7, 8, 16, 31 };
+   for (unsigned k = 0; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
+      const float sz = sizes[k], x = sizes[k] & 1 ? 30.5f : 30.0f, y = sizes[k] & 1 ? 33.5f : 33.0f;
+      const float v[6] = { x, y, 0, 1, 0, sz / 64 };
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_POINTS, v, 1);
+      prim_read(got);
+      sc_black(ref);
+      pt_fill(ref, x, y, sz, green);
+      char name[64];
+      snprintf(name, sizeof(name), "size %d", sizes[k]);
+      prim_compare(name, got, ref, NULL);
+   }
+   /* several sizes in one draw (per vertex) */
+   {
+      const float v[4][6] = { { 8.5f, 8.5f, 1, 0, 0, 5 / 64.0f }, { 40, 12, 0, 1, 0, 10 / 64.0f },
+                              { 20, 44, 0, 0, 1, 14 / 64.0f }, { 52.5f, 50.5f, 1, 1, 0, 9 / 64.0f } };
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_POINTS, &v[0][0], 4);
+      prim_read(got);
+      sc_black(ref);
+      for (int i = 0; i < 4; ++i) {
+         const unsigned char c[3] = { (unsigned char)(v[i][2] * 255), (unsigned char)(v[i][3] * 255),
+                                      (unsigned char)(v[i][4] * 255) };
+         pt_fill(ref, v[i][0], v[i][1], v[i][5] * 64, c);
+      }
+      prim_compare("four sizes in one draw", got, ref, NULL);
+   }
+   /* the clamps: 0 draws one pixel, 1000 (past the range) covers it all */
+   {
+      const float v0[6] = { 20.5f, 20.5f, 0, 1, 0, 0 };
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_POINTS, v0, 1);
+      prim_read(got);
+      sc_black(ref);
+      pt_fill(ref, 20.5f, 20.5f, 1, green);
+      prim_compare("size 0 drawn as 1", got, ref, NULL);
+      const float v1[6] = { 32, 32, 0, 1, 0, 1000 / 64.0f };
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_POINTS, v1, 1);
+      prim_read(got);
+      sc_black(ref);
+      pt_fill(ref, 32, 32, 511, green);
+      prim_compare("size 1000 clamped (covers the surface)", got, ref, NULL);
+   }
+   /* gl_PointCoord across a 16-pixel point: (0, 0) at its top left */
+   {
+      GLuint pc = uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\n"
+                           "void main() { gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+                           "gl_PointSize = 16.0; }\n",
+                           "precision mediump float;\n"
+                           "void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }\n");
+      (void)pc;
+      GLuint fb, cb;
+      glGenFramebuffers(1, &fb);
+      glBindFramebuffer(GL_FRAMEBUFFER, fb);
+      glGenRenderbuffers(1, &cb);
+      glBindRenderbuffer(GL_RENDERBUFFER, cb);
+      glRenderbufferStorage(GL_RENDERBUFFER, 0x8058 /* GL_RGBA8_OES */, W, H);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, cb);
+      for (int fbo = 0; fbo < 2; ++fbo) {
+         glBindFramebuffer(GL_FRAMEBUFFER, fbo ? fb : 0);
+         const float v[6] = { 24, 40, 1, 1, 1, 1 };
+         glClear(GL_COLOR_BUFFER_BIT);
+         prim_draw(GL_POINTS, v, 1);
+         prim_read(got);
+         unsigned bad = 0, drawn = 0;
+         int first = -1;
+         for (int j = 0; j < H; ++j)
+            for (int i = 0; i < W; ++i) {
+               const unsigned char *g = got + 4 * (j * W + i);
+               int in = i >= 16 && i < 32 && j >= 32 && j < 48;
+               /* GL's window y grows upwards: the point's top is y 48 */
+               int er = in ? (int)((i + 0.5f - 16) / 16 * 255 + 0.5f) : 0;
+               int eg = in ? (int)((48 - (j + 0.5f)) / 16 * 255 + 0.5f) : 0;
+               drawn += in;
+               if (abs(g[0] - er) > 2 || abs(g[1] - eg) > 2 || g[2]) {
+                  bad++;
+                  if (first < 0)
+                     first = j * W + i;
+               }
+            }
+         printf("prim: %-44s %s (%u pixels differ)\n",
+                fbo ? "gl_PointCoord, 16 pixels (FBO)" : "gl_PointCoord, 16 pixels",
+                bad ? "DIFFERS" : "identical", bad);
+         if (bad)
+            printf("   first at (%d,%d): got %02x%02x%02x\n", first % W, first / W, got[4 * first],
+                   got[4 * first + 1], got[4 * first + 2]);
+         prim_bad += bad != 0;
+      }
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   }
+   (void)ps;
+   printf("points: %s (GL error %#x)\n", prim_bad ? "FAILED" : "all as expected", glGetError());
+   return prim_bad != 0;
+}
+
 /* ---- offset: glPolygonOffset against depths worked out on the CPU ---- */
 
 static GLint po_z, po_zx;
@@ -3291,15 +3419,16 @@ int main(int argc, char **argv)
    int offsetting = argc > 1 && !strcmp(argv[1], "offset");
    int uniforming = argc > 1 && !strcmp(argv[1], "uniforms");
    int builtining = argc > 1 && !strcmp(argv[1], "builtins");
+   int pointing = argc > 1 && !strcmp(argv[1], "points");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
    if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling && !priming &&
                     !scissoring && !offsetting && !uniforming &&
-                    !builtining &&
+                    !builtining && !pointing &&
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
-                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins\n");
+                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins | points\n");
       return 1;
    }
 
@@ -3359,6 +3488,8 @@ int main(int argc, char **argv)
       return uniform_suite();
    if (builtining)
       return builtin_suite();
+   if (pointing)
+      return point_suite();
    if (suiting) {
       glViewport(0, 0, W, H);
       return suite(argc > 2 ? argv[2] : NULL);
