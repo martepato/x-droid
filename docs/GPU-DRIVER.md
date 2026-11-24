@@ -1135,16 +1135,32 @@ for the panel.
 - `gamma-calibration-lut` belongs to the PRC (`0x7c000`, off under iBoot).
 - `color-accuracy-index` picks the ColorManager's 3D LUT table.
 
-**What iBoot leaves (and why colours are pale).** ColorManager control
-`0x1`: the block is on with only the engamma, and that engamma is iOS's
-sRGB encode. It matches function 0 at the grid points within 1 LSB
-(`0x64818` = 103 = 12.92 x 2^-11 x 0x4000, end point `0x3fff`). The
-degamma LUTs are 0 and their bit is clear. So every sRGB pixel is
-encoded a second time before the WPC decodes it once: mid grey 0.5
-arrives as 0.735 and dark tones are lifted. That is the washed-out look.
-iBoot's own boot screen (white on black) does not show it.
+**What iBoot leaves.** ColorManager control `0x1`. The engamma table is
+loaded with iOS's sRGB encode: it matches function 0 at the grid points
+within 1 LSB (`0x64818` = 103 = 12.92 x 2^-11 x 0x4000, end point
+`0x3fff`). The degamma LUTs are 0 and their bit is clear.
 
-**The fix** (patch 0042, `h10p_drv.colour`, default 2):
+The first reading was that every sRGB pixel is therefore encoded twice
+(mid grey 0.5 reaching the WPC as 0.735) and that this was the pale
+look. **The phone says otherwise** (2026-11-24, `gles-test showcase` on
+the panel, each state held and judged by eye):
+- matrix B set to swap red and blue (control `0x51`): colours clearly
+  wrong, so the ColorManager is in the visible path and direct register
+  writes take effect;
+- control `0x1` (iBoot's state) against `0x11` (decode + encode) and
+  `0x51` (plus the P3 matrix): only a small difference, not the large
+  midtone shift a double encode would cause.
+
+So with control `0x1` the engamma is effectively not applied: the block
+passes pixels through about unchanged, most likely because the engamma
+works only together with the degamma (iOS never sets `0x1` alone in its
+normal mode). **The pale look comes from somewhere else.** The
+candidates are the PRC (`0x7c000`, off under iBoot; it owns
+`gamma-calibration-lut`, the panel's response correction), the panel's
+own settings sent over DSI by iBoot, and the comparison itself (the
+Mac's colour management and brightness against the panel's).
+
+**Patch 0042** puts the ColorManager into an iOS-like state:
 - At probe, load iOS's sRGB decode into the three degamma LUTs. The
   values are function 1 at i/128, computed by emulating iOS's builder,
   so entry 128 = `0x40000000` and entries 129-160 = `0x7fffffff`.
@@ -1169,6 +1185,8 @@ writes. So the first commit after probe switches all stages at once.
 - The P3 primaries are assumed, not read from the panel.
 
 **Open:**
+- The pale look: the PRC block and its `gamma-calibration-lut`, then the
+  panel side.
 - The 3D LUT itself: the static tables, which index this panel has, and
   the matrix chain `0xfffffff005c88e10` composes.
 - `DPCl` from the live ADT.
