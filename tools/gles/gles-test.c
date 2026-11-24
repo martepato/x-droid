@@ -3236,6 +3236,127 @@ static int demo_shot(const char *out, double t, unsigned w, unsigned h)
    return 0;
 }
 
+/* ---- limits: GLES 2.0's queryable limits against the spec's minimums ---- */
+
+static int limits_check(EGLDisplay dpy)
+{
+   static const struct { GLenum e; const char *name; int min; } lim[] = {
+      { GL_MAX_VERTEX_ATTRIBS, "GL_MAX_VERTEX_ATTRIBS", 8 },
+      { GL_MAX_VERTEX_UNIFORM_VECTORS, "GL_MAX_VERTEX_UNIFORM_VECTORS", 128 },
+      { GL_MAX_VARYING_VECTORS, "GL_MAX_VARYING_VECTORS", 8 },
+      { GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, "GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS", 8 },
+      { GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, "GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS", 0 },
+      { GL_MAX_TEXTURE_IMAGE_UNITS, "GL_MAX_TEXTURE_IMAGE_UNITS", 8 },
+      { GL_MAX_FRAGMENT_UNIFORM_VECTORS, "GL_MAX_FRAGMENT_UNIFORM_VECTORS", 16 },
+      { GL_MAX_CUBE_MAP_TEXTURE_SIZE, "GL_MAX_CUBE_MAP_TEXTURE_SIZE", 16 },
+      { GL_MAX_RENDERBUFFER_SIZE, "GL_MAX_RENDERBUFFER_SIZE", 1 },
+      { GL_MAX_TEXTURE_SIZE, "GL_MAX_TEXTURE_SIZE", 64 },
+      { GL_SUBPIXEL_BITS, "GL_SUBPIXEL_BITS", 4 },
+      { GL_NUM_COMPRESSED_TEXTURE_FORMATS, "GL_NUM_COMPRESSED_TEXTURE_FORMATS", 0 },
+      { GL_NUM_SHADER_BINARY_FORMATS, "GL_NUM_SHADER_BINARY_FORMATS", 0 },
+   };
+   int bad = 0;
+   for (unsigned i = 0; i < sizeof(lim) / sizeof(lim[0]); ++i) {
+      GLint v = -1;
+      glGetIntegerv(lim[i].e, &v);
+      printf("limits: %-38s %6d  (GLES 2.0 minimum %d)%s\n", lim[i].name, v, lim[i].min,
+             v < lim[i].min ? "  BELOW" : "");
+      bad += v < lim[i].min;
+   }
+   GLint vp[2], pr[2], lr[2];
+   GLboolean sc = GL_FALSE;
+   glGetIntegerv(GL_MAX_VIEWPORT_DIMS, vp);
+   glGetIntegerv(GL_ALIASED_POINT_SIZE_RANGE, pr);
+   glGetIntegerv(GL_ALIASED_LINE_WIDTH_RANGE, lr);
+   glGetBooleanv(GL_SHADER_COMPILER, &sc);
+   printf("limits: GL_MAX_VIEWPORT_DIMS %dx%d, points %d..%d, lines %d..%d, shader compiler %d\n",
+          vp[0], vp[1], pr[0], pr[1], lr[0], lr[1], sc);
+   bad += pr[0] > 1 || pr[1] < 1 || lr[0] > 1 || lr[1] < 1 || !sc;
+   static const GLenum sh[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+   static const GLenum pt[6] = { GL_LOW_FLOAT, GL_MEDIUM_FLOAT, GL_HIGH_FLOAT,
+                                 GL_LOW_INT, GL_MEDIUM_INT, GL_HIGH_INT };
+   static const char *ptn[6] = { "lowp float", "mediump float", "highp float",
+                                 "lowp int", "mediump int", "highp int" };
+   for (int i = 0; i < 2; ++i)
+      for (int j = 0; j < 6; ++j) {
+         GLint range[2] = { 0, 0 }, prec = 0;
+         glGetShaderPrecisionFormat(sh[i], pt[j], range, &prec);
+         printf("limits: %s %-13s range 2^%d..2^%d, precision 2^-%d\n", i ? "fragment" : "vertex  ",
+                ptn[j], range[0], range[1], prec);
+      }
+   printf("limits: GL_EXTENSIONS %s\n", glGetString(GL_EXTENSIONS));
+   printf("limits: EGL_EXTENSIONS %s\n", eglQueryString(dpy, EGL_EXTENSIONS));
+
+   /* varying packing: 12 floats fit GLES 2's 8 vec4 slots and must link
+    * and draw */
+   {
+      GLuint p = uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\n"
+                          "varying float v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11;\n"
+                          "void main() { gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+                          "v0 = a_col.r * 0.01; v1 = v0 * 2.0; v2 = v0 * 3.0; v3 = v0 * 4.0;\n"
+                          "v4 = v0 * 5.0; v5 = v0 * 6.0; v6 = v0 * 7.0; v7 = v0 * 8.0;\n"
+                          "v8 = v0 * 9.0; v9 = v0 * 10.0; v10 = v0 * 11.0; v11 = v0 * 12.0; }\n",
+                          "precision highp float;\n"
+                          "varying float v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11;\n"
+                          "void main() { gl_FragColor = vec4(v0 + v1 + v2 + v3 + v4 + v5,\n"
+                          "v6 + v7 + v8, v9 + v10 + v11, 1.0); }\n");
+      (void)p;
+      glGenBuffers(1, &prim_vbo);
+      glViewport(0, 0, W, H);
+      const float q[6][6] = { { 0, 0, 1, 1, 1, 1 }, { W, 0, 1, 1, 1, 1 }, { 0, H, 1, 1, 1, 1 },
+                              { W, 0, 1, 1, 1, 1 }, { W, H, 1, 1, 1, 1 }, { 0, H, 1, 1, 1, 1 } };
+      glClearColor(0, 0, 0, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_TRIANGLES, &q[0][0], 6);
+      const float e[3] = { 0.21f, 0.24f, 0.33f };
+      uni_check("12 float varyings (packed into 8 vec4)", e, 0, 0, W, H);
+   }
+   /* render targets at the sizes Android uses: a 2048 atlas, landscape */
+   {
+      static const int sz[3][2] = { { 1125, 2436 }, { 2436, 1125 }, { 2048, 2048 } };
+      GLuint pc = uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\n"
+                           "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n",
+                           "precision mediump float;\n"
+                           "void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n");
+      (void)pc;
+      for (int k = 0; k < 3; ++k) {
+         GLuint fb, tex;
+         glGenTextures(1, &tex);
+         glBindTexture(GL_TEXTURE_2D, tex);
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sz[k][0], sz[k][1], 0, GL_RGBA,
+                      GL_UNSIGNED_BYTE, NULL);
+         glGenFramebuffers(1, &fb);
+         glBindFramebuffer(GL_FRAMEBUFFER, fb);
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+         glViewport(0, 0, sz[k][0], sz[k][1]);
+         glClearColor(1, 0, 0, 1);
+         glClear(GL_COLOR_BUFFER_BIT);
+         const float tri[3][6] = { { -1, -1, 0, 1, 0, 1 }, { 3, -1, 0, 1, 0, 1 },
+                                   { -1, 3, 0, 1, 0, 1 } };
+         glBindBuffer(GL_ARRAY_BUFFER, prim_vbo);
+         glBufferData(GL_ARRAY_BUFFER, sizeof(tri), tri, GL_STREAM_DRAW);
+         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 24, (void *)0);
+         glEnableVertexAttribArray(0);
+         glDisableVertexAttribArray(1);
+         glDrawArrays(GL_TRIANGLES, 0, 3);
+         unsigned char px[4] = { 0 }, corner[4] = { 0 };
+         glReadPixels(sz[k][0] / 2, sz[k][1] / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+         glReadPixels(sz[k][0] - 1, sz[k][1] - 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, corner);
+         int ok = px[1] == 255 && !px[0] && corner[1] == 255 && !corner[0];
+         printf("limits: render target %dx%d: centre %02x%02x%02x, far corner %02x%02x%02x %s\n",
+                sz[k][0], sz[k][1], px[0], px[1], px[2], corner[0], corner[1], corner[2],
+                ok ? "drawn" : "NOT DRAWN");
+         bad += !ok;
+         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         glDeleteFramebuffers(1, &fb);
+         glDeleteTextures(1, &tex);
+      }
+   }
+   bad += prim_bad;
+   printf("limits: %s (GL error %#x)\n", bad ? "FAILED" : "all as GLES 2.0 requires", glGetError());
+   return bad != 0;
+}
+
 /* ---- showcase: every feature on one screen, ten animated panels ---- */
 
 struct sc_vbuf { GLuint vbo; int n; };
@@ -4208,11 +4329,12 @@ int main(int argc, char **argv)
    int uniforming = argc > 1 && !strcmp(argv[1], "uniforms");
    int builtining = argc > 1 && !strcmp(argv[1], "builtins");
    int pointing = argc > 1 && !strcmp(argv[1], "points");
+   int limiting = argc > 1 && !strcmp(argv[1], "limits");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
    if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling && !priming &&
                     !scissoring && !offsetting && !uniforming && !scshot &&
-                    !builtining && !pointing &&
+                    !builtining && !pointing && !limiting &&
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
@@ -4281,6 +4403,8 @@ int main(int argc, char **argv)
       return builtin_suite();
    if (pointing)
       return point_suite();
+   if (limiting)
+      return limits_check(dpy);
    if (suiting) {
       glViewport(0, 0, W, H);
       return suite(argc > 2 ? argv[2] : NULL);

@@ -615,6 +615,23 @@ On the phone:
   - gl_PointCoord;
   - colour masks on 565 and 4444.
 
+**GLES 2's limits checked (2026-11-24, `0046`):** `gles-test limits` prints
+every limit GLES 2.0 defines against the spec's minimum, the shader
+precisions, and the GL and EGL extension lists, then checks varying
+packing and render targets at the sizes Android uses. On the phone:
+- **Every limit meets the minimum** once `GL_SUBPIXEL_BITS` reports 4
+  (`0046`; it read 0). A few examples: 10 vertex attributes, 256 vertex
+  and 255 fragment uniform vectors, 8 varyings, 16 textures, 4096-pixel
+  textures, highp float and int in both stages.
+- **Varying packing works:** 12 float varyings fit the 8 vec4 slots.
+- **Compressed textures:** S3TC and ETC1 are st/mesa's decompress-on-upload
+  fallback to RGBA8. They work, at the memory cost of RGBA8.
+- **Still a gap: render targets wider than 1152 or taller than 2464 are
+  dropped** ("larger than the kernel's 1152x2464"), while GL advertises
+  4096. The kernel's tiler areas (region headers and TPC, 128 KiB each)
+  are sized for the panel. A landscape 2436x1125 target and a 2048x2048
+  atlas both fail. Raising the cap is kernel work.
+
 **sin, cos and 16-bit selects (2026-11-24, `0045`):** found by the
 showcase demo (below), whose shaders failed to compile.
 - **sin and cos** reduce the angle to quadrants, 4·fract(x / τ), with
