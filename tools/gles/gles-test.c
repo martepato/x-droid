@@ -1796,6 +1796,151 @@ static int builtin_suite(void)
             ref[i] = got[i];
       prim_compare("discard with blending", got, ref, NULL);
    }
+   /* stencil values set by scissored clears (dEQP's depth and stencil
+    * cases): 4 quadrants, then 16 strips (dEQP's 16 values and ~50
+    * translucent objects on each tile), read back through GL_EQUAL draws
+    * into green */
+   GLuint fbt, ctex;
+   glGenTextures(1, &ctex);
+   glBindTexture(GL_TEXTURE_2D, ctex);
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glGenFramebuffers(1, &fbt);
+   glBindFramebuffer(GL_FRAMEBUFFER, fbt);
+   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ctex, 0);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, dsb);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, dsb);
+   if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+      die("builtins: texture framebuffer incomplete");
+   for (int k = 0; k < 7; ++k) {
+      GLuint pc = uni_prog(vs_quad, "precision mediump float;\nvarying vec4 v_col;\n"
+                           "uniform vec4 u_col;\nvoid main() { gl_FragColor = u_col; }\n");
+      glBindFramebuffer(GL_FRAMEBUFFER, k == 4 ? fbt : k == 3 ? fb : 0);
+      static const int vals[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 248, 249, 250, 251, 252, 253, 254, 255 };
+      const int n = k ? 16 : 4;
+      const int kk = k ? 1 : 0;
+      glClearColor(0, 0, 0, 1);
+      glClearStencil(0);
+      glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+      glEnable(GL_SCISSOR_TEST);
+      if (k == 5) {
+         /* dEQP's first command: a scissored colour clear (an opaque quad) */
+         glScissor(0, 0, W, H - 1);
+         glClearColor(0, 0, 0, 1);
+         glClear(GL_COLOR_BUFFER_BIT);
+      }
+      for (int rep = 0; rep < (k ? 3 : 1); ++rep)
+         for (int q = 0; q < n; ++q) {
+            if (kk)
+               glScissor(q * W / 16, 0, W / 16, H);
+            else
+               glScissor((q & 1) * W / 2, (q >> 1) * H / 2, W / 2, H / 2);
+            glClearStencil(kk ? vals[q] : vals[q * 4 + 1]);
+            glClear(GL_STENCIL_BUFFER_BIT);
+         }
+      glDisable(GL_SCISSOR_TEST);
+      if (k >= 2) {
+         /* dEQP's depth quads per cell: their own viewport, no colour,
+          * the depth test always passing and writing */
+         glColorMask(0, 0, 0, 0);
+         glEnable(GL_DEPTH_TEST);
+         glDepthFunc(GL_ALWAYS);
+         for (int q = 0; q < n; ++q) {
+            glViewport(q * W / 16, 0, W / 16, H);
+            prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+         }
+         glDisable(GL_DEPTH_TEST);
+         glDepthFunc(GL_LESS);
+         glViewport(0, 0, W, H);
+         glColorMask(1, 1, 1, 1);
+      }
+      if (k == 6) {
+         /* dEQP's stencil_ops case: an opaque back-facing quad, front state
+          * ALWAYS/REPLACE with 0 and back state LESS 4/KEEP: the stencil
+          * must keep its values (only the back state applies) */
+         const float bq[6][6] = { { W, 0, 0, 0, 0, 1 }, { 0, 0, 0, 0, 0, 1 }, { W, H, 0, 0, 0, 1 },
+                                  { 0, 0, 0, 0, 0, 1 }, { 0, H, 0, 0, 0, 1 }, { W, H, 0, 0, 0, 1 } };
+         glUseProgram(pc);
+         glUniform4f(glGetUniformLocation(pc, "u_col"), 0, 0, 1, 1);
+         glEnable(GL_STENCIL_TEST);
+         glStencilFuncSeparate(GL_FRONT, GL_ALWAYS, 0, 0xff);
+         glStencilOpSeparate(GL_FRONT, GL_REPLACE, GL_REPLACE, GL_REPLACE);
+         glStencilFuncSeparate(GL_BACK, GL_LESS, 4, 0xff);
+         glStencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, GL_KEEP);
+         glEnable(GL_DEPTH_TEST);
+         glDepthFunc(GL_LEQUAL);
+         prim_draw(GL_TRIANGLES, &bq[0][0], 6);
+         glDisable(GL_DEPTH_TEST);
+         glDepthFunc(GL_LESS);
+         glDisable(GL_STENCIL_TEST);
+      }
+      glEnable(GL_STENCIL_TEST);
+      glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+      glColorMask(0, 1, 0, 0);
+      for (int q = 0; q < n; ++q) {
+         glStencilFunc(GL_EQUAL, kk ? vals[q] : vals[q * 4 + 1], 0xff);
+         glUniform4f(glGetUniformLocation(pc, "u_col"), 0, (q + 1) / (float)n, 0, 0);
+         prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      }
+      glColorMask(1, 1, 1, 1);
+      glDisable(GL_STENCIL_TEST);
+      static unsigned char got[W * H * 4], ref[W * H * 4];
+      prim_read(got);
+      for (int y = 0; y < H; ++y)
+         for (int x = 0; x < W; ++x) {
+            unsigned char *r = ref + 4 * (y * W + x);
+            int q = kk ? x / (W / 16) : (x >= W / 2) | (y >= H / 2) << 1;
+            r[0] = 0; r[1] = (unsigned char)((q + 1) / (float)n * 255 + 0.5f); r[2] = 0; r[3] = 255;
+         }
+      for (int i = 0; i < W * H * 4; ++i)
+         if (abs(got[i] - ref[i]) <= 1 || i % 4 == 3 || (k == 6 && i % 4 == 2))
+            ref[i] = got[i];
+      prim_compare(k == 6 ? "stencil kept under a back-facing opaque quad"
+                   : k == 5 ? "stencil clears after a scissored colour clear"
+                   : k == 4 ? "stencil clears, depth quads (texture FBO)"
+                   : k == 3 ? "stencil clears, depth quads per viewport (FBO)"
+                   : k == 2 ? "stencil clears, depth quads per viewport"
+                   : k ? "scissored stencil clears, 16 values" : "scissored stencil clears, read back",
+                   got, ref, NULL);
+   }
+   glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   /* masked clears (dEQP color_clear.masked_*): a full clear, then 30
+    * clears of random colours through random colour masks, read back once
+    * (k = 0) or after every clear (k = 1) */
+   for (int k = 0; k < 2; ++k) {
+      unsigned seed = 12345, want[4] = { 0, 0, 0, 0 };
+      static unsigned char got[W * H * 4], ref[W * H * 4];
+      for (int n = 0; n < 31; ++n) {
+         unsigned c[4], m = n ? 0 : 0xf;
+         for (int i = 0; i < 4; ++i) {
+            seed = seed * 1103515245u + 12345u;
+            c[i] = (seed >> 16) & 0xff;
+         }
+         if (n) {
+            seed = seed * 1103515245u + 12345u;
+            m = (seed >> 16) & 0xf;
+         }
+         glClearColor(c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f, c[3] / 255.0f);
+         glColorMask(m & 1, (m >> 1) & 1, (m >> 2) & 1, (m >> 3) & 1);
+         glClear(GL_COLOR_BUFFER_BIT);
+         for (int i = 0; i < 4; ++i)
+            if (m >> i & 1)
+               want[i] = c[i];
+         if (k)
+            prim_read(got);
+      }
+      glColorMask(1, 1, 1, 1);
+      glClearColor(0, 0, 0, 1);
+      prim_read(got);
+      for (int i = 0; i < W * H; ++i) {
+         for (int j = 0; j < 3; ++j)
+            ref[4 * i + j] = want[j];
+         ref[4 * i + 3] = got[4 * i + 3];
+      }
+      for (int i = 0; i < W * H * 4; ++i)
+         if (abs(got[i] - ref[i]) <= 1)
+            ref[i] = got[i];
+      prim_compare(k ? "masked clears, read after each" : "masked clears", got, ref, NULL);
+   }
    /* gl_FragCoord.xy: the pixel centre (x + 0.5, y + 0.5), GL's lower-left
     * origin */
    {

@@ -899,6 +899,75 @@ render-target formats.
   rounds differently in borderline cases. `0019` folds such reads; the
   fragment program is now Apple's byte for byte (26 bytes).
 
+## dEQP-GLES2 (2026-11-24)
+
+Khronos's conformance tests, the ones Android's CTS runs, built for
+phase-1 Linux and run on the phone against the AOSP must-pass list
+(17165 cases).
+- **Build:** `scripts/host/build-deqp-phone.sh` (VK-GL-CTS
+  `opengl-es-cts-3.2.14.1`, surfaceless EGL target, aarch64 musl,
+  linked against `build-mesa-phone.sh gl`; `tools/deqp/cts-gles-only.patch`
+  leaves the Vulkan and OpenGL CTS modules out). It writes
+  `.cache/deqp/deqp.tar.gz`.
+- **Run:** send the tarball with the GL stack, unpack it in `/tmp/gl`,
+  then `sh deqp-run.sh gles2-main.txt OUTDIR` on the phone:
+
+  ```
+  XD_GL_FILES=.cache/deqp/deqp.tar.gz scripts/host/gles-phone.sh .cache/mesa-lineage/build-gl/gles-test uniforms
+  python3 scripts/host/console.py run "cd /tmp/gl && tar xzf deqp.tar.gz && LD_PRELOAD=/tmp/gl/crashtrace.so sh deqp-run.sh gles2-main.txt /tmp/dq"
+  ```
+
+  `tools/deqp/deqp-run.sh` restarts after a case that crashes (Crash)
+  and after one that hangs the GPU (GpuHang: the kernel then refuses
+  that process every job, K4k). Results go to `OUTDIR/results.txt`.
+  Surface: pbuffer 256x256, `rgba8888d24s8ms0`. With
+  `LD_PRELOAD=crashtrace.so`, a crash prints its stack as library +
+  offset; `llvm-symbolizer` turns that into lines against the unstripped
+  libraries.
+- **`XD_GL_DIR=/tmp/gl2 gles-phone.sh ...`:** puts a second GL stack
+  beside one that a long run still uses.
+
+**Results:**
+
+| run | pass | fail | crash | GPU hang | not supported |
+| --- | --- | --- | --- | --- | --- |
+| first (Mesa `0050`) | 12765 (74%) | 3871 | 73 | 3 | 449 |
+| Mesa `0052` | 16468 (96%) | 169 | 72 | 4 | 449 |
+
+What the first run found (`0051`, `0052`):
+- **Every shader with integers or booleans failed to compile.**
+  Conversions between fp16 (mediump) and integers, `b2b1`, compares and
+  selects of 1-bit booleans; also `fceil`, `ftrunc` and 16-bit `flrp`.
+- **`gl_begin_end_buffer_size` was 0.** Core Mesa keeps current vertex
+  attributes in a buffer of that size, so `glVertexAttrib4f` asserted.
+- **The variant caches dropped draws beyond 8 entries.** st/mesa's clear
+  shader needs one variant per colour mask.
+- **Nothing clipped to the viewport** (510 clipping cases). The viewport
+  is now every draw's scissor.
+- **A colour mask of 0 stored zeros into the tile.** st/mesa's masked
+  depth and stencil clears blackened the target.
+- **Two-sided stencil used the wrong face's test and ops.** The
+  hardware's front words are for clockwise triangles (619
+  depth_stencil cases).
+
+**Left (Mesa `0052`):**
+- **Depth textures (63 crashes):** st/mesa always advertises
+  GL_OES_depth_texture, the driver cannot sample depth formats, and
+  `glTexImage2D(GL_DEPTH_COMPONENT)` asserts.
+- **Compiler (about 100 cases):**
+  - shaders.random, indexing, operator: "value used but never written",
+    a few out of registers, one `decl_reg`;
+  - vertex_arrays.multiple_attributes (37): vertex formats.
+- **Smaller groups:**
+  - texture specification and mipmaps (12);
+  - `copyteximage2d` crashes (4);
+  - clip_control crashes (5);
+  - uniform_api.value (4);
+  - wide points at the clip edge (4).
+- **flush_finish (4 GPU hangs):** these cases render for longer than the
+  kernel's 1 s job timeout on purpose. The timeout is too short for long
+  legitimate jobs.
+
 ## Stages, each checked on the phone
 
 1. **Compiler, offline:** compute shaders through `xd_compile`, compared

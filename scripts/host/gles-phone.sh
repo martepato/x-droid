@@ -7,7 +7,9 @@
 #
 # PROGRAM is a path on the Mac (sent and run as /tmp/gl/<name>); extra files
 # go along with XD_GL_FILES="a b". XD_PHONE_ENV="VAR=value ..." is put before
-# the command on the phone. Needs the console server and the USB network.
+# the command on the phone. XD_GL_DIR picks another directory than /tmp/gl
+# (a second stack beside one a long run still uses). Needs the console
+# server and the USB network.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 B=.cache/mesa-lineage/build-gl
@@ -16,6 +18,7 @@ ST=/opt/homebrew/opt/llvm/bin/llvm-strip
 S=$(mktemp -d)
 trap 'rm -rf "$S"; pkill -f "http.server 8646 --bind" 2>/dev/null || true' EXIT
 prog=$1; shift
+D=${XD_GL_DIR:-/tmp/gl}
 $ST -o "$S/libEGL.so.1" $B/src/egl/libEGL.so.1.0.0
 $ST -o "$S/libGLESv2.so.2" $B/src/mesa/glapi/es2api/libGLESv2.so.2.0.0
 $ST -o "$S/libgallium-25.3.3.so" $B/src/gallium/targets/dri/libgallium-25.3.3.so
@@ -30,5 +33,5 @@ sleep 1
 get=""
 for f in $files; do get="$get wget -q -O $f http://172.16.42.2:8646/$f;"; done
 python3 scripts/host/console.py run --timeout 300 \
-  "mkdir -p /tmp/gl && cd /tmp/gl && $get chmod 755 $(basename "$prog"); ${XD_PHONE_ENV:-} LD_LIBRARY_PATH=/tmp/gl ./$(basename "$prog") $* 2>&1" \
+  "mkdir -p $D && cd $D && $get chmod 755 $(basename "$prog"); ${XD_PHONE_ENV:-} LD_LIBRARY_PATH=$D ./$(basename "$prog") $* 2>&1" \
   | grep -v "^console:"

@@ -147,10 +147,17 @@ are cheap to find on phase 1 and expensive to debug under Android.
      compiler (a host tool: GLSL ES through Mesa's front end into
      `xd_compile`).
    Fix what fails, the tile-read control-flow restriction first.
-   **Started (2026-11-24):** tile reads, and discards in blending shaders,
-   now work inside control flow (Mesa `0049`); it also brought out a
-   varying-slot bug with gl_FragCoord (`0050`). Next: dEQP-GLES2 and the
-   Skia corpus.
+   **Started (2026-11-24):**
+   - tile reads, and discards in blending shaders, work inside control
+     flow (Mesa `0049`); that also brought out a varying-slot bug with
+     gl_FragCoord (`0050`);
+   - **dEQP-GLES2 runs on the phone** (`scripts/host/build-deqp-phone.sh`,
+     `tools/deqp/deqp-run.sh`; `docs/MESA-G10.md` "dEQP-GLES2"). The
+     first run passed 74% of the 17165 must-pass cases. With `0051` and
+     `0052` it passes 96% (16468): 169 fail, 72 crash (63 of them depth
+     textures), 4 hang the GPU on purpose (long jobs), 449 not supported.
+   Next: depth textures, the compiler's remaining bugs, the long-job
+   timeout, the Skia corpus.
 
 **Exit:** several concurrent clients run clean; a deliberately hung render
 leaves the GPU usable; dEQP-GLES2's pass rate is known and the corpus of

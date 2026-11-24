@@ -1,0 +1,56 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -4,6 +4,7 @@
+ # Using AFTER in target_include_directories requires >= 3.20.0
+ cmake_minimum_required(VERSION 3.20.0)
+ 
++option(XDROID_GLES_ONLY "x-droid: only the GLES/EGL modules (no Vulkan, amber, jsoncpp, openglcts)" OFF)
+ option(GLES_ALLOW_DIRECT_LINK "Allow direct linking to GLES libraries" OFF)
+ option(DEQP_ANDROID_EXE "Build dEQP modules as executables rather than a library on Android" OFF)
+ option(DEQP_ANDROID_EXE_LOGCAT "Enable logging of dEQP output to logcat when using Android executables" OFF)
+@@ -126,8 +127,10 @@
+ 
+ # vulkan-validationlayers.  Supported only on 64-bit
+ if ("${DE_CPU}" STREQUAL "DE_CPU_X86_64" OR "${DE_CPU}" STREQUAL "DE_CPU_ARM_64")
++if (NOT XDROID_GLES_ONLY)
+ 	add_subdirectory(external/vulkan-validationlayers ${MAYBE_EXCLUDE_FROM_ALL})
+ endif ()
++endif ()
+ 
+ # spirv-tools
+ add_subdirectory(external/spirv-tools EXCLUDE_FROM_ALL)
+@@ -143,11 +146,15 @@
+ include_directories(${SPIRV_INCLUDE_PATH})
+ 
+ # Amber
++if (NOT XDROID_GLES_ONLY)
+ add_subdirectory(external/amber EXCLUDE_FROM_ALL)
++endif ()
+ include_directories(external/amber)
+ 
+ # jsoncpp
++if (NOT XDROID_GLES_ONLY)
+ add_subdirectory(external/jsoncpp EXCLUDE_FROM_ALL)
++endif ()
+ include_directories(external/jsoncpp/src/include)
+ 
+ # RenderDoc API
+@@ -430,10 +437,18 @@
+ endif ()
+ 
+ add_subdirectory(modules ${MAYBE_EXCLUDE_FROM_ALL})
++if (NOT XDROID_GLES_ONLY)
+ add_subdirectory(external/vulkancts/modules/vulkan ${MAYBE_EXCLUDE_FROM_ALL})
++endif ()
++if (NOT XDROID_GLES_ONLY)
+ add_subdirectory(external/vulkancts/vkscserver ${MAYBE_EXCLUDE_FROM_ALL})
++endif ()
++if (NOT XDROID_GLES_ONLY)
+ add_subdirectory(external/vulkancts/vkscpc ${MAYBE_EXCLUDE_FROM_ALL})
++endif ()
++if (NOT XDROID_GLES_ONLY)
+ add_subdirectory(external/openglcts ${MAYBE_EXCLUDE_FROM_ALL})
++endif ()
+ 
+ # Single-binary targets
+ if (DEQP_ANDROID_APP)
