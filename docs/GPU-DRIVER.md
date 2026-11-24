@@ -1389,8 +1389,19 @@ exactly.
 `PVR_APPLE_RENDER_DEPTH_BIAS` (bit 8). Each is a table of
 `PVR_APPLE_RENDER_TABLE_SIZE` (8 KiB) in the client's memory, 16-byte
 aligned. 64- and 80-byte commands work as before. Mesa uses the scissor
-table (Mesa `0040`). The depth-bias table is plumbed but no client fills
-it yet, so its entry format is still unchecked.
+table (Mesa `0040`) and the depth-bias table (Mesa `0041`).
+
+**The depth-bias entry is Rogue's**, as Mesa's PowerVR driver writes it
+and Orchard used it on the A10: three floats, 12 bytes per entry (constant
+factor, slope factor, clamp). The hardware adds constant * 2^(e - 23),
+with e the triangle's largest depth exponent, plus slope factor * the
+depth slope. These were measured on the phone (`gles-test offset`):
+- three entries in one pass land on their own draws, so the stride is 12
+  bytes;
+- at depth 0.75, a quad 8 steps of 2^-24 behind comes in front with -9
+  units but not with -7, so one unit is 2^(e - 23) there, the float rule
+  (PowerVR's pre-ERN 42307 hardware);
+- the slope factor moves sloped quads and leaves flat ones alone.
 
 This was tested by kexec only, without DFU: `gles-test scissor`, plus the
 whole regression on the new kernel.

@@ -1357,6 +1357,143 @@ static int scissor_suite(void)
    return prim_bad != 0;
 }
 
+/* ---- offset: glPolygonOffset against depths worked out on the CPU ---- */
+
+static GLint po_z, po_zx;
+
+/* a quad over GL pixels x0..x1 (all rows), z = z0 + zx * NDC x */
+static void po_quad(int x0, int x1, float z0, float zx, float r, float g, float b)
+{
+   const float q[6][6] = { { x0, 0, r, g, b, 1 }, { x1, 0, r, g, b, 1 }, { x0, H, r, g, b, 1 },
+                           { x1, 0, r, g, b, 1 }, { x1, H, r, g, b, 1 }, { x0, H, r, g, b, 1 } };
+   glUniform1f(po_z, z0);
+   glUniform1f(po_zx, zx);
+   prim_draw(GL_TRIANGLES, &q[0][0], 6);
+}
+
+/* a red base quad, then a green one over x0..x1 at z1 with the offset
+ * (units, factor); expected green over gx0..gx1, red elsewhere */
+static void po_case(const char *name, float z0, float z1, float zx, float factor, float units,
+                    int gx0, int gx1)
+{
+   static unsigned char got[W * H * 4], ref[W * H * 4];
+   static const unsigned char red[3] = { 255, 0, 0 }, green[3] = { 0, 255, 0 };
+
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   po_quad(0, W, z0, zx, 1, 0, 0);
+   glEnable(GL_POLYGON_OFFSET_FILL);
+   glPolygonOffset(factor, units);
+   po_quad(0, W, z1, zx, 0, 1, 0);
+   glDisable(GL_POLYGON_OFFSET_FILL);
+   prim_read(got);
+   sc_black(ref);
+   sc_fill(ref, 0, 0, W, H, red);
+   sc_fill(ref, gx0, 0, gx1 - gx0, H, green);
+   prim_compare(name, got, ref, NULL);
+}
+
+static int offset_suite(void)
+{
+   static unsigned char got[W * H * 4], ref[W * H * 4];
+   static const unsigned char red[3] = { 255, 0, 0 }, green[3] = { 0, 255, 0 };
+   GLuint p = glCreateProgram();
+   GLint ok;
+
+   glAttachShader(p, shader(GL_VERTEX_SHADER,
+                            "attribute vec2 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+                            "uniform highp float u_z, u_zx;\n"
+                            "void main() { gl_Position = vec4(a_pos, u_z + u_zx * a_pos.x, 1.0);\n"
+                            "v_col = a_col; }\n"));
+   glAttachShader(p, shader(GL_FRAGMENT_SHADER, "precision mediump float;\nvarying vec4 v_col;\n"
+                            "void main() { gl_FragColor = v_col; }\n"));
+   glBindAttribLocation(p, 0, "a_pos");
+   glBindAttribLocation(p, 1, "a_col");
+   glLinkProgram(p);
+   glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok)
+      die("link (offset)");
+   glUseProgram(p);
+   po_z = glGetUniformLocation(p, "u_z");
+   po_zx = glGetUniformLocation(p, "u_zx");
+   glGenBuffers(1, &prim_vbo);
+   glViewport(0, 0, W, H);
+   glClearColor(0, 0, 0, 1);
+   glClearDepthf(1);
+   glEnable(GL_DEPTH_TEST);
+   glDepthFunc(GL_LESS);
+
+   /* coplanar quads at depth 0.75 (z = 0.5): GL_LESS keeps the first
+    * unless the second is pulled forward */
+   po_case("coplanar, no offset (red stays)", 0.5f, 0.5f, 0, 0, 0, 0, 0);
+   po_case("coplanar, units -1 (green)", 0.5f, 0.5f, 0, 0, -1, 0, W);
+   po_case("coplanar, units +1 (red stays)", 0.5f, 0.5f, 0, 0, 1, 0, 0);
+   po_case("flat, factor -1 (no slope: red stays)", 0.5f, 0.5f, 0, -1, 0, 0, 0);
+   po_case("sloped, factor -1 (green)", 0.4f, 0.4f, 0.3f, -1, 0, 0, W);
+   po_case("sloped, factor +1 (red stays)", 0.4f, 0.4f, 0.3f, 1, 0, 0, 0);
+   /* the units' size: the green quad 8 steps of 2^-24 behind (depth 0.75
+    * + 2^-21, exact in floats); 32-bit float depth's r is 2^(e - 23) =
+    * 2^-24 there, so -32 units pull it in front and -2 do not */
+   po_case("8 steps behind, units -32 (green)", 0.5f, 0.5f + 1.0f / (1 << 20), 0, 0, -32, 0, W);
+   po_case("8 steps behind, units -2 (red stays)", 0.5f, 0.5f + 1.0f / (1 << 20), 0, 0, -2, 0, 0);
+   po_case("8 steps behind, units -9 (green)", 0.5f, 0.5f + 1.0f / (1 << 20), 0, 0, -9, 0, W);
+   po_case("8 steps behind, units -7 (red stays)", 0.5f, 0.5f + 1.0f / (1 << 20), 0, 0, -7, 0, 0);
+
+   /* three offsets in one pass, three table entries (12 bytes each):
+    * thirds of the surface pulled forward, pushed back, pulled forward */
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   po_quad(0, W, 0.5f, 0, 1, 0, 0);
+   glEnable(GL_POLYGON_OFFSET_FILL);
+   glPolygonOffset(0, -1);
+   po_quad(0, 21, 0.5f, 0, 0, 1, 0);
+   glPolygonOffset(0, 1);
+   po_quad(21, 43, 0.5f, 0, 0, 1, 0);
+   glPolygonOffset(0, -3);
+   po_quad(43, W, 0.5f, 0, 0, 1, 0);
+   glDisable(GL_POLYGON_OFFSET_FILL);
+   prim_read(got);
+   sc_black(ref);
+   sc_fill(ref, 0, 0, W, H, red);
+   sc_fill(ref, 0, 0, 21, H, green);
+   sc_fill(ref, 43, 0, W - 43, H, green);
+   prim_compare("three offsets in one pass", got, ref, NULL);
+
+   /* 16-bit depth across two passes: the base stored as unorm16 and
+    * loaded again, then the coplanar quad with one unit either way */
+   {
+      GLuint fb, cb, db;
+      glGenFramebuffers(1, &fb);
+      glBindFramebuffer(GL_FRAMEBUFFER, fb);
+      glGenRenderbuffers(1, &cb);
+      glBindRenderbuffer(GL_RENDERBUFFER, cb);
+      glRenderbufferStorage(GL_RENDERBUFFER, 0x8058 /* GL_RGBA8_OES */, W, H);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, cb);
+      glGenRenderbuffers(1, &db);
+      glBindRenderbuffer(GL_RENDERBUFFER, db);
+      glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, W, H);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, db);
+      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+         die("offset: 16-bit depth framebuffer incomplete");
+      for (int k = 0; k < 2; ++k) {
+         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+         po_quad(0, W, 0.5f, 0, 1, 0, 0);
+         prim_read(got);   /* ends the pass: depth stored */
+         glEnable(GL_POLYGON_OFFSET_FILL);
+         glPolygonOffset(0, k ? 1 : -1);
+         po_quad(0, W, 0.5f, 0, 0, 1, 0);
+         glDisable(GL_POLYGON_OFFSET_FILL);
+         prim_read(got);
+         sc_black(ref);
+         sc_fill(ref, 0, 0, W, H, k ? red : green);
+         prim_compare(k ? "16-bit depth, next pass, units +1 (red stays)"
+                        : "16-bit depth, next pass, units -1 (green)", got, ref, NULL);
+      }
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   }
+
+   printf("offset: %s (GL error %#x)\n", prim_bad ? "FAILED" : "all as expected", glGetError());
+   return prim_bad != 0;
+}
+
 /* ---- tilecheck: one pixel's raw bytes after a constant-colour draw into
  * an RGBA8 texture (with XD_TILE_F16=1 and the kernel's PBE overrides: the
  * tile's layout) ---- */
@@ -2547,14 +2684,15 @@ int main(int argc, char **argv)
    int tiling = argc > 1 && !strcmp(argv[1], "tilecheck");
    int priming = argc > 1 && !strcmp(argv[1], "prim");
    int scissoring = argc > 1 && !strcmp(argv[1], "scissor");
+   int offsetting = argc > 1 && !strcmp(argv[1], "offset");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
    if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling && !priming &&
-                    !scissoring &&
+                    !scissoring && !offsetting &&
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
-                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor\n");
+                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset\n");
       return 1;
    }
 
@@ -2608,6 +2746,8 @@ int main(int argc, char **argv)
       return prim_suite();
    if (scissoring)
       return scissor_suite();
+   if (offsetting)
+      return offset_suite();
    if (suiting) {
       glViewport(0, 0, W, H);
       return suite(argc > 2 ? argv[2] : NULL);

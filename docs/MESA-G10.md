@@ -536,6 +536,29 @@ On the phone:
 - The rest of the regression is unchanged: tex 95, suite, load-check,
   the demo frames' md5s, gpu-draw-check 5 of 5, vary-check.
 
+**Polygon offset (2026-11-24, `0041`, kernel `0041`):** glPolygonOffset
+through the depth-bias table, which kernel patch 0041 already passes to
+the render job.
+- **The table.** Each triangle draw with GL_POLYGON_OFFSET_FILL gets
+  Rogue's 12-byte entry (constant, slope factor, clamp) in the stream's
+  tail after the scissor table. ISPDBSC's high half picks it and ISPCTL
+  bit 17 turns it on. An offset used again keeps its entry. Lines and
+  points get no offset, as GLES specifies.
+- **Units.** For 32-bit float depth, GL's units pass straight through:
+  the hardware's step is 2^(e - 23), GL's r for float depth. 16-bit depth
+  is tested as floats in the tile, so units are scaled by 512 and kept to
+  at least 1, as in Mesa's PowerVR driver and Orchard's A10 notes. That
+  way one unit still clears a 16-bit step after the depth was stored and
+  loaded again.
+
+`gles-test offset` passes all 13 cases on the phone:
+- coplanar quads with no offset, with -1 units and with +1;
+- the factor on flat quads (no effect) and on sloped ones, both signs;
+- a quad 8 float steps behind, pulled in front with -32 and -9 units but
+  not with -2 or -7;
+- three offsets in one pass;
+- 16-bit depth across a pass boundary with ±1 unit.
+
 **16-bit depth (2026-11-23, `0036`, kernel `0038`):** Z16 resources are
 stored as 16-bit unorm instead of 32-bit float: half the size
 (`XD_DEPTH16_SIZE`), the clear depth an integer, the render job told by
