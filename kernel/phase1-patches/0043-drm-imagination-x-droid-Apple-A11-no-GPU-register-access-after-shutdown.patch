@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:04:29 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: no GPU register access
+ after shutdown
+
+A kexec with a GLES client still running panicked the phone. The
+shutdown hook stops the GFX firmware and sets Fender power state 0;
+the kernel then kills the client, and its file close tears down its VM
+context: pvr_apple_vm_fini() switches the GPU back to the kernel VM,
+and pvr_apple_switch_root() wrote the GPU MMU's context register
+(GPU + 0x17030) of the powered-off GPU: an asynchronous SError
+(L2C_ERR_ADR 0x14000204017030), a panic, and the phone back in iOS.
+
+booted (the firmware running, Fender state 1) now also means the GPU's
+registers are powered: switch_root() writes the MMU's root registers
+and pvr_apple_tlb_inval() invalidates only while it is set; the root
+array in the heap is still updated. The shutdown hook clears it and
+stops the firmware under job_lock, after the cube, so a teardown that
+races with it either finishes first or sees the GPU off. Renders and
+compute jobs already stop at wedged, which shutdown sets.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 21 +++++++++++++++------
+ 1 file changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index 8587aa280..7f3797f9a 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -115,7 +115,7 @@ struct pvr_apple {
+ 	struct mutex vm_lock;	/* vm_root and the GPU MMU's roots */
+ 	dma_addr_t vm_root;	/* the page tables every GPU context runs on */
+ 
+-	bool booted;		/* firmware running, Fender state 1 */
++	bool booted;		/* firmware running, Fender state 1: GPU registers powered */
+ 	bool initialized;	/* init data taken; holds a runtime PM reference */
+ 	atomic_t done_msgs;	/* MSG_AGX_DONE received */
+ 	u32 events;		/* firmware events expected so far, one per retired command */
+@@ -587,6 +587,9 @@ static int pvr_apple_tlb_inval(struct pvr_apple *apple)
+ 	u32 v, k, req;
+ 	int err;
+ 
++	/* after shutdown (Fender state 0) a GPU register access is an SError */
++	if (!apple->booted)
++		return 0;
+ 	pvr_cr_write32(apple->pvr_dev, GPU_MMU_INVAL, 0x7ff);
+ 	err = readl_poll_timeout(apple->pvr_dev->regs + GPU_MMU_INVAL_DONE, v, v & 1, 10, 10000);
+ 	if (err) {
+@@ -643,7 +646,8 @@ static int pvr_apple_switch_root(struct pvr_apple *apple, u64 root, int level)
+ 		}
+ 	}
+ 	wmb();
+-	if (level >= 3) {
++	/* nothing to tell a GPU that is powered off (shutdown, kexec) */
++	if (level >= 3 && apple->booted) {
+ 		for (k = 0; k < GFX_CONTEXTS; k++) {
+ 			pvr_cr_write32(apple->pvr_dev, GPU_MMU_CTX, k);
+ 			pvr_cr_write32(apple->pvr_dev, GPU_MMU_ROOT, (u32)(root >> 12));
+@@ -1091,6 +1095,11 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
+  * coprocessor stopped: no new renders (the one in flight finishes first),
+  * no cube, Fender power state 0, RTKit shut down, the run bit cleared, as
+  * pvr_apple_fw_fini() and x-droid's gfx-kf restart do.
++ *
++ * Clients may still be running (a kexec kills them only afterwards): the
++ * firmware is stopped under job_lock, and a VM context torn down later
++ * (pvr_apple_vm_fini() at the client's exit) finds booted cleared and
++ * leaves the powered-off GPU's MMU registers alone.
+  */
+ void pvr_apple_shutdown(struct pvr_device *pvr_dev)
+ {
+@@ -1098,19 +1107,19 @@ void pvr_apple_shutdown(struct pvr_device *pvr_dev)
+ 
+ 	if (!apple)
+ 		return;
+-	mutex_lock(&apple->job_lock);
+-	apple->wedged = true;
+-	mutex_unlock(&apple->job_lock);
+ 	if (apple->cube) {
+ 		kthread_stop(apple->cube);
+ 		apple->cube = NULL;
+ 	}
++	mutex_lock(&apple->job_lock);
++	apple->wedged = true;
+ 	if (apple->booted) {
++		apple->booted = false;
+ 		pvr_apple_request_power_state(apple, 0);
+ 		apple_rtkit_shutdown(apple->rtk);
+ 		pvr_apple_stop(apple);
+-		apple->booted = false;
+ 	}
++	mutex_unlock(&apple->job_lock);
+ 	dev_info(apple->dev, "GFX firmware stopped for shutdown\n");
+ }
+ 
