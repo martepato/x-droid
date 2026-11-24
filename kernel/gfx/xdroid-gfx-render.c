@@ -760,8 +760,8 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
 	blk_b[1] = 0x22;			/* 0x15368/0x15370: background */
 	blk_b[2] = (t->load ? LOAD_PROG : 0x100) | 1 << 2;
 	blk_b[3] = 0x88;			/* 0x10018 */
-	blk_b[4] = data_va(11);			/* 0x15108 scissor base */
-	blk_b[5] = data_va(12);			/* 0x15100 depth-bias base */
+	blk_b[4] = t->scissor_va ? t->scissor_va : data_va(11);	/* 0x15108 scissor base */
+	blk_b[5] = t->dbias_va ? t->dbias_va : data_va(12);	/* 0x15100 depth-bias base */
 	blk_b[16] = data_va(MTILE_PAGE);	/* 0x16040: the PM's macro-tile array */
 	blk_b[17] = rgn;			/* 0x16048 ISP_RGN */
 	blk_b[18] = 0x10280;			/* 0x10038 tile_config (process empty tiles) */

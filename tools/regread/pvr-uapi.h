@@ -138,6 +138,8 @@ struct x_pvr_apple_render {
 	x_u64 depth_va;			/* 0036: with the depth flags (an 80-byte command) */
 	x_u32 depth_clear;
 	x_u32 stencil_clear;		/* 0037 */
+	x_u64 scissor_va;		/* 0041: with the flags below (a 96-byte command) */
+	x_u64 dbias_va;
 };
 
 #define X_PVR_APPLE_RENDER_DEPTH_LOAD	(1 << 1)
@@ -146,6 +148,9 @@ struct x_pvr_apple_render {
 #define X_PVR_APPLE_RENDER_STENCIL_STORE	(1 << 4)
 #define X_PVR_APPLE_RENDER_DEPTH_16	(1 << 5)	/* 0038: 16-bit unorm depth */
 #define X_PVR_APPLE_RENDER_TWIDDLED	(1 << 6)	/* 0039: a twiddled texture level */
+#define X_PVR_APPLE_RENDER_SCISSOR	(1 << 7)	/* 0041: scissor_va, the scissor table */
+#define X_PVR_APPLE_RENDER_DEPTH_BIAS	(1 << 8)	/* 0041: dbias_va, the depth-bias table */
+#define X_PVR_APPLE_RENDER_TABLE_SIZE	8192
 /* formats: 0 x2r10g10b10, 1 xrgb8888, 2 rgba8 (0039), 3 b5g6r5, 4 a4b4g4r4,
  * 5 a1b5g5r5, 6 b5g5r5a1 (0040: 2 bytes per pixel) */
 

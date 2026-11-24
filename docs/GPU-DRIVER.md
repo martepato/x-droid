@@ -1372,6 +1372,29 @@ The shader needs 34 register halves, so it launches with 3 chunks; with 2,
 every loading pass hung the GPU (found by bisecting `gles-test tex` down
 to its first loading pass).
 
+### K4i: scissor and depth-bias tables (2026-11-24)
+
+The PPP reads a draw's scissor rectangle and depth bias from two tables,
+ISP_SCISSOR_BASE `0x15108` and ISP_DBIAS_BASE `0x15100` (the TA program
+writes both; until now they pointed at the driver's zeroed pages). A
+draw's ISPDBSC word picks its entries (`dbindex << 16 | scindex`, Rogue's
+`STATE_ISPDBSC`), and ISPCTL's scenable (bit 16) and dbenable (bit 17)
+turn them on. A scissor entry is Rogue's two IPF scissor words,
+`xmin << 16 | xmax` and `ymin << 16 | ymax`, with the maxima exclusive as
+Mesa's PowerVR driver writes them; measured on the phone, the edges land
+exactly.
+
+**Patch 0041** grows the render command to 96 bytes: `scissor_va` and
+`dbias_va`, used with `PVR_APPLE_RENDER_SCISSOR` (bit 7) and
+`PVR_APPLE_RENDER_DEPTH_BIAS` (bit 8). Each is a table of
+`PVR_APPLE_RENDER_TABLE_SIZE` (8 KiB) in the client's memory, 16-byte
+aligned. 64- and 80-byte commands work as before. Mesa uses the scissor
+table (Mesa `0040`). The depth-bias table is plumbed but no client fills
+it yet, so its entry format is still unchecked.
+
+This was tested by kexec only, without DFU: `gles-test scissor`, plus the
+whole regression on the new kernel.
+
 ## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A

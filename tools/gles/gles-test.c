@@ -26,6 +26,9 @@
  *                                square), formats, wrap modes, filters,
  *                                mip levels, glGenerateMipmap, two
  *                                samplers, eight texture units
+ *   gles-test prim               primitive types: strips and fans against
+ *                                lists, lines (GL's rule), line strips and
+ *                                loops against lines, points
  *   gles-test demo SECONDS [/dev/dri/card1]
  *                                show's display path with the latest
  *                                slices in one scene: two interpenetrating
@@ -943,6 +946,415 @@ static int tex_suite(void)
 
    printf("tex: %s (GL error %#x)\n", tex_bad ? "FAILED" : "all as expected", glGetError());
    return tex_bad != 0;
+}
+
+/* ---- prim: primitive types against references ---- */
+
+static GLuint prim_vbo;
+static int prim_bad;
+
+/* draw n vertices (x, y in pixels, rgba) with mode */
+static void prim_draw(GLenum mode, const float *v, int n)
+{
+   static float buf[4096 * 6];
+   for (int i = 0; i < n; ++i) {
+      buf[6 * i] = v[6 * i] / W * 2 - 1;
+      buf[6 * i + 1] = v[6 * i + 1] / H * 2 - 1;
+      memcpy(buf + 6 * i + 2, v + 6 * i + 2, 16);
+   }
+   glBindBuffer(GL_ARRAY_BUFFER, prim_vbo);
+   glBufferData(GL_ARRAY_BUFFER, n * 24, buf, GL_STREAM_DRAW);
+   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 24, (void *)0);
+   glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 24, (void *)8);
+   glEnableVertexAttribArray(0);
+   glEnableVertexAttribArray(1);
+   glDrawArrays(mode, 0, n);
+}
+
+static void prim_read(unsigned char *px)
+{
+   glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px);
+}
+
+static void prim_compare(const char *name, const unsigned char *a, const unsigned char *b,
+                         unsigned *drawn_out)
+{
+   unsigned d = 0, drawn = 0;
+   int first = -1;
+   for (int i = 0; i < W * H; ++i) {
+      if (memcmp(a + 4 * i, b + 4 * i, 3)) {
+         d++;
+         if (first < 0)
+            first = i;
+      }
+      drawn += a[4 * i] || a[4 * i + 1] || a[4 * i + 2];
+   }
+   printf("prim: %-44s %s (%u pixels differ, %u drawn)\n", name, d ? "DIFFERS" : "identical", d,
+          drawn);
+   if (d)
+      printf("   first at (%d,%d): got %02x%02x%02x, want %02x%02x%02x\n", first % W, first / W,
+             a[4 * first], a[4 * first + 1], a[4 * first + 2], b[4 * first], b[4 * first + 1],
+             b[4 * first + 2]);
+   prim_bad += d != 0 || !drawn;
+   if (drawn_out)
+      *drawn_out = drawn;
+}
+
+static int prim_suite(void)
+{
+   static unsigned char got[W * H * 4], ref[W * H * 4];
+   static float v[4096 * 6], l[4096 * 6];
+   GLuint p = glCreateProgram();
+   GLint ok;
+
+   glAttachShader(p, shader(GL_VERTEX_SHADER,
+                            "attribute vec2 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+                            "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); v_col = a_col;\n"
+                            "gl_PointSize = 1.0; }\n"));
+   glAttachShader(p, shader(GL_FRAGMENT_SHADER, "precision mediump float;\nvarying vec4 v_col;\n"
+                            "void main() { gl_FragColor = v_col; }\n"));
+   glBindAttribLocation(p, 0, "a_pos");
+   glBindAttribLocation(p, 1, "a_col");
+   glLinkProgram(p);
+   glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok)
+      die("link (prim)");
+   glUseProgram(p);
+   glGenBuffers(1, &prim_vbo);
+   glViewport(0, 0, W, H);
+   glClearColor(0, 0, 0, 1);
+
+   /* a strip and a fan of 6 vertices (4 triangles each), smooth colours,
+    * against the same triangles as a list (the strip's odd triangles with
+    * their first two vertices swapped, as GL orders them) */
+   static const float sv[6][6] = { { 4, 6, 1, 0, 0, 1 }, { 10, 50, 0, 1, 0, 1 },
+                                   { 24, 10, 0, 0, 1, 1 }, { 30, 56, 1, 1, 0, 1 },
+                                   { 50, 4, 0, 1, 1, 1 }, { 60, 44, 1, 0, 1, 1 } };
+   static const float fv[6][6] = { { 32, 32, 1, 1, 1, 1 }, { 60, 32, 1, 0, 0, 1 },
+                                   { 50, 58, 0, 1, 0, 1 }, { 14, 58, 0, 0, 1, 1 },
+                                   { 4, 30, 1, 1, 0, 1 }, { 20, 6, 0, 1, 1, 1 } };
+   for (int cull = 0; cull < 2; ++cull) {
+      for (int kind = 0; kind < 2; ++kind) {
+         /* culling: every triangle of a strip has GL's same winding, so the
+          * strip culls its front faces here (the list must match either way) */
+         if (cull) {
+            glEnable(GL_CULL_FACE);
+            glCullFace(kind ? GL_BACK : GL_FRONT);
+            glFrontFace(GL_CCW);
+         } else {
+            glDisable(GL_CULL_FACE);
+         }
+         const float (*src)[6] = kind ? fv : sv;
+         int n = 0;
+         for (int t = 0; t < 4; ++t) {
+            int a, b, c;
+            if (kind) {
+               a = 0; b = t + 1; c = t + 2;
+            } else if (t & 1) {
+               a = t + 1; b = t; c = t + 2;
+            } else {
+               a = t; b = t + 1; c = t + 2;
+            }
+            memcpy(l + 6 * n++, src[a], 24);
+            memcpy(l + 6 * n++, src[b], 24);
+            memcpy(l + 6 * n++, src[c], 24);
+         }
+         glClear(GL_COLOR_BUFFER_BIT);
+         prim_draw(GL_TRIANGLES, l, n);
+         prim_read(ref);
+         memcpy(v, src, sizeof(sv));
+         glClear(GL_COLOR_BUFFER_BIT);
+         prim_draw(kind ? GL_TRIANGLE_FAN : GL_TRIANGLE_STRIP, v, 6);
+         prim_read(got);
+         char name[64];
+         snprintf(name, sizeof(name), "%s against the list%s", kind ? "fan" : "strip",
+                  cull ? (kind ? ", back faces culled" : ", front faces culled") : "");
+         prim_compare(name, got, ref, NULL);
+      }
+   }
+   glDisable(GL_CULL_FACE);
+
+   /* lines: axis-aligned and 45 degrees between pixel centres, half-open
+    * (GL's diamond-exit rule leaves the last pixel out) */
+   {
+      static const int seg[][4] = { { 2, 5, 40, 5 }, { 60, 9, 20, 9 }, { 7, 12, 7, 50 },
+                                    { 12, 60, 12, 30 }, { 20, 14, 50, 44 }, { 58, 20, 30, 48 } };
+      const int ns = sizeof(seg) / sizeof(seg[0]);
+      int ends[2 * 6][2];
+      memset(ref, 0, sizeof(ref));
+      for (int i = 0; i < W * H; ++i)
+         ref[4 * i + 3] = 255;
+      int n = 0;
+      for (int k = 0; k < ns; ++k) {
+         int x0 = seg[k][0], y0 = seg[k][1], x1 = seg[k][2], y1 = seg[k][3];
+         int dx = (x1 > x0) - (x1 < x0), dy = (y1 > y0) - (y1 < y0);
+         int len = abs(x1 - x0) > abs(y1 - y0) ? abs(x1 - x0) : abs(y1 - y0);
+         for (int j = 1; j < len; ++j) {
+            int x = x0 + j * dx, y = y0 + j * dy;
+            ref[4 * (y * W + x)] = 255;
+            ref[4 * (y * W + x) + 1] = 255;
+         }
+         /* the endpoints: GL recommends leaving out the last pixel (the
+          * diamond-exit rule), the hardware leaves out the one at the
+          * larger coordinate whatever the direction: either is fine, and
+          * exactly one of the two must be drawn */
+         ends[2 * k][0] = x0; ends[2 * k][1] = y0;
+         ends[2 * k + 1][0] = x1; ends[2 * k + 1][1] = y1;
+         const float a[6] = { x0 + 0.5f, y0 + 0.5f, 1, 1, 0, 1 };
+         const float b[6] = { x1 + 0.5f, y1 + 0.5f, 1, 1, 0, 1 };
+         memcpy(v + 6 * n++, a, 24);
+         memcpy(v + 6 * n++, b, 24);
+      }
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_LINES, v, n);
+      prim_read(got);
+      unsigned bad_ends = 0;
+      for (int k = 0; k < ns; ++k) {
+         int a = 4 * (ends[2 * k][1] * W + ends[2 * k][0]);
+         int b = 4 * (ends[2 * k + 1][1] * W + ends[2 * k + 1][0]);
+         bad_ends += (got[a] != 0) == (got[b] != 0);
+         memcpy(ref + a, got + a, 4);
+         memcpy(ref + b, got + b, 4);
+      }
+      prim_compare("lines, axis-aligned and 45 degrees", got, ref, NULL);
+      printf("prim: %-44s %s (%u of %d lines)\n", "lines: exactly one endpoint drawn",
+             bad_ends ? "DIFFERS" : "identical", ns - bad_ends, ns);
+      prim_bad += bad_ends != 0;
+   }
+   /* a line strip and a loop against the same segments as lines */
+   {
+      static const float pv[5][6] = { { 5.5f, 5.5f, 1, 0, 0, 1 }, { 40.5f, 12.5f, 0, 1, 0, 1 },
+                                      { 55.5f, 50.5f, 0, 0, 1, 1 }, { 20.5f, 58.5f, 1, 1, 0, 1 },
+                                      { 9.5f, 30.5f, 1, 0, 1, 1 } };
+      for (int loop = 0; loop < 2; ++loop) {
+         int n = 0, segs = loop ? 5 : 4;
+         for (int k = 0; k < segs; ++k) {
+            memcpy(l + 6 * n++, pv[k], 24);
+            memcpy(l + 6 * n++, pv[(k + 1) % 5], 24);
+         }
+         glClear(GL_COLOR_BUFFER_BIT);
+         prim_draw(GL_LINES, l, n);
+         prim_read(ref);
+         memcpy(v, pv, sizeof(pv));
+         glClear(GL_COLOR_BUFFER_BIT);
+         prim_draw(loop ? GL_LINE_LOOP : GL_LINE_STRIP, v, 5);
+         prim_read(got);
+         prim_compare(loop ? "line loop against lines" : "line strip against lines", got, ref,
+                      NULL);
+      }
+   }
+   /* points at pixel centres: one pixel each */
+   {
+      int n = 0;
+      memset(ref, 0, sizeof(ref));
+      for (int i = 0; i < W * H; ++i)
+         ref[4 * i + 3] = 255;
+      for (int y = 3; y < H; y += 7)
+         for (int x = 2; x < W; x += 5) {
+            const float pt[6] = { x + 0.5f, y + 0.5f, (x * 4) / 255.0f, (y * 4) / 255.0f, 1, 1 };
+            memcpy(v + 6 * n++, pt, 24);
+            ref[4 * (y * W + x)] = (unsigned char)(x * 4);
+            ref[4 * (y * W + x) + 1] = (unsigned char)(y * 4);
+            ref[4 * (y * W + x) + 2] = 255;
+         }
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_POINTS, v, n);
+      prim_read(got);
+      prim_compare("points at pixel centres", got, ref, NULL);
+   }
+   printf("prim: %s (GL error %#x)\n", prim_bad ? "FAILED" : "all as expected", glGetError());
+   return prim_bad != 0;
+}
+
+/* ---- scissor: scissored draws and clears against references ---- */
+
+/* the reference: the readback (row 0 at the bottom) with rgb in the GL
+ * rectangle x, y, w, h */
+static void sc_fill(unsigned char *px, int x, int y, int w, int h, const unsigned char *rgb)
+{
+   for (int j = y; j < y + h; ++j)
+      for (int i = x; i < x + w; ++i)
+         if (i >= 0 && j >= 0 && i < W && j < H)
+            memcpy(px + 4 * (j * W + i), rgb, 3);
+}
+
+static void sc_quad(float r, float g, float b)
+{
+   const float q[6][6] = { { 0, 0, r, g, b, 1 }, { W, 0, r, g, b, 1 }, { 0, H, r, g, b, 1 },
+                           { W, 0, r, g, b, 1 }, { W, H, r, g, b, 1 }, { 0, H, r, g, b, 1 } };
+   prim_draw(GL_TRIANGLES, &q[0][0], 6);
+}
+
+static void sc_black(unsigned char *ref)
+{
+   memset(ref, 0, W * H * 4);
+   for (int i = 0; i < W * H; ++i)
+      ref[4 * i + 3] = 255;
+}
+
+static int scissor_suite(void)
+{
+   static unsigned char got[W * H * 4], ref[W * H * 4];
+   static const unsigned char red[3] = { 255, 0, 0 }, green[3] = { 0, 255, 0 },
+                              blue[3] = { 0, 0, 255 }, yellow[3] = { 255, 255, 0 };
+   GLuint p = glCreateProgram();
+   GLint ok;
+
+   glAttachShader(p, shader(GL_VERTEX_SHADER,
+                            "attribute vec2 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+                            "uniform float u_z;\n"
+                            "void main() { gl_Position = vec4(a_pos, u_z, 1.0); v_col = a_col; }\n"));
+   glAttachShader(p, shader(GL_FRAGMENT_SHADER, "precision mediump float;\nvarying vec4 v_col;\n"
+                            "void main() { gl_FragColor = v_col; }\n"));
+   glBindAttribLocation(p, 0, "a_pos");
+   glBindAttribLocation(p, 1, "a_col");
+   glLinkProgram(p);
+   glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok)
+      die("link (scissor)");
+   glUseProgram(p);
+   GLint u_z = glGetUniformLocation(p, "u_z");
+   glGenBuffers(1, &prim_vbo);
+   glViewport(0, 0, W, H);
+
+   /* GL's clip volume: z from -w to w (the hardware's own is 0 to w) */
+   glClear(GL_COLOR_BUFFER_BIT);
+   glUniform1f(u_z, -0.5f);
+   {
+      const float t[6][6] = { { 0, 0, 1, 0, 0, 1 }, { 32, 0, 1, 0, 0, 1 }, { 0, 64, 1, 0, 0, 1 },
+                              { 32, 0, 1, 0, 0, 1 }, { 32, 64, 1, 0, 0, 1 }, { 0, 64, 1, 0, 0, 1 } };
+      prim_draw(GL_TRIANGLES, &t[0][0], 6);
+   }
+   glUniform1f(u_z, -0.999f);
+   {
+      const float t[6][6] = { { 32, 0, 0, 1, 0, 1 }, { 64, 0, 0, 1, 0, 1 }, { 32, 64, 0, 1, 0, 1 },
+                              { 64, 0, 0, 1, 0, 1 }, { 64, 64, 0, 1, 0, 1 }, { 32, 64, 0, 1, 0, 1 } };
+      prim_draw(GL_TRIANGLES, &t[0][0], 6);
+   }
+   glUniform1f(u_z, 0);
+   prim_read(got);
+   sc_black(ref);
+   sc_fill(ref, 0, 0, 32, 64, red);
+   sc_fill(ref, 32, 0, 32, 64, green);
+   prim_compare("z below 0 (GL's clip volume)", got, ref, NULL);
+   glClearColor(0, 0, 0, 1);
+   glClearDepthf(1);
+   glClearStencil(0);
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+   /* one draw: a rectangle across a tile boundary */
+   glClear(GL_COLOR_BUFFER_BIT);
+   glEnable(GL_SCISSOR_TEST);
+   glScissor(10, 7, 23, 31);
+   sc_quad(1, 0, 0);
+   prim_read(got);
+   sc_black(ref);
+   sc_fill(ref, 10, 7, 23, 31, red);
+   prim_compare("one draw, scissored", got, ref, NULL);
+
+   /* three draws in one pass: two rectangles (two table entries), then
+    * the test off */
+   glDisable(GL_SCISSOR_TEST);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glEnable(GL_SCISSOR_TEST);
+   glScissor(3, 40, 50, 20);
+   sc_quad(1, 0, 0);
+   glScissor(30, 2, 33, 45);
+   sc_quad(0, 1, 0);
+   glScissor(3, 40, 50, 20);   /* the first rectangle again */
+   {
+      const float t[3][6] = { { 0, 30, 0, 0, 1, 1 }, { 40, 30, 0, 0, 1, 1 }, { 0, 64, 0, 0, 1, 1 } };
+      prim_draw(GL_TRIANGLES, &t[0][0], 3);
+   }
+   glDisable(GL_SCISSOR_TEST);
+   {
+      const float t[6][6] = { { 60, 60, 1, 1, 0, 1 }, { 64, 60, 1, 1, 0, 1 }, { 60, 64, 1, 1, 0, 1 },
+                              { 64, 60, 1, 1, 0, 1 }, { 64, 64, 1, 1, 0, 1 }, { 60, 64, 1, 1, 0, 1 } };
+      prim_draw(GL_TRIANGLES, &t[0][0], 6);
+   }
+   prim_read(got);
+   sc_black(ref);
+   sc_fill(ref, 3, 40, 50, 20, red);
+   sc_fill(ref, 30, 2, 33, 45, green);
+   /* the blue triangle (x + y * 40/34 < 40 above y = 30, pixel centres)
+    * inside the first rectangle */
+   for (int y = 40; y < 60; ++y)
+      for (int x = 3; x < 53; ++x)
+         if ((x + 0.5f) * 34 + (y + 0.5f - 30) * 40 < 40 * 34)
+            memcpy(ref + 4 * (y * W + x), blue, 3);
+   sc_fill(ref, 60, 60, 4, 4, yellow);
+   prim_compare("three draws, two rectangles, then off", got, ref, NULL);
+
+   /* glClear with the scissor: colour */
+   glDisable(GL_SCISSOR_TEST);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glEnable(GL_SCISSOR_TEST);
+   glScissor(17, 33, 40, 9);
+   glClearColor(1, 1, 0, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glClearColor(0, 0, 0, 1);
+   prim_read(got);
+   sc_black(ref);
+   sc_fill(ref, 17, 33, 40, 9, yellow);
+   prim_compare("colour clear, scissored", got, ref, NULL);
+
+   /* depth: the rectangle cleared to 0, the rest stays 1; a quad at 0.5
+    * with GL_LESS draws outside it (st draws the clear as a quad at z = -1:
+    * GL's clip volume) */
+   glDisable(GL_SCISSOR_TEST);
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   glEnable(GL_SCISSOR_TEST);
+   glScissor(5, 12, 37, 26);
+   glClearDepthf(0);
+   glClear(GL_DEPTH_BUFFER_BIT);
+   glClearDepthf(1);
+   glDisable(GL_SCISSOR_TEST);
+   glEnable(GL_DEPTH_TEST);
+   glDepthFunc(GL_LESS);
+   sc_quad(0, 0, 1);
+   glDisable(GL_DEPTH_TEST);
+   prim_read(got);
+   for (int i = 0; i < W * H; ++i)
+      memcpy(ref + 4 * i, blue, 3), ref[4 * i + 3] = 255;
+   {
+      static const unsigned char black[3] = { 0, 0, 0 };
+      sc_fill(ref, 5, 12, 37, 26, black);
+   }
+   prim_compare("depth clear, scissored", got, ref, NULL);
+
+   /* stencil: 1 in the rectangle; a quad where it equals 1 */
+   glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+   glEnable(GL_SCISSOR_TEST);
+   glScissor(40, 3, 19, 50);
+   glClearStencil(1);
+   glClear(GL_STENCIL_BUFFER_BIT);
+   glClearStencil(0);
+   glDisable(GL_SCISSOR_TEST);
+   glEnable(GL_STENCIL_TEST);
+   glStencilFunc(GL_EQUAL, 1, 0xff);
+   glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   sc_quad(0, 1, 0);
+   glDisable(GL_STENCIL_TEST);
+   prim_read(got);
+   sc_black(ref);
+   sc_fill(ref, 40, 3, 19, 50, green);
+   prim_compare("stencil clear, scissored", got, ref, NULL);
+
+   /* a rectangle past the surface's edges, and an empty one */
+   glClear(GL_COLOR_BUFFER_BIT);
+   glEnable(GL_SCISSOR_TEST);
+   glScissor(-5, 50, 100, 100);
+   sc_quad(1, 0, 0);
+   glScissor(20, 20, 0, 10);
+   sc_quad(0, 1, 0);
+   glDisable(GL_SCISSOR_TEST);
+   prim_read(got);
+   sc_black(ref);
+   sc_fill(ref, 0, 50, W, H - 50, red);
+   prim_compare("past the edges; an empty rectangle", got, ref, NULL);
+
+   printf("scissor: %s (GL error %#x)\n", prim_bad ? "FAILED" : "all as expected", glGetError());
+   return prim_bad != 0;
 }
 
 /* ---- tilecheck: one pixel's raw bytes after a constant-colour draw into
@@ -2133,13 +2545,16 @@ int main(int argc, char **argv)
    int lcheck = argc > 1 && !strcmp(argv[1], "load-check");
    int texing = argc > 1 && !strcmp(argv[1], "tex");
    int tiling = argc > 1 && !strcmp(argv[1], "tilecheck");
+   int priming = argc > 1 && !strcmp(argv[1], "prim");
+   int scissoring = argc > 1 && !strcmp(argv[1], "scissor");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
-   if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling &&
+   if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling && !priming &&
+                    !scissoring &&
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
-                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT]\n");
+                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor\n");
       return 1;
    }
 
@@ -2189,6 +2604,10 @@ int main(int argc, char **argv)
       return tex_suite();
    if (tiling)
       return tile_check();
+   if (priming)
+      return prim_suite();
+   if (scissoring)
+      return scissor_suite();
    if (suiting) {
       glViewport(0, 0, W, H);
       return suite(argc > 2 ? argv[2] : NULL);

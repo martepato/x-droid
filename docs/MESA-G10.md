@@ -497,6 +497,45 @@ renderbuffers. Their GL_RGBA4 ones are real 4444 now and quantize to 4
 bits, while the tests check loading, not formats. The demo frames match
 their earlier md5s again.
 
+**Primitive types, the scissor test, GL's clip volume (2026-11-24,
+`0040`, kernel `0041`):**
+- **Primitives.** GL's points, lines, line strips and loops, triangle
+  strips and fans are set up as Mesa's PowerVR driver does: the VDM index
+  list's topology (bits 8-11) and ISPA's object type (bits 28-31; points
+  are 01UV sprites, lines are lines), one pixel wide (GLES 2's aliased
+  minimum). A point draw's vertex shader gets a size of 1.0 stored after
+  the varyings, which the PPP reads with OUTPUT_SEL bit 18. Draws with
+  fewer vertices than one primitive are skipped.
+- **The scissor test.** Each draw's rectangle goes into a table in the
+  stream's tail, which kernel patch 0041 hands to the render job. A
+  rectangle used again keeps its entry. The draw's ISPDBSC word picks it
+  and ISPCTL bit 16 turns it on. The maxima are exclusive and clamped to
+  the target. Scissored glClears come from st/mesa as quads, since the
+  driver has no `clear_scissored` cap.
+- **GL's clip volume.** The hardware clips z to 0..w, as Vulkan does, but
+  GL's range is -w..w, so geometry in the near half of the depth range
+  vanished. st's scissored depth clear, a quad at z = -1, showed it.
+  OpenGL vertex shaders now write (z + w) / 2, and the viewport's z
+  offset becomes offset - scale with the scale doubled, so the depths
+  stay the same.
+
+On the phone:
+- `gles-test prim`:
+  - strips and fans are identical to the same triangles as a list, with
+    and without culling;
+  - lines are identical on GL's rule, and exactly one endpoint of each
+    line is drawn (GL allows either);
+  - line strips and loops are identical to lines;
+  - points land on their pixels.
+- `gles-test scissor`, all identical:
+  - one scissored draw across a tile boundary;
+  - three draws in one pass with two rectangles, then the test off;
+  - scissored colour, depth and stencil clears;
+  - a rectangle past the surface's edges, and an empty one;
+  - quads at z = -0.5 and -0.999.
+- The rest of the regression is unchanged: tex 95, suite, load-check,
+  the demo frames' md5s, gpu-draw-check 5 of 5, vary-check.
+
 **16-bit depth (2026-11-23, `0036`, kernel `0038`):** Z16 resources are
 stored as 16-bit unorm instead of 32-bit float: half the size
 (`XD_DEPTH16_SIZE`), the clear depth an integer, the render job told by

@@ -39,6 +39,8 @@ struct gfx_target {
 	u32 stencil_clear;	/* the tiles' stencil without a load */
 	u32 stencil_load, stencil_store;	/* 1: loaded / stored */
 	u32 twiddled;		/* 1: a twiddled texture level (stride_px unused) */
+	u64 scissor_va;		/* 0, or the client's scissor table */
+	u64 dbias_va;		/* 0, or the client's depth-bias table */
 };
 
 #define GFX_FMT_X2R10G10B10	0	/* B in bits 0-9 (BGR10A2): iBoot's scanout */
