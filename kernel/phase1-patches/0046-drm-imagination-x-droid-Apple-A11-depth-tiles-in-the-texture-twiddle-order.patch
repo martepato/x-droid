@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 24 Nov 2026 21:29:59 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: depth tiles in the
+ texture twiddle's order
+
+The depth plane's tile order is the texture twiddle over the tile grid
+(Asahi's "twiddled" layout: Morton order, the y bit first, while both
+sides' powers of two have bits, then the longer side's bits), not a
+Morton square. The two agree on the panel's portrait size, where the
+store was measured, and on squares, but not on wide targets (and very
+tall ones): a 2436x1125 render with a depth buffer stalled the 3D pass
+on unmapped pages. The depth, 16-bit depth and stencil sizes follow the
+twiddle; Mesa maps its pages the same way.
+---
+ drivers/gpu/drm/imagination/pvr_apple.h | 35 ++++++++++++++++++-------
+ 1 file changed, 25 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.h b/drivers/gpu/drm/imagination/pvr_apple.h
+index 58a295798..f80b8888d 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.h
++++ b/drivers/gpu/drm/imagination/pvr_apple.h
+@@ -4,6 +4,8 @@
+ #ifndef PVR_APPLE_H
+ #define PVR_APPLE_H
+ 
++#include <linux/log2.h>
++#include <linux/minmax.h>
+ #include <linux/errno.h>
+ #include <linux/types.h>
+ 
+@@ -100,20 +102,33 @@ struct pvr_apple_render {
+ #define PVR_APPLE_RENDER_DEPTH_BIAS	(1 << 8)
+ #define PVR_APPLE_RENDER_TABLE_SIZE	8192
+ /*
+- * The depth buffer's size: 32x32 tiles of 4 KiB in Morton order, the y bit
+- * first (measured: the kernel's 1125x2436 store ends in tile 6234, the
+- * Morton index of the last tile, 35/76), so up to the last tile's index.
+- * iOS's textures are denser (2x2 groups of tiles row by row, 0xaf8000
+- * bytes at that size): a register the kernel does not set yet.
++ * A depth tile's place: the texture twiddle over the tile grid (Asahi's
++ * "twiddled" layout): Morton order, the y bit first, while both sides'
++ * powers of two have bits, then the longer side's remaining bits, i.e.
++ * square Morton blocks of the shorter side along the longer one. For the
++ * panel's 1125x2436 this is the plain Morton index the store was measured
++ * at (its last tile 35/76 in tile 6234); wide targets differ.
++ */
++static inline u64 pvr_apple_zs_tile(u32 x, u32 y, u32 tx, u32 ty)
++{
++	u32 lx = order_base_2(tx), ly = order_base_2(ty), m = min(lx, ly), b;
++	u64 r = 0;
++
++	for (b = 0; b < m; b++)
++		r |= (u64)((y >> b) & 1) << (2 * b) | (u64)((x >> b) & 1) << (2 * b + 1);
++	return r | (u64)((lx > ly ? x : y) >> m) << (2 * m);
++}
++
++/*
++ * The depth buffer's size: 32x32 tiles of 4 KiB in that order, up to the
++ * last tile's place. iOS's textures are denser (it backs only the pages
++ * the image touches, K4e).
+  */
+ static inline u64 pvr_apple_depth_size(u32 w, u32 h)
+ {
+-	u32 x = (w + 31) / 32 - 1, y = (h + 31) / 32 - 1, b;
+-	u64 m = 0;
++	u32 tx = (w + 31) / 32, ty = (h + 31) / 32;
+ 
+-	for (b = 0; b < 16; b++)
+-		m |= (u64)((y >> b) & 1) << (2 * b) | (u64)((x >> b) & 1) << (2 * b + 1);
+-	return (m + 1) * 4096;
++	return (pvr_apple_zs_tile(tx - 1, ty - 1, tx, ty) + 1) * 4096;
+ }
+ 
+ /* 16-bit depth: the same tile order at 2 KiB per tile */
+-- 
+2.54.0 (Apple Git-157)
+

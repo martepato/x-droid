@@ -615,6 +615,17 @@ On the phone:
   - gl_PointCoord;
   - colour masks on 565 and 4444.
 
+**Render targets up to 4096x4096 (2026-11-24, `0047`, kernel `0044`,
+`0046`):** the size check follows the kernel's new 4096 cap. Depth and
+stencil tiles use the texture twiddle's order (`xd_zs_tile`), not a Morton
+square; `docs/GPU-DRIVER.md` K4j has the derivation. The depth buffer maps
+exactly the pages its tiles land in, for any shape.
+
+`gles-test limits` checks six target sizes up to 4096x4096. Each draw is
+depth-tested, and the depth has to survive a pass boundary. All pass, so
+the last GLES 2 gap is closed: every GLES 2.0 limit is met, and GL's
+advertised sizes all render.
+
 **GLES 2's limits checked (2026-11-24, `0046`):** `gles-test limits` prints
 every limit GLES 2.0 defines against the spec's minimum, the shader
 precisions, and the GL and EGL extension lists, then checks varying
@@ -626,11 +637,10 @@ packing and render targets at the sizes Android uses. On the phone:
 - **Varying packing works:** 12 float varyings fit the 8 vec4 slots.
 - **Compressed textures:** S3TC and ETC1 are st/mesa's decompress-on-upload
   fallback to RGBA8. They work, at the memory cost of RGBA8.
-- **Still a gap: render targets wider than 1152 or taller than 2464 are
-  dropped** ("larger than the kernel's 1152x2464"), while GL advertises
-  4096. The kernel's tiler areas (region headers and TPC, 128 KiB each)
-  are sized for the panel. A landscape 2436x1125 target and a 2048x2048
-  atlas both fail. Raising the cap is kernel work.
+- **Render targets wider than 1152 or taller than 2464 were dropped**
+  ("larger than the kernel's 1152x2464"), while GL advertised 4096: a
+  landscape 2436x1125 target and a 2048x2048 atlas both failed. Fixed
+  since by kernel `0044` and `0046` and Mesa `0047` (above).
 
 **sin, cos and 16-bit selects (2026-11-24, `0045`):** found by the
 showcase demo (below), whose shaders failed to compile.

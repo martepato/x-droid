@@ -3313,14 +3313,21 @@ static int limits_check(EGLDisplay dpy)
    }
    /* render targets at the sizes Android uses: a 2048 atlas, landscape */
    {
-      static const int sz[3][2] = { { 1125, 2436 }, { 2436, 1125 }, { 2048, 2048 } };
+      static const int sz[6][2] = { { 1125, 2436 }, { 2436, 1125 }, { 2048, 2048 },
+                                    { 4096, 1024 }, { 1024, 4096 }, { 4096, 4096 } };
       GLuint pc = uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\n"
                            "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n",
-                           "precision mediump float;\n"
-                           "void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n");
-      (void)pc;
-      for (int k = 0; k < 3; ++k) {
-         GLuint fb, tex;
+                           "precision mediump float;\nuniform vec4 u_c;\n"
+                           "void main() { gl_FragColor = u_c; }\n");
+      GLint u_c = glGetUniformLocation(pc, "u_c");
+      /* LIM_ONLY=WxH: that size alone; LIM_Z=0: without the depth buffer */
+      int only_w = 0, only_h = 0, use_z = !getenv("LIM_Z") || atoi(getenv("LIM_Z"));
+      if (getenv("LIM_ONLY"))
+         sscanf(getenv("LIM_ONLY"), "%dx%d", &only_w, &only_h);
+      for (int k = 0; k < 6; ++k) {
+         GLuint fb, tex, zb = 0;
+         if (only_w && (sz[k][0] != only_w || sz[k][1] != only_h))
+            continue;
          glGenTextures(1, &tex);
          glBindTexture(GL_TEXTURE_2D, tex);
          glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sz[k][0], sz[k][1], 0, GL_RGBA,
@@ -3328,9 +3335,19 @@ static int limits_check(EGLDisplay dpy)
          glGenFramebuffers(1, &fb);
          glBindFramebuffer(GL_FRAMEBUFFER, fb);
          glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+         /* with a depth buffer of the same size, the draw depth-tested
+          * (GL_LESS against the clear's 1.0) */
+         if (use_z) {
+            glGenRenderbuffers(1, &zb);
+            glBindRenderbuffer(GL_RENDERBUFFER, zb);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, sz[k][0], sz[k][1]);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, zb);
+         }
          glViewport(0, 0, sz[k][0], sz[k][1]);
          glClearColor(1, 0, 0, 1);
-         glClear(GL_COLOR_BUFFER_BIT);
+         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+         glEnable(GL_DEPTH_TEST);
+         glDepthFunc(GL_LESS);
          const float tri[3][6] = { { -1, -1, 0, 1, 0, 1 }, { 3, -1, 0, 1, 0, 1 },
                                    { -1, 3, 0, 1, 0, 1 } };
          glBindBuffer(GL_ARRAY_BUFFER, prim_vbo);
@@ -3338,7 +3355,18 @@ static int limits_check(EGLDisplay dpy)
          glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 24, (void *)0);
          glEnableVertexAttribArray(0);
          glDisableVertexAttribArray(1);
+         glUniform4f(u_c, 0, 1, 0, 1);
          glDrawArrays(GL_TRIANGLES, 0, 3);
+         /* the depth across a pass: a readback ends the pass (the depth
+          * stored), then red at the same depth, which GL_LESS keeps out
+          * only if the depth came back */
+         if (use_z) {
+            unsigned char dummy[4];
+            glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, dummy);
+            glUniform4f(u_c, 1, 0, 0, 1);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+         }
+         glDisable(GL_DEPTH_TEST);
          unsigned char px[4] = { 0 }, corner[4] = { 0 };
          glReadPixels(sz[k][0] / 2, sz[k][1] / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
          glReadPixels(sz[k][0] - 1, sz[k][1] - 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, corner);
@@ -3350,6 +3378,8 @@ static int limits_check(EGLDisplay dpy)
          glBindFramebuffer(GL_FRAMEBUFFER, 0);
          glDeleteFramebuffers(1, &fb);
          glDeleteTextures(1, &tex);
+         if (zb)
+            glDeleteRenderbuffers(1, &zb);
       }
    }
    bad += prim_bad;

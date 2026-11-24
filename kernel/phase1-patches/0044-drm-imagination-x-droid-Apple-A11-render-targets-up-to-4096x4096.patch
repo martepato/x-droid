@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 24 Nov 2026 21:18:18 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: render targets up to
+ 4096x4096
+
+The render command took targets up to 1152x2464, the panel's size,
+because the tiler's TPC and region-header areas were thought to be sized
+for it. iOS's tiling setup sizes them per macrotile: the TPC at 128
+bytes and the region headers at 80 bytes per tile of a macrotile
+(mt_x * mt_y, mt = 4 * ceil(tiles / 16) per axis). At 4096x4096, mt =
+32: 128 KiB and 80 KiB, which the job's 128 KiB areas already hold. The
+register fields the size reaches (TE_SCREEN, TE_MTILE1/2, 0x16038, the
+PBE descriptor, ISP_ZLS_PIXELS) all have room, and the 48 MiB parameter
+heap is ample. So targets go to 4096 in both directions, what GL
+advertises: landscape screens and 2048x2048 atlases render.
+---
+ drivers/gpu/drm/imagination/pvr_apple.h | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.h b/drivers/gpu/drm/imagination/pvr_apple.h
+index bb7dcb1b0..58a295798 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.h
++++ b/drivers/gpu/drm/imagination/pvr_apple.h
+@@ -45,8 +45,15 @@ extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_apple;
+  * stream and stores into the client's render target, then returns.
+  */
+ #define PVR_APPLE_RENDER_MAGIC	0x31524458	/* "XDR1" */
+-#define PVR_APPLE_RENDER_MAX_W	1152		/* 36 tiles: the tiler's areas are sized */
+-#define PVR_APPLE_RENDER_MAX_H	2464		/* 77 tiles  for the 1125x2436 panel */
++/*
++ * The largest render target: 128 tiles of 32 pixels per axis. iOS's tiling
++ * setup sizes the TPC at 128 bytes and the region headers at 80 bytes per
++ * tile of a macrotile (mt_x * mt_y, mt = 4 * ceil(tiles / 16) per axis):
++ * at 4096 x 4096, mt = 32, 128 KiB and 80 KiB, which the job's 128 KiB
++ * areas hold (GFX_TA_BIG_HEAP). GL advertises the same 4096.
++ */
++#define PVR_APPLE_RENDER_MAX_W	4096
++#define PVR_APPLE_RENDER_MAX_H	4096
+ 
+ struct pvr_apple_render {
+ 	__u32 magic;			/* PVR_APPLE_RENDER_MAGIC */
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1591,6 +1591,51 @@ depth slope. These were measured on the phone (`gles-test offset`):
 This was tested by kexec only, without DFU: `gles-test scissor`, plus the
 whole regression on the new kernel.
 
+### K4j: render targets up to 4096x4096 (2026-11-24)
+
+GL advertises 4096-pixel textures and renderbuffers, but the render job
+took targets up to the panel's 1152x2464, so a landscape screen
+(2436x1125) or a 2048x2048 atlas rendered nothing.
+
+- **The tiler's areas already fit.** iOS's tiling setup (K3, "iOS's
+  tiling setup, found") sizes the TPC at 128 bytes and the region headers
+  at 80 bytes per tile of a macrotile, mt_x * mt_y, with mt = 4 *
+  ceil(tiles / 16) per axis. At 4096x4096, mt = 32: 128 KiB and 80 KiB,
+  inside the job's 128 KiB areas.
+- **The other sizes have room.** TE_SCREEN, TE_MTILE1/2, `0x16038`, the
+  PBE descriptor and ISP_ZLS_PIXELS all fit 4096, and the 48 MiB
+  parameter heap is ample.
+
+**Patch 0044** raises the cap to 4096x4096. Without a depth buffer every
+size rendered at once. With one, the first landscape render stalled the
+3D pass (the TA finished; the 3D's stamp never came, -110) with no fault
+logged.
+
+**The depth plane's tile order is the texture twiddle, not a Morton
+square.** The earlier measurement (K4d: the store's last tile at the
+Morton index of tile 35/76 at 1125x2436) cannot tell the two apart:
+- the twiddle is Morton order, the y bit first, while both sides' powers
+  of two have bits, then the longer side's remaining bits. That is
+  Asahi's "twiddled" layout (square Morton blocks of the shorter side
+  along the longer one), the same as our textures (K4g);
+- the two agree on the panel's portrait size and on squares, where
+  everything was measured and tested so far;
+- on wide targets the twiddle puts x's top bit one position lower, so the
+  store wrote pages Mesa had placed elsewhere and never mapped. Very tall
+  thin targets (height at least four times the width) differ too.
+
+**Patch 0046** computes the depth, 16-bit depth and stencil sizes from the
+twiddle (`pvr_apple_zs_tile`). Mesa's `0047` maps exactly the 16 KiB
+pages its tiles land in.
+
+On the phone (`gles-test limits`), render targets at 1125x2436,
+2436x1125, 2048x2048, 4096x1024, 1024x4096 and 4096x4096 all pass:
+- each has a 16-bit depth buffer of its size and a depth-tested draw;
+- each then gets a readback, which ends the pass and stores the depth,
+  and a red draw at the same depth. `GL_LESS` keeps red out everywhere,
+  so the stored depth came back from the right pages;
+- no GPU timeouts.
+
 ## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A
