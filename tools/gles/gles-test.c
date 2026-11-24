@@ -1714,6 +1714,61 @@ static int builtin_suite(void)
       const float e[3] = { 0.3f, 0.2f, 0 }; /* i = 1, 2, 4, 5, 7, 8 */
       uni_check("continue in a loop (6 of 10 iterations)", e, 0, 0, W, H);
    }
+   /* the tile read (blending, colour masks) in a program with control
+    * flow, where r0 is the execution-mask counter: the same loop (s = 0.3)
+    * blended half and half onto red, then also discarding the left half,
+    * then through a red-only colour mask onto green */
+   for (int k = 0; k < 3; ++k) {
+      GLuint p = uni_prog(vs_quad, k == 1
+                          ? "precision highp float;\nvarying vec4 v_col;\nuniform int n;\n"
+                            "void main() { float s = 0.0;\n"
+                            "for (int i = 0; i < 64; i++) { if (i >= n) break;\n"
+                            "  if (i == 3 * (i / 3)) continue; s += 0.05; }\n"
+                            "if (gl_FragCoord.x < 32.0) discard;\n"
+                            "gl_FragColor = vec4(s, v_col.g, 0.0, 0.5); }\n"
+                          : "precision highp float;\nvarying vec4 v_col;\nuniform int n;\n"
+                            "void main() { float s = 0.0;\n"
+                            "for (int i = 0; i < 64; i++) { if (i >= n) break;\n"
+                            "  if (i == 3 * (i / 3)) continue; s += 0.05; }\n"
+                            "gl_FragColor = vec4(s, v_col.g, 0.0, 0.5); }\n");
+      glUniform1i(glGetUniformLocation(p, "n"), 10);
+      if (k == 2)
+         glClearColor(0, 1, 0, 1);
+      else
+         glClearColor(1, 0, 0, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glClearColor(0, 0, 0, 1);
+      if (k < 2) {
+         glEnable(GL_BLEND);
+         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+      } else {
+         glColorMask(1, 0, 0, 0);
+      }
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      glDisable(GL_BLEND);
+      glColorMask(1, 1, 1, 1);
+      static unsigned char got[W * H * 4], ref[W * H * 4];
+      prim_read(got);
+      for (int y = 0; y < H; ++y)
+         for (int x = 0; x < W; ++x) {
+            unsigned char *r = ref + 4 * (y * W + x);
+            if (k == 2) {          /* red 0.3, green kept */
+               r[0] = 77; r[1] = 255; r[2] = 0;
+            } else if (k == 1 && x < 32) {
+               r[0] = 255; r[1] = 0; r[2] = 0;
+            } else {               /* (0.3, 0.2, 0) * 0.5 + red * 0.5 */
+               r[0] = 166; r[1] = 26; r[2] = 0;
+            }
+            r[3] = 255;
+         }
+      /* +-1 for the blend's rounding; alpha not checked (the window's) */
+      for (int i = 0; i < W * H * 4; ++i)
+         if (abs(got[i] - ref[i]) <= 1 || i % 4 == 3)
+            ref[i] = got[i];
+      prim_compare(k == 0 ? "blending in a program with a loop"
+                   : k == 1 ? "blending, a loop and discard"
+                            : "colour mask in a program with a loop", got, ref, NULL);
+   }
    /* discard with blending: the left half discarded, the right blended
     * half and half onto red */
    {

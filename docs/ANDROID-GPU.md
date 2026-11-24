@@ -138,6 +138,10 @@ are cheap to find on phase 1 and expensive to debug under Android.
      compiler (a host tool: GLSL ES through Mesa's front end into
      `xd_compile`).
    Fix what fails, the tile-read control-flow restriction first.
+   **Started (2026-11-24):** tile reads, and discards in blending shaders,
+   now work inside control flow (Mesa `0049`); it also brought out a
+   varying-slot bug with gl_FragCoord (`0050`). Next: dEQP-GLES2 and the
+   Skia corpus.
 
 **Exit:** several concurrent clients run clean; a deliberately hung render
 leaves the GPU usable; dEQP-GLES2's pass rate is known and the corpus of

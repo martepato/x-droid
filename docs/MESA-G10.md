@@ -339,9 +339,9 @@ pass type 1). The tile read, from Apple's compiled `[[color(0)]]`
 shaders: `79 02 00 00 00 00 fa ff` (r0-r3 as fp32; `f8 ff` as halves into
 r0l-r1h), the tile store's layout, after `wait_pix 00c2` and `08`, the
 store then preceded by `wait_pix 04` alone. The compiler turns
-`nir_lower_blend`'s framebuffer read into it (r0-r3 fixed, as Apple's; not
-yet in programs with control flow, where r0 is the mask counter, nor with
-discard). GL fragment shaders get a variant per blend state (colour
+`nir_lower_blend`'s framebuffer read into it (r0-r3 fixed, as Apple's; in
+programs with control flow, where r0 is the mask counter, any register, as
+Apple's r5 there: `0049`). GL fragment shaders get a variant per blend state (colour
 buffer 0's equations, factors, colour mask, format; the blend constant
 folded in when a factor uses it). Depth: the render job clears each
 tile's depth to 1.0 (ISP_BGOBJDEPTH) and neither loads nor stores it, so
@@ -357,6 +357,28 @@ colour matches the blend computed on the CPU in every pixel (worst
 0/255). Not yet: depth clears to values other than 1.0, a depth clear
 between draws, depth kept across passes (load/store), stencil, logic
 ops, the 16-bit tile read (packed, not exercised).
+
+**Blending inside control flow (2026-11-24, `0049`, `0050`):** Skia's
+shaders branch and SurfaceFlinger blends, so a tile read must work in
+programs with control flow:
+- **The tile read and the colour's store take any register.** Apple's
+  compiler, given a `[[color(0)]]` read inside a loop, reads into r5
+  (`79 2a`) and stores from r5 (`09 2a`). Byte 1 is the register field,
+  as in the discard instruction. Without control flow both stay in r0.
+- **A discard in a blending shader becomes a flag**, set where the
+  discard was, inside control flow too. The colour's store then selects
+  the tile's colour where the flag is set. The hardware discard used
+  before in control flow did nothing, because a translucent pass ignores
+  it.
+- **gl_FragCoord.z's varying slot is decided once** (`0050`). The driver
+  decided from the unoptimized shader, where st/mesa's y flip reads all
+  four gl_FragCoord components. The compiler decided again from each
+  optimized variant. A shader with varyings that read gl_FragCoord.xy
+  therefore read its first varying from z's slot. The driver now passes
+  its decision to the compiler.
+
+`gles-test builtins` checks blending, blending with discard, and a
+colour mask, each in a program with a loop, against the CPU.
 
 **Passes that continue the image (2026-11-23, `0031`, kernel `0035`):**
 a pass that does not start with a clear asks the kernel to load the

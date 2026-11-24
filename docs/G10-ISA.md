@@ -60,7 +60,7 @@ exactly, every program from its first byte to its final `08 01`.
 | `01`, `81` | vertex output store, as on the A12 | 4 |
 | `0f`; `81`/`83`/`87` `c0 .. .. 00 20` | texture sample/read, as on the A12; texture loads (channel mask in the low bits) | 6 |
 | `09`, `89` | st_tile (as on the A12), tile load | 8 |
-| `79` | tile read: `79 02 00 00 00 00 fa ff` the four channels as fp32 into r0-r3, `f8 ff` as halves into r0l-r1h (Apple's `[[color(0)]]`; checked on the GPU for blending, 2026-11-23) | 8 |
+| `79` | tile read: `79 02 00 00 00 00 fa ff` the four channels as fp32 into r0-r3, `f8 ff` as halves into r0l-r1h (Apple's `[[color(0)]]`; checked on the GPU for blending, 2026-11-23). Byte 1 is the first register as a header's destination, as st_tile's: with control flow (r0 the mask counter) Apple reads into r5, `79 2a`, and stores from there, `09 2a` | 8 |
 | `48`, `58` | wait_pix, signal_pix, as on the A12 | 4 |
 | `11`, `c1` | fragment coordinate input, discard | 4 |
 | `41` | before the final stop of driver kernels (`41 01 00 80`) | 4 |
