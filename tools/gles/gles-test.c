@@ -1357,6 +1357,610 @@ static int scissor_suite(void)
    return prim_bad != 0;
 }
 
+/* ---- uniforms: past the 512 bytes of uniform registers, and indexed ---- */
+
+static GLuint uni_prog(const char *vs, const char *fs)
+{
+   GLuint p = glCreateProgram();
+   GLint ok;
+   glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   glBindAttribLocation(p, 0, "a_pos");
+   glBindAttribLocation(p, 1, "a_col");
+   glLinkProgram(p);
+   glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      char log[1024];
+      glGetProgramInfoLog(p, sizeof(log), NULL, log);
+      printf("uniforms: link failed: %s\n", log);
+      die("link (uniforms)");
+   }
+   glUseProgram(p);
+   return p;
+}
+
+/* distinct small values per vec4, so a uniform read from the wrong place
+ * changes the sum */
+static void uni_val(int i, float *v)
+{
+   v[0] = ((i * 37) % 101) / 101.0f / 8;
+   v[1] = ((i * 53) % 103) / 103.0f / 8;
+   v[2] = ((i * 71) % 107) / 107.0f / 8;
+   v[3] = 1;
+}
+
+/* the whole surface (or the rectangle) expected at rgb (0-1 each), +-2 */
+static void uni_check(const char *name, const float *rgb, int x0, int y0, int x1, int y1)
+{
+   static unsigned char got[W * H * 4];
+   unsigned bad = 0;
+   int first = -1;
+   prim_read(got);
+   for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+         int in = x >= x0 && x < x1 && y >= y0 && y < y1;
+         for (int c = 0; c < 3; ++c) {
+            int want = in ? (int)(fminf(fmaxf(rgb[c], 0), 1) * 255 + 0.5f) : 0;
+            if (abs(got[4 * (y * W + x) + c] - want) > 2) {
+               bad++;
+               if (first < 0)
+                  first = y * W + x;
+               break;
+            }
+         }
+      }
+   printf("uniforms: %-46s %s (%u pixels differ)\n", name, bad ? "DIFFERS" : "identical", bad);
+   if (bad)
+      printf("   first at (%d,%d): got %02x%02x%02x\n", first % W, first / W, got[4 * first],
+             got[4 * first + 1], got[4 * first + 2]);
+   prim_bad += bad != 0;
+}
+
+static int uniform_suite(void)
+{
+   static float u[256][4];
+   const float quad[6][6] = { { 0, 0, 0, 0, 0, 1 }, { W, 0, 0, 0, 0, 1 }, { 0, H, 0, 0, 0, 1 },
+                              { W, 0, 0, 0, 0, 1 }, { W, H, 0, 0, 0, 1 }, { 0, H, 0, 0, 0, 1 } };
+   for (int i = 0; i < 256; ++i)
+      uni_val(i, u[i]);
+   glGenBuffers(1, &prim_vbo);
+   glViewport(0, 0, W, H);
+   glClearColor(0, 0, 0, 1);
+   static const char *fs_vary = "precision mediump float;\nvarying vec4 v_col;\n"
+                                "void main() { gl_FragColor = v_col; }\n";
+
+   /* a 128-vec4 vertex array (2 KB, GLES 2's minimum), constant indices
+    * from the first pushed one to the last in memory */
+   {
+      GLuint p = uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+                          "uniform vec4 u[128];\n"
+                          "void main() { gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+                          "v_col = u[0] + u[5] + u[29] + u[30] + u[31] + u[64] + u[100] + u[127]; }\n",
+                          fs_vary);
+      glUniform4fv(glGetUniformLocation(p, "u"), 128, &u[0][0]);
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      static const int k[] = { 0, 5, 29, 30, 31, 64, 100, 127 };
+      float e[3] = { 0, 0, 0 };
+      for (unsigned j = 0; j < 8; ++j)
+         for (int c = 0; c < 3; ++c)
+            e[c] += u[k[j]][c];
+      uni_check("vertex, 128 vec4, constant indices", e, 0, 0, W, H);
+   }
+   /* dynamic indices in the vertex shader, several draws in one pass;
+    * one index past the array (undefined value, but no GPU fault) */
+   {
+      GLuint p = uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+                          "uniform vec4 u[128];\nuniform int idx;\n"
+                          "void main() { gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+                          "v_col = u[idx] + u[idx + 3]; }\n", fs_vary);
+      glUniform4fv(glGetUniformLocation(p, "u"), 128, &u[0][0]);
+      GLint li = glGetUniformLocation(p, "idx");
+      static const int idx[] = { 0, 17, 40, 77, 124 };
+      for (unsigned j = 0; j < 5; ++j) {
+         glClear(GL_COLOR_BUFFER_BIT);
+         glUniform1i(li, idx[j]);
+         prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+         float e[3];
+         for (int c = 0; c < 3; ++c)
+            e[c] = u[idx[j]][c] + u[idx[j] + 3][c];
+         char name[64];
+         snprintf(name, sizeof(name), "vertex, dynamic index %d", idx[j]);
+         uni_check(name, e, 0, 0, W, H);
+      }
+      glClear(GL_COLOR_BUFFER_BIT);
+      glUniform1i(li, 100000);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      static unsigned char got[W * H * 4];
+      prim_read(got);
+      printf("uniforms: %-46s %s\n", "vertex, index far past the array", "survived");
+   }
+   /* a mat4 array (20 matrices, 1280 bytes), one picked per draw moves the
+    * quad: a skinning-like pattern */
+   {
+      GLuint p = uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+                          "uniform mat4 m[20];\nuniform int k;\nuniform vec4 col;\n"
+                          "void main() { gl_Position = m[k] * vec4(a_pos, 0.0, 1.0);\n"
+                          "v_col = col; }\n", fs_vary);
+      static float m[20][16];
+      for (int i = 0; i < 20; ++i) {
+         /* scale by a half, then move: matrix i covers the quarter i % 4 */
+         memset(m[i], 0, sizeof(m[i]));
+         m[i][0] = 0.5f; m[i][5] = 0.5f; m[i][10] = 1; m[i][15] = 1;
+         m[i][12] = (i & 1) ? 0.5f : -0.5f;
+         m[i][13] = (i & 2) ? 0.5f : -0.5f;
+      }
+      glUniformMatrix4fv(glGetUniformLocation(p, "m"), 20, GL_FALSE, &m[0][0]);
+      static const float green[4] = { 0, 1, 0, 1 };
+      glUniform4fv(glGetUniformLocation(p, "col"), 1, green);
+      for (int i = 2; i < 20; i += 5) {
+         glClear(GL_COLOR_BUFFER_BIT);
+         glUniform1i(glGetUniformLocation(p, "k"), i);
+         prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+         int x0 = (i & 1) ? W / 2 : 0, y0 = (i & 2) ? H / 2 : 0;
+         char name[64];
+         snprintf(name, sizeof(name), "vertex, mat4 m[%d] of 20", i);
+         uni_check(name, green, x0, y0, x0 + W / 2, y0 + H / 2);
+      }
+   }
+   /* a 64-vec4 fragment array (1 KB) summed in a loop, and a fragment
+    * index from a uniform */
+   {
+      GLuint p = uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\n"
+                          "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n",
+                          "precision highp float;\nuniform vec4 f[64];\nuniform int j;\n"
+                          "void main() { vec4 s = vec4(0.0);\n"
+                          "for (int i = 0; i < 64; i += 9) s += f[i];\n"
+                          "gl_FragColor = s * 0.5 + f[j]; }\n");
+      glUniform4fv(glGetUniformLocation(p, "f"), 64, &u[0][0]);
+      static const int js[] = { 1, 33, 63 };
+      for (unsigned q = 0; q < 3; ++q) {
+         glClear(GL_COLOR_BUFFER_BIT);
+         glUniform1i(glGetUniformLocation(p, "j"), js[q]);
+         prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+         float e[3] = { 0, 0, 0 };
+         for (int i = 0; i < 64; i += 9)
+            for (int c = 0; c < 3; ++c)
+               e[c] += u[i][c] * 0.5f;
+         for (int c = 0; c < 3; ++c)
+            e[c] += u[js[q]][c];
+         char name[64];
+         snprintf(name, sizeof(name), "fragment, 64 vec4, loop + index %d", js[q]);
+         uni_check(name, e, 0, 0, W, H);
+      }
+   }
+   printf("uniforms: %s (GL error %#x)\n", prim_bad ? "FAILED" : "all as expected", glGetError());
+   return prim_bad != 0;
+}
+
+/* ---- builtins: gl_FrontFacing, two-sided stencil, loops with continue,
+ * discard with blending, gl_FragCoord.z, matrix and array varyings ---- */
+
+/* a counter-clockwise triangle (GL window coordinates) on the left, a
+ * clockwise one on the right */
+static const float bi_tris[6][6] = {
+   { 4, 8, 1, 1, 1, 1 }, { 28, 8, 1, 1, 1, 1 }, { 16, 56, 1, 1, 1, 1 },
+   { 36, 8, 1, 1, 1, 1 }, { 48, 56, 1, 1, 1, 1 }, { 60, 8, 1, 1, 1, 1 } };
+
+/* inside triangle a-b-c (either winding), at the pixel centre */
+static int bi_inside(const float *a, const float *b, const float *c, int x, int y)
+{
+   float px = x + 0.5f, py = y + 0.5f;
+   float d1 = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+   float d2 = (c[0] - b[0]) * (py - b[1]) - (c[1] - b[1]) * (px - b[0]);
+   float d3 = (a[0] - c[0]) * (py - c[1]) - (a[1] - c[1]) * (px - c[0]);
+   return (d1 > 0 && d2 > 0 && d3 > 0) || (d1 < 0 && d2 < 0 && d3 < 0);
+}
+
+/* the two triangles coloured: left (ccw) and right (cw); edge pixels are
+ * taken from what was drawn (either colour or black is fine there) */
+static void bi_check_tris(const char *name, const unsigned char *lc, const unsigned char *rc)
+{
+   static unsigned char got[W * H * 4], ref[W * H * 4];
+   prim_read(got);
+   sc_black(ref);
+   for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+         int l = bi_inside(bi_tris[0], bi_tris[1], bi_tris[2], x, y);
+         int r = bi_inside(bi_tris[3], bi_tris[4], bi_tris[5], x, y);
+         if (l)
+            memcpy(ref + 4 * (y * W + x), lc, 3);
+         else if (r)
+            memcpy(ref + 4 * (y * W + x), rc, 3);
+      }
+   /* the edges: GL's rule decides, these tests check the faces */
+   for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+         int i = 4 * (y * W + x);
+         if (memcmp(got + i, ref + i, 3) && (!memcmp(got + i, lc, 3) || !memcmp(got + i, rc, 3) ||
+                                             !(got[i] | got[i + 1] | got[i + 2])) &&
+             (x > 0 && y > 0 && x < W - 1 && y < H - 1)) {
+            /* only where a neighbour differs from this pixel's reference */
+            int edge = 0;
+            for (int dy = -1; dy <= 1; ++dy)
+               for (int dx = -1; dx <= 1; ++dx)
+                  edge |= memcmp(ref + 4 * ((y + dy) * W + x + dx), ref + i, 3) != 0;
+            if (edge)
+               memcpy(ref + i, got + i, 3);
+         }
+      }
+   prim_compare(name, got, ref, NULL);
+}
+
+static int builtin_suite(void)
+{
+   static const unsigned char red[3] = { 255, 0, 0 }, green[3] = { 0, 255, 0 },
+                              blue[3] = { 0, 0, 255 };
+   glGenBuffers(1, &prim_vbo);
+   glViewport(0, 0, W, H);
+   glClearColor(0, 0, 0, 1);
+   static const char *vs_plain =
+      "attribute vec2 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+      "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); v_col = a_col; gl_PointSize = 1.0; }\n";
+
+   /* gl_FrontFacing: front green, back red, with GL_CCW and GL_CW, in the
+    * default framebuffer and in a framebuffer object (st/mesa flips y
+    * between the two, and with it the winding) */
+   GLuint ff = uni_prog(vs_plain, "precision mediump float;\nvarying vec4 v_col;\n"
+                        "void main() { gl_FragColor = gl_FrontFacing ? vec4(0.0, 1.0, 0.0, 1.0)"
+                        " : vec4(1.0, 0.0, 0.0, 1.0); }\n");
+   GLuint fb, cb;
+   glGenFramebuffers(1, &fb);
+   glBindFramebuffer(GL_FRAMEBUFFER, fb);
+   glGenRenderbuffers(1, &cb);
+   glBindRenderbuffer(GL_RENDERBUFFER, cb);
+   glRenderbufferStorage(GL_RENDERBUFFER, 0x8058 /* GL_RGBA8_OES */, W, H);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, cb);
+   GLuint dsb;
+   glGenRenderbuffers(1, &dsb);
+   glBindRenderbuffer(GL_RENDERBUFFER, dsb);
+   glRenderbufferStorage(GL_RENDERBUFFER, 0x88F0 /* GL_DEPTH24_STENCIL8_OES */, W, H);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, dsb);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, dsb);
+   if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+      die("builtins: framebuffer incomplete");
+   for (int fbo = 0; fbo < 2; ++fbo) {
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo ? fb : 0);
+      for (int cw = 0; cw < 2; ++cw) {
+         glUseProgram(ff);
+         glFrontFace(cw ? GL_CW : GL_CCW);
+         glClear(GL_COLOR_BUFFER_BIT);
+         prim_draw(GL_TRIANGLES, &bi_tris[0][0], 6);
+         char name[64];
+         snprintf(name, sizeof(name), "gl_FrontFacing, %s, %s", cw ? "GL_CW" : "GL_CCW",
+                  fbo ? "framebuffer object" : "default framebuffer");
+         bi_check_tris(name, cw ? red : green, cw ? green : red);
+      }
+      glFrontFace(GL_CCW);
+      /* points and lines are front facing */
+      {
+         static unsigned char got[W * H * 4], ref[W * H * 4];
+         const float pl[4][6] = { { 10.5f, 10.5f, 1, 1, 1, 1 }, { 50.5f, 20.5f, 1, 1, 1, 1 },
+                                  { 5.5f, 40.5f, 1, 1, 1, 1 }, { 30.5f, 40.5f, 1, 1, 1, 1 } };
+         glClear(GL_COLOR_BUFFER_BIT);
+         prim_draw(GL_POINTS, &pl[0][0], 2);
+         prim_draw(GL_LINES, &pl[2][0], 2);
+         prim_read(got);
+         unsigned g = 0, r = 0;
+         for (int i = 0; i < W * H; ++i) {
+            g += !memcmp(got + 4 * i, green, 3);
+            r += got[4 * i] != 0;
+         }
+         sc_black(ref);
+         printf("prim: %-44s %s (%u green, %u red)\n",
+                fbo ? "points, lines front facing (FBO)" : "points, lines front facing",
+                g >= 2 + 24 && !r ? "identical" : "DIFFERS", g, r);
+         prim_bad += !(g >= 2 + 24 && !r);
+      }
+   }
+
+   /* two-sided stencil: front faces write 1, back faces 2; then green
+    * where 1, blue where 2 */
+   {
+      GLuint pc = uni_prog(vs_plain, "precision mediump float;\nvarying vec4 v_col;\n"
+                           "void main() { gl_FragColor = v_col; }\n");
+      for (int k = 0; k < 3; ++k) {
+         const int fbo = k == 1, cw = k == 2;
+         glBindFramebuffer(GL_FRAMEBUFFER, fbo ? fb : 0);
+         glFrontFace(cw ? GL_CW : GL_CCW);
+         glUseProgram(pc);
+         glClearStencil(0);
+         glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+         glEnable(GL_STENCIL_TEST);
+         glStencilFuncSeparate(GL_FRONT, GL_ALWAYS, 1, 0xff);
+         glStencilFuncSeparate(GL_BACK, GL_ALWAYS, 2, 0xff);
+         glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+         glColorMask(0, 0, 0, 0);
+         prim_draw(GL_TRIANGLES, &bi_tris[0][0], 6);
+         glColorMask(1, 1, 1, 1);
+         glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+         const float full[6][6] = { { 0, 0, 0, 1, 0, 1 }, { W, 0, 0, 1, 0, 1 }, { 0, H, 0, 1, 0, 1 },
+                                    { W, 0, 0, 1, 0, 1 }, { W, H, 0, 1, 0, 1 }, { 0, H, 0, 1, 0, 1 } };
+         float fullb[6][6];
+         memcpy(fullb, full, sizeof(full));
+         for (int v = 0; v < 6; ++v) {
+            fullb[v][3] = 0;
+            fullb[v][4] = 1;
+         }
+         glStencilFunc(GL_EQUAL, 1, 0xff);
+         prim_draw(GL_TRIANGLES, &full[0][0], 6);
+         glStencilFunc(GL_EQUAL, 2, 0xff);
+         prim_draw(GL_TRIANGLES, &fullb[0][0], 6);
+         glDisable(GL_STENCIL_TEST);
+         bi_check_tris(cw ? "two-sided stencil, GL_CW" : fbo ? "two-sided stencil (FBO)"
+                          : "two-sided stencil", cw ? blue : green, cw ? green : blue);
+      }
+      glFrontFace(GL_CCW);
+   }
+   glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+   const float quad[6][6] = { { 0, 0, 0.1f, 0.2f, 0.3f, 0.4f }, { W, 0, 0.1f, 0.2f, 0.3f, 0.4f },
+                              { 0, H, 0.1f, 0.2f, 0.3f, 0.4f }, { W, 0, 0.1f, 0.2f, 0.3f, 0.4f },
+                              { W, H, 0.1f, 0.2f, 0.3f, 0.4f }, { 0, H, 0.1f, 0.2f, 0.3f, 0.4f } };
+   static const char *vs_quad =
+      "attribute vec2 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+      "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); v_col = a_col; }\n";
+
+   /* continue in a loop the compiler keeps (its bound a uniform) */
+   {
+      GLuint p = uni_prog(vs_quad, "precision highp float;\nvarying vec4 v_col;\nuniform int n;\n"
+                          "void main() { float s = 0.0;\n"
+                          "for (int i = 0; i < 64; i++) { if (i >= n) break;\n"
+                          "  if (i == 3 * (i / 3)) continue; s += 0.05; }\n"
+                          "gl_FragColor = vec4(s, v_col.g, 0.0, 1.0); }\n");
+      glUniform1i(glGetUniformLocation(p, "n"), 10);
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      const float e[3] = { 0.3f, 0.2f, 0 }; /* i = 1, 2, 4, 5, 7, 8 */
+      uni_check("continue in a loop (6 of 10 iterations)", e, 0, 0, W, H);
+   }
+   /* discard with blending: the left half discarded, the right blended
+    * half and half onto red */
+   {
+      GLuint p = uni_prog(vs_quad, "precision highp float;\nvarying vec4 v_col;\n"
+                          "void main() { if (gl_FragCoord.x < 32.0) discard;\n"
+                          "gl_FragColor = vec4(0.0, 0.0, 1.0, 0.5); }\n");
+      (void)p;
+      glClearColor(1, 0, 0, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glClearColor(0, 0, 0, 1);
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      glDisable(GL_BLEND);
+      static unsigned char got[W * H * 4], ref[W * H * 4];
+      prim_read(got);
+      for (int y = 0; y < H; ++y)
+         for (int x = 0; x < W; ++x) {
+            unsigned char *r = ref + 4 * (y * W + x);
+            r[0] = x < 32 ? 255 : 128; r[1] = 0; r[2] = x < 32 ? 0 : 128; r[3] = 255;
+         }
+      /* +-1 for the blend's rounding */
+      for (int i = 0; i < W * H * 4; ++i)
+         if (abs(got[i] - ref[i]) <= 1)
+            ref[i] = got[i];
+      prim_compare("discard with blending", got, ref, NULL);
+   }
+   /* gl_FragCoord.xy: the pixel centre (x + 0.5, y + 0.5), GL's lower-left
+    * origin */
+   {
+      GLuint p = uni_prog(vs_quad, "precision highp float;\nvarying vec4 v_col;\n"
+                          "void main() { gl_FragColor = vec4(gl_FragCoord.x / 64.0,\n"
+                          "gl_FragCoord.y / 64.0, v_col.b, 1.0); }\n");
+      (void)p;
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      static unsigned char got[W * H * 4];
+      prim_read(got);
+      unsigned bad = 0;
+      int first = -1;
+      for (int y = 0; y < H; ++y)
+         for (int x = 0; x < W; ++x) {
+            const unsigned char *g = got + 4 * (y * W + x);
+            int er = (int)((x + 0.5f) / 64 * 255 + 0.5f), eg = (int)((y + 0.5f) / 64 * 255 + 0.5f);
+            if (abs(g[0] - er) > 1 || abs(g[1] - eg) > 1) {
+               bad++;
+               if (first < 0)
+                  first = y * W + x;
+            }
+         }
+      printf("prim: %-44s %s (%u pixels differ)\n", "gl_FragCoord.xy", bad ? "DIFFERS" : "identical", bad);
+      if (bad)
+         printf("   first at (%d,%d): got %02x%02x%02x\n", first % W, first / W, got[4 * first],
+                got[4 * first + 1], got[4 * first + 2]);
+      prim_bad += bad != 0;
+   }
+   /* discard from a varying: red 0 on the left vertices, 1 on the right */
+   {
+      GLuint p = uni_prog(vs_quad, "precision highp float;\nvarying vec4 v_col;\n"
+                          "void main() { if (v_col.r < 0.5) discard;\n"
+                          "gl_FragColor = vec4(0.0, 0.0, 1.0, 1.0); }\n");
+      (void)p;
+      float q2[6][6];
+      memcpy(q2, quad, sizeof(q2));
+      for (int v = 0; v < 6; ++v)
+         q2[v][2] = q2[v][0] > 0 ? 1.0f : 0.0f;
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_TRIANGLES, &q2[0][0], 6);
+      static unsigned char got[W * H * 4], ref[W * H * 4];
+      prim_read(got);
+      /* red interpolates 0..1 across x: kept where (x + 0.5) / 64 >= 0.5 */
+      for (int y = 0; y < H; ++y)
+         for (int x = 0; x < W; ++x) {
+            unsigned char *r = ref + 4 * (y * W + x);
+            r[0] = 0; r[1] = 0; r[2] = x >= 32 ? 255 : 0; r[3] = 255;
+         }
+      for (int y = 0; y < H; ++y) /* the boundary column: either */
+         memcpy(ref + 4 * (y * W + 31), got + 4 * (y * W + 31), 4),
+         memcpy(ref + 4 * (y * W + 32), got + 4 * (y * W + 32), 4);
+      prim_compare("discard from a varying", got, ref, NULL);
+   }
+   /* discard with depth: the discarded half writes no depth, so a farther
+    * green quad shows there and not on the kept (blue) half */
+   {
+      GLuint p = uni_prog(vs_quad, "precision highp float;\nvarying vec4 v_col;\n"
+                          "void main() { if (gl_FragCoord.x < 32.0) discard;\n"
+                          "gl_FragColor = vec4(0.0, 0.0, 1.0, 1.0); }\n");
+      GLuint g = uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\n"
+                          "void main() { gl_Position = vec4(a_pos, 0.5, 1.0); }\n",
+                          "precision mediump float;\n"
+                          "void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n");
+      glEnable(GL_DEPTH_TEST);
+      glDepthFunc(GL_LESS);
+      glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      glUseProgram(p);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      glUseProgram(g);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      glDisable(GL_DEPTH_TEST);
+      static unsigned char got[W * H * 4], ref[W * H * 4];
+      prim_read(got);
+      for (int y = 0; y < H; ++y)
+         for (int x = 0; x < W; ++x) {
+            unsigned char *r = ref + 4 * (y * W + x);
+            r[0] = 0; r[1] = x < 32 ? 255 : 0; r[2] = x < 32 ? 0 : 255; r[3] = 255;
+         }
+      prim_compare("discard with depth: no depth where discarded", got, ref, NULL);
+   }
+   /* gl_FragCoord.z with varyings: z = x / 2 in NDC, so depth = 0.5 +
+    * 0.25 * x; with one varying and with eight */
+   for (int many = 0; many < 2; ++many) {
+      GLuint p = many
+         ? uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\n"
+                    "varying float v0, v1, v2, v3, v4, v5, v6, v7;\n"
+                    "void main() { gl_Position = vec4(a_pos, a_pos.x * 0.5, 1.0);\n"
+                    "v0 = a_col.r * 0.2; v1 = a_col.r * 0.4; v2 = a_col.r * 0.6;\n"
+                    "v3 = a_col.r * 0.8; v4 = a_col.r; v5 = a_col.r * 1.2; v6 = a_col.r * 1.4;\n"
+                    "v7 = a_col.r * 1.6; }\n",
+                    "precision highp float;\nvarying float v0, v1, v2, v3, v4, v5, v6, v7;\n"
+                    "void main() { gl_FragColor = vec4(gl_FragCoord.z,\n"
+                    "v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7, v7 - v0, 1.0); }\n")
+         : uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+                    "void main() { gl_Position = vec4(a_pos, a_pos.x * 0.5, 1.0);\n"
+                    "v_col = a_col; }\n",
+                    "precision highp float;\nvarying vec4 v_col;\n"
+                    "void main() { gl_FragColor = vec4(gl_FragCoord.z, v_col.g, v_col.b, 1.0); }\n");
+      (void)p;
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      static unsigned char got[W * H * 4];
+      prim_read(got);
+      unsigned bad = 0;
+      int first = -1;
+      for (int y = 0; y < H; ++y)
+         for (int x = 0; x < W; ++x) {
+            const unsigned char *g = got + 4 * (y * W + x);
+            float xn = (x + 0.5f) / (W / 2) - 1, d = 0.5f + 0.25f * xn;
+            int er = (int)(d * 255 + 0.5f);
+            int eg = many ? (int)(0.72f * 255 + 0.5f) : (int)(0.2f * 255 + 0.5f);
+            int eb = many ? (int)(0.14f * 255 + 0.5f) : (int)(0.3f * 255 + 0.5f);
+            if (abs(g[0] - er) > 1 || abs(g[1] - eg) > 1 || abs(g[2] - eb) > 1) {
+               bad++;
+               if (first < 0)
+                  first = y * W + x;
+            }
+         }
+      printf("prim: %-44s %s (%u pixels differ)\n",
+             many ? "gl_FragCoord.z with 8 varyings" : "gl_FragCoord.z with a varying",
+             bad ? "DIFFERS" : "identical", bad);
+      if (bad)
+         printf("   first at (%d,%d): got %02x%02x%02x\n", first % W, first / W, got[4 * first],
+                got[4 * first + 1], got[4 * first + 2]);
+      prim_bad += bad != 0;
+   }
+   /* matrix and array varyings (from an attribute, so the linker cannot
+    * fold them) */
+   {
+      GLuint p = uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\n"
+                          "varying mat2 vm;\nvarying vec3 va[2];\n"
+                          "void main() { gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+                          "vm = mat2(a_col.r, a_col.g, a_col.b, a_col.a);\n"
+                          "va[0] = a_col.abg; va[1] = a_col.rrr * 3.0; }\n",
+                          "precision highp float;\nvarying mat2 vm;\nvarying vec3 va[2];\n"
+                          "void main() { gl_FragColor = vec4(vm[0][1] + vm[1][0], va[1].y,\n"
+                          "va[0].x - vm[1][1] + va[0].z, 1.0); }\n");
+      (void)p;
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      const float e[3] = { 0.2f + 0.3f, 0.3f, 0.4f - 0.4f + 0.2f };
+      uni_check("mat2 and vec3[2] varyings", e, 0, 0, W, H);
+   }
+   /* gl_PointCoord: one-pixel points, (0.5, 0.5) */
+   {
+      GLuint p = uni_prog(vs_plain, "precision mediump float;\nvarying vec4 v_col;\n"
+                          "void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }\n");
+      (void)p;
+      const float pt[2][6] = { { 10.5f, 10.5f, 1, 1, 1, 1 }, { 40.5f, 30.5f, 1, 1, 1, 1 } };
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_POINTS, &pt[0][0], 2);
+      static unsigned char got[W * H * 4];
+      prim_read(got);
+      const unsigned char *a = got + 4 * (10 * W + 10), *b = got + 4 * (30 * W + 40);
+      int ok = abs(a[0] - 128) <= 1 && abs(a[1] - 128) <= 1 && abs(b[0] - 128) <= 1 &&
+               abs(b[1] - 128) <= 1 && !a[2] && !b[2];
+      printf("prim: %-44s %s (%02x%02x%02x, %02x%02x%02x)\n", "gl_PointCoord", ok ? "identical" : "DIFFERS",
+             a[0], a[1], a[2], b[0], b[1], b[2]);
+      prim_bad += !ok;
+   }
+
+   /* colour masks on 16-bit targets: 565 and 4444 renderbuffers cleared,
+    * then a quad with some channels masked */
+   {
+      static const struct { GLenum fmt; const char *name; int bits[4]; } t16[2] = {
+         { GL_RGB565, "565", { 5, 6, 5, 0 } }, { GL_RGBA4, "4444", { 4, 4, 4, 4 } } };
+      GLuint p = uni_prog(vs_quad, "precision mediump float;\nvarying vec4 v_col;\n"
+                          "void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 0.0); }\n");
+      (void)p;
+      for (int k = 0; k < 2; ++k) {
+         GLuint fb16, rb16;
+         glGenFramebuffers(1, &fb16);
+         glBindFramebuffer(GL_FRAMEBUFFER, fb16);
+         glGenRenderbuffers(1, &rb16);
+         glBindRenderbuffer(GL_RENDERBUFFER, rb16);
+         glRenderbufferStorage(GL_RENDERBUFFER, t16[k].fmt, W, H);
+         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb16);
+         if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            die("builtins: 16-bit framebuffer incomplete");
+         const float clr[4] = { 0.0f, 0.6f, 1.0f, 1.0f };
+         glClearColor(clr[0], clr[1], clr[2], clr[3]);
+         glClear(GL_COLOR_BUFFER_BIT);
+         glClearColor(0, 0, 0, 1);
+         glColorMask(GL_TRUE, GL_FALSE, GL_FALSE, GL_TRUE);
+         prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         static unsigned char got[W * H * 4];
+         prim_read(got);
+         /* red and alpha drawn (1, 0), green and blue the clear's,
+          * quantized to the format */
+         const float drawn[4] = { 1, clr[1], clr[2], 0 };
+         int want[4];
+         for (int c = 0; c < 4; ++c) {
+            int n = t16[k].bits[c];
+            if (!n) {
+               want[c] = 255;
+               continue;
+            }
+            int q = (int)(drawn[c] * ((1 << n) - 1) + 0.5f);
+            want[c] = (q * 255 + ((1 << n) - 1) / 2) / ((1 << n) - 1);
+         }
+         unsigned bad = 0;
+         for (int i = 0; i < W * H; ++i)
+            for (int c = 0; c < 4; ++c)
+               bad += abs(got[4 * i + c] - want[c]) > 2;
+         char name[64];
+         snprintf(name, sizeof(name), "colour mask on %s (red, alpha)", t16[k].name);
+         printf("prim: %-44s %s (%02x%02x%02x%02x, want %02x%02x%02x%02x)\n", name,
+                bad ? "DIFFERS" : "identical", got[0], got[1], got[2], got[3], want[0], want[1],
+                want[2], want[3]);
+         prim_bad += bad != 0;
+         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      }
+   }
+
+   printf("builtins: %s (GL error %#x)\n", prim_bad ? "FAILED" : "all as expected", glGetError());
+   return prim_bad != 0;
+}
+
 /* ---- offset: glPolygonOffset against depths worked out on the CPU ---- */
 
 static GLint po_z, po_zx;
@@ -2685,14 +3289,17 @@ int main(int argc, char **argv)
    int priming = argc > 1 && !strcmp(argv[1], "prim");
    int scissoring = argc > 1 && !strcmp(argv[1], "scissor");
    int offsetting = argc > 1 && !strcmp(argv[1], "offset");
+   int uniforming = argc > 1 && !strcmp(argv[1], "uniforms");
+   int builtining = argc > 1 && !strcmp(argv[1], "builtins");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
    if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling && !priming &&
-                    !scissoring && !offsetting &&
+                    !scissoring && !offsetting && !uniforming &&
+                    !builtining &&
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
-                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset\n");
+                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins\n");
       return 1;
    }
 
@@ -2748,6 +3355,10 @@ int main(int argc, char **argv)
       return scissor_suite();
    if (offsetting)
       return offset_suite();
+   if (uniforming)
+      return uniform_suite();
+   if (builtining)
+      return builtin_suite();
    if (suiting) {
       glViewport(0, 0, W, H);
       return suite(argc > 2 ? argv[2] : NULL);

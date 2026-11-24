@@ -454,17 +454,29 @@ kernels:
   render target's unorm8 conversion; the half read matches Apple's
   output exactly.
 - **Fragment position:** x and y as integers from sr80/sr81 (`get_sr`,
-  then u2f and + 0.5), z as above. front_facing is sr62 (`a2 08 3e 00`).
+  then u2f and + 0.5), z as above. front_facing is sr62 (`a2 08 3e 00`):
+  1 for a back-facing triangle, 0 otherwise (Apple's `ff ? u[0] : u[1]`
+  loads `u[sr62]`; on the GPU, 2026-11-24, it is 0 for the triangles
+  PPP_CTRL's cull mode 1 keeps).
 - **Output:** `wait_pix` (`48 00 c2 00`, `48 0c 00 00`) and the tile store
   `09 RR 00 00 00 00 f2 ff`, byte-identical to the A12's (applegpu:
   st_tile): the colour's first register in the header's destination
   field (`09 02` = r0, `09 12` = r2), byte 6 bit 1 = 32-bit components
   (fs_half: `f0 ff` from r0l-r1h).
-- **discard:** a keep flag (16 bits, non-zero = keep; Apple writes fp16
-  0.015625 or 0 with a compare-select), then `48 00 c2 00`, `48 01 00 00`,
+- **discard:** a keep flag (16 bits), then `48 00 c2 00`, `48 01 00 00`,
   `c1 fe RR 23` (RR: the flag's register as a header's destination, `10`
   = r2l), `58 01 00 00`, the rest of the program, `48 0c 00 00` and the
-  tile store.
+  tile store. **The flag is the pixel's sample mask** (measured on the GPU
+  2026-11-24): bit 0 keeps the one sample, 0 discards. Apple's compare-
+  select immediate `01` read as an fp16 small float (0.015625, `0x2400`)
+  has bit 0 clear and discarded every pixel; 1 or `0xffff` work. The
+  discard takes effect only in a punch-through draw (ISPA pass type 2);
+  opaque (0) and fast punch-through (4) ignore it. With a tile read
+  ([[color(0)]]) Apple orders: wait `00c2`, wait `08`, the read, wait
+  `01`, `c1 fe RR 23`, `58 01`, the rest, wait `04`, the store.
+- **mulhi:** `imadd` with a 64-bit product (byte 4 `0e`) of two 32-bit
+  registers, the high register kept; byte 5 `00` unsigned, `18` signed
+  (Apple's `mulhi(uint, uint)` / `mulhi(int, int)`).
 
 ## Textures (2026-11-23)
 

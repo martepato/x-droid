@@ -74,6 +74,12 @@ TESTS = [
     ("iaddimm",   ["int", "int"], "o[t] = a[t] + 1000;", {"dom": "i"}),
     ("imul",      ["int", "int", "int"], "o[t] = a[t] * b[t];", {"dom": "i"}),
     ("imad",      ["int", "int", "int", "int"], "o[t] = a[t] * b[t] + c[t];", {"dom": "i"}),
+    # integer division and remainder (NIR's lowering: frcp and umul_high,
+    # imadd's 64-bit product); divisors kept non-zero
+    ("udiv",      ["uint", "uint", "uint"], "o[t] = a[t] / (b[t] | 1u);", {"dom": "i"}),
+    ("urem",      ["uint", "uint", "uint"], "o[t] = a[t] % (b[t] | 1u);", {"dom": "i"}),
+    ("sdiv",      ["int", "int", "int"], "o[t] = a[t] / (b[t] | 1);", {"dom": "i"}),
+    ("srem",      ["int", "int", "int"], "o[t] = a[t] % (b[t] | 1);", {"dom": "i"}),
     ("iand",      ["uint", "uint", "uint"], "o[t] = a[t] & b[t];", {"dom": "i"}),
     ("ior",       ["uint", "uint", "uint"], "o[t] = a[t] | b[t];", {"dom": "i"}),
     ("ixor",      ["uint", "uint", "uint"], "o[t] = a[t] ^ b[t];", {"dom": "i"}),

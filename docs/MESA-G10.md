@@ -563,6 +563,58 @@ the render job.
 - three offsets in one pass;
 - 16-bit depth across a pass boundary with ±1 unit.
 
+**GLES 2's gaps closed (2026-11-24, `0043`):**
+- **Uniforms past the registers.** The G10 has 256 uniform halves (512
+  bytes); GLES 2 promises 128 vec4 (2 KB) to vertex shaders. Each stage's
+  uniforms now also go into a per-pass copy in memory (the stream's
+  tail), whose address the shader gets pushed. Uniforms that fit stay
+  pushed; the rest, and dynamically indexed arrays, are global loads
+  (`xd_gl_uniform_layout`, `lower_uniform`). An index past the array is
+  clamped inside the copy, so the GPU can't fault.
+- **gl_FrontFacing.** It comes from sr62, 1 for back faces (Apple's
+  `front_facing`). A per-draw push word swaps it when GL's front faces are
+  the hardware's back (`front_ccw`) and forces it true for points and
+  lines. Two-sided stencil needed no change: it follows glFrontFace in the
+  default framebuffer, in FBOs and with GL_CW.
+- **gl_PointCoord** is (0.5, 0.5). Points are one pixel, so that is GL's
+  value exactly.
+- **gl_FragCoord** never worked through GL: st/mesa asserted for lack of
+  the coordinate caps. It is now a system value, origin upper-left with
+  half-integer centres. **gl_FragCoord.z with varyings** gets the varying
+  table's z entry and OUTPUT_SEL bit 21 (`docs/GPU.md` "varying block").
+- **Discard** had only ever been checked offline. On the GPU, two things
+  were wrong (`docs/G10-ISA.md` "discard"):
+  - the keep flag is a sample mask, now `0xffff`;
+  - the draw must be punch-through (pass type 2).
+  In a blending shader the discard becomes a select of the tile's own
+  colour (`discard_to_select`, Orchard's A10 fix for the translucent pass).
+- **Integer division and remainder:** `nir_lower_idiv`, with `umul_high`
+  as imadd's 64-bit product (Apple's mulhi) and iabs as imax(x, -x).
+  `g10test.py` gains udiv, urem, sdiv and srem, all matching Apple's
+  programs. A small-divisor case was left out: the emulator's model of
+  Apple's reciprocal is one off there, so Apple's side can't be judged.
+- **Already worked, now tested:** loops with `continue`, matrix and array
+  varyings (st splits them), and colour masks on 565 and 4444.
+
+On the phone:
+- `gles-test uniforms`, 14 cases:
+  - a 128-vec4 vertex array read at constant indices across the pushed
+    and memory parts;
+  - dynamic vertex indices, and an index far past the end (no fault);
+  - a mat4 array picked per draw;
+  - a 64-vec4 fragment array summed in a loop with an index.
+- `gles-test builtins`:
+  - gl_FrontFacing with both windings, GL_CCW and GL_CW, in the default
+    framebuffer and an FBO, plus points and lines;
+  - two-sided stencil;
+  - continue;
+  - discard with blending, from a varying, and with depth (no depth
+    written where discarded);
+  - gl_FragCoord.xy, and .z with one and with eight varyings;
+  - mat2 and vec3[2] varyings;
+  - gl_PointCoord;
+  - colour masks on 565 and 4444.
+
 **16-bit depth (2026-11-23, `0036`, kernel `0038`):** Z16 resources are
 stored as 16-bit unorm instead of 32-bit float: half the size
 (`XD_DEPTH16_SIZE`), the clear depth an integer, the render job told by

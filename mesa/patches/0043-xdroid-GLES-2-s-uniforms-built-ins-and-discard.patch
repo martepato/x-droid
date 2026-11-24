@@ -1,0 +1,879 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 18:38:54 +0100
+Subject: [PATCH] xdroid: GLES 2's uniforms, built-ins and discard
+
+Uniforms past the 512 bytes of uniform registers, and dynamically
+indexed uniform arrays, come from a copy in memory whose address is
+pushed (2 KB of vertex uniforms, GLES 2's minimum, and more); the first
+uniforms stay pushed. An index past the array stays inside the copy.
+
+gl_FrontFacing from sr62 (1 for back faces; Apple's front_facing), a
+per-draw word swapping it for glFrontFace and forcing it for points and
+lines. gl_PointCoord is (0.5, 0.5): points are one pixel. gl_FragCoord
+as a system value with the upper-left origin and half-integer centres
+the hardware has (st/mesa asserted without those caps). gl_FragCoord.z
+with varyings: OUTPUT_SEL's tsp_unclamped_z_pres and the varying
+table's z entry (0x10c before G13, the varyings' sources one up, iOS's
+updateVaryingTable).
+
+Discard: the keep flag is the pixel's sample mask (0xffff; Apple's
+immediate read as fp16, 0x2400, discarded every pixel), the draw in the
+punch-through pass (opaque and fast punch-through ignore the discard).
+In a blending shader the discard stores the tile's own colour instead
+(Orchard's A10 finding), so blending and discard combine.
+
+Integer division and remainder: nir_lower_idiv, umul_high as imadd's
+64-bit product (Apple's mulhi), iabs as imax(x, -x).
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.h |   8 +-
+ src/gallium/drivers/xdroid/xd_draw.c    | 128 +++++++++++++---
+ src/gallium/drivers/xdroid/xd_gl.c      | 196 +++++++++++++++++++++++-
+ src/gallium/drivers/xdroid/xd_gl.h      |  13 ++
+ src/gallium/drivers/xdroid/xd_screen.c  |   9 ++
+ src/xdroid/compiler/xd_compile.c        |  18 +++
+ src/xdroid/compiler/xd_isel.c           |  89 ++++++++---
+ 7 files changed, 405 insertions(+), 56 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index c7bff2c..10bb987 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -12,10 +12,10 @@
+ #define XD_MAX_GLOBALS 32
+ /* constant buffer 0 per stage: up to four uniform loads of 32 words (the
+  * compiler's uniform operands reach half 255) */
+-#define XD_CB0_MAX     512
++#define XD_CB0_MAX     4096 /* a stage's uniforms (GLES 2: 128 vec4 vertex, 16 fragment) */
+ #define XD_ULOAD_WORDS 32  /* one uniform load (count 32 = 0) */
+ #define XD_RENAME_COPY_MAX (8 << 20) /* larger buffers rewritten mid-pass end the pass */
+-#define XD_MAX_VARYINGS 8  /* the varying table: 3 copies of 2 + 8 words in 0x80 bytes */
++#define XD_MAX_VARYINGS 8  /* the varying table: 3 copies of 3 + 8 words (xd_draw.c USC_PER_DRAW) */
+ 
+ struct xd_cb {
+    uint8_t data[XD_CB0_MAX];
+@@ -40,6 +40,7 @@ struct xd_context {
+    unsigned cull;                   /* PPP_CTRL cull mode */
+    bool flat_last;                  /* flat varyings from the last vertex (GL's convention) */
+    bool scissor_enable;             /* the rasterizer's scissor test */
++   bool front_ccw;                  /* GL's front faces wind counter-clockwise (st's view) */
+    struct pipe_scissor_state scissor; /* its rectangle (framebuffer pixels) */
+    bool offset_tri;                 /* GL_POLYGON_OFFSET_FILL */
+    float offset[3];                 /* glPolygonOffset's units, factor, then the clamp */
+@@ -64,7 +65,8 @@ struct xd_context {
+    uint32_t clear_rgba[4];
+    struct util_dynarray draws;      /* struct xd_draw */
+    struct util_dynarray pass_bufs;  /* struct pipe_resource *: buffers the draws read */
+-   struct util_dynarray retired;    /* struct xd_bo *: buffers' old storage the draws read */
++   struct util_dynarray retired;
++   struct util_dynarray uniforms;   /* the pass's uniform copies read from memory (xd_gl.c) */    /* struct xd_bo *: buffers' old storage the draws read */
+ };
+ 
+ static inline struct xd_context *
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 6461f37..1564de6 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -72,6 +72,9 @@ struct xd_gfx_shader {
+    uint8_t vary_kind[XD_MAX_VARYINGS];  /* ... and interpolation: 0 perspective, 1 flat,
+                                          * 2 noperspective (unknown: GL vertex shaders) */
+    unsigned ntex;  /* textures sampled (fragment) */
++   bool frag_z;    /* a fragment shader with varyings reads gl_FragCoord.z */
++   bool discards;  /* a fragment shader that discards */
++   struct xd_uniform_layout ul;  /* where its uniforms are pushed (OpenGL shaders) */
+    /* an OpenGL vertex shader (xd_gl.c): compiled per vertex layout */
+    nir_shader *gl_nir;
+    unsigned gl_attribs;
+@@ -92,7 +95,12 @@ struct xd_draw {
+    struct xd_gfx_shader *vs, *fs;
+    uint64_t vs_code_va;
+    unsigned vs_chunks;
+-   struct xd_cb vcb, fcb;
++   struct {                   /* push constants: the uniform registers' contents */
++      uint8_t data[XD_PUSH_MAX];
++      unsigned size;
++      int mem_ptr;            /* where the uniforms' memory address goes, or -1 */
++      uint32_t mem_off;       /* the uniforms' copy in the pass's uniform memory */
++   } vcb, fcb;
+    unsigned count, cull;
+    unsigned topo;             /* the VDM's primitive topology (Rogue's) */
+    bool psize;                /* points: the vertex's size after its varyings */
+@@ -146,26 +154,32 @@ static unsigned
+ put_varying_table(uint8_t *out, const struct xd_gfx_shader *fs)
+ {
+    unsigned n = 0, total = fs->nvary, src[XD_MAX_VARYINGS], off = 0;
+-   bool w = false;
++   bool w = false, z = fs->frag_z;
+ 
+    for (unsigned i = 0; i < fs->nvarys; ++i)
+       w |= fs->vary_kind[i] == 0;
++   /* coefficient registers: w's, z's (iOS's updateVaryingTable: a z input
++    * moves the varyings' sources up by one), then the varyings */
+    for (unsigned k = 0; k < 3; ++k) {
+       for (unsigned i = 0; i < fs->nvarys; ++i) {
+          if (fs->vary_kind[i] == k) {
+-            src[i] = 1 + off;
++            src[i] = 1 + z + off;
+             off += fs->vary_comps[i];
+          }
+       }
+    }
+    for (unsigned c = 0; c < 3; ++c) {
+-      uint32_t *t = (uint32_t *)out + c * (1 + w + fs->nvarys);
+-      unsigned slot = w;
++      uint32_t *t = (uint32_t *)out + c * (1 + w + z + fs->nvarys);
++      unsigned slot = w + z;
+ 
+       n = 0;
+-      t[n++] = (1 + total) | (w + total) << 8;
++      t[n++] = (1 + z + total) | (w + z + total) << 8;
+       if (w)
+          t[n++] = 0x0c;
++      /* z, after w (its slot the compiler's z_slot): 0x10c, iOS's word
++       * for GPUs before G13 (0x12c from there on), coefficient 1 */
++      if (z)
++         t[n++] = 0x10c | (unsigned)w << 16;
+       for (unsigned i = 0; i < fs->nvarys; ++i) {
+          unsigned kind = fs->vary_kind[i];
+ 
+@@ -230,9 +244,7 @@ collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *
+                if (instr->type == nir_instr_type_intrinsic &&
+                    nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_frag_coord &&
+                    (nir_def_components_read(&nir_instr_as_intrinsic(instr)->def) & 4)) {
+-                  mesa_loge("xdroid: a fragment shader with varyings that reads gl_FragCoord.z: "
+-                            "not yet");
+-                  return false;
++                  sh->frag_z = true;   /* its varying table entry (put_varying_table) */
+                }
+             }
+          }
+@@ -344,6 +356,33 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct
+    return v;
+ }
+ 
++/*
++ * A stage's push constants for a draw: the uniforms at the shader's
++ * layout (xd_gl.c), the room before them left to the caller (the vertex
++ * shader's draw block and attributes); uniforms the registers cannot hold
++ * or that are indexed come from a copy in the pass's uniform memory,
++ * whose address the flush puts at mem_ptr.
++ */
++static void
++push_uniforms(struct xd_context *ctx, const struct xd_gfx_shader *sh, const struct xd_cb *cb,
++              uint8_t *data, unsigned *size, int *mem_ptr, uint32_t *mem_off)
++{
++   const unsigned base = sh->ul.base;
++   const unsigned n = MIN2(cb->size, base < XD_PUSH_MAX ? XD_PUSH_MAX - base : 0);
++
++   memset(data, 0, base);
++   memcpy(data + base, cb->data, n);
++   *size = MAX2(base + n, sh->gl_nir ? 16 + 16 * sh->gl_attribs : 0);
++   *mem_ptr = sh->ul.mem_ptr;
++   *mem_off = 0;
++   if (sh->ul.mem_ptr >= 0) {
++      *size = MAX2(*size, (unsigned)sh->ul.mem_ptr + 8);
++      *mem_off = align(util_dynarray_num_elements(&ctx->uniforms, uint8_t), 16);
++      util_dynarray_resize(&ctx->uniforms, uint8_t, *mem_off + MAX2(cb->size, 16));
++      memcpy((uint8_t *)ctx->uniforms.data + *mem_off, cb->data, cb->size);
++   }
++}
++
+ /* the pass reads this buffer at the address recorded now (a write to it
+  * before the pass runs gets new storage: xd_buffer_map) */
+ static void
+@@ -413,6 +452,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+          xd_gl_normalize(nir);
+          sh->gl_nir = nir;
+          sh->gl_attribs = xd_gl_vertex_inputs(nir);
++         sh->ul = xd_gl_uniform_layout(nir);
+          if (sh->gl_attribs > 10) {
+             mesa_loge("xdroid: %u vertex attributes: at most 10 so far", sh->gl_attribs);
+             ralloc_free(nir);
+@@ -463,8 +503,12 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+    sh->nvarys = vary.nvarys;
+    memcpy(sh->vary_comps, vary.vary_comps, sizeof(vary.vary_comps));
+    memcpy(sh->vary_kind, vary.vary_kind, sizeof(vary.vary_kind));
++   sh->frag_z = vary.frag_z;
++   sh->discards = nir->info.stage == MESA_SHADER_FRAGMENT &&
++                  (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
+    sh->ntex = ntex;
+    sh->gl_fs = gl_fs;
++   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1 };
+    if (!xd_compile_gfx(pctx, nir, &sh->code, &sh->size, &sh->chunks)) {
+       ralloc_free(gl_fs);
+       FREE(sh);
+@@ -539,6 +583,7 @@ xd_create_rasterizer_state(struct pipe_context *pctx, const struct pipe_rasteriz
+    /* the provoking vertex for flat varyings: GL's last unless asked */
+    *cull |= rs->flatshade_first ? 0 : 1 << 8;
+    *cull |= rs->scissor ? 1 << 9 : 0;
++   *cull |= rs->front_ccw ? 1 << 10 : 0;
+    r->offset_tri = rs->offset_tri && (rs->offset_units != 0.0f || rs->offset_scale != 0.0f);
+    r->offset[0] = rs->offset_units;
+    r->offset[1] = rs->offset_scale;
+@@ -555,6 +600,7 @@ xd_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
+    xd_context(pctx)->cull = v & 3;
+    xd_context(pctx)->flat_last = v >> 8 & 1;
+    xd_context(pctx)->scissor_enable = v >> 9 & 1;
++   xd_context(pctx)->front_ccw = v >> 10 & 1;
+    xd_context(pctx)->offset_tri = r && r->offset_tri;
+    if (r)
+       memcpy(xd_context(pctx)->offset, r->offset, sizeof(r->offset));
+@@ -776,11 +822,9 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+       vl.points = info->mode == MESA_PRIM_POINTS;
+       for (unsigned i = 0; i < ctx->fs->nvarys && i < XD_GL_MAX_VARYINGS; ++i)
+          vl.vary_kind[i] = ctx->fs->vary_kind[i];
+-      if (!ctx->ve || ctx->ve->count < n ||
+-          16 + 16 * n + ctx->cb[MESA_SHADER_VERTEX].size > XD_CB0_MAX) {
+-         mesa_loge("xdroid: vertex layout missing or push constants over %u bytes "
+-                   "(elements %u, attributes %u, uniforms %u bytes)", XD_CB0_MAX,
+-                   ctx->ve ? ctx->ve->count : 0, n, ctx->cb[MESA_SHADER_VERTEX].size);
++      if (!ctx->ve || ctx->ve->count < n) {
++         mesa_loge("xdroid: vertex layout missing (elements %u, attributes %u)",
++                   ctx->ve ? ctx->ve->count : 0, n);
+          return;
+       }
+       for (unsigned a = 0; a < n; ++a) {
+@@ -861,7 +905,13 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+    const struct pipe_depth_stencil_alpha_state *dsa = ctx->dsa;
+    bool dtest = ctx->has_zs && dsa && dsa->depth_enabled;
+    uint32_t ispa = 0x0f00 | (dtest ? dsa->depth_func : PIPE_FUNC_ALWAYS) << 17 |
+-                   (dtest && dsa->depth_writemask ? 0 : 1u << 21) | (translucent ? 1u << 24 : 0) |
++                   (dtest && dsa->depth_writemask ? 0 : 1u << 21) |
++                   /* the pass type (bits 24-26): translucent for blending
++                    * (a discard there selects the tile's colour, xd_gl.c);
++                    * punch-through for an opaque shader that discards, as
++                    * the PowerVR driver (measured: opaque, 0, and fast
++                    * punch-through, 4, ignore the discard) */
++                   (translucent ? 1u << 24 : ctx->fs->discards ? 2u << 24 : 0) |
+                    (uint32_t)prims[info->mode].obj << 28;
+ 
+    /*
+@@ -919,7 +969,6 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+                     ctx->has_viewport ? ctx->viewport.scale[2] * (ctx->vs->gl_nir ? 2.0f : 1.0f)
+                                       : 1.0f },
+          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
+-         .vcb = ctx->cb[MESA_SHADER_VERTEX], .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
+          .count = draws[i].count, .flat_last = ctx->flat_last,
+          .topo = prims[info->mode].topo,
+          .psize = info->mode == MESA_PRIM_POINTS && ctx->vs->gl_nir,
+@@ -936,8 +985,22 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+ 
+       if (draws[i].count < prims[info->mode].min)
+          continue;
++      push_uniforms(ctx, ctx->vs, &ctx->cb[MESA_SHADER_VERTEX], d.vcb.data, &d.vcb.size,
++                    &d.vcb.mem_ptr, &d.vcb.mem_off);
++      push_uniforms(ctx, ctx->fs, &ctx->cb[MESA_SHADER_FRAGMENT], d.fcb.data, &d.fcb.size,
++                    &d.fcb.mem_ptr, &d.fcb.mem_off);
++      /* gl_FrontFacing: the hardware's front (sr62 clear) is a clockwise
++       * triangle as PPP_CTRL's cull mode 1 sees it, the one GL calls back
++       * with counter-clockwise fronts (xd_create_rasterizer_state);
++       * points and lines are front */
++      if (ctx->fs->ul.face >= 0) {
++         const uint32_t w = prims[info->mode].obj ? XD_FACE_ALWAYS
++                                                  : ctx->front_ccw ? XD_FACE_SWAP : 0;
++         memcpy(d.fcb.data + ctx->fs->ul.face, &w, 4);
++         d.fcb.size = MAX2(d.fcb.size, (unsigned)ctx->fs->ul.face + 4);
++      }
+       if (ctx->vs->gl_nir) {
+-         uint8_t blk[XD_CB0_MAX] = {0};
++         uint8_t blk[16 + 16 * 16];
+          uint64_t ib_va = 0;
+          uint32_t first = draws[i].start;
+          int32_t base = info->index_size ? draws[i].index_bias : 0;
+@@ -958,9 +1021,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+          memcpy(blk + 8, &first, 4);
+          memcpy(blk + 12, &base, 4);
+          memcpy(blk + 16, attrs, 16 * n);
+-         memcpy(blk + 16 + 16 * n, d.vcb.data, d.vcb.size);
+-         d.vcb.size += 16 + 16 * n;
+-         memcpy(d.vcb.data, blk, d.vcb.size);
++         memcpy(d.vcb.data, blk, 16 + 16 * n); /* before the uniforms (push_uniforms) */
+       } else if (draws[i].start) {
+          continue; /* the hardware's index list counts from vertex 0 */
+       }
+@@ -987,7 +1048,8 @@ put64(uint8_t *p, uint64_t v)
+    memcpy(p, &v, 8);
+ }
+ 
+-#define USC_PER_DRAW   0x100 /* vertex state program, fragment state program, varying block */
++#define USC_PER_DRAW   0x140 /* vertex state program, fragment state program, varying block
++                               * (3 copies of up to 1 + w + z + 8 words) */
+ #define PPP_PER_DRAW   0x800 /* PPP chunks (0x100), vertex (0x100) and fragment (0x200) constants,
+                               * texture states (0x500, 24 bytes each) and samplers (0x680,
+                               * 8 bytes each) */
+@@ -1063,7 +1125,11 @@ xd_draw_flush(struct xd_context *ctx)
+    vdm_size = align64(4 * (1 + 24 * ndraws + 3), 0x100);
+    ppp_base = vdm_size + 0x100;        /* the PPP terminate chunk sits in between */
+    usc = xd_bo_create(dev, MAX2(ndraws, 1) * USC_PER_DRAW, XD_HEAP_USC);
+-   stream = xd_bo_create(dev, ppp_base + ndraws * PPP_PER_DRAW + 0x10000, XD_HEAP_GENERAL);
++   /* the stream's tail: the scissor and depth-bias tables, then the
++    * uniforms read from memory */
++   const unsigned nuni = util_dynarray_num_elements(&ctx->uniforms, uint8_t);
++   stream = xd_bo_create(dev, ppp_base + ndraws * PPP_PER_DRAW + 2 * XD_RENDER_TABLE_SIZE +
++                                 align(nuni, 16) + 0x10000, XD_HEAP_GENERAL);
+    if (!usc || !stream) {
+       mesa_loge("xdroid: no memory for the render pass");
+       goto out;
+@@ -1078,6 +1144,9 @@ xd_draw_flush(struct xd_context *ctx)
+     * factor, clamp as floats, Rogue's) */
+    db_off = sc_off + XD_RENDER_TABLE_SIZE;
+    db_table = (float *)((uint8_t *)stream->map + db_off);
++   const uint64_t uni_off = db_off + XD_RENDER_TABLE_SIZE;
++   if (nuni)
++      memcpy((uint8_t *)stream->map + uni_off, ctx->uniforms.data, nuni);
+    {
+       uint32_t term[3] = { 0x02000000, (tx - 1) << 18 | (ty - 1), 0 };
+       memcpy((uint8_t *)stream->map + vdm_size, term, sizeof(term));
+@@ -1143,6 +1212,8 @@ xd_draw_flush(struct xd_context *ctx)
+ 
+       /* the vertex state program */
+       memcpy(pp + PPP_VCB, dr->vcb.data, dr->vcb.size);
++      if (dr->vcb.mem_ptr >= 0)
++         put64(pp + PPP_VCB + dr->vcb.mem_ptr, stream->va + uni_off + dr->vcb.mem_off);
+       off = put_uniform_loads(u, off, 0x03, vcb_va, dr->vcb.size);
+       /* launch bit 36: set by iOS for its vec4-varying pairs, clear otherwise */
+       put64(u + off, 0x1000f | (uint64_t)(dr->vs_chunks & 0xf) << 4 |
+@@ -1177,6 +1248,8 @@ xd_draw_flush(struct xd_context *ctx)
+                        dr->tex_state[t][1], dr->tex_state[t][2], dr->sampler[t]);
+       }
+       memcpy(pp + PPP_FCB, dr->fcb.data, dr->fcb.size);
++      if (dr->fcb.mem_ptr >= 0)
++         put64(pp + PPP_FCB + dr->fcb.mem_ptr, stream->va + uni_off + dr->fcb.mem_off);
+       off = put_uniform_loads(u, off, 0x03, fcb_va, dr->fcb.size);
+       put64(u + off, 0x9050f | (uint64_t)(dr->fs_chunks & 0xf) << 4 | (nv ? 0x8000 : 0) |
+                      1ull << 32 | (uint64_t)(fmain >> 6) << 38);
+@@ -1213,8 +1286,12 @@ xd_draw_flush(struct xd_context *ctx)
+          { 0x000000c0, 0xffff8000 | uniform_chunks(dr->fcb.size) |
+                           DIV_ROUND_UP(dr->ntex, 8) << 4 | DIV_ROUND_UP(dr->ntex, 4) << 9,
+            fs_prog | 1 << 2, nv ? vt : 0, nv ? vt_words - 1 : 0 },
+-         /* OUTPUT_SEL: the vertex's size, w (bit 16), a point size (bit 18) */
+-         { 0x00020000, (4 + nv + dr->psize) << 24 | 0x010000 | (dr->psize ? 1u << 18 : 0) },
++         /* OUTPUT_SEL: the vertex's size, w (bit 16), a point size (bit 18),
++          * z for the fragment shader (Rogue's tsp_unclamped_z_pres, bit 21:
++          * the TSP's data becomes w, z, the varyings, as the PowerVR
++          * driver's coefficient program and iOS's varying table count) */
++         { 0x00020000, (4 + nv + dr->psize) << 24 | 0x010000 | (dr->psize ? 1u << 18 : 0) |
++                          (nv && dr->fs->frag_z ? 1u << 21 : 0) },
+          /* ISPCTL (back words present), ISPA/ISPB front, ISPA/ISPB back */
+          { 0x0000001f, ispctl, dr->ispa[0], dr->ispb[0], dr->ispa[1], dr->ispb[1] },
+          /* the viewport (a0, m0 per axis): GL's, else the whole target y-down, as the lab */
+@@ -1407,6 +1484,7 @@ out:
+    util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r)
+       pipe_resource_reference(r, NULL);
+    util_dynarray_clear(&ctx->pass_bufs);
++   util_dynarray_clear(&ctx->uniforms);
+    util_dynarray_foreach(&ctx->retired, struct xd_bo *, b)
+       xd_bo_destroy(dev, *b);
+    util_dynarray_clear(&ctx->retired);
+@@ -1446,6 +1524,7 @@ xd_draw_init(struct xd_context *ctx)
+ 
+    util_dynarray_init(&ctx->draws, NULL);
+    util_dynarray_init(&ctx->pass_bufs, NULL);
++   util_dynarray_init(&ctx->uniforms, NULL);
+    util_dynarray_init(&ctx->retired, NULL);
+    p->create_vs_state = xd_create_gfx_state;
+    p->create_fs_state = xd_create_gfx_state;
+@@ -1478,5 +1557,6 @@ xd_draw_fini(struct xd_context *ctx)
+       pipe_sampler_view_reference(&ctx->fs_views[t], NULL);
+    util_dynarray_fini(&ctx->draws);
+    util_dynarray_fini(&ctx->pass_bufs);
++   util_dynarray_fini(&ctx->uniforms);
+    util_dynarray_fini(&ctx->retired);
+ }
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index bd823a1..4ed2982 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -38,22 +38,109 @@
+ #include "xd_gl.h"
+ 
+ struct uniform_lower {
+-   unsigned base_bytes;
++   struct xd_uniform_layout l;
++   unsigned size;     /* the uniforms' bytes */
+ };
+ 
++/* the bytes a uniform load reaches (packed storage: base and offset count
++ * 32-bit slots), and whether its offset is known */
++static unsigned
++uniform_end(nir_intrinsic_instr *intr, bool *direct)
++{
++   *direct = nir_src_is_const(intr->src[0]);
++   if (*direct)
++      return 4 * (nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[0])) +
++             intr->def.num_components * intr->def.bit_size / 8;
++   return 4 * (nir_intrinsic_base(intr) + MAX2(nir_intrinsic_range(intr), 1));
++}
++
++static bool
++scan_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   struct uniform_lower *ul = data;
++   bool direct;
++
++   if (intr->intrinsic == nir_intrinsic_load_front_face)
++      ul->l.face = 1;   /* marked */
++   if (intr->intrinsic != nir_intrinsic_load_uniform)
++      return false;
++   ul->size = MAX2(ul->size, uniform_end(intr, &direct));
++   if (!direct)
++      ul->l.mem_ptr = 1;   /* marked: an indexed array */
++   return false;
++}
++
++/*
++ * The uniforms' place: push constants after the shader's own block
++ * (the vertex shader's draw block and attributes), in the 512 bytes of
++ * uniform registers. Uniforms past those and dynamically indexed arrays
++ * come from a copy in memory, its address pushed first (mem_ptr), the
++ * uniforms after it. The same for every variant of a shader.
++ */
++struct xd_uniform_layout
++xd_gl_uniform_layout(nir_shader *nir)
++{
++   struct uniform_lower ul = { .l = { .mem_ptr = -1 } };
++
++   ul.l.base = nir->info.stage == MESA_SHADER_VERTEX ? 16 + 16 * xd_gl_vertex_inputs(nir) : 0;
++   ul.l.mem_ptr = 0;
++   ul.l.face = 0;
++   nir_shader_intrinsics_pass(nir, scan_uniform, nir_metadata_all, &ul);
++   /* gl_FrontFacing: a word first */
++   if (ul.l.face) {
++      ul.l.face = ul.l.base;
++      ul.l.base += 16;
++   } else {
++      ul.l.face = -1;
++   }
++   if (!ul.l.mem_ptr && ul.l.base + ul.size <= XD_PUSH_MAX) {
++      ul.l.mem_ptr = -1;
++   } else {
++      ul.l.mem_ptr = ul.l.base;
++      ul.l.base += 16;
++   }
++   return ul.l;
++}
++
+ static bool
+ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+    const struct uniform_lower *ul = data;
++   bool direct;
+ 
++   /* gl_FrontFacing: the compiler's (sr62 clear), swapped or forced by the
++    * draw's front-face word */
++   if (intr->intrinsic == nir_intrinsic_load_front_face && ul->l.face >= 0) {
++      b->cursor = nir_after_instr(&intr->instr);
++      nir_def *w = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = ul->l.face,
++                                          .range = 4);
++      /* (front ^ swap) | always, as 0/1 integers */
++      nir_def *x = nir_ixor(b, nir_b2i32(b, &intr->def), nir_iand_imm(b, w, XD_FACE_SWAP));
++      nir_def *f = nir_ine_imm(b, nir_ior(b, x, nir_ushr_imm(b, w, 1)), 0);
++      nir_def_rewrite_uses_after(&intr->def, f);
++      return true;
++   }
+    if (intr->intrinsic != nir_intrinsic_load_uniform)
+       return false;
+    b->cursor = nir_before_instr(&intr->instr);
+-   /* packed storage: base and offset count 32-bit slots */
+    nir_def *off = nir_imul_imm(b, intr->src[0].ssa, 4);
+-   nir_def *v = nir_load_push_constant(b, intr->def.num_components, intr->def.bit_size, off,
+-                                       .base = ul->base_bytes + 4 * nir_intrinsic_base(intr),
+-                                       .range = 4 * MAX2(nir_intrinsic_range(intr), 1));
++   nir_def *v;
++   const unsigned end = uniform_end(intr, &direct);
++   if (direct && ul->l.base + end <= XD_PUSH_MAX) {
++      v = nir_load_push_constant(b, intr->def.num_components, intr->def.bit_size, off,
++                                 .base = ul->l.base + 4 * nir_intrinsic_base(intr),
++                                 .range = 4 * MAX2(nir_intrinsic_range(intr), 1));
++   } else {
++      /* from memory: the offset kept inside the uniforms (GL leaves an
++       * index past the array undefined, the GPU must not fault) */
++      const unsigned bytes = intr->def.num_components * intr->def.bit_size / 8;
++      nir_def *ptr = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0), .base = ul->l.mem_ptr,
++                                            .range = 8);
++      nir_def *at = nir_iadd_imm(b, off, 4 * nir_intrinsic_base(intr));
++      at = nir_umin(b, at, nir_imm_int(b, ul->size > bytes ? ul->size - bytes : 0));
++      v = nir_load_global(b, nir_iadd(b, ptr, nir_u2u64(b, at)), 4, intr->def.num_components,
++                          intr->def.bit_size);
++   }
+    nir_def_replace(&intr->def, v);
+    return true;
+ }
+@@ -180,6 +267,22 @@ clip_minus_one(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    return true;
+ }
+ 
++/*
++ * gl_PointCoord: points are one pixel (max_point_size 1), so the only
++ * sample, at the pixel's centre, is the point's centre: (0.5, 0.5)
++ * exactly, as GL computes it.
++ */
++static bool
++point_coord(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_point_coord &&
++       intr->intrinsic != nir_intrinsic_load_point_coord_maybe_flipped)
++      return false;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def_replace(&intr->def, nir_imm_vec2(b, 0.5f, 0.5f));
++   return true;
++}
++
+ static bool
+ io_deref(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+@@ -309,6 +412,76 @@ lower_blend(nir_shader *nir, const struct xd_blend_key *bk)
+             (void *)bk);
+ }
+ 
++/*
++ * A discard in a blending shader (translucent pass): on the A10 the
++ * hardware discard dropped pixels it should keep when other objects shared
++ * the tile (Orchard, MESA.md "Discard in blending shaders keeps the tile's
++ * colour"; not reproduced on the A11, the same design assumed). So the
++ * shader stores the tile's own colour where it discards: the discard
++ * conditions gathered (straight-line code), the colour's store moved to
++ * the end, the tile read and selected there. Discards inside control flow
++ * keep the hardware discard.
++ */
++static void
++discard_to_select(nir_shader *nir)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_intrinsic_instr *stores[4];
++   nir_def *disc = NULL;
++   unsigned ns = 0;
++
++   if (exec_list_length(&impl->body) != 1)
++      return;
++   nir_block *block = nir_start_block(impl);
++   nir_builder b = nir_builder_create(impl);
++   nir_foreach_instr_safe(instr, block) {
++      if (instr->type != nir_instr_type_intrinsic)
++         continue;
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      b.cursor = nir_before_instr(instr);
++      nir_def *c;
++      switch (intr->intrinsic) {
++      case nir_intrinsic_terminate_if:
++      case nir_intrinsic_demote_if:
++         c = nir_b2i32(&b, intr->src[0].ssa);
++         break;
++      case nir_intrinsic_terminate:
++      case nir_intrinsic_demote:
++         c = nir_imm_int(&b, 1);
++         break;
++      case nir_intrinsic_store_output:
++         if (nir_intrinsic_io_semantics(intr).location == FRAG_RESULT_DATA0 && ns < 4)
++            stores[ns++] = intr;
++         continue;
++      default:
++         continue;
++      }
++      disc = disc ? nir_ior(&b, disc, c) : c;
++      nir_instr_remove(instr);
++   }
++   if (!disc)
++      return;
++   for (unsigned i = 0; i < ns; ++i) {
++      nir_intrinsic_instr *st = stores[i];
++      nir_def *v = st->src[0].ssa, *ch[4];
++      nir_io_semantics sem = nir_intrinsic_io_semantics(st);
++
++      nir_instr_remove(&st->instr);
++      b.cursor = nir_after_block(block);
++      sem.fb_fetch_output = true;
++      nir_def *tile = nir_load_output(&b, 4, v->bit_size, nir_imm_int(&b, 0),
++                                      .dest_type = nir_intrinsic_src_type(st),
++                                      .io_semantics = sem);
++      nir_def *off = nir_ine_imm(&b, disc, 0);
++      for (unsigned c = 0; c < v->num_components; ++c)
++         ch[c] = nir_bcsel(&b, off, nir_channel(&b, tile, nir_intrinsic_component(st) + c),
++                           nir_channel(&b, v, c));
++      nir_def *sel = nir_vec(&b, ch, v->num_components);
++      nir_builder_instr_insert(&b, &st->instr);
++      nir_src_rewrite(&st->src[0], sel);
++   }
++}
++
+ /*
+  * The 16-bit packed colour buffers (565, 4444, 5551): the render job's
+  * end-of-tile store copies tile bytes (the PBE's selects pick bytes; it
+@@ -420,18 +593,27 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
+    struct uniform_lower ul = { 0 };
+ 
+    xd_gl_normalize(nir);
+-   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on)
++   ul.l = xd_gl_uniform_layout(nir);
++   {
++      struct uniform_lower scan = { 0 };
++      nir_shader_intrinsics_pass(nir, scan_uniform, nir_metadata_all, &scan);
++      ul.size = scan.size;
++   }
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on) {
+       lower_blend(nir, bk);
++      discard_to_select(nir);
++   }
+    if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->tile == XD_TILE_PACK16)
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_pack16, nir_metadata_control_flow,
+                (void *)&bk->format);
+    if (nir->info.stage == MESA_SHADER_VERTEX) {
+-      ul.base_bytes = 16 + 16 * xd_gl_vertex_inputs(nir);
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_input, nir_metadata_control_flow,
+                (void *)vl);
+    }
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniform, nir_metadata_control_flow, &ul);
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, drop_output, nir_metadata_control_flow, NULL);
++   if (nir->info.stage == MESA_SHADER_FRAGMENT)
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, point_coord, nir_metadata_control_flow, NULL);
+    if (nir->info.stage == MESA_SHADER_VERTEX)
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass, clip_minus_one, nir_metadata_control_flow,
+                NULL);
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+index 6df78e3..0858ce8 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.h
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -52,6 +52,19 @@ unsigned xd_gl_vertex_inputs(const struct nir_shader *nir);
+ /* vertex formats the pulling converts (others: u_vbuf translates them first) */
+ bool xd_gl_vertex_format_supported(enum pipe_format f);
+ /* st/mesa's NIR (io_lowered) into the form x-droid's compiler takes */
++/* where a shader's uniforms are pushed (xd_gl.c) */
++#define XD_PUSH_MAX 512   /* the uniform registers: 256 halves */
++struct xd_uniform_layout {
++   unsigned base;   /* push offset of the first uniform */
++   int mem_ptr;     /* push offset of the uniforms' memory address, or -1: all pushed */
++   int face;        /* push offset of the front-face word (XD_FACE_*), or -1 */
++};
++/* the front-face word: the hardware's front (sr62 clear) is GL's back, or
++ * the primitive has no face (points, lines: always front) */
++#define XD_FACE_SWAP   1u
++#define XD_FACE_ALWAYS 2u
++struct xd_uniform_layout xd_gl_uniform_layout(struct nir_shader *nir);
++
+ void xd_gl_prepare(struct nir_shader *nir, const struct xd_vertex_layout *vl,
+                    const struct xd_blend_key *bk);
+ 
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 187a14a..db394a4 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -279,6 +279,15 @@ xd_init_caps(struct xd_screen *screen)
+    caps->max_vertex_buffers = 16;
+    caps->max_vertex_element_src_offset = 2047;
+    caps->packed_uniforms = true;
++   /* gl_FrontFacing as load_front_face (sr62), gl_PointCoord as
++    * load_point_coord (xd_gl.c) */
++   caps->fs_face_is_integer_sysval = true;
++   /* gl_FragCoord: the pixel from sr80/81 + 0.5, row 0 at the top (st/mesa
++    * flips y for GL's lower-left origin) */
++   caps->fs_position_is_sysval = true;
++   caps->fs_coord_origin_upper_left = true;
++   caps->fs_coord_pixel_center_half_integer = true;
++   caps->fs_point_is_sysval = true;
+    /* EGL_EXT_image_dma_buf_import: render into other drivers' buffers (resource_from_handle) */
+    caps->dmabuf = DRM_PRIME_CAP_IMPORT; /* load_uniform in 32-bit slots: push constants (xd_gl.c) */
+    /* OpenGL ES 2.0 (st/mesa): its required extensions, GLSL ES 1.00 */
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+index 3fc5e35..c4cf0cb 100644
+--- a/src/xdroid/compiler/xd_compile.c
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -21,6 +21,7 @@ const nir_shader_compiler_options xd_nir_options = {
+    .lower_flrp32 = true,
+    .lower_fmod = true,
+    .lower_isign = true,
++   .lower_iabs = true, /* keeps imax(x, -x) from turning back into iabs */
+    .lower_fsign = true,
+    .lower_uadd_carry = true,
+    .lower_usub_borrow = true,
+@@ -147,6 +148,19 @@ fold_input_f2f16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+  * last optimisation, which would fold them back (vertex attributes of
+  * normalized and scaled formats, xdroid's gallium driver).
+  */
++/* iabs as imax(x, -x) (nir_lower_idiv's signed division uses it; NIR's
++ * own rule for lower_iabs is in the late algebraic pass) */
++static bool
++lower_iabs(nir_builder *b, nir_alu_instr *alu, void *data)
++{
++   if (alu->op != nir_op_iabs)
++      return false;
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
++   nir_def_replace(&alu->def, nir_imax(b, x, nir_ineg(b, x)));
++   return true;
++}
++
+ static bool
+ lower_small_int_convert(nir_builder *b, nir_alu_instr *alu, void *data)
+ {
+@@ -237,6 +251,10 @@ xd_preprocess_nir(nir_shader *nir)
+    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+    optimize(nir);
++   /* integer division and remainder: NIR's reciprocal method (frcp and
++    * umul_high, which is imadd's 64-bit product) */
++   NIR_PASS(_, nir, nir_lower_idiv, &(nir_lower_idiv_options){ 0 });
++   NIR_PASS(_, nir, nir_shader_alu_pass, lower_iabs, nir_metadata_control_flow, NULL);
+    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+    optimize(nir);
+    NIR_PASS(_, nir, nir_shader_alu_pass, lower_small_int_convert, nir_metadata_control_flow, NULL);
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index d53cb90..3ca5754 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -83,7 +83,7 @@ struct isel {
+    unsigned tile_bits; /* its components' size (32: r0-r3, 16: r0l-r1h) */
+    bool has_cf;       /* the program has control flow */
+    int vertex_id;
+-   int keep; /* discard: the keep variable (0 or Apple's 0x2400), -1 without */
++   int keep; /* discard: the keep variable (a sample mask: 0 or 0xffff), -1 without */
+    unsigned z_slot;
+ };
+ 
+@@ -210,6 +210,7 @@ mov_imm(struct isel *c, uint32_t v, unsigned bits)
+ 
+ static xd_ref reg_of(struct isel *c, struct val *v, nir_instr *user);
+ static void select_tex(struct isel *c, nir_tex_instr *tex);
++static void emit_discard(struct isel *c, bool pin_r0);
+ static unsigned emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y,
+                             unsigned bits, nir_instr *user);
+ 
+@@ -799,6 +800,22 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+       return;
+    }
+ 
++   case nir_op_umul_high: {
++      /* the 64-bit product's high half: imadd with a 64-bit destination
++       * (byte 4 0e) and unsigned sources, Apple's mulhi(uint, uint):
++       * 8e 00 c0 ca 0e 00 (signed: byte 5 18) */
++      if (bits != 32)
++         break;
++      struct xd_ins t = {.op = XD_OP_IMAD, .nr_srcs = 3};
++      t.src[0] = reg_of(c, srcv, user);
++      t.src[1] = reg_of(c, get(c, &alu->src[1], user), user);
++      t.src[2] = xd_imm(0, 0);
++      unsigned p = push_def(c, &t, 64);
++      *dstv = ssa_val(p, 32);
++      dstv->offset = 2;
++      return;
++   }
++
+    case nir_op_imul:
+       if (bits == 64) {
+          /* an index (32 bits extended) times a stride: deferred */
+@@ -1064,6 +1081,17 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
+       return;
+    }
+ 
++   case nir_intrinsic_load_front_face: {
++      /* sr62 is 1 for a back-facing triangle, 0 otherwise (Apple's
++       * front_facing: get_sr 62, then u[sr62] for ff ? u[0] : u[1]); the
++       * GL driver corrects it per draw for glFrontFace and points/lines */
++      struct val back = {.kind = VAL_SR, .bits = 32, .sr = 62, .moved = -1};
++      struct val one = {.kind = VAL_CONST, .bits = 32, .value = 1, .moved = -1};
++      struct val zero = {.kind = VAL_CONST, .bits = 32, .value = 0, .moved = -1};
++      set_ssa(c, &intr->def, emit_select(c, &back, &zero, &one, 32, &intr->instr));
++      return;
++   }
++
+    case nir_intrinsic_load_frag_coord:
+       for (unsigned i = 0; i < 4; ++i)
+          *val_of(c, &intr->def, i) =
+@@ -1547,6 +1575,33 @@ select_if(struct isel *c, nir_if *nif)
+    emit_mask(c, XD_MASK_POP, 1);
+ }
+ 
++/*
++ * The discard (Apple's fs_discard): the keep flag's low half to the
++ * hardware, between wait_pix 01 and 58 01, before the colour's store.
++ * With a tile read it comes after the read, as Apple's compiler orders a
++ * discard with [[color(0)]] (wait 00c2, wait 08, the read, wait 01,
++ * c1 fe RR 23, 58 01, the blend, wait 04, the store), the flag in any
++ * register (r4l there), the tile in r0-r3.
++ */
++static void
++emit_discard(struct isel *c, bool pin_r0)
++{
++   unsigned k = new_ssa(c, 16);
++   if (pin_r0)
++      c->s->ssa_fixed[k] = 0;
++   struct xd_ins m = {.op = XD_OP_MOV, .nr_srcs = 1};
++   m.src[0] = xd_ssa_part(c->keep, 16, 0);
++   m.dst = xd_ssa(k, 16);
++   push(c, &m);
++   struct xd_ins w01 = {.op = XD_OP_WAIT_PIX, .label = 0x00000148};
++   push(c, &w01);
++   struct xd_ins sm = {.op = XD_OP_SAMPLE_MASK, .nr_srcs = 1};
++   sm.src[0] = xd_ssa(k, 16);
++   push(c, &sm);
++   struct xd_ins w58 = {.op = XD_OP_WAIT_PIX, .label = 0x00000158};
++   push(c, &w58);
++}
++
+ static void
+ select_loop(struct isel *c, nir_loop *loop)
+ {
+@@ -1967,10 +2022,12 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+          }
+       }
+       if (discards) {
+-         /* Apple's keep value: fp16 0.015625 (0x2400), 0 to discard */
++         /* the keep flag is the pixel's sample mask (bit 0 the one
++          * sample; measured on the GPU 2026-11-24: 0x2400, the fp16 reading
++          * of Apple's immediate 01, discarded every pixel), 0 to discard */
+          c.keep = new_ssa(&c, 32);
+          struct xd_ins t = {.op = XD_OP_MOV_IMM, .nr_srcs = 1};
+-         t.src[0] = xd_imm(0x2400, 32);
++         t.src[0] = xd_imm(0xffff, 32);
+          t.dst = xd_ssa(c.keep, 32);
+          push(&c, &t);
+       }
+@@ -1984,25 +2041,9 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+        * colour from r0 (fixed), wait_pix [00c2 without discard] 0c, the
+        * tile store (BGRA8Unorm; fp32 colour 09 02 .. f2 ff, fp16 .. f0 ff) */
+       struct xd_ins w00 = {.op = XD_OP_WAIT_PIX, .label = 0x00c20048};
+-      if (c.keep >= 0 && c.tile >= 0) {
+-         fail(&c, NULL, "discard with blending");
+-         c.keep = -1;
+-      }
+-      if (c.keep >= 0) {
+-         unsigned k = new_ssa(&c, 16);
+-         s->ssa_fixed[k] = 0;
+-         struct xd_ins m = {.op = XD_OP_MOV, .nr_srcs = 1};
+-         m.src[0] = xd_ssa_part(c.keep, 16, 0);
+-         m.dst = xd_ssa(k, 16);
+-         push(&c, &m);
+-         struct xd_ins w01 = {.op = XD_OP_WAIT_PIX, .label = 0x00000148};
++      if (c.keep >= 0 && c.tile < 0) {
+          push(&c, &w00);
+-         push(&c, &w01);
+-         struct xd_ins sm = {.op = XD_OP_SAMPLE_MASK, .nr_srcs = 1};
+-         sm.src[0] = xd_ssa(k, 16);
+-         push(&c, &sm);
+-         struct xd_ins w58 = {.op = XD_OP_WAIT_PIX, .label = 0x00000158};
+-         push(&c, &w58);
++         emit_discard(&c, true);
+       }
+       unsigned cbits = 32;
+       for (unsigned i = 0; i < 4; ++i)
+@@ -2049,11 +2090,15 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+          push(&c, &t);
+       }
+       if (c.tile >= 0) {
++         /* a discard with a tile read: between the read and the store, as
++          * Apple's (only ALU work moves across it) */
++         if (c.keep >= 0)
++            emit_discard(&c, false);
+          struct xd_ins w04 = {.op = XD_OP_WAIT_PIX, .label = 0x00000448};
+          push(&c, &w04);
+       } else {
+          if (c.keep < 0)
+-            push(&c, &w00);
++            push(&c, &w00);   /* (with a discard: issued before it) */
+          struct xd_ins w1 = {.op = XD_OP_WAIT_PIX, .label = 0x00000c48};
+          push(&c, &w1);
+       }
+-- 
+2.54.0 (Apple Git-157)
+

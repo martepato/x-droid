@@ -2409,8 +2409,13 @@ vec2 uv):
   `ProgramVaryingTable::updateVaryingTable` `0x209ef3e3c`; checked on the
   GPU with up to eight varyings): header (bits 0-6 and 8-14: 1 + varying
   components), then one word per fragment iteration: the position's w
-  `0x0c` (slot in bits 16-22); z `0x10c`/`0x12c` (device-dependent) |
-  slot << 16; a varying = components - 1 (bits 0-1) | shade model (bits
+  `0x0c` (slot in bits 16-22); z `0x10c`/`0x12c` | slot << 16 (iOS picks
+  by a device value below or from `0xd0000`, the GPU generation: `0x10c`
+  before G13, so the A11's; checked on the GPU 2026-11-24). A z input
+  adds one to both header counts and moves every varying's coefficient
+  source up by one (z is coefficient 1), and needs OUTPUT_SEL's
+  tsp_unclamped_z_pres (bit 21), as Mesa's PowerVR driver sets it: the
+  TSP's data is then w, z, the varyings; a varying = components - 1 (bits 0-1) | shade model (bits
   2-3: 3 = smooth, flat = the provoking vertex 0-2) | perspective (bit 4)
   | coefficient register (bits 8-14) | slot (bits 16-22). Three copies,
   one per provoking vertex (`fillVITBuffer`); the PDS-state chunk's last
