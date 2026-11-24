@@ -1,0 +1,353 @@
+From 1f1e207f398e9f8335171465cbcd9afef2931b72 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 24 Nov 2026 22:11:35 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: restart the GPU firmware
+ after a hung job
+
+A render or compute job that did not complete stopped all further jobs
+until the next kernel: under Android one bad shader or buffer would
+freeze every client. The kexec path already shows that the firmware
+recovers from such a hang when it is stopped and booted again with
+fresh init data. pvr_apple_restart() does the same in place:
+
+ - log the GPU MMU's fault record (pending, status, info), while the
+   GPU still has power;
+ - stop the firmware as pvr_apple_shutdown() does (Fender power state
+   0, RTKit shut down, the run bit cleared). A hung firmware does not
+   acknowledge RTKit's shutdown (-ETIMEDOUT): RTKit is then
+   re-initialized by hand, as x-droid's gfx-kf restart does;
+ - copy a clean firmware image into the window (kept from probe). The
+   coprocessor's run changed the image's data, and booting from that
+   timed out in RTKit;
+ - boot it (pvr_apple_power_on()), write new init data and run the
+   boot's clear job into the boot framebuffer, whose structures client
+   frames build on (pvr_apple_run_base_job(), split from the
+   self-test).
+
+The restart runs from a worker: a synchronous job runs in its client's
+ioctl, and killing the client during the restart broke RTKit's
+interruptible boot wait (-ERESTARTSYS), which left the GPU wedged.
+
+A client whose job hung gets no more GPU time: its later synchronous
+jobs fail with -EIO at once (pvr_file.apple_hung), and a context's
+scheduled jobs are cancelled through its entity's guilty flag. Each
+hang costs about 2 s (the job's 1 s timeout and RTKit's shutdown
+timeout), so a client that kept submitting faulting frames would
+otherwise stall everyone.
+
+The failed job's client gets -ETIMEDOUT; the GPU stays wedged only if
+the restart fails too. Checked with a client that leaves its depth
+pages unmapped (an MMU fault in the 3D pass): three rounds of one hang
+and one restart each, with a normal suite, prim, and two concurrent
+clients right after each.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c  | 182 +++++++++++++++++++++--
+ drivers/gpu/drm/imagination/pvr_device.h |   6 +
+ 2 files changed, 178 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index 7f3797f9a..bf28583d1 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -109,6 +109,8 @@ struct pvr_apple {
+ 	void *win;
+ 	dma_addr_t win_dma;
+ 	size_t win_next;	/* RTKit buffers are carved after the image */
++	const void *fw_image;	/* the firmware image, for a restart (pvr_apple_restart()) */
++	size_t fw_size;
+ 	void *heap;
+ 	dma_addr_t heap_dma;
+ 
+@@ -335,6 +337,9 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
+ 	memset(apple->win, 0, GFX_WIN_SIZE);
+ 	memcpy(apple->win, fw->data, fw->size);
+ 	apple->win_next = ALIGN(APPLE_FW_RUNTIME, SZ_16K);
++	/* a restart boots the coprocessor from a clean image again */
++	apple->fw_image = devm_kmemdup(dev, fw->data, fw->size, GFP_KERNEL);
++	apple->fw_size = apple->fw_image ? fw->size : 0;
+ 	dev_info(dev, "%s (%zu bytes) in window %pad, heap %pad\n", name, fw->size,
+ 		 &apple->win_dma, &apple->heap_dma);
+ 	release_firmware(fw);
+@@ -563,6 +568,9 @@ static int pvr_apple_cube_thread(void *data)
+ }
+ 
+ /* GPU MMU registers the firmware programs the roots with (fw 0x19abe) */
++#define GPU_MMU_FAULT_PENDING	0x17018
++#define GPU_MMU_FAULT_STATUS	0x17028
++#define GPU_MMU_FAULT_INFO	0x17040		/* 64-bit: valid, type, unit, context, address */
+ #define GPU_MMU_CTX		0x17030		/* context number */
+ #define GPU_MMU_ROOT		0x17038		/* that context's root >> 12 */
+ /* and invalidates the TLB with (fw 0x16288): 0x7ff, then bit 0 of the status */
+@@ -841,15 +849,16 @@ static void pvr_apple_vm_probe(struct pvr_apple *apple, u32 *k)
+  * self-test. 1: a full-screen clear to (0.6, 0.2, 1, 1), read back as
+  * x2r10g10b10 0xe66337ff; 2: the cube's frame 0 on white, then the thread.
+  */
+-static int pvr_apple_selftest_run(struct pvr_apple *apple, const struct gfx_target *t,
+-				  size_t fb_size)
++/*
++ * Run the kernel's job that the init data queued (frame 0: the tiler, then
++ * the 3D command). Its structures stay in the heap for client frames, which
++ * rewrite only their per-render part (gfx_client_frame()).
++ */
++static int pvr_apple_run_base_job(struct pvr_apple *apple, s64 *ta_us, s64 *d3_us)
+ {
+-	const u32 want = 0xe66337ff;
+-	s64 ta_us, d3_us;
+-	u32 px[3], *fb;
+-	int err, i;
++	int err;
+ 
+-	err = pvr_apple_wait_word(apple, GFX_TA_DONE_OFF, GFX_TA_DONE_VAL, &ta_us);
++	err = pvr_apple_wait_word(apple, GFX_TA_DONE_OFF, GFX_TA_DONE_VAL, ta_us);
+ 	if (!err)
+ 		err = pvr_apple_wait_retired(apple);
+ 	if (err)
+@@ -857,7 +866,7 @@ static int pvr_apple_selftest_run(struct pvr_apple *apple, const struct gfx_targ
+ 	WRITE_ONCE(*(u32 *)(apple->heap + GFX_RING_IDX(1) + 0x20), 1);
+ 	err = pvr_apple_doorbell(apple);
+ 	if (!err)
+-		err = pvr_apple_wait_word(apple, GFX_3D_DONE_OFF, GFX_3D_DONE_VAL, &d3_us);
++		err = pvr_apple_wait_word(apple, GFX_3D_DONE_OFF, GFX_3D_DONE_VAL, d3_us);
+ 	if (!err)
+ 		err = pvr_apple_wait_retired(apple);
+ 	if (err)
+@@ -866,6 +875,20 @@ static int pvr_apple_selftest_run(struct pvr_apple *apple, const struct gfx_targ
+ 	/* the kernel's job and its structures are in the heap: client frames can follow */
+ 	apple->next_frame = 1;
+ 	apple->base_job = true;
++	return 0;
++}
++
++static int pvr_apple_selftest_run(struct pvr_apple *apple, const struct gfx_target *t,
++				  size_t fb_size)
++{
++	const u32 want = 0xe66337ff;
++	s64 ta_us, d3_us;
++	u32 px[3], *fb;
++	int err, i;
++
++	err = pvr_apple_run_base_job(apple, &ta_us, &d3_us);
++	if (err)
++		return err;
+ 
+ 	if (pvr_apple_selftest >= 2) {
+ 		dev_info(apple->dev,
+@@ -1087,6 +1110,133 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
+ 	return 0;
+ }
+ 
++/*
++ * After a job that did not complete: restart the GPU firmware as a kexec
++ * does, without one. Stop it as pvr_apple_shutdown() does (Fender power
++ * state 0, RTKit shut down, which also re-initializes RTKit; the run bit
++ * cleared), copy its image into the window again (the run changed its
++ * data; booted from that, RTKit timed out, -62), boot it
++ * (pvr_apple_power_on()), give it fresh init data
++ * and run the boot's clear job into the boot framebuffer, whose structures
++ * client frames build on. The failed job's client gets its error; the
++ * others carry on. Called under job_lock; on failure the GPU stays wedged.
++ */
++static int pvr_apple_restart(struct pvr_apple *apple)
++{
++	const u32 clear_rgba[4] = { gfx_f32_ratio(6, 10), gfx_f32_ratio(2, 10),
++				    gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
++	struct pvr_device *pvr_dev = apple->pvr_dev;
++	struct gfx_target t = {};
++	dma_addr_t root;
++	size_t fb_size = 0;
++	s64 init_us, ta_us, d3_us;
++	u64 msg;
++	int err;
++
++	if (!apple->initialized || pvr_apple_heap_tables || !apple->fw_image)
++		return -ENODEV;
++	dev_warn(apple->dev, "restarting the GFX firmware\n");
++	apple->base_job = false;
++	if (apple->booted) {
++		int perr, serr = -EIO;
++
++		/* the MMU's fault record (GPU.md: pending, status, info), while the GPU is powered */
++		dev_warn(apple->dev, "GPU MMU fault: pending %#x, status %#x, info %#010x%08x\n",
++			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_PENDING),
++			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_STATUS),
++			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_INFO + 4),
++			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_INFO));
++		apple->booted = false;
++		perr = pvr_apple_request_power_state(apple, 0);
++		/*
++		 * A hung firmware may not answer RTKit's shutdown: then RTKit is
++		 * reset by hand (apple_rtkit_shutdown() re-initializes it only
++		 * when the firmware acknowledged), as x-droid's gfx-kf restart
++		 * does.
++		 */
++		if (apple_rtkit_is_running(apple->rtk) && !apple_rtkit_is_crashed(apple->rtk))
++			serr = apple_rtkit_shutdown(apple->rtk);
++		if (serr)
++			apple_rtkit_reinit(apple->rtk);
++		pvr_apple_stop(apple);
++		dev_warn(apple->dev, "GFX firmware stopped: Fender state 0 %d, RTKit shutdown %d\n",
++			 perr, serr);
++	}
++	pvr_apple_unmap_runs(apple);
++	/*
++	 * The coprocessor ran out of the window: its image's data and the
++	 * runtime area after it changed. A kexec'd kernel copies the image in
++	 * afresh, and so does this; RTKit's buffers (carved after the runtime
++	 * area) are requested again at boot.
++	 */
++	memset(apple->win, 0, GFX_WIN_INIT);
++	memcpy(apple->win, apple->fw_image, apple->fw_size);
++	apple->win_next = ALIGN(APPLE_FW_RUNTIME, SZ_16K);
++	err = pvr_apple_power_on(pvr_dev);
++	if (err)
++		return err;
++
++	memset(apple->win + GFX_WIN_INIT, 0, GFX_WIN_SIZE - GFX_WIN_INIT);
++	memset(apple->heap, 0, APPLE_HEAP_SIZE);
++	apple->events = 0;
++	msg = gfx_layout_init(apple->win, apple->heap, apple->win_dma, apple->heap_dma);
++	root = pvr_vm_get_page_table_root_addr(pvr_dev->kernel_vm_ctx);
++	gfx_layout_set_gpu_root(apple->heap, root);
++	apple->vm_root = root;
++	err = pvr_apple_fb_target(apple, &t, &fb_size);
++	if (err)
++		return err;
++	gfx_job_clear(apple->heap, apple->heap_dma, &t, clear_rgba);
++	err = pvr_apple_map_job(apple);
++	if (err)
++		return err;
++	gfx_compute_init(apple->heap, GFX_COMPUTE_BASE, GFX_RING2_ENT);
++	apple->next_compute = 0;
++	wmb();
++
++	err = apple_rtkit_send_message(apple->rtk, EP_AGX_INIT, msg, NULL, false);
++	if (!err)
++		err = pvr_apple_wait_word(apple, HEAP_T_INIT_DONE, 1, &init_us);
++	if (!err)
++		err = pvr_apple_run_base_job(apple, &ta_us, &d3_us);
++	if (err)
++		return err;
++	dev_warn(apple->dev, "GFX firmware restarted: init %lld us, clear %lld + %lld us\n",
++		 init_us, ta_us, d3_us);
++	return 0;
++}
++
++struct pvr_apple_restart_work {
++	struct work_struct work;
++	struct pvr_apple *apple;
++	int err;
++};
++
++static void pvr_apple_restart_fn(struct work_struct *work)
++{
++	struct pvr_apple_restart_work *r = container_of(work, struct pvr_apple_restart_work, work);
++
++	r->err = pvr_apple_restart(r->apple);
++}
++
++/*
++ * Restart the firmware after a hung job, from a worker: a synchronous job
++ * runs in its client's ioctl, and a signal (the client killed while it
++ * waited) broke RTKit's interruptible boot wait (-ERESTARTSYS), which left
++ * the GPU wedged for everyone. Called under job_lock. Return: whether the
++ * GPU is usable again.
++ */
++static bool pvr_apple_recover(struct pvr_apple *apple)
++{
++	struct pvr_apple_restart_work r = { .apple = apple };
++
++	INIT_WORK_ONSTACK(&r.work, pvr_apple_restart_fn);
++	queue_work(system_dfl_wq, &r.work);
++	flush_work(&r.work);
++	destroy_work_on_stack(&r.work);
++	return !r.err;
++}
++
+ /**
+  * pvr_apple_shutdown() - Stop the GPU firmware for a reboot or kexec
+  * @pvr_dev: Target device.
+@@ -1254,8 +1404,8 @@ static int pvr_apple_render(struct pvr_apple *apple, struct pvr_vm_context *vm_c
+ 		gfx_client_frame(apple->heap, k, t, rgba, stream_va, target_va);
+ 		err = pvr_apple_run_frame(apple, k, &ta_us, &d3_us);
+ 		if (err) {
+-			apple->wedged = true;
+ 			dev_err(apple->dev, "client render (frame %u) did not complete: %d\n", k, err);
++			apple->wedged = !pvr_apple_recover(apple);
+ 		} else {
+ 			dev_dbg(apple->dev, "client render %ux%u (frame %u): tiler %lld us, 3D %lld us\n",
+ 				t->width, t->height, k, ta_us, d3_us);
+@@ -1337,10 +1487,10 @@ static int pvr_apple_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_
+ 		if (!err)
+ 			err = pvr_apple_wait_retired(apple);
+ 		if (err) {
+-			apple->wedged = true;
+ 			dev_err(apple->dev, "client compute job (run %u, stream %#llx) did not complete: %d\n",
+ 				k, stream_va, err);
+ 			pvr_apple_compute_dump(apple);
++			apple->wedged = !pvr_apple_recover(apple);
+ 		} else {
+ 			dev_dbg(apple->dev, "client compute job (run %u): %lld us\n", k, us);
+ 		}
+@@ -1401,6 +1551,9 @@ static struct dma_fence *pvr_apple_run_job(struct drm_sched_job *sched_job)
+ 	else if (!err)
+ 		err = pvr_apple_render(apple, job->vm_ctx, &job->t, job->rgba, job->stream_va,
+ 				       job->target_va);
++	/* a job that hung the GPU: the context's later jobs are cancelled (its entity's guilty flag) */
++	if (err == -ETIMEDOUT && sched_job->entity && sched_job->entity->guilty)
++		atomic_set(sched_job->entity->guilty, 1);
+ 	if (err)
+ 		dma_fence_set_error(fence, err);
+ 	dma_fence_signal(fence);
+@@ -1625,11 +1778,15 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+ 		}
+ 		if (job.sync_ops.count)
+ 			return -EINVAL;
++		if (atomic_read(&pvr_file->apple_hung))
++			return -EIO;
+ 		vm_ctx = pvr_vm_context_lookup(pvr_file, c.vm_context_handle);
+ 		if (!vm_ctx)
+ 			return -EINVAL;
+ 		err = pvr_apple_compute(apple, vm_ctx, c.stream_va);
+ 		pvr_vm_context_put(vm_ctx);
++		if (err == -ETIMEDOUT)
++			atomic_set(&pvr_file->apple_hung, 1);
+ 		return err;
+ 	}
+ 	/* the 64-byte command (no depth buffer) or the whole one */
+@@ -1654,11 +1811,16 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+ 
+ 	if (job.sync_ops.count)
+ 		return -EINVAL;
++	/* a client whose job hung the GPU gets no more time on it: each hang costs about 2 s */
++	if (atomic_read(&pvr_file->apple_hung))
++		return -EIO;
+ 	vm_ctx = pvr_vm_context_lookup(pvr_file, r.vm_context_handle);
+ 	if (!vm_ctx)
+ 		return -EINVAL;
+ 	err = pvr_apple_render(apple, vm_ctx, &t, r.clear_rgba, r.stream_va, r.target_va);
+ 	pvr_vm_context_put(vm_ctx);
++	if (err == -ETIMEDOUT)
++		atomic_set(&pvr_file->apple_hung, 1);
+ 	return err;
+ }
+ 
+diff --git a/drivers/gpu/drm/imagination/pvr_device.h b/drivers/gpu/drm/imagination/pvr_device.h
+index 0bf50447d..40718af54 100644
+--- a/drivers/gpu/drm/imagination/pvr_device.h
++++ b/drivers/gpu/drm/imagination/pvr_device.h
+@@ -398,6 +398,12 @@ struct pvr_file {
+ 
+ 	/** @contexts: PVR context list. */
+ 	struct list_head contexts;
++
++	/**
++	 * @apple_hung: A synchronous job of this client hung the Apple GPU
++	 * (pvr_apple.c): its later jobs fail at once with -%EIO.
++	 */
++	atomic_t apple_hung;
+ };
+ 
+ /**
+-- 
+2.54.0 (Apple Git-157)
+

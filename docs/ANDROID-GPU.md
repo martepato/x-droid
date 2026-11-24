@@ -44,6 +44,58 @@ GLES 2 driver instead.
   Android's boot-time `generate_firmware` already extracts the PMP
   firmware from the phone's own kernelcache.
 
+## The kernel: where it comes from, and options
+
+**How a kernel gets into an Android build.**
+- **The kernel tree.** An Android image carries the kernel in its boot
+  image and its drivers in a kernel image plus loadable modules
+  (`vendor_dlkm.img`). The build compiles the kernel from the source tree
+  the device configuration names. Here that is `kernel/apple/HoolockLinux`
+  (`scripts/build/build-lineage.sh`), which is where LineageOS's own Apple
+  device, snowcastle, expects **Hoolock's kernel**: mainline plus the
+  A7-A11 patches, the same base phase 1 boots.
+- **Out-of-tree modules.** The build also compiles modules kept outside the
+  kernel tree, through LineageOS's external-module mechanism. x-droid
+  already builds the APFS driver (`linux-apfs-rw`) that way.
+- **No LineageOS-wide kernel.** Google's model for phones is GKI: one
+  generic kernel binary from the Android Common Kernel, with every SoC
+  driver a vendor module against a stable module interface. LineageOS
+  uses whatever kernel a device's maintainers provide (Qualcomm's and
+  MediaTek's trees for most phones). For Apple devices that is Hoolock's,
+  through snowcastle.
+- **Why Orchard's tree.** x-droid switched the Android build from Hoolock
+  to OrchardLinux's tree (mainline 7.3-rc1 plus Hoolock plus their drivers)
+  on 2026-11-16, for its touchscreen, OLED brightness and PCIe drivers
+  (`TOUCH.md`). That tree also brought Orchard's A10 GPU driver, under our
+  file names.
+
+**Options:**
+1. **A standalone driver project.** x-droid's GPU driver (the A11 backend
+   with the powervr pieces it uses, under its own DRM driver name) and the
+   display driver (h10p) become out-of-tree modules in their own repository.
+   They build like the APFS module into `vendor_dlkm`, and the same way for
+   phase-1 Linux.
+   - The kernel tree then needs only the device-tree nodes, and two small
+     kexec fixes (0020/0021) worth offering to Hoolock.
+   - For: independent of Orchard's and Hoolock's internals and of upstream
+     powervr's changes; one driver for phase 1, Android and any distribution;
+     it matches GKI's vendor-module model if Apple devices ever get there.
+   - Against: x-droid maintains its copy of powervr's GEM, VM and MMU code;
+     each kernel's DRM API changes need following (as any out-of-tree DRM
+     driver does); every kernel symbol it uses must be exported to modules.
+     RTKit, the mailbox, drm_sched and GEM shmem are; the rest needs
+     checking.
+   - Mesa's loader then maps the new driver name instead of `powervr`.
+2. **Hoolock's kernel instead of Orchard's.** It is what snowcastle targets
+   and what phase 1 runs. Orchard's touchscreen, brightness and PCIe drivers
+   would come along as patches or modules (or go upstream into Hoolock).
+3. **The Android Common Kernel (GKI).** Only realistic once A-series
+   support works as modules on a generic kernel; not for the first draft.
+
+**Recommendation: 1 and 2 together.** A standalone driver repository built
+against Hoolock's kernel, with Orchard's few device drivers carried until
+they are upstream. Decision pending (2026-11-24).
+
 ## Stages
 
 Each stage ends in a check on the phone. Stages 1 and 2 need no Android
@@ -58,12 +110,22 @@ are cheap to find on phase 1 and expensive to debug under Android.
    Run two or three GL clients side by side (the showcase plus suites in a
    loop) for many minutes: separate VMs, no cross-talk, no hangs. Android's
    SurfaceFlinger and every app each hold a GPU client.
+   **Done (2026-11-24):**
+   - four clients at once (suites, texture tests, the showcase for 3000
+     frames, built-ins/uniforms/points) with no failures;
+   - a 25000-frame soak, with 40 clients killed with `kill -9` mid-run
+     and a fresh client fine afterwards.
 2. **Recovering from a hung render.** A render that does not complete now
    stops all further jobs until the next kernel, as `pvr_apple_render()`'s
    comment says. Seen today, when a bad depth layout stalled the 3D pass.
    Under Android one bad shader would freeze the whole UI. At minimum: fail
    that client's jobs and keep the GPU for others. Better: restart the
    firmware (the shutdown path, 0020/0043, already stops it cleanly).
+   **Done (2026-11-24), kernel 0047 (`docs/GPU-DRIVER.md` K4k):**
+   - the firmware restarts in place, about 1 s after the job's timeout;
+   - the client that hung gets -EIO from then on, and the other clients
+     carry on;
+   - Mesa's `XD_DEBUG_HANG=1` is the reproducer.
 3. **Real-world shaders.** Our tests are our own. Known gap: a shader that
    reads the tile (blending, colour masks) cannot have control flow ("tile
    read with control flow: r0 is the mask counter", `xd_isel.c`). Skia's
@@ -83,20 +145,19 @@ Skia shaders compiles.
 
 ### 2. The kernel driver in Android's kernel
 
-1. **Port the GPU patches to Orchard's tree**, folded into one Android patch
-   (`kernel/android-patches/0008`) the way 0007 folds the display driver.
-   The pieces:
+1. **Package the GPU driver for Android's kernel**, as the decision above
+   says: standalone modules (option 1), or patches folded into
+   `kernel/android-patches` the way 0007 folds the display driver. The
+   pieces either way:
    - `drivers/soc/apple/xdroid-gfx-*`, the GPU library: render and compute
      jobs, layout, shaders;
    - the A11 parts of `drivers/gpu/drm/imagination` (`pvr_apple.c/.h` with
      the render, compute and VM paths);
    - the t8015 device-tree GPU node and its reserved memory;
    - the shutdown path (0020, 0021, 0043).
-   Decision needed: **replace Orchard's A10 files** (simplest; x-droid
-   builds only for D221) **or rename ours** (`pvr_apple_a11*`, its own
-   Kconfig) and keep both. Recommendation: rename and keep both, so
-   rebasing on Orchard's tree stays a merge, not a revert. Then check the
-   powervr core's API differences between 7.2 and 7.3.
+   On Orchard's tree, ours would clash with its A10 driver (same file
+   names and Kconfig symbol); as a standalone module under its own name it
+   does not.
 2. **Firmware.** Extend snowcastle's `generate_firmware` (our snowcastle
    patch) to write `apple/gfx-t8015.bin` from the phone's kernelcache, as it
    does for the PMP. hKernelFWExtractor may already handle the kext;
@@ -165,8 +226,7 @@ failures (`xd: unsupported` in logcat) and GPU timeouts in dmesg.
 
 ## Open questions
 
-- **Merge or replace Orchard's A10 GPU driver** in the Android kernel
-  (stage 2.1)?
+- **Which kernel and packaging** (the options above)?
 - **Which HWUI renderer** this Android version picks with a Vulkan driver
   present, and whether the property switches it?
 - **Does hKernelFWExtractor** already extract the GPU firmware kext?

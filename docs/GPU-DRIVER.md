@@ -1636,6 +1636,69 @@ On the phone (`gles-test limits`), render targets at 1125x2436,
   so the stored depth came back from the right pages;
 - no GPU timeouts.
 
+### K4k: recovering from a hung job (2026-11-24)
+
+Until now, a render or compute job that did not complete set `wedged`, and
+the GPU took no more work until the next kernel. Under Android, one bad
+shader or buffer in any app would freeze every client, SurfaceFlinger
+included.
+
+**The reproducer.** `XD_DEBUG_HANG=1` (Mesa `0048`) leaves a client's
+depth and stencil pages unmapped. Its first depth-tested pass faults in
+the MMU and the 3D pass never completes (the TA finishes; the 3D stamp
+never comes, -110). The fault record (GPU.md's decoder) reads
+`0x2fffff500e802e01`: valid, page invalid, unit `0x2e`, a high address in
+the depth plane's range.
+
+**What a restart takes (patch 0047, `pvr_apple_restart()`).** A kexec
+already recovers from such a hang: the new kernel boots the firmware from
+scratch. The restart does the same in place, under `job_lock`:
+1. Log the MMU fault record while the GPU still has power. After Fender
+   state 0, a register access is an SError.
+2. Fender power state 0 (the hung firmware still acknowledges it).
+3. RTKit shutdown: the hung firmware never answers (-62 after 1 s). RTKit
+   is then re-initialized by hand, as `gfx-kf`'s restart does. The run
+   bit is cleared.
+4. Copy a clean firmware image into the window: a copy is kept from
+   probe. Booting from the window as the run left it timed out in RTKit
+   (-62): the coprocessor writes its image's data.
+5. Boot, give it fresh init data, and run the boot's clear job again: its
+   structures are what client frames build on (`pvr_apple_run_base_job()`).
+   `next_frame` starts at 1 again.
+
+The GPU itself needed no reset. A PMGR reset of `ps_gfx` was considered,
+since GPU.md's lab reset powered the domain down. But after a restart,
+other clients' 3D passes complete without one: their earlier failures had
+come from the two problems below.
+
+**Two traps on the way:**
+- **Signals.** A synchronous job runs in its client's ioctl. When
+  `timeout` killed the hanging client during a restart, RTKit's
+  interruptible boot wait returned -ERESTARTSYS, and the GPU stayed
+  wedged for everyone. The restart now runs from a worker
+  (`pvr_apple_recover()`) and the caller waits uninterruptibly.
+- **The guilty client keeps going.** Mesa reports the error and draws the
+  next frame, which faults again. Each hang costs about 2 s (the job's
+  1 s timeout plus RTKit's shutdown timeout), so a faulting client
+  stalled everyone. After a hang, the client's later synchronous jobs
+  fail at once with -EIO (`pvr_file.apple_hung`). A context's scheduled
+  jobs are cancelled through its entity's guilty flag (`ctx->faulty`, as
+  powervr's own queues do).
+
+**On the phone:**
+- Three rounds, each with one `XD_DEBUG_HANG=1 gles-test suite`: one hang
+  and one restart (about 1.1 s) each, then `-EIO` for the rest of that
+  client.
+- After each round, a normal `suite` and `prim` pass, and so do a `suite`
+  and `builtins` running together.
+- Stage 1a's four-client run (suite 4/4, tex 285/285, showcase 3000
+  frames at 8.8 ms, builtins/uniforms/points 9/9) passes on the same
+  kernel, then one more hang round.
+
+Not covered: a firmware that crashes outright (RTKit's crash handler). The
+same restart path should apply, since RTKit is re-initialized when the
+firmware is crashed, but no reproducer exists yet.
+
 ## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A
