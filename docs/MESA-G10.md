@@ -615,6 +615,44 @@ On the phone:
   - gl_PointCoord;
   - colour masks on 565 and 4444.
 
+**sin, cos and 16-bit selects (2026-11-24, `0045`):** found by the
+showcase demo (below), whose shaders failed to compile.
+- **sin and cos** reduce the angle to quadrants, 4·fract(x / τ), with
+  cos's quarter turn added in one exact fma as Apple does (a split
+  multiply-add was 47 ulp off). Then come `sin_pt_1` and `sin_pt_2`
+  (single-operand fp functions `a` and `e`, Apple's bytes `54`/`74`) and
+  a multiply, the sequence Apple's compiler emits for sin() and Asahi's
+  for the M1.
+- **16-bit selects:** the hardware's 16-bit compare-selects take fp
+  comparisons only. A mediump select on any other condition (e.g.
+  gl_FrontFacing ? a : b) is widened to 32 bits and narrowed after, which
+  is bit-exact. b2f16 and b2i16 come from their 32-bit forms.
+- `g10test.py` gains fsin and fcos, within 2 ulp of Apple's programs. The
+  emulator models `sin_pt_1` as the quadrant fold and `sin_pt_2` as the
+  sinc, applegpu's description.
+
+**The showcase (`gles-test showcase SECONDS`):** ten animated panels on
+the panel's full 1125x2436, through the KMS path (dma-buf scanout
+buffers, page flips). Each panel exercises one group of features:
+1. a lit, textured cube: mipmaps, trilinear filtering, depth, culling;
+2. render-to-texture into RGB565 (a triangle fan and scissored clears),
+   shown on a spinning quad;
+3. 1500 particles: per-vertex gl_PointSize, gl_PointCoord, discard,
+   additive blending;
+4. a stencil mask splitting a Julia set from line loops;
+5. a solid cube with polygon offset under indexed line edges, and a line
+   strip;
+6. gl_FrontFacing on an open tube (a triangle strip);
+7. 60 quads from a 1920-byte uniform array, dynamically indexed;
+8. a Julia set: loops with break and continue, integer division;
+9. intersecting planes shaded by gl_FragCoord.z;
+10. alpha, additive and multiplicative blending over scissored clears.
+
+`gles-test showcase-shot OUT [T W H]` renders one frame offscreen and
+reads it back; with `SC_FRAMES=n` it also times n frames. Offscreen on the
+phone every panel renders as designed, at 8.0 ms per full-screen frame
+(124 frames/s). The on-screen run waits for someone to watch it.
+
 **Point sizes and gl_PointCoord (2026-11-24, `0044`):** particles.
 - **gl_PointSize** reaches the PPP: it is stored after the varyings, as
   OUTPUT_SEL bit 18 tells the PPP. The vertex shader clamps it to 1..511,

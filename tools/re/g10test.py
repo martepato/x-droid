@@ -80,6 +80,11 @@ TESTS = [
     ("urem",      ["uint", "uint", "uint"], "o[t] = a[t] % (b[t] | 1u);", {"dom": "i"}),
     ("sdiv",      ["int", "int", "int"], "o[t] = a[t] / (b[t] | 1);", {"dom": "i"}),
     ("srem",      ["int", "int", "int"], "o[t] = a[t] % (b[t] | 1);", {"dom": "i"}),
+    # sine and cosine (sin_pt_1, sin_pt_2; the emulator models both): ours
+    # within 2 ulp of Apple's; both reduce x / tau in fp32, so against the
+    # exact C value they are only near (rulp)
+    ("fsin",      ["float", "float"], "o[t] = native_sin(a[t]);", {"rulp": 20000, "ulp": 2}),
+    ("fcos",      ["float", "float"], "o[t] = native_cos(a[t]);", {"rulp": 20000, "ulp": 2}),
     ("iand",      ["uint", "uint", "uint"], "o[t] = a[t] & b[t];", {"dom": "i"}),
     ("ior",       ["uint", "uint", "uint"], "o[t] = a[t] | b[t];", {"dom": "i"}),
     ("ixor",      ["uint", "uint", "uint"], "o[t] = a[t] ^ b[t];", {"dom": "i"}),
@@ -233,7 +238,8 @@ def metal_source(name, types, body):
     args.append("uint t [[thread_position_in_grid]]")
     # OpenCL's native_ and fp-named functions under Metal's names
     b = (body.replace("native_recip(", "1.0f / (").replace("native_rsqrt(", "rsqrt(")
-         .replace("native_log2(", "fast::log2(").replace("native_exp2(", "fast::exp2("))
+         .replace("native_log2(", "fast::log2(").replace("native_exp2(", "fast::exp2(")
+         .replace("native_sin(", "fast::sin(").replace("native_cos(", "fast::cos("))
     return ("#include <metal_stdlib>\nusing namespace metal;\n"
             "kernel void %s(%s)\n{\n   %s\n}\n" % (kname(name), ", ".join(args), b))
 
@@ -282,6 +288,8 @@ O float floor_(float x) { return floorf(x); }
 #define floor floor_
 O float native_recip(float x) { return 1.0f / x; }
 O float native_rsqrt(float x) { return 1.0f / sqrtf(x); }
+O float native_sin(float x) { return sinf(x); }
+O float native_cos(float x) { return cosf(x); }
 O float native_log2(float x) { return log2f(x); }
 O float native_exp2(float x) { return exp2f(x); }
 O float dot(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }

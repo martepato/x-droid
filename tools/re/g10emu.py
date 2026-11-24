@@ -32,6 +32,22 @@ class Unsupported(Exception):
 BASE = 0x10_0000_0000          # buffer i lives at BASE * (i + 1)
 
 
+def sin_pt_1(q):
+    """sin_pt_1 (Asahi/applegpu's model): a quadrant angle in [0, 4) folded
+    to [-1, 1] with the same sine: q, 2 - q, q - 4 by quadrant."""
+    if q < 1:
+        return q
+    if q < 3:
+        return 2.0 - q
+    return q - 4.0
+
+
+def sin_pt_2(f):
+    """sin_pt_2: the sinc of a folded angle, sin(f * pi / 2) / f (pi / 2 at
+    0), so sin_pt_2(f) * f is the sine."""
+    return math.pi / 2 if f == 0 else math.sin(f * math.pi / 2) / f
+
+
 def f32(u):
     return struct.unpack("<f", struct.pack("<I", u & 0xffffffff))[0]
 
@@ -351,7 +367,8 @@ def step(t, b, g10_len):
             x = fp_src(t, b[2], bool(b[3] & 4), False, False)
             try:
                 y = {0x0: math.floor, 0x8: lambda a: 1.0 / a, 0x9: lambda a: 1.0 / math.sqrt(a),
-                     0xc: math.log2, 0xd: lambda a: 2.0 ** a}[fop](x)
+                     0xc: math.log2, 0xd: lambda a: 2.0 ** a,
+                     0xa: sin_pt_1, 0xe: sin_pt_2}[fop](x)
             except KeyError:
                 raise Unsupported("fop %x" % fop)
             except (ValueError, ZeroDivisionError):

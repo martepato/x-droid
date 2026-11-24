@@ -474,6 +474,9 @@ kernels:
   opaque (0) and fast punch-through (4) ignore it. With a tile read
   ([[color(0)]]) Apple orders: wait `00c2`, wait `08`, the read, wait
   `01`, `c1 fe RR 23`, `58 01`, the rest, wait `04`, the store.
+- **sin:** Apple's sin() is x · 1/τ (an fma adding 0.25 for cos),
+  floor and subtract (fract), times 4, then `0a .. .. 54` (sin_pt_1) and
+  `0a .. .. 74` (sin_pt_2) and a multiply of the two, as on the M1.
 - **mulhi:** `imadd` with a 64-bit product (byte 4 `0e`) of two 32-bit
   registers, the high register kept; byte 5 `00` unsigned, `18` signed
   (Apple's `mulhi(uint, uint)` / `mulhi(int, int)`).

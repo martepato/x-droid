@@ -2058,7 +2058,7 @@ static int point_suite(void)
          glClear(GL_COLOR_BUFFER_BIT);
          prim_draw(GL_POINTS, v, 1);
          prim_read(got);
-         unsigned bad = 0, drawn = 0;
+         unsigned bad = 0;
          int first = -1;
          for (int j = 0; j < H; ++j)
             for (int i = 0; i < W; ++i) {
@@ -2067,7 +2067,6 @@ static int point_suite(void)
                /* GL's window y grows upwards: the point's top is y 48 */
                int er = in ? (int)((i + 0.5f - 16) / 16 * 255 + 0.5f) : 0;
                int eg = in ? (int)((48 - (j + 0.5f)) / 16 * 255 + 0.5f) : 0;
-               drawn += in;
                if (abs(g[0] - er) > 2 || abs(g[1] - eg) > 2 || g[2]) {
                   bad++;
                   if (first < 0)
@@ -3237,6 +3236,783 @@ static int demo_shot(const char *out, double t, unsigned w, unsigned h)
    return 0;
 }
 
+/* ---- showcase: every feature on one screen, ten animated panels ---- */
+
+struct sc_vbuf { GLuint vbo; int n; };
+
+static GLuint sc_prog(const char *vs, const char *fs)
+{
+   GLuint p = glCreateProgram();
+   GLint ok;
+   glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   static const char *names[] = { "a_pos", "a_nrm", "a_uv", "a_col", "a_idx" };
+   for (int i = 0; i < 5; ++i)
+      glBindAttribLocation(p, i, names[i]);
+   glLinkProgram(p);
+   glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      char log[2048];
+      glGetProgramInfoLog(p, sizeof(log), NULL, log);
+      fprintf(stderr, "showcase: link: %s\n", log);
+      die("showcase: link");
+   }
+   return p;
+}
+
+static void m_ident(float *m)
+{
+   memset(m, 0, 64);
+   m[0] = m[5] = m[10] = m[15] = 1;
+}
+
+static void m_persp(float *m, float fovy, float aspect, float n, float f)
+{
+   float t = 1.0f / tanf(fovy / 2);
+   memset(m, 0, 64);
+   m[0] = t / aspect; m[5] = t; m[10] = (f + n) / (n - f); m[11] = -1; m[14] = 2 * f * n / (n - f);
+}
+
+/* r = a * b (column-major) */
+static void m_mul(float *r, const float *a, const float *b)
+{
+   float t[16];
+   for (int c = 0; c < 4; ++c)
+      for (int i = 0; i < 4; ++i)
+         t[c * 4 + i] = a[i] * b[c * 4] + a[4 + i] * b[c * 4 + 1] + a[8 + i] * b[c * 4 + 2] +
+                        a[12 + i] * b[c * 4 + 3];
+   memcpy(r, t, 64);
+}
+
+static void m_rot(float *m, float ang, float x, float y, float z)
+{
+   float l = sqrtf(x * x + y * y + z * z), c = cosf(ang), s = sinf(ang), k = 1 - c;
+   x /= l; y /= l; z /= l;
+   float r[16] = { x * x * k + c, y * x * k + z * s, z * x * k - y * s, 0,
+                   x * y * k - z * s, y * y * k + c, z * y * k + x * s, 0,
+                   x * z * k + y * s, y * z * k - x * s, z * z * k + c, 0, 0, 0, 0, 1 };
+   m_mul(m, m, r);
+}
+
+static void m_trans(float *m, float x, float y, float z)
+{
+   float t[16];
+   m_ident(t);
+   t[12] = x; t[13] = y; t[14] = z;
+   m_mul(m, m, t);
+}
+
+/* the display's y runs down the screen (GL's y 0 is the buffer's first
+ * row, which the panel shows at the top): every panel flips clip y */
+static void m_flip(float *m)
+{
+   float f[16];
+   m_ident(f);
+   f[5] = -1;
+   m_mul(m, f, m);
+}
+
+static GLuint sc_buf(const float *data, size_t bytes)
+{
+   GLuint b;
+   glGenBuffers(1, &b);
+   glBindBuffer(GL_ARRAY_BUFFER, b);
+   glBufferData(GL_ARRAY_BUFFER, bytes, data, GL_STATIC_DRAW);
+   return b;
+}
+
+static void sc_attr(int loc, int n, int stride, int off)
+{
+   glVertexAttribPointer(loc, n, GL_FLOAT, GL_FALSE, stride * 4, (void *)(intptr_t)(off * 4));
+   glEnableVertexAttribArray(loc);
+}
+
+static void sc_attrs_off(void)
+{
+   for (int i = 0; i < 5; ++i)
+      glDisableVertexAttribArray(i);
+}
+
+#define SC_PARTICLES 1500
+#define SC_QUADS 60
+
+struct showcase {
+   unsigned w, h;
+   GLuint p_cube, p_rtt_star, p_tex, p_part, p_flat, p_face, p_inst, p_julia, p_depth, p_disc;
+   GLuint b_cube, b_star, b_quad, b_part, b_wire, b_wire_idx, b_curve, b_cyl, b_inst, b_planes,
+      b_disc;
+   int n_cyl, n_curve, n_disc;
+   GLuint tex_check, tex_rtt, fbo_rtt;
+};
+
+/* the panels: 2 columns, 5 rows, below the notch */
+static void sc_panel(const struct showcase *s, int i, int *x, int *y, int *pw, int *ph)
+{
+   const int gap = 15, top = 130, bottom = 60;
+   *pw = (s->w - 3 * gap) / 2;
+   *ph = (s->h - top - bottom - 4 * gap) / 5;
+   *x = gap + (i & 1) * (*pw + gap);
+   *y = top + (i / 2) * (*ph + gap);
+}
+
+/* a panel: scissored background clear, its viewport, the scissor kept on
+ * so nothing leaves it */
+static float sc_begin(const struct showcase *s, int i, float r, float g, float b)
+{
+   int x, y, pw, ph;
+   sc_panel(s, i, &x, &y, &pw, &ph);
+   glEnable(GL_SCISSOR_TEST);
+   glScissor(x, y, pw, ph);
+   glClearColor(r, g, b, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glViewport(x, y, pw, ph);
+   return (float)pw / ph;
+}
+
+static void showcase_setup(struct showcase *s, unsigned w, unsigned h)
+{
+   s->w = w;
+   s->h = h;
+
+   /* 1: a lit, textured cube (mipmapped, trilinear) */
+   s->p_cube = sc_prog(
+      "uniform mat4 u_mvp, u_model;\nattribute vec3 a_pos, a_nrm;\nattribute vec2 a_uv;\n"
+      "varying vec2 v_uv;\nvarying float v_light;\n"
+      "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0);\n"
+      "  vec3 n = normalize((u_model * vec4(a_nrm, 0.0)).xyz);\n"
+      "  v_light = 0.25 + 0.75 * max(dot(n, normalize(vec3(0.4, 0.7, 0.6))), 0.0);\n"
+      "  v_uv = a_uv * 2.0; }\n",
+      "precision mediump float;\nuniform sampler2D u_tex;\nvarying vec2 v_uv;\n"
+      "varying float v_light;\n"
+      "void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb * v_light, 1.0); }\n");
+   {
+      static const float f[6][3] = { { 0, 0, 1 }, { 0, 0, -1 }, { 1, 0, 0 },
+                                     { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 } };
+      static float v[36 * 8];
+      int n = 0;
+      for (int k = 0; k < 6; ++k) {
+         float N[3] = { f[k][0], f[k][1], f[k][2] }, U[3], V[3];
+         /* two axes in the face, U x V = N (counter-clockwise outside) */
+         if (fabsf(N[1]) > 0.5f) { U[0] = 1; U[1] = 0; U[2] = 0; }
+         else { U[0] = -N[2]; U[1] = 0; U[2] = N[0]; }
+         V[0] = N[1] * U[2] - N[2] * U[1]; V[1] = N[2] * U[0] - N[0] * U[2];
+         V[2] = N[0] * U[1] - N[1] * U[0];
+         static const float c[6][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 } };
+         for (int j = 0; j < 6; ++j) {
+            float *o = v + 8 * n++;
+            for (int a = 0; a < 3; ++a)
+               o[a] = N[a] + c[j][0] * U[a] + c[j][1] * V[a];
+            memcpy(o + 3, N, 12);
+            o[6] = (c[j][0] + 1) / 2;
+            o[7] = (c[j][1] + 1) / 2;
+         }
+      }
+      s->b_cube = sc_buf(v, sizeof(v));
+      /* a checker with rings, mipmaps generated */
+      static unsigned char t[128 * 128 * 4];
+      for (int y = 0; y < 128; ++y)
+         for (int x = 0; x < 128; ++x) {
+            unsigned char *p = t + 4 * (y * 128 + x);
+            int ch = ((x >> 4) ^ (y >> 4)) & 1;
+            float d = hypotf(x - 64, y - 64);
+            int ring = ((int)(d / 6)) & 1;
+            p[0] = ch ? 230 : 40;
+            p[1] = ch ? (ring ? 120 : 200) : 90;
+            p[2] = ch ? 40 : (ring ? 220 : 160);
+            p[3] = 255;
+         }
+      glGenTextures(1, &s->tex_check);
+      glBindTexture(GL_TEXTURE_2D, s->tex_check);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 128, 128, 0, GL_RGBA, GL_UNSIGNED_BYTE, t);
+      glGenerateMipmap(GL_TEXTURE_2D);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+   }
+
+   /* 2: render to a 565 texture: a star fan, shown on a spinning quad */
+   s->p_rtt_star = sc_prog(
+      "uniform float u_t;\nattribute vec2 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+      "void main() { float c = cos(u_t), s = sin(u_t);\n"
+      "  gl_Position = vec4(mat2(c, s, -s, c) * a_pos, 0.0, 1.0); v_col = a_col; }\n",
+      "precision mediump float;\nvarying vec4 v_col;\nvoid main() { gl_FragColor = v_col; }\n");
+   {
+      static float v[(2 + 10) * 6];
+      int n = 0;
+      float *o = v;
+      o[0] = 0; o[1] = 0; o[2] = 1; o[3] = 1; o[4] = 1; o[5] = 1;
+      n = 1;
+      for (int k = 0; k <= 10; ++k) {
+         float a = k * (float)M_PI / 5, r = k & 1 ? 0.38f : 0.9f;
+         o = v + 6 * n++;
+         o[0] = r * sinf(a); o[1] = r * cosf(a);
+         o[2] = 0.5f + 0.5f * sinf(a); o[3] = 0.5f + 0.5f * sinf(a + 2.1f);
+         o[4] = 0.5f + 0.5f * sinf(a + 4.2f); o[5] = 1;
+      }
+      s->b_star = sc_buf(v, sizeof(v));
+   }
+   s->p_tex = sc_prog(
+      "uniform mat4 u_mvp;\nattribute vec3 a_pos;\nattribute vec2 a_uv;\nvarying vec2 v_uv;\n"
+      "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0); v_uv = a_uv; }\n",
+      "precision mediump float;\nuniform sampler2D u_tex;\nvarying vec2 v_uv;\n"
+      "void main() { gl_FragColor = texture2D(u_tex, v_uv); }\n");
+   {
+      static const float q[4 * 5] = { -1, -1, 0, 0, 0, 1, -1, 0, 1, 0, -1, 1, 0, 0, 1, 1, 1, 0, 1, 1 };
+      s->b_quad = sc_buf(q, sizeof(q));
+      glGenTextures(1, &s->tex_rtt);
+      glBindTexture(GL_TEXTURE_2D, s->tex_rtt);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 256, 256, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glGenFramebuffers(1, &s->fbo_rtt);
+      glBindFramebuffer(GL_FRAMEBUFFER, s->fbo_rtt);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex_rtt, 0);
+      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+         die("showcase: 565 framebuffer incomplete");
+   }
+
+   /* 3: particles: sizes per point, round sprites (gl_PointCoord,
+    * discard), additive blending */
+   s->p_part = sc_prog(
+      "uniform float u_t, u_scale;\nattribute vec4 a_col;\nvarying vec3 v_col;\n"
+      "void main() { float life = fract(u_t * 0.35 + a_col.w);\n"
+      "  float ang = a_col.x * 6.2831853;\n"
+      "  vec2 vel = vec2(cos(ang) * 0.55 * a_col.y, 1.4 + 0.9 * a_col.z);\n"
+      "  vec2 p = vec2(0.0, -0.9) + vel * life + vec2(0.0, -1.6) * life * life;\n"
+      "  gl_Position = vec4(p, 0.0, 1.0);\n"
+      "  gl_PointSize = u_scale * (6.0 + 34.0 * (1.0 - life) * a_col.z);\n"
+      "  v_col = mix(vec3(1.0, 0.85, 0.3), vec3(0.9, 0.15, 0.4), life) * (1.0 - life * 0.7); }\n",
+      "precision mediump float;\nvarying vec3 v_col;\n"
+      "void main() { vec2 d = gl_PointCoord - vec2(0.5);\n"
+      "  float r2 = dot(d, d); if (r2 > 0.25) discard;\n"
+      "  gl_FragColor = vec4(v_col * (1.0 - r2 * 3.2), 1.0); }\n");
+   {
+      static float v[SC_PARTICLES * 4];
+      unsigned seed = 12345;
+      for (int i = 0; i < SC_PARTICLES * 4; ++i) {
+         seed = seed * 1103515245u + 12345u;
+         v[i] = (seed >> 8 & 0xffff) / 65536.0f;
+      }
+      s->b_part = sc_buf(v, sizeof(v));
+   }
+
+   /* 4 and 5: flat colour (stencil shapes, the solid cube, lines) */
+   s->p_flat = sc_prog(
+      "uniform mat4 u_mvp;\nattribute vec3 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+      "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0); v_col = a_col; }\n",
+      "precision mediump float;\nuniform vec4 u_tint;\nvarying vec4 v_col;\n"
+      "void main() { gl_FragColor = v_col * u_tint; }\n");
+   {
+      /* the cube's 8 corners and 12 edges, indexed lines */
+      static float v[8 * 7];
+      for (int i = 0; i < 8; ++i) {
+         float *o = v + 7 * i;
+         o[0] = i & 1 ? 1 : -1; o[1] = i & 2 ? 1 : -1; o[2] = i & 4 ? 1 : -1;
+         o[3] = 1; o[4] = 1; o[5] = 1; o[6] = 1;
+      }
+      s->b_wire = sc_buf(v, sizeof(v));
+      static const unsigned short e[24] = { 0, 1, 2, 3, 4, 5, 6, 7, 0, 2, 1, 3,
+                                            4, 6, 5, 7, 0, 4, 1, 5, 2, 6, 3, 7 };
+      glGenBuffers(1, &s->b_wire_idx);
+      glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->b_wire_idx);
+      glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(e), e, GL_STATIC_DRAW);
+      /* a Lissajous curve, one line strip */
+      static float c[400 * 7];
+      s->n_curve = 400;
+      for (int i = 0; i < 400; ++i) {
+         float a = i * 2 * (float)M_PI / 399;
+         float *o = c + 7 * i;
+         o[0] = 0.9f * sinf(3 * a); o[1] = 0.85f * sinf(4 * a + 0.5f); o[2] = 0;
+         o[3] = 0.5f + 0.5f * sinf(a); o[4] = 0.5f + 0.5f * cosf(2 * a); o[5] = 1; o[6] = 1;
+      }
+      s->b_curve = sc_buf(c, sizeof(c));
+   }
+
+   /* 6: gl_FrontFacing on an open cylinder (a triangle strip) */
+   s->p_face = sc_prog(
+      "uniform mat4 u_mvp;\nattribute vec3 a_pos;\nattribute vec2 a_uv;\nvarying vec2 v_uv;\n"
+      "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0); v_uv = a_uv; }\n",
+      "precision mediump float;\nvarying vec2 v_uv;\n"
+      "void main() { float k = step(0.5, fract(v_uv.x * 8.0)) * 0.25 + 0.75;\n"
+      "  gl_FragColor = gl_FrontFacing ? vec4(1.0, 0.55, 0.1, 1.0) * k\n"
+      "                                : vec4(0.15, 0.45, 1.0, 1.0) * k; }\n");
+   {
+      static float v[(48 + 1) * 2 * 5];
+      int n = 0;
+      for (int i = 0; i <= 48; ++i) {
+         float a = i * 2 * (float)M_PI / 48;
+         for (int k = 0; k < 2; ++k) {
+            float *o = v + 5 * n++;
+            /* top then bottom: counter-clockwise seen from outside */
+            o[0] = cosf(a); o[1] = k ? -0.8f : 0.8f; o[2] = -sinf(a);
+            o[3] = i / 48.0f; o[4] = (float)k;
+         }
+      }
+      s->n_cyl = n;
+      s->b_cyl = sc_buf(v, sizeof(v));
+   }
+
+   /* 7: 60 quads placed by a 120-vec4 uniform array (1920 bytes, past
+    * the 512 bytes of uniform registers), indexed per vertex */
+   s->p_inst = sc_prog(
+      "uniform vec4 u_inst[120];\nuniform float u_aspect;\n"
+      "attribute vec2 a_pos;\nattribute float a_idx;\nvarying vec4 v_col;\n"
+      "void main() { int i = int(a_idx);\n"
+      "  vec4 p = u_inst[2 * i];\n"
+      "  float c = cos(p.w), s = sin(p.w);\n"
+      "  vec2 q = mat2(c, s, -s, c) * a_pos * p.z;\n"
+      "  gl_Position = vec4(p.x + q.x / u_aspect, p.y + q.y, 0.0, 1.0);\n"
+      "  v_col = u_inst[2 * i + 1]; }\n",
+      "precision mediump float;\nvarying vec4 v_col;\nvoid main() { gl_FragColor = v_col; }\n");
+   {
+      static float v[SC_QUADS * 6 * 3];
+      static const float c[6][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 } };
+      for (int i = 0; i < SC_QUADS; ++i)
+         for (int j = 0; j < 6; ++j) {
+            float *o = v + 3 * (6 * i + j);
+            o[0] = c[j][0]; o[1] = c[j][1]; o[2] = (float)i;
+         }
+      s->b_inst = sc_buf(v, sizeof(v));
+   }
+
+   /* 8: a Julia set: a loop with break and continue, integer division */
+   s->p_julia = sc_prog(
+      "attribute vec3 a_pos;\nattribute vec2 a_uv;\nvarying vec2 v_uv;\n"
+      "void main() { gl_Position = vec4(a_pos.x, -a_pos.y, 0.0, 1.0); v_uv = a_uv; }\n",
+      "precision highp float;\nuniform vec2 u_c;\nuniform float u_aspect;\nvarying vec2 v_uv;\n"
+      "void main() { vec2 z = (v_uv - 0.5) * vec2(3.0 * u_aspect, 3.0);\n"
+      "  int n = 0;\n"
+      "  for (int k = 0; k < 96; k++) {\n"
+      "    if (dot(z, z) > 4.0) break;\n"
+      "    z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + u_c;\n"
+      "    n++;\n"
+      "    if (k < 2) continue;\n"
+      "  }\n"
+      "  int band = n - 6 * (n / 6);\n"
+      "  float f = float(n) / 96.0;\n"
+      "  vec3 col = n >= 96 ? vec3(0.02, 0.0, 0.08)\n"
+      "      : vec3(0.5 + 0.5 * cos(6.0 * f + 0.0), 0.5 + 0.5 * cos(6.0 * f + 2.0),\n"
+      "             0.5 + 0.5 * cos(6.0 * f + 4.0)) * (0.7 + 0.06 * float(band));\n"
+      "  gl_FragColor = vec4(col, 1.0); }\n");
+
+   /* 9: intersecting planes, coloured by gl_FragCoord.z */
+   s->p_depth = sc_prog(
+      "uniform mat4 u_mvp;\nattribute vec3 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+      "void main() { gl_Position = u_mvp * vec4(a_pos, 1.0); v_col = a_col; }\n",
+      "precision highp float;\nvarying vec4 v_col;\n"
+      "void main() { float d = 1.0 - (gl_FragCoord.z - 0.9) * 8.0;\n"
+      "  gl_FragColor = vec4(v_col.rgb * clamp(d, 0.15, 1.0), 1.0); }\n");
+   {
+      static float v[3 * 6 * 7];
+      static const float cols[3][3] = { { 1, 0.3f, 0.3f }, { 0.3f, 1, 0.4f }, { 0.35f, 0.5f, 1 } };
+      static const float c[6][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 } };
+      for (int k = 0; k < 3; ++k)
+         for (int j = 0; j < 6; ++j) {
+            float *o = v + 7 * (6 * k + j);
+            float a = c[j][0], b = c[j][1];
+            if (k == 0) { o[0] = a; o[1] = b; o[2] = 0; }
+            else if (k == 1) { o[0] = a; o[1] = 0; o[2] = b; }
+            else { o[0] = 0; o[1] = a; o[2] = b; }
+            memcpy(o + 3, cols[k], 12);
+            o[6] = 1;
+         }
+      s->b_planes = sc_buf(v, sizeof(v));
+   }
+
+   /* 10: blended discs (triangle fans) */
+   s->p_disc = sc_prog(
+      "uniform vec2 u_at;\nuniform float u_r, u_aspect;\nattribute vec2 a_pos;\n"
+      "varying vec2 v_p;\n"
+      "void main() { v_p = a_pos; gl_Position = vec4(u_at + a_pos * u_r * vec2(1.0 / u_aspect, 1.0),"
+      " 0.0, 1.0); }\n",
+      "precision mediump float;\nuniform vec4 u_col;\nvarying vec2 v_p;\n"
+      "void main() { gl_FragColor = vec4(u_col.rgb, u_col.a * (1.0 - 0.5 * dot(v_p, v_p))); }\n");
+   {
+      static float v[(2 + 64) * 2];
+      v[0] = v[1] = 0;
+      for (int k = 0; k <= 64; ++k) {
+         float a = k * 2 * (float)M_PI / 64;
+         v[2 + 2 * k] = cosf(a);
+         v[3 + 2 * k] = sinf(a);
+      }
+      s->n_disc = 66;
+      s->b_disc = sc_buf(v, sizeof(v));
+   }
+}
+
+static void showcase_draw(struct showcase *s, double t, GLuint target)
+{
+   float m[16], p[16], mv[16];
+   const float ft = (float)t;
+
+   /* the 565 texture first: its own pass (stripes from scissored clears,
+    * the rotating star on top) */
+   glBindFramebuffer(GL_FRAMEBUFFER, s->fbo_rtt);
+   glViewport(0, 0, 256, 256);
+   glDisable(GL_DEPTH_TEST);
+   glDisable(GL_STENCIL_TEST);
+   glDisable(GL_BLEND);
+   glDisable(GL_CULL_FACE);
+   glEnable(GL_SCISSOR_TEST);
+   for (int k = 0; k < 8; ++k) {
+      glScissor(0, k * 32, 256, 32);
+      glClearColor(k & 1 ? 0.1f : 0.25f, 0.12f + 0.08f * (k & 3), k & 1 ? 0.35f : 0.2f, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+   }
+   glDisable(GL_SCISSOR_TEST);
+   glUseProgram(s->p_rtt_star);
+   glUniform1f(glGetUniformLocation(s->p_rtt_star, "u_t"), ft * 1.3f);
+   sc_attrs_off();
+   glBindBuffer(GL_ARRAY_BUFFER, s->b_star);
+   sc_attr(0, 2, 6, 0);
+   sc_attr(3, 4, 6, 2);
+   glDrawArrays(GL_TRIANGLE_FAN, 0, 12);
+
+   /* the screen */
+   glBindFramebuffer(GL_FRAMEBUFFER, target);
+   glDisable(GL_SCISSOR_TEST);
+   glViewport(0, 0, s->w, s->h);
+   glClearColor(0.03f, 0.03f, 0.05f, 1);
+   glClearDepthf(1);
+   glClearStencil(0);
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+   glFrontFace(GL_CW);   /* the clip-y flip mirrors the winding */
+
+   /* 1: the textured cube */
+   {
+      float aspect = sc_begin(s, 0, 0.10f, 0.12f, 0.20f), model[16];
+      glEnable(GL_DEPTH_TEST);
+      glDepthFunc(GL_LESS);
+      glEnable(GL_CULL_FACE);
+      glCullFace(GL_BACK);
+      m_ident(model);
+      m_rot(model, ft * 0.7f, 0.3f, 1, 0.1f);
+      m_rot(model, ft * 0.4f, 1, 0, 0.2f);
+      m_persp(p, 0.9f, aspect, 1, 20);
+      m_ident(mv);
+      m_trans(mv, 0, 0, -4.2f);
+      m_mul(mv, mv, model);
+      m_mul(m, p, mv);
+      m_flip(m);
+      glUseProgram(s->p_cube);
+      glUniformMatrix4fv(glGetUniformLocation(s->p_cube, "u_mvp"), 1, GL_FALSE, m);
+      glUniformMatrix4fv(glGetUniformLocation(s->p_cube, "u_model"), 1, GL_FALSE, model);
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_2D, s->tex_check);
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_cube);
+      sc_attr(0, 3, 8, 0);
+      sc_attr(1, 3, 8, 3);
+      sc_attr(2, 2, 8, 6);
+      glDrawArrays(GL_TRIANGLES, 0, 36);
+      glDisable(GL_CULL_FACE);
+      glDisable(GL_DEPTH_TEST);
+   }
+   /* 2: the 565 texture on a spinning quad */
+   {
+      float aspect = sc_begin(s, 1, 0.16f, 0.10f, 0.14f);
+      m_persp(p, 0.9f, aspect, 1, 20);
+      m_ident(mv);
+      m_trans(mv, 0, 0, -3.0f);
+      m_rot(mv, ft * 0.9f, 0, 1, 0);
+      m_rot(mv, 0.3f * sinf(ft * 0.6f), 1, 0, 0);
+      m_mul(m, p, mv);
+      m_flip(m);
+      glUseProgram(s->p_tex);
+      glUniformMatrix4fv(glGetUniformLocation(s->p_tex, "u_mvp"), 1, GL_FALSE, m);
+      glBindTexture(GL_TEXTURE_2D, s->tex_rtt);
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_quad);
+      sc_attr(0, 3, 5, 0);
+      sc_attr(2, 2, 5, 3);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+   }
+   /* 3: particles */
+   {
+      sc_begin(s, 2, 0.02f, 0.02f, 0.06f);
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_ONE, GL_ONE);
+      glUseProgram(s->p_part);
+      glUniform1f(glGetUniformLocation(s->p_part, "u_t"), ft);
+      glUniform1f(glGetUniformLocation(s->p_part, "u_scale"), s->w / 1125.0f);
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_part);
+      sc_attr(3, 4, 4, 0);
+      glDrawArrays(GL_POINTS, 0, SC_PARTICLES);
+      glDisable(GL_BLEND);
+   }
+   /* 4: a stencil mask: a rotating star into stencil only, then two
+    * patterns split by it */
+   {
+      float aspect = sc_begin(s, 3, 0.05f, 0.05f, 0.05f);
+      glEnable(GL_STENCIL_TEST);
+      glStencilFunc(GL_ALWAYS, 1, 0xff);
+      glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+      glColorMask(0, 0, 0, 0);
+      glUseProgram(s->p_flat);
+      m_ident(m);
+      float sc = 1.0f + 0.15f * sinf(ft * 1.7f);
+      m[0] = sc / aspect * 1.1f; m[5] = sc * 1.1f;
+      m_rot(m, -ft * 0.8f, 0, 0, 1);
+      m_flip(m);
+      glUniformMatrix4fv(glGetUniformLocation(s->p_flat, "u_mvp"), 1, GL_FALSE, m);
+      static const float white[4] = { 1, 1, 1, 1 };
+      glUniform4fv(glGetUniformLocation(s->p_flat, "u_tint"), 1, white);
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_star);
+      sc_attr(0, 2, 6, 0);
+      sc_attr(3, 4, 6, 2);
+      glDrawArrays(GL_TRIANGLE_FAN, 0, 12);
+      glColorMask(1, 1, 1, 1);
+      glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+      /* stripes: the Julia program's colours would do, but a flat
+       * gradient fan per side keeps it simple */
+      glUseProgram(s->p_julia);
+      glUniform1f(glGetUniformLocation(s->p_julia, "u_aspect"), aspect);
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_quad);
+      sc_attrs_off();
+      sc_attr(0, 3, 5, 0);
+      sc_attr(2, 2, 5, 3);
+      glStencilFunc(GL_EQUAL, 1, 0xff);
+      glUniform2f(glGetUniformLocation(s->p_julia, "u_c"), -0.8f + 0.1f * sinf(ft * 0.5f), 0.156f);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      glStencilFunc(GL_NOTEQUAL, 1, 0xff);
+      glUseProgram(s->p_flat);
+      m_ident(m);
+      glUniformMatrix4fv(glGetUniformLocation(s->p_flat, "u_mvp"), 1, GL_FALSE, m);
+      static const float dim[4] = { 0.25f, 0.3f, 0.4f, 1 };
+      glUniform4fv(glGetUniformLocation(s->p_flat, "u_tint"), 1, dim);
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_curve);
+      sc_attr(0, 3, 7, 0);
+      sc_attr(3, 4, 7, 3);
+      for (int k = 0; k < 6; ++k) {
+         float mm[16];
+         m_ident(mm);
+         mm[0] = 1.2f; mm[5] = 1.2f;
+         m_rot(mm, ft * 0.2f + k * 0.5f, 0, 0, 1);
+         m_flip(mm);
+         glUniformMatrix4fv(glGetUniformLocation(s->p_flat, "u_mvp"), 1, GL_FALSE, mm);
+         glDrawArrays(GL_LINE_LOOP, 0, s->n_curve);
+      }
+      glDisable(GL_STENCIL_TEST);
+   }
+   /* 5: a solid cube pushed back by polygon offset, its edges as indexed
+    * lines at the same depth, and a line strip around it */
+   {
+      float aspect = sc_begin(s, 4, 0.08f, 0.08f, 0.10f), model[16];
+      glEnable(GL_DEPTH_TEST);
+      glDepthFunc(GL_LEQUAL);
+      m_persp(p, 0.9f, aspect, 1, 20);
+      m_ident(model);
+      m_rot(model, ft * 0.5f, 1, 1, 0.3f);
+      m_ident(mv);
+      m_trans(mv, 0, 0, -4.5f);
+      m_mul(mv, mv, model);
+      m_mul(m, p, mv);
+      m_flip(m);
+      glUseProgram(s->p_cube);
+      glUniformMatrix4fv(glGetUniformLocation(s->p_cube, "u_mvp"), 1, GL_FALSE, m);
+      glUniformMatrix4fv(glGetUniformLocation(s->p_cube, "u_model"), 1, GL_FALSE, model);
+      glBindTexture(GL_TEXTURE_2D, s->tex_check);
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_cube);
+      sc_attr(0, 3, 8, 0);
+      sc_attr(1, 3, 8, 3);
+      sc_attr(2, 2, 8, 6);
+      glEnable(GL_POLYGON_OFFSET_FILL);
+      glPolygonOffset(1.0f, 2.0f);
+      glDrawArrays(GL_TRIANGLES, 0, 36);
+      glDisable(GL_POLYGON_OFFSET_FILL);
+      glUseProgram(s->p_flat);
+      glUniformMatrix4fv(glGetUniformLocation(s->p_flat, "u_mvp"), 1, GL_FALSE, m);
+      static const float yellow[4] = { 1, 0.95f, 0.3f, 1 };
+      glUniform4fv(glGetUniformLocation(s->p_flat, "u_tint"), 1, yellow);
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_wire);
+      sc_attr(0, 3, 7, 0);
+      sc_attr(3, 4, 7, 3);
+      glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->b_wire_idx);
+      glDrawElements(GL_LINES, 24, GL_UNSIGNED_SHORT, 0);
+      glDisable(GL_DEPTH_TEST);
+      m_ident(m);
+      m[0] = 1 / aspect * 1.3f; m[5] = 1.0f;
+      m_rot(m, ft * 0.3f, 0, 0, 1);
+      m_flip(m);
+      glUniformMatrix4fv(glGetUniformLocation(s->p_flat, "u_mvp"), 1, GL_FALSE, m);
+      static const float white[4] = { 1, 1, 1, 1 };
+      glUniform4fv(glGetUniformLocation(s->p_flat, "u_tint"), 1, white);
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_curve);
+      sc_attr(0, 3, 7, 0);
+      sc_attr(3, 4, 7, 3);
+      glDrawArrays(GL_LINE_STRIP, 0, s->n_curve);
+   }
+   /* 6: gl_FrontFacing: outside orange, inside blue */
+   {
+      float aspect = sc_begin(s, 5, 0.12f, 0.12f, 0.12f);
+      glEnable(GL_DEPTH_TEST);
+      glDepthFunc(GL_LESS);
+      m_persp(p, 0.9f, aspect, 1, 20);
+      m_ident(mv);
+      m_trans(mv, 0, 0, -3.6f);
+      m_rot(mv, 0.9f + 0.5f * sinf(ft * 0.5f), 1, 0, 0);
+      m_rot(mv, ft * 0.8f, 0, 1, 0);
+      m_mul(m, p, mv);
+      m_flip(m);
+      glUseProgram(s->p_face);
+      glUniformMatrix4fv(glGetUniformLocation(s->p_face, "u_mvp"), 1, GL_FALSE, m);
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_cyl);
+      sc_attr(0, 3, 5, 0);
+      sc_attr(2, 2, 5, 3);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, s->n_cyl);
+      glDisable(GL_DEPTH_TEST);
+   }
+   /* 7: 60 quads from a 1920-byte uniform array */
+   {
+      float aspect = sc_begin(s, 6, 0.06f, 0.09f, 0.08f);
+      static float inst[120 * 4];
+      for (int i = 0; i < SC_QUADS; ++i) {
+         float a = i * 2.39996f + ft * 0.4f, r = 0.12f + 0.8f * sqrtf((i + 0.5f) / SC_QUADS);
+         float *o = inst + 8 * i;
+         o[0] = r * cosf(a) * 0.95f;
+         o[1] = r * sinf(a) * 0.95f;
+         o[2] = 0.035f + 0.05f * (0.5f + 0.5f * sinf(ft * 2 + i));
+         o[3] = ft * (1 + (i % 5)) * 0.4f;
+         o[4] = 0.5f + 0.5f * sinf(i * 0.3f);
+         o[5] = 0.5f + 0.5f * sinf(i * 0.3f + 2.1f);
+         o[6] = 0.5f + 0.5f * sinf(i * 0.3f + 4.2f);
+         o[7] = 1;
+      }
+      glUseProgram(s->p_inst);
+      glUniform4fv(glGetUniformLocation(s->p_inst, "u_inst"), 120, inst);
+      glUniform1f(glGetUniformLocation(s->p_inst, "u_aspect"), aspect);
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_inst);
+      sc_attr(0, 2, 3, 0);
+      sc_attr(4, 1, 3, 2);
+      glDrawArrays(GL_TRIANGLES, 0, SC_QUADS * 6);
+   }
+   /* 8: the Julia set, its constant walking a circle */
+   {
+      float aspect = sc_begin(s, 7, 0, 0, 0);
+      glUseProgram(s->p_julia);
+      glUniform1f(glGetUniformLocation(s->p_julia, "u_aspect"), aspect);
+      glUniform2f(glGetUniformLocation(s->p_julia, "u_c"), 0.7885f * cosf(ft * 0.25f),
+                  0.7885f * sinf(ft * 0.25f));
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_quad);
+      sc_attr(0, 3, 5, 0);
+      sc_attr(2, 2, 5, 3);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+   }
+   /* 9: intersecting planes shaded by gl_FragCoord.z */
+   {
+      float aspect = sc_begin(s, 8, 0.1f, 0.1f, 0.1f);
+      glEnable(GL_DEPTH_TEST);
+      glDepthFunc(GL_LESS);
+      m_persp(p, 0.9f, aspect, 1, 20);
+      m_ident(mv);
+      m_trans(mv, 0, 0, -3.4f);
+      m_rot(mv, ft * 0.45f, 0.4f, 1, 0.2f);
+      m_rot(mv, ft * 0.3f, 1, 0, 0);
+      m_mul(m, p, mv);
+      m_flip(m);
+      glUseProgram(s->p_depth);
+      glUniformMatrix4fv(glGetUniformLocation(s->p_depth, "u_mvp"), 1, GL_FALSE, m);
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_planes);
+      sc_attr(0, 3, 7, 0);
+      sc_attr(3, 4, 7, 3);
+      glDrawArrays(GL_TRIANGLES, 0, 18);
+      glDisable(GL_DEPTH_TEST);
+   }
+   /* 10: blend modes over scissored-clear bars */
+   {
+      float aspect = sc_begin(s, 9, 0.2f, 0.2f, 0.2f);
+      int x, y, pw, ph;
+      sc_panel(s, 9, &x, &y, &pw, &ph);
+      for (int k = 0; k < 6; ++k) {
+         int bx = x + (int)((k + 0.5f + 0.4f * sinf(ft + k)) * pw / 6) - pw / 24;
+         glScissor(bx, y, pw / 12, ph);
+         glClearColor(k & 1 ? 0.9f : 0.1f, k % 3 == 0 ? 0.9f : 0.2f, k & 2 ? 0.9f : 0.15f, 1);
+         glClear(GL_COLOR_BUFFER_BIT);
+      }
+      glScissor(x, y, pw, ph);
+      glUseProgram(s->p_disc);
+      glUniform1f(glGetUniformLocation(s->p_disc, "u_aspect"), aspect);
+      glUniform1f(glGetUniformLocation(s->p_disc, "u_r"), 0.55f);
+      sc_attrs_off();
+      glBindBuffer(GL_ARRAY_BUFFER, s->b_disc);
+      sc_attr(0, 2, 2, 0);
+      glEnable(GL_BLEND);
+      static const struct { GLenum s, d; float c[4]; } modes[3] = {
+         { GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, { 1, 0.2f, 0.2f, 0.75f } },
+         { GL_SRC_ALPHA, GL_ONE, { 0.2f, 0.9f, 0.3f, 0.8f } },
+         { GL_DST_COLOR, GL_ZERO, { 0.4f, 0.6f, 1, 1 } } };
+      for (int k = 0; k < 3; ++k) {
+         float a = ft * 0.7f + k * 2.0944f;
+         glBlendFunc(modes[k].s, modes[k].d);
+         glUniform2f(glGetUniformLocation(s->p_disc, "u_at"), 0.35f * cosf(a) / aspect * 1.6f,
+                     -0.3f * sinf(a));
+         glUniform4fv(glGetUniformLocation(s->p_disc, "u_col"), 1, modes[k].c);
+         glDrawArrays(GL_TRIANGLE_FAN, 0, s->n_disc);
+      }
+      glDisable(GL_BLEND);
+   }
+   glDisable(GL_SCISSOR_TEST);
+}
+
+/* one showcase frame into an offscreen RGBA8 buffer, read back in screen
+ * order (row 0 at the top) */
+static int showcase_shot(const char *out, double t, unsigned w, unsigned h)
+{
+   GLuint fbo, rb[2];
+   struct showcase s;
+
+   glGenFramebuffers(1, &fbo);
+   glGenRenderbuffers(2, rb);
+   glBindRenderbuffer(GL_RENDERBUFFER, rb[0]);
+   glRenderbufferStorage(GL_RENDERBUFFER, 0x8058 /* GL_RGBA8_OES */, w, h);
+   glBindRenderbuffer(GL_RENDERBUFFER, rb[1]);
+   glRenderbufferStorage(GL_RENDERBUFFER, 0x88F0 /* GL_DEPTH24_STENCIL8_OES */, w, h);
+   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[0]);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+   if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+      die("showcase-shot: framebuffer incomplete");
+   showcase_setup(&s, w, h);
+   showcase_draw(&s, t, fbo);
+   /* SC_FRAMES=n: n more frames, timed (the GPU's cost per frame) */
+   if (getenv("SC_FRAMES")) {
+      int n = atoi(getenv("SC_FRAMES"));
+      glFinish();
+      double t0 = now_s();
+      for (int i = 0; i < n; ++i)
+         showcase_draw(&s, t + i / 60.0, fbo);
+      glFinish();
+      double dt = now_s() - t0;
+      printf("gles-test showcase-shot: %d frames in %.2f s: %.1f ms per frame (%.0f frames/s)\n",
+             n, dt, 1000 * dt / n, n / dt);
+   }
+   unsigned char *px = malloc((size_t)w * h * 4);
+   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   FILE *f = fopen(out, "wb");
+   if (!f)
+      die("showcase-shot: output");
+   fwrite(px, 1, (size_t)w * h * 4, f);
+   free(px);
+   fclose(f);
+   printf("gles-test showcase-shot: %ux%u at t = %.2f, GL error %#x\n", w, h, t, glGetError());
+   return 0;
+}
+
 static int show(EGLDisplay dpy, double seconds, const char *card_path, int demo)
 {
    int card = open(card_path, O_RDWR | O_CLOEXEC);
@@ -3304,16 +4080,23 @@ static int show(EGLDisplay dpy, double seconds, const char *card_path, int demo)
          GLuint drb;
          glGenRenderbuffers(1, &drb);
          glBindRenderbuffer(GL_RENDERBUFFER, drb);
-         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+         glRenderbufferStorage(GL_RENDERBUFFER,
+                               demo == 2 ? 0x88F0 /* GL_DEPTH24_STENCIL8_OES */ : GL_DEPTH_COMPONENT16,
+                               w, h);
          glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, drb);
+         if (demo == 2)
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, drb);
       }
       if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
          die("the display buffer's framebuffer is incomplete");
    }
 
    struct demo dm;
-   if (demo)
+   struct showcase sc;
+   if (demo == 1)
       demo_setup(&dm);
+   if (demo == 2)
+      showcase_setup(&sc, w, h);
    GLuint prog = glCreateProgram();
    glAttachShader(prog, shader(GL_VERTEX_SHADER,
                                "uniform mat4 u_mvp;\n"
@@ -3349,8 +4132,9 @@ static int show(EGLDisplay dpy, double seconds, const char *card_path, int demo)
    glFrontFace(GL_CW);        /* the y flip mirrors the winding */
    glViewport(0, 0, w, h);
    printf("gles-test %s: %ux%u, %s into the display's buffers through EGL images\n",
-          demo ? "demo" : "show", w, h,
-          demo ? "two depth-tested cubes and a blended band" : "a GLSL cube");
+          demo == 2 ? "showcase" : demo ? "demo" : "show", w, h,
+          demo == 2 ? "ten feature panels" : demo ? "two depth-tested cubes and a blended band"
+                                                  : "a GLSL cube");
 
    double t0 = now_s(), gl = 0;
    unsigned frames = 0;
@@ -3360,7 +4144,9 @@ static int show(EGLDisplay dpy, double seconds, const char *card_path, int demo)
 
       glBindFramebuffer(GL_FRAMEBUFFER, fbo[back]);
       double g0 = now_s();
-      if (demo) {
+      if (demo == 2) {
+         showcase_draw(&sc, now_s() - t0, fbo[back]);
+      } else if (demo) {
          demo_draw(&dm, i * M_PI / 180.0, w, h);
       } else {
          cube_mvp(i * M_PI / 180.0, w, h, m);
@@ -3407,8 +4193,10 @@ int main(int argc, char **argv)
    sigaction(SIGBUS, &sa, NULL);
    setvbuf(stdout, NULL, _IONBF, 0);
    int tri = argc > 1 && !strcmp(argv[1], "tri");
-   int demo = argc > 2 && !strcmp(argv[1], "demo");
+   int demo = argc > 2 && !strcmp(argv[1], "demo") ? 1
+              : argc > 2 && !strcmp(argv[1], "showcase") ? 2 : 0;
    int showing = argc > 2 && (!strcmp(argv[1], "show") || demo);
+   int scshot = argc > 2 && !strcmp(argv[1], "showcase-shot");
    int suiting = !strcmp(argc > 1 ? argv[1] : "", "suite");
    int shot = argc > 2 && !strcmp(argv[1], "demo-shot");
    int lcheck = argc > 1 && !strcmp(argv[1], "load-check");
@@ -3423,12 +4211,12 @@ int main(int argc, char **argv)
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
    if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling && !priming &&
-                    !scissoring && !offsetting && !uniforming &&
+                    !scissoring && !offsetting && !uniforming && !scshot &&
                     !builtining && !pointing &&
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
-                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins | points\n");
+                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins | points | showcase SECONDS [card] | showcase-shot OUT [T W H]\n");
       return 1;
    }
 
@@ -3468,6 +4256,9 @@ int main(int argc, char **argv)
 
    if (showing)
       return show(dpy, atof(argv[2]), argc > 3 ? argv[3] : "/dev/dri/card1", demo);
+   if (scshot)
+      return showcase_shot(argv[2], argc > 3 ? atof(argv[3]) : 2.0, argc > 4 ? atoi(argv[4]) : 1125,
+                           argc > 5 ? atoi(argv[5]) : 2436);
    if (shot)
       return demo_shot(argv[2], argc > 3 ? atof(argv[3]) : 0.8, argc > 4 ? atoi(argv[4]) : 360,
                        argc > 5 ? atoi(argv[5]) : 780);
