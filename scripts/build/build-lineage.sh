@@ -48,7 +48,7 @@ STEP_DEPS="${STEP_DEPS:-0}"       # 1 = apt-get install build dependencies (need
 # rebuilds without touching the network for the platform source.
 STEP_SYNC="${STEP_SYNC:-1}"       # repo init + repo sync
 STEP_PATCH="${STEP_PATCH:-1}"     # apply android/patches/ to platform projects
-STEP_KERNEL="${STEP_KERNEL:-1}"   # kernel source + Android patches + APFS module
+STEP_KERNEL="${STEP_KERNEL:-1}"   # kernel source + Android patches + APFS and GPU modules
 STEP_TOOLS="${STEP_TOOLS:-1}"     # firmware tools and m1n1 into the device tree
 DISPLAY_STACK="${DISPLAY_STACK:-drm}"  # drm or framebuffer (snowcastle's SNOWCASTLE_DISPLAY)
 STEP_BUILD="${STEP_BUILD:-1}"     # breakfast + m snow
@@ -263,6 +263,11 @@ if [ "$STEP_KERNEL" = 1 ]; then
   fetch_at "$apfs" "$APFS_REPO" "$APFS_COMMIT"
   grep -q 'modules_install:' "$apfs/Makefile" \
     || sed -i 's|KERNEL_DIR|KERNEL_SRC|g;s|make |$(MAKE) |g;s|install:|modules_install:|g' "$apfs/Makefile"
+
+  # x-droid's GPU driver for the A11, the external module xdroid-gpu
+  # (kernel/xdroid-gpu; snowcastle patch 0004 builds and loads it).
+  rm -rf "$KERNEL_DIR-modules/xdroid-gpu"
+  cp -r "$REPO_DIR/kernel/xdroid-gpu" "$KERNEL_DIR-modules/xdroid-gpu"
 fi
 
 # --- 4. firmware tools and m1n1 -------------------------------------------------
@@ -369,6 +374,8 @@ PY
   # androidboot.x_droid_board (ro.boot.x_droid_board) is always added, even
   # when EXTRA_BOOTARGS is overridden: our snowcastle patches key D221-only
   # settings on it (the CPU split and the DRM node in init.snowcastle.rc).
+  # So is xdroid_gpu.apple_enable=1: x-droid's GPU driver (xdroid-gpu.ko)
+  # starts the GPU only with it.
   # With the DRM display every graphics buffer is a contiguous buffer of the
   # display driver, from the CMA pool (16 MiB by default; one full-screen
   # buffer is 11 MiB): cma=256M. Free CMA memory stays usable for movable
@@ -378,8 +385,8 @@ PY
   assemble() { # <vars file> <ramdisk> <output>
     {
       cat "$dst/m1n1.bin"
-      printf '%s androidboot.x_droid_board=%s %s %s\n' "$(tr -d '\n' < "$dst/$1")" \
-        "$BOARD" "$cma" "$EXTRA_BOOTARGS" | sed 's/  */ /g; s/ *$//'
+      printf '%s androidboot.x_droid_board=%s xdroid_gpu.apple_enable=1 %s %s\n' \
+        "$(tr -d '\n' < "$dst/$1")" "$BOARD" "$cma" "$EXTRA_BOOTARGS" | sed 's/  */ /g; s/ *$//'
       cat "$dst/dtb.img" "$dst/kernel" "$dst/$2"
     } > "$dst/$3"
   }

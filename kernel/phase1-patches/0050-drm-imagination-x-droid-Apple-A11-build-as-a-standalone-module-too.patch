@@ -1,0 +1,154 @@
+From 0ae1efe161080728721d64667dc4071006ac0835 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 09:16:41 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: build as a standalone
+ module too
+
+x-droid's GPU driver also builds out of tree, as the module xdroid-gpu
+(x-droid's kernel/xdroid-gpu: these sources, copied, with
+XDROID_GPU_MODULE defined), for kernels that have their own powervr
+(OrchardLinux's tree, which Android uses, drives the A10 with one):
+
+- the A11 alone in the match table, and the platform driver named
+  xdroid-gpu, so it registers beside the kernel's powervr; the DRM
+  driver keeps powervr's name and UAPI;
+- its firmware named for modinfo (apple/gfx-t8015.bin);
+- the trace header found in the module's directory.
+
+And 7.3's API next to 7.2's: DRIVER_GEM_GPUVA is gone (GEM objects
+always carry their GPU VA list), and pwrseq_power_on/off became
+pwrseq_enable/disable.
+
+In this tree nothing changes: XDROID_GPU_MODULE is not defined and the
+kernel is 7.2.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/imagination/pvr_drv.c   | 32 +++++++++++++++++++++++--
+ drivers/gpu/drm/imagination/pvr_power.c |  8 +++++++
+ drivers/gpu/drm/imagination/pvr_trace.h |  4 ++++
+ 3 files changed, 42 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_drv.c b/drivers/gpu/drm/imagination/pvr_drv.c
+index 2602d9f99..4dfc4fd03 100644
+--- a/drivers/gpu/drm/imagination/pvr_drv.c
++++ b/drivers/gpu/drm/imagination/pvr_drv.c
+@@ -38,6 +38,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/xarray.h>
++#include <linux/version.h>
+ 
+ /**
+  * DOC: PowerVR (Series 6 and later) and IMG Graphics Driver
+@@ -1390,8 +1391,16 @@ pvr_drm_driver_postclose(__always_unused struct drm_device *drm_dev,
+ 
+ DEFINE_DRM_GEM_FOPS(pvr_drm_driver_fops);
+ 
++/* 7.3 dropped DRIVER_GEM_GPUVA (GEM objects always carry their GPU VA list);
++ * x-droid's standalone module builds against both */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
++#define PVR_DRIVER_GEM_GPUVA DRIVER_GEM_GPUVA
++#else
++#define PVR_DRIVER_GEM_GPUVA 0
++#endif
++
+ static struct drm_driver pvr_drm_driver = {
+-	.driver_features = DRIVER_GEM | DRIVER_GEM_GPUVA | DRIVER_RENDER |
++	.driver_features = DRIVER_GEM | PVR_DRIVER_GEM_GPUVA | DRIVER_RENDER |
+ 			   DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
+ 	.open = pvr_drm_driver_open,
+ 	.postclose = pvr_drm_driver_postclose,
+@@ -1518,6 +1527,7 @@ static const struct of_device_id dt_match[] = {
+ 		.data = &pvr_device_data_apple,
+ 	},
+ #endif
++#ifndef XDROID_GPU_MODULE
+ 	{
+ 		.compatible = "thead,th1520-gpu",
+ 		.data = &pvr_device_data_pwrseq,
+@@ -1536,6 +1546,7 @@ static const struct of_device_id dt_match[] = {
+ 		.compatible = "img,img-axe",
+ 		.data = &pvr_device_data_manual,
+ 	},
++#endif
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(of, dt_match);
+@@ -1553,12 +1564,25 @@ static void pvr_shutdown(struct platform_device *plat_dev)
+ 		pvr_apple_shutdown(to_pvr_device(drm_dev));
+ }
+ 
++/*
++ * x-droid's standalone module (kernel/xdroid-gpu, built with
++ * XDROID_GPU_MODULE): the A11 alone, under its own platform driver name, so
++ * it loads beside a kernel's own powervr (Orchard's tree has one for the
++ * A10). The DRM driver keeps powervr's name and UAPI, which Mesa's xdroid
++ * driver opens.
++ */
++#ifdef XDROID_GPU_MODULE
++#define PVR_PLATFORM_DRIVER_NAME "xdroid-gpu"
++#else
++#define PVR_PLATFORM_DRIVER_NAME PVR_DRIVER_NAME
++#endif
++
+ static struct platform_driver pvr_driver = {
+ 	.probe = pvr_probe,
+ 	.remove = pvr_remove,
+ 	.shutdown = pvr_shutdown,
+ 	.driver = {
+-		.name = PVR_DRIVER_NAME,
++		.name = PVR_PLATFORM_DRIVER_NAME,
+ 		.pm = &pvr_pm_ops,
+ 		.of_match_table = dt_match,
+ 	},
+@@ -1569,6 +1593,10 @@ MODULE_AUTHOR("Imagination Technologies Ltd.");
+ MODULE_DESCRIPTION(PVR_DRIVER_DESC);
+ MODULE_LICENSE("Dual MIT/GPL");
+ MODULE_IMPORT_NS("DMA_BUF");
++#ifdef XDROID_GPU_MODULE
++MODULE_FIRMWARE("apple/gfx-t8015.bin");
++#else
+ MODULE_FIRMWARE("powervr/rogue_33.15.11.3_v1.fw");
+ MODULE_FIRMWARE("powervr/rogue_36.52.104.182_v1.fw");
+ MODULE_FIRMWARE("powervr/rogue_36.53.104.796_v1.fw");
++#endif
+diff --git a/drivers/gpu/drm/imagination/pvr_power.c b/drivers/gpu/drm/imagination/pvr_power.c
+index a71d5b356..146818a35 100644
+--- a/drivers/gpu/drm/imagination/pvr_power.c
++++ b/drivers/gpu/drm/imagination/pvr_power.c
+@@ -23,8 +23,16 @@
+ #include <linux/reset.h>
+ #include <linux/timer.h>
+ #include <linux/types.h>
++#include <linux/version.h>
+ #include <linux/workqueue.h>
+ 
++/* 7.3 renamed the power sequencing calls; x-droid's standalone module
++ * builds against both */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
++#define pwrseq_power_on pwrseq_enable
++#define pwrseq_power_off pwrseq_disable
++#endif
++
+ #define POWER_SYNC_TIMEOUT_US (1000000) /* 1s */
+ 
+ #define WATCHDOG_TIME_MS (500)
+diff --git a/drivers/gpu/drm/imagination/pvr_trace.h b/drivers/gpu/drm/imagination/pvr_trace.h
+index 943d6b241..63e0f77cf 100644
+--- a/drivers/gpu/drm/imagination/pvr_trace.h
++++ b/drivers/gpu/drm/imagination/pvr_trace.h
+@@ -118,6 +118,10 @@ TRACE_EVENT(pvr_job_done,
+ /* This part must be outside protection */
+ #undef TRACE_INCLUDE_PATH
+ #undef TRACE_INCLUDE_FILE
++#ifdef XDROID_GPU_MODULE	/* out of tree: the module's directory (-I$(src)) */
++#define TRACE_INCLUDE_PATH .
++#else
+ #define TRACE_INCLUDE_PATH ../../drivers/gpu/drm/imagination
++#endif
+ #define TRACE_INCLUDE_FILE pvr_trace
+ #include <trace/define_trace.h>
+-- 
+2.54.0 (Apple Git-157)
+

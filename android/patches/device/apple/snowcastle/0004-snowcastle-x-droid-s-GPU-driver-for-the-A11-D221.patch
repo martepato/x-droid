@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 09:11:52 +0100
+Subject: [PATCH] snowcastle: x-droid's GPU driver for the A11 (D221)
+
+x-droid's GPU driver is an external module, xdroid-gpu (powervr with
+x-droid's Apple A11 variant and the A11 GPU library), built like
+linux-apfs-rw from kernel/apple/HoolockLinux-modules/xdroid-gpu, which
+x-droid's build script fills.
+
+* kernel: CONFIG_DRM_POWERVR=y for the DRM helpers powervr needs
+  (DRM_SCHED, DRM_GPUVM, DRM_EXEC; only a driver can select them).
+  OrchardLinux's powervr binds the A10's GPU, not the A11's
+  (apple,t8015-gpu); its A10 variant stays off.
+* modprobe: xdroid-gpu is loaded from modules.load.normal at early-boot
+  and blocklisted for modalias loading, as pmp_t8015_v1: its firmware
+  must be there first.
+* generate_firmware: on D22/D221 the GPU coprocessor's firmware
+  (apple/gfx-t8015.bin) is cut out of the kernelcache at its place in
+  the pinned iOS build and checked against its hash; another build
+  leaves it out and the GPU stays off.
+
+The driver starts the GPU only with xdroid_gpu.apple_enable=1 on the
+kernel command line (x-droid's build script adds it).
+---
+ BoardConfig.mk                       |  8 ++++++++
+ configs/kernel/x-droid.config        |  8 ++++++++
+ configs/modprobe/modules.blocklist   |  1 +
+ configs/modprobe/modules.load.normal |  3 +++
+ configs/scripts/generate_firmware    | 24 ++++++++++++++++++++++++
+ 5 files changed, 44 insertions(+)
+
+diff --git a/BoardConfig.mk b/BoardConfig.mk
+index f368d2c..4427bc8 100644
+--- a/BoardConfig.mk
++++ b/BoardConfig.mk
+@@ -126,6 +126,14 @@ else
+     TARGET_KERNEL_EXT_MODULES := linux-apfs-rw
+ endif
+ 
++# x-droid's GPU driver for the A11 (kernel/xdroid-gpu in x-droid, copied next
++# to linux-apfs-rw by its build script); loaded from modules.load.normal
++# once generate_firmware has extracted its firmware.
++ifneq ($(wildcard $(TARGET_KERNEL_SOURCE)-modules/xdroid-gpu/Makefile),)
++    TARGET_KERNEL_EXT_MODULE_ROOT := $(TARGET_KERNEL_SOURCE)-modules
++    TARGET_KERNEL_EXT_MODULES += xdroid-gpu
++endif
++
+ # OTA
+ ifneq ($(SNOWCASTLE_PARTITION_SCHEME),normal)
+ TARGET_SKIP_OTA_PACKAGE := true
+diff --git a/configs/kernel/x-droid.config b/configs/kernel/x-droid.config
+index cbd5939..9e60047 100644
+--- a/configs/kernel/x-droid.config
++++ b/configs/kernel/x-droid.config
+@@ -19,3 +19,11 @@ CONFIG_BACKLIGHT_APPLE_DSI=y
+ # x-droid's KMS driver for the A11 display pipe (kernel/android-patches
+ # 0007): replaces simpledrm; Android's framebuffer path runs on its fbdev.
+ CONFIG_DRM_APPLE_H10P=y
++
++# x-droid's GPU driver for the A11 is the external module xdroid-gpu
++# (TARGET_KERNEL_EXT_MODULES; powervr with x-droid's A11 variant). It needs
++# the DRM helpers powervr uses, which only a driver can select: OrchardLinux's
++# own powervr (its A10 variant off) brings them in. It does not bind on the
++# A11, whose GPU node is apple,t8015-gpu.
++CONFIG_DRM_POWERVR=y
++# CONFIG_DRM_POWERVR_APPLE is not set
+diff --git a/configs/modprobe/modules.blocklist b/configs/modprobe/modules.blocklist
+index 1955ca3..4c75633 100644
+--- a/configs/modprobe/modules.blocklist
++++ b/configs/modprobe/modules.blocklist
+@@ -2,3 +2,4 @@ blocklist apple-sio.ko
+ blocklist apple-sio-dma.ko
+ blocklist apple_z2.ko
+ blocklist pmp_t8015_v1.ko
++blocklist xdroid-gpu.ko
+diff --git a/configs/modprobe/modules.load.normal b/configs/modprobe/modules.load.normal
+index 17d305b..6939f06 100644
+--- a/configs/modprobe/modules.load.normal
++++ b/configs/modprobe/modules.load.normal
+@@ -7,3 +7,6 @@ pmp_t8015_v1
+ 
+ # Touchscreen
+ apple_z2
++
++# GPU (x-droid's driver for the A11; its firmware comes from generate_firmware)
++xdroid-gpu
+diff --git a/configs/scripts/generate_firmware b/configs/scripts/generate_firmware
+index 458d287..4a4169b 100644
+--- a/configs/scripts/generate_firmware
++++ b/configs/scripts/generate_firmware
+@@ -46,6 +46,11 @@ FW_SMARTIO_SIZE=
+ FW_SMARTIO_PATH=
+ FW_SMARTIO_SHA256=
+ 
++FW_GPU_OFFSET=
++FW_GPU_SIZE=
++FW_GPU_PATH=
++FW_GPU_SHA256=
++
+ # Utility functions
+ function verify_sha256() {
+     local file_sha256=$($TOYBOX sha256sum $1 | $TOYBOX cut -d ' ' -f 1)
+@@ -93,6 +98,17 @@ function initialize() {
+             APFS_DEVICE=/dev/block/nvme0n1p1
+             APFS_ROOT_VOL=0
+             APFS_PREBOOT_VOL=5
++            # The GPU coprocessor's firmware for x-droid's GPU driver: the
++            # raw image in com.apple.AGXFirmwareKextG10PRTBuddy's
++            # __TEXT,__const, after its "\0Release\0" header (x-droid's
++            # scripts/host/gpu-firmware.py), at a fixed place in this
++            # kernelcache. Another iOS build moves it: the hash check then
++            # removes the file and the GPU stays off.
++            KERNELCACHE_SHA256=2ec297bac95bcba01046fd0148e97e7e5885c05a6c18827f39f534ba375c1221
++            FW_GPU_OFFSET=$((0x00befbe8))
++            FW_GPU_SIZE=$((0x0005d320))
++            FW_GPU_PATH="apple/gfx-t8015.bin"
++            FW_GPU_SHA256=bd7b98e2833142d834bf3ac08dfc4a1d1f00d25a06ce04a67731a808a92bcc5c
+             ;;
+         "J172")
+             APFS_DEVICE=/dev/block/nvme0n1p1
+@@ -156,6 +172,13 @@ function extract_smartio() {
+     if ! verify_sha256 $out $FW_SMARTIO_SHA256; then $TOYBOX rm $out; fi
+ }
+ 
++function extract_gpu() {
++    if [ ! "$FW_GPU_PATH" ]; then return; fi
++    local out=$FW_GEN_DIR/$FW_GPU_PATH
++    $TOYBOX dd if=$TMP_DIR/kernelcache.payload of=$out bs=1 skip=$FW_GPU_OFFSET count=$FW_GPU_SIZE
++    if ! verify_sha256 $out $FW_GPU_SHA256; then $TOYBOX rm $out; fi
++}
++
+ function do_hKernelFWExtractor() {
+     # Usage: hKernelFWExtractor <output directory> <input kernel>...
+     hKernelFWExtractor $FW_GEN_DIR $TMP_DIR/kernelcache.payload
+@@ -298,6 +321,7 @@ cd $MNT_APFS_DIR
+ mount_apfs
+ extract_kernel_cache
+ extract_smartio
++extract_gpu
+ do_hKernelFWExtractor
+ do_makez2fw
+ 

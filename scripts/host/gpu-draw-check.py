@@ -3,7 +3,7 @@
 the phone (xd-draw) and compare every pixel with Apple's shaders' render of
 the same mode (docs/MESA-G10.md, stage 3).
 
-    scripts/host/gpu-draw-check.py [--expect DIR] [MODE...]
+    scripts/host/gpu-draw-check.py [--expect DIR] [--serial PHONEDIR] [MODE...]
 
 Modes: plain (vbuf + fconst), colour (vcol + fcol), cube (vcube + fcol,
 back faces culled), texture (vtex + ftex: the lab's 4x4 RGBA8 texture,
@@ -25,6 +25,7 @@ booted with powervr.apple_selftest=1), the console server, the USB network
 """
 import base64
 import glob
+import gzip
 import http.server
 import importlib.util
 import os
@@ -142,6 +143,12 @@ def untwiddle(d, w, h):
 def main():
     args = sys.argv[1:]
     edir = None
+    # --serial DIR: no USB network (Android): the files go over the serial
+    # console, gzipped (push-file.py), into DIR on the phone
+    serial = None
+    if "--serial" in args:
+        serial = args[args.index("--serial") + 1]
+        del args[args.index("--serial"):args.index("--serial") + 2]
     if "--expect" in args:
         edir = args[args.index("--expect") + 1]
         del args[args.index("--expect"):args.index("--expect") + 2]
@@ -150,17 +157,31 @@ def main():
     data = bundle(modes)
     stripped = os.path.join(os.environ.get("TMPDIR", "/tmp"), "xd-draw")
     subprocess.run(["/opt/homebrew/opt/llvm/bin/llvm-strip", "-o", stripped, XD_DRAW], check=True)
-    Server.files = {"/cases.bin": data, "/xd-draw": open(stripped, "rb").read()}
-    srv = http.server.ThreadingHTTPServer((HOST, PORT), Server)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    url = "http://%s:%d" % (HOST, PORT)
     env = os.environ.get("XD_PHONE_ENV", "")
-    log = console("cd /tmp && rm -f draw.bin draw-results.bin && wget -q -O draw.bin %s/cases.bin && "
-                  "wget -q -O xd-draw %s/xd-draw && chmod 755 xd-draw && "
-                  "%s./xd-draw draw.bin draw-results.bin" % (url, url, env), timeout=600)
+    if serial:
+        tmp = os.environ.get("TMPDIR", "/tmp")
+        for name, body in (("draw.bin", data), ("xd-draw", open(stripped, "rb").read())):
+            gz = os.path.join(tmp, name + ".gz")
+            with gzip.open(gz, "wb", 9) as f:
+                f.write(body)
+            subprocess.run([sys.executable, os.path.join(HERE, "push-file.py"), gz,
+                            "%s/%s.gz" % (serial, name)], check=True)
+        log = console("cd %s && rm -f draw-results.bin && gunzip -f draw.bin.gz xd-draw.gz && "
+                      "chmod 755 xd-draw && %s./xd-draw draw.bin draw-results.bin" % (serial, env),
+                      timeout=600)
+        where = serial
+    else:
+        Server.files = {"/cases.bin": data, "/xd-draw": open(stripped, "rb").read()}
+        srv = http.server.ThreadingHTTPServer((HOST, PORT), Server)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = "http://%s:%d" % (HOST, PORT)
+        log = console("cd /tmp && rm -f draw.bin draw-results.bin && wget -q -O draw.bin %s/cases.bin && "
+                      "wget -q -O xd-draw %s/xd-draw && chmod 755 xd-draw && "
+                      "%s./xd-draw draw.bin draw-results.bin" % (url, url, env), timeout=600)
+        srv.shutdown()
+        where = "/tmp"
     print("\n".join(l for l in log.splitlines() if l.strip() and not l.startswith("[")))
-    srv.shutdown()
-    b64 = console("base64 /tmp/draw-results.bin", timeout=600)
+    b64 = console("base64 %s/draw-results.bin" % where, timeout=600)
     res = base64.b64decode("".join(l.strip() for l in b64.splitlines()
                                    if l.strip() and not l.startswith(("[", "console"))))
     os.makedirs(os.path.join(REPO, "logs"), exist_ok=True)
