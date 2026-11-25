@@ -5,6 +5,8 @@
 #   LineageOS platform (repo sync)            -> $ANDROID_DIR
 #   device/apple/snowcastle @ pinned commit   + android/patches/
 #   kernel/apple/HoolockLinux @ ANDROID_LINUX_COMMIT + kernel/android-patches/
+#   kernel/apple/HoolockLinux-modules: linux-apfs-rw, kernel/powervr-t8015
+#   external/mesa @ MESA_COMMIT + mesa/patches/ (GPU_STACK=xdroid)
 #   out/m1n1.bin from build-bootchain.sh      -> bootable payloads in out/android/
 #
 # Runs on Linux x86_64 only (Ubuntu 22.04/24.04). Needs about 300 GB of free
@@ -51,6 +53,10 @@ STEP_PATCH="${STEP_PATCH:-1}"     # apply android/patches/ to platform projects
 STEP_KERNEL="${STEP_KERNEL:-1}"   # kernel source + Android patches + APFS and GPU modules
 STEP_TOOLS="${STEP_TOOLS:-1}"     # firmware tools and m1n1 into the device tree
 DISPLAY_STACK="${DISPLAY_STACK:-drm}"  # drm or framebuffer (snowcastle's SNOWCASTLE_DISPLAY)
+# angle: ANGLE on SwiftShader (the CPU). xdroid: Mesa's GLES 2 on x-droid's
+# A11 GPU driver (snowcastle's SNOWCASTLE_GPU, patch 0005; mesa/patches on
+# external/mesa; needs DISPLAY_STACK=drm)
+GPU_STACK="${GPU_STACK:-angle}"
 STEP_BUILD="${STEP_BUILD:-1}"     # breakfast + m snow
 STEP_COLLECT="${STEP_COLLECT:-1}" # copy results to out/android/, assemble payloads
 FORCE="${FORCE:-0}"               # 1 = continue despite too little disk or RAM
@@ -77,6 +83,9 @@ need() { [ "$FORCE" = 1 ] && { echo "WARNING: $* (continuing, FORCE=1)"; return;
 [ "$(uname -s)" = "Linux" ] || die "this script builds on Linux only"
 [ "$(uname -m)" = "x86_64" ] || die "the Android build tools only run on x86_64"
 case "$PARTITION_SCHEME" in apfs|normal) ;; *) die "PARTITION_SCHEME must be apfs or normal" ;; esac
+case "$GPU_STACK" in angle|xdroid) ;; *) die "GPU_STACK must be angle or xdroid" ;; esac
+[ "$GPU_STACK" = angle ] || [ "$DISPLAY_STACK" = drm ] \
+  || die "GPU_STACK=xdroid needs DISPLAY_STACK=drm (the GPU renders into its buffers)"
 mkdir -p "$ANDROID_DIR" "$CACHE_DIR"
 
 # Check out exactly one commit of a repo, shallow. Leaves a checkout that is
@@ -235,6 +244,16 @@ if [ "$STEP_PATCH" = 1 ]; then
   log "Applying android/patches"
   [ -d "$DEVICE_DIR" ] || die "$DEVICE_DIR is missing; run with STEP_SYNC=1 first"
   apply_android_patches deferred
+  # x-droid's Mesa (the A11's gallium driver and compiler) is a series on
+  # LineageOS's own external/mesa at MESA_COMMIT, the commit it was made on;
+  # a shallow sync may not have it (the branch moves on).
+  if [ "$GPU_STACK" = xdroid ]; then
+    mesa_dir="$ANDROID_DIR/external/mesa"
+    git -C "$mesa_dir" rev-parse -q --verify "$MESA_COMMIT^{commit}" >/dev/null \
+      || git -C "$mesa_dir" fetch -q --depth 1 "$MESA_REPO" "$MESA_COMMIT" \
+      || die "cannot fetch $MESA_COMMIT into external/mesa"
+    apply_series "$mesa_dir" "$MESA_COMMIT" "$REPO_DIR/mesa/patches"
+  fi
 fi
 
 # --- 3. kernel ------------------------------------------------------------------
@@ -305,13 +324,16 @@ fi
 
 # --- 5. build -------------------------------------------------------------------
 if [ "$STEP_BUILD" = 1 ]; then
-  log "Building LineageOS (snowcastle, $VARIANT, $PARTITION_SCHEME scheme)"
+  log "Building LineageOS (snowcastle, $VARIANT, $PARTITION_SCHEME scheme, $DISPLAY_STACK display, $GPU_STACK GPU)"
   [ -f "$ANDROID_DIR/build/envsetup.sh" ] || die "no platform source in $ANDROID_DIR"
   export TARGET_KERNEL_CLANG_PATH="$LLVM_PATH"
   export SNOWCASTLE_PARTITION_SCHEME="$PARTITION_SCHEME"
   # minigbm + drm_hwcomposer on x-droid's display driver instead of the
   # framebuffer HALs (snowcastle patch 0003).
   export SNOWCASTLE_DISPLAY="$DISPLAY_STACK"
+  # Mesa's GLES on x-droid's A11 GPU driver instead of ANGLE (snowcastle
+  # patch 0005).
+  export SNOWCASTLE_GPU="$GPU_STACK"
   # LineageOS's dtb.img rule (vendor/lineage/build/tasks/kernel.mk) depends
   # only on dtc and its output directory, not on the kernel's device-tree
   # sources: once built, it is never rebuilt when a kernel patch changes a

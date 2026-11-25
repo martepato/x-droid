@@ -289,6 +289,34 @@ SwiftShader.
    with queued submission (the kernel already has syncobjs and a scheduler,
    K2c-4; Mesa does not use them yet).
 
+**Prepared (2026-11-25), not built or run yet:**
+- **Mesa:** `build-lineage.sh` with `GPU_STACK=xdroid` applies `mesa/patches`
+  to `external/mesa` at `MESA_COMMIT`. It fetches that commit if the shallow
+  sync lacks it. The series applies cleanly from the base, giving our tree
+  exactly.
+- **Mesa `0067`:** the test tools (`xd-cl-run`, `xd-draw`, `xd_compile`) are
+  built only with `-Dtools=xdroid`, so an Android build compiles the driver
+  and compiler alone. Their code uses nothing beyond C and POSIX that
+  bionic lacks. The only shared Mesa files touched are the build files and
+  the loader table mapping the kernel's `powervr` to our driver.
+- **snowcastle patch 0005** (`SNOWCASTLE_GPU=xdroid`, default `angle` so
+  other devices are unchanged):
+  - `TARGET_GRAPHICS_EGL := mesa`, so mainline/common's Mesa builds
+    external/mesa and sets `ro.hardware.egl=mesa`; Vulkan stays
+    SwiftShader's;
+  - `BOARD_MESA3D_GALLIUM_DRIVERS := xdroid`, no Mesa Vulkan driver;
+  - `ro.opengles.version=131072`;
+  - `debug.renderengine.backend=skiaglthreaded` and
+    `debug.hwui.renderer=skiagl`, since with SwiftShader's Vulkan installed
+    they could pick Vulkan, on the CPU.
+- **Device selection:** Mesa's Android platform probes every DRM device's
+  render node. The display driver has none, so it opens the GPU's
+  (`renderD128`, `powervr`, our driver through the loader table). minigbm's
+  buffers on the display card come in as dma-bufs.
+- **To check on the phone:** importing the display driver's buffers (and
+  their formats); RenderEngine and HWUI actually on GL; and whether apps
+  that ask for GLES 3 cope with 2.0.
+
 **Exit:** SurfaceFlinger composes on the GPU, so `dumpsys SurfaceFlinger`
 shows RenderEngine on the GPU, not ANGLE. Launcher and Settings run at
 60 fps with apps drawing through HWUI on the GPU. Also check for compile
