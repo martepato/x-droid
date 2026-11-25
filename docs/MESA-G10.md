@@ -935,6 +935,7 @@ phase-1 Linux and run on the phone against the AOSP must-pass list
 | Mesa `0052` | 16468 (96%) | 169 | 72 | 4 | 449 |
 | Mesa `0055`, kernel `0048` | 16675 (97%) | 32 | 0 | 0 | 454 |
 | Mesa `0059` | 16692 (97%) | 15 | 0 | 0 | 454 |
+| Mesa `0065`, kernel `0049` (after Skia) | 16691 (97%) | 16 | 0 | 0 | 454 |
 
 The last run is 99.8% of the cases the driver supports, and it ran in
 one process: nothing crashed or hung. The `0056` fix for wide points
@@ -997,6 +998,13 @@ The third round (Mesa `0056` to `0059`):
   was read (2).
 - **Measured as fine:** gles-test reads every face and level of RGB565,
   RGBA8 and L8A8 cube maps (the last through glTexSubImage2D) correctly.
+
+After the Skia work (Mesa `0060` to `0065`, kernel `0049`), one more
+case fails: basic_copytexsubimage2d.cube_luminance_alpha. L8A8 no longer
+counts as renderable (`0062`), so st/mesa copies with its software
+fallback instead of the driver's blit, and the cube seam below now shows
+on this case too, along the face's triangle diagonal.
+`tools/deqp/known-failures.txt` lists all 16.
 
 **Left (15 after `0059`), all mip level selection:**
 - **Cube maps (11):** linear filtering between levels (6), and the
@@ -1124,6 +1132,16 @@ the implementation, or where our precision differs:
 - `XD_RA_DEBUG=1` prints what is live where register allocation fails;
 - `MESA_GLSL=dump` prints the GLSL of each shader (the shader cache is
   off, so `MESA_SHADER_DUMP_PATH` does nothing in this build).
+
+**Regressions after the Skia work:**
+- every gles-test suite passes (the new cases are listed in each patch);
+- gpu-draw-check: all five renders identical to Apple's;
+- dEQP-GLES2: one more failure, explained above;
+- gpu-vary-check passes. One run failed with every pixel wrong: the
+  first run after gpu-draw-check, while softpipe was loading the phone's
+  CPU. It has not happened again in about ten runs, with or without
+  load. A test that uploads new contents at a used address (gles-test
+  tex) shows no stale texels.
 
 Not covered yet:
 - Skia's Graphite and Vulkan backends: this is Ganesh on GL only;

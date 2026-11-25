@@ -1,7 +1,11 @@
-# dEQP-GLES2 cases known to fail or warn (Mesa 0059, 2026-11-25; docs/MESA-G10.md
-# "dEQP-GLES2"). To be looked at after the Skia work: the 15 failures are mip
+# dEQP-GLES2 cases known to fail or warn (Mesa 0065, kernel 0049, 2026-11-25; docs/MESA-G10.md
+# "dEQP-GLES2"). To be looked at after the Skia work: the 16 failures are mip
 # level selection (cube maps; texture2DProj at primitive edges), the warnings
-# are line interpolation quality and flush/finish timing. Compare a run with:
+# are line interpolation quality and flush/finish timing. cube_luminance_alpha
+# fails since Mesa 0062 (L8A8 no longer counts as renderable, so st/mesa copies
+# with its software fallback instead of the driver's blit): the same seam,
+# a different mip level sampled along the face's triangle diagonal.
+# Compare a run with:
 #   grep -vE ' (Pass|NotSupported)$' OUTDIR/results.txt | diff tools/deqp/known-failures.txt -
 dEQP-GLES2.functional.shaders.texture_functions.fragment.texture2dproj_vec3 Fail
 dEQP-GLES2.functional.shaders.texture_functions.fragment.texture2dproj_vec4 Fail
@@ -17,6 +21,7 @@ dEQP-GLES2.functional.texture.specification.basic_texsubimage2d.la88_cube Fail
 dEQP-GLES2.functional.texture.specification.basic_texsubimage2d.rgb565_cube Fail
 dEQP-GLES2.functional.texture.specification.basic_texsubimage2d.rgba5551_cube Fail
 dEQP-GLES2.functional.texture.specification.basic_texsubimage2d.rgba8888_cube Fail
+dEQP-GLES2.functional.texture.specification.basic_copytexsubimage2d.cube_luminance_alpha Fail
 dEQP-GLES2.functional.texture.specification.basic_copytexsubimage2d.cube_rgb Fail
 dEQP-GLES2.functional.rasterization.interpolation.basic.lines QualityWarning
 dEQP-GLES2.functional.rasterization.interpolation.projected.lines QualityWarning
