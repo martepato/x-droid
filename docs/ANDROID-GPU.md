@@ -286,7 +286,8 @@ draw (above).
     `generate_firmware`.
   - With the firmware supplied by hand (`firmware_class.path`) and the
     device bound again, the image's own module came up: "first job: a
-    clear of its own 64x64 target".
+    clear of its own 64x64 target", and `gpu-draw-check.py --serial`
+    gave 5 of 5 renders identical to Apple's.
   - `scripts/host/push-file.py` now streams md5-checked blocks: `xd-draw`
     (1.35 MB) in about 4 minutes instead of 17.
 
