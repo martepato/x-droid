@@ -4,7 +4,7 @@ Applied in order by `scripts/build/build-lineage.sh` on top of the kernel
 commit pinned in `pins.env` (`ANDROID_LINUX_COMMIT`, OrchardLinux's tree).
 0001-0004 are the patches the snowcastle device tree asks for; they are kept
 here instead of downloaded because the upstream copies track a different
-mainline and do not apply as-is. 0005-0008 are ours, for Orchard's 7.3 tree.
+mainline and do not apply as-is. 0005-0009 are ours, for Orchard's 7.3 tree.
 
 | Patch | Why Android needs it | Source |
 | --- | --- | --- |
@@ -16,6 +16,7 @@ mainline and do not apply as-is. 0005-0008 are ours, for Orchard's 7.3 tree.
 | 0006 touch firmware from a work item | Without it touch fails after a 60 s stall in first-stage init, see below | ours, for Orchard's `apple_hidspi_ts` |
 | 0007 KMS driver for the A11 display pipe | Replaces simpledrm: Android's framebuffer path runs on its fbdev (full panel, 1125x2436), and later the DRM composer stack on its page flips | ours: `drivers/gpu/drm/h10p`, the same source as phase 1's `kernel/phase1-patches/0024`-`0031`, `0042` (iBoot's ColorManager bypassed: without it every pixel was sRGB-encoded twice, pale colours under Android until 2026-11-25; with it, colours seen right on the panel under Android the same day) and `0045` (`docs/GPU-DRIVER.md` K3d), plus the display-pipe node in `t8015.dtsi`; enabled by `CONFIG_DRM_APPLE_H10P` in snowcastle's `x-droid.config` |
 | 0008 the A11 GPU's device-tree nodes | The GPU node (`apple,t8015-gpu`) and its coprocessor's mailbox for the A11 GPU driver, the external module `powervr-t8015` (`kernel/powervr-t8015`, built and loaded by snowcastle patch 0004) | ours: the nodes of phase 1's `kernel/phase1-patches/0001` and `0009`, without the boot-test node |
+| 0009 the GPU's performance-state table | An empty `operating-points-v2` table on the GPU node and a `gpu` alias: m1n1 fills the table at boot from the Apple device tree's `sgx` `perf-states` (`kboot_gpu.c`, `dt_set_gpu_pstates()`), so the driver knows the GPU's performance states (phase-1 patch 0052, `apple_perf_state`). | ours |
 
 When `ANDROID_LINUX_COMMIT` moves, re-check that all seven still apply.
 

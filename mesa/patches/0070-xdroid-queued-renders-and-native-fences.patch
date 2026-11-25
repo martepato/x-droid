@@ -1,0 +1,739 @@
+From 1b2b4d6e876417dafbae32a5b44843de131fe415 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 00:23:47 +0100
+Subject: [PATCH] xdroid: queued renders and native fences
+
+Every render ran in its ioctl: the thread that flushed waited for the
+GPU. On Android a Settings frame spent 72% of its render thread's time
+waiting, two thirds of it in the kernel's synchronous render.
+
+Renders now go to a render context, which the kernel's scheduler runs
+(x-droid kernel K2c-4), each signalling the next point of a timeline
+syncobj; the submitting thread goes on. Each buffer records the last
+queued job that uses it:
+- texture maps (a target the GPU writes, or reads) wait for that job;
+- buffers are only read by renders: a read does not wait, and a write
+  while a job still reads one gets new storage (copied unless discarded),
+  the old freed once that job ran; too large to copy, it waits;
+- a freed buffer a job still uses lives until the job ran (shader code,
+  per-pass stream and USC memory, retired storage);
+- compute jobs stay synchronous and let the queued renders finish first.
+Fences carry their timeline point; fence_finish waits for it.
+
+A frame's end for the display (PIPE_FLUSH_END_OF_FRAME) still waits for
+its render, as another process or the display reads the buffer next,
+except on Android: there the driver offers native fences, and
+eglSwapBuffers queues the buffer with a sync_file exported from the
+render's timeline point. Foreign fences (the buffer queue's) are waited
+for on the CPU when the GPU should wait, as before.
+
+XD_DEBUG=sync brings back synchronous renders. On the phone under
+Android (the musl stack), dEQP-GLES2 passes 16703 cases (16701 before:
+the two flush_finish cases no longer see glFlush wait), with the same
+six known failures.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.c |  76 ++++++++-
+ src/gallium/drivers/xdroid/xd_device.c  | 201 +++++++++++++++++++++++-
+ src/gallium/drivers/xdroid/xd_device.h  |  50 +++++-
+ src/gallium/drivers/xdroid/xd_draw.c    |  57 ++++++-
+ src/gallium/drivers/xdroid/xd_screen.c  |  49 +++++-
+ src/gallium/drivers/xdroid/xd_screen.h  |   4 +
+ src/gallium/drivers/xdroid/xd_texture.c |   2 +
+ 7 files changed, 422 insertions(+), 17 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+index 1aeb69b..e060b14 100644
+--- a/src/gallium/drivers/xdroid/xd_context.c
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -28,7 +28,9 @@
+ #include <string.h>
+ 
+ #include "compiler/nir/nir.h"
++#include "util/libsync.h"
+ #include "util/log.h"
++#include "util/os_file.h"
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
+ #include "util/u_surface.h"
+@@ -48,7 +50,7 @@ struct xd_compute {
+    unsigned size, chunks;
+ };
+ 
+-/* ---- transfers: buffers are CPU-mapped and coherent, jobs synchronous ---- */
++/* ---- transfers: buffers are CPU-mapped and coherent; renders may be queued ---- */
+ 
+ static void *
+ xd_buffer_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned level,
+@@ -79,6 +81,32 @@ xd_buffer_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned le
+          xd_draw_flush(xd_context(pctx));
+       }
+    }
++   /*
++    * Queued renders only read buffers (compute jobs, which write them, run
++    * synchronously after the queue): a read needs no wait, and a write
++    * while one still reads gets new storage the same way, the old freed
++    * once that render ran. Too large to copy: wait for it.
++    */
++   if ((usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
++       xd_resource(pres)->bo->busy) {
++      struct xd_device *dev = xd_dev(pctx);
++      struct xd_resource *res = xd_resource(pres);
++
++      if (!xd_wait_point(dev, res->bo->busy, 0)) {
++         bool discard = usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE;
++         struct xd_bo *bo = discard || pres->width0 <= XD_RENAME_COPY_MAX
++                               ? xd_bo_create(dev, res->bo->size, res->bo->heap) : NULL;
++
++         if (bo) {
++            if (!discard)
++               memcpy(bo->map, res->bo->map, pres->width0);
++            xd_bo_destroy(dev, res->bo);
++            res->bo = bo;
++         } else {
++            xd_bo_wait(dev, res->bo);
++         }
++      }
++   }
+    t = CALLOC_STRUCT(pipe_transfer);
+    if (!t)
+       return NULL;
+@@ -144,6 +172,11 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
+ 
+    if (box->depth > 1 || !res->bo->map)
+       return NULL; /* an imported buffer its exporter would not map */
++   /* queued renders that write it (a target) or read it run first */
++   if (!(usage & PIPE_MAP_UNSYNCHRONIZED) && xd_draw_uses(xd_context(pctx), pres))
++      xd_draw_flush(xd_context(pctx));
++   if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
++      xd_bo_wait(xd_dev(pctx), res->bo);
+    /* a recorded pass that samples a texture, or renders into a target,
+     * runs first; other uploads leave the pass (and its tile depth) alone */
+    if (res->twiddled) {
+@@ -303,16 +336,47 @@ xd_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
+ static void
+ xd_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence, unsigned flags)
+ {
++   struct xd_device *dev = xd_dev(pctx);
++
+    xd_draw_flush(xd_context(pctx));
++   const uint64_t point = xd_last_point(dev);
++   /*
++    * The end of a frame for the display (eglSwapBuffers): another process
++    * (SurfaceFlinger) or the display reads the buffer once it is queued.
++    * With native fences (Android) the buffer goes with a fence for the
++    * render (ST_FLUSH_FENCE_FD next); without, the render runs to the end
++    * here. Other flushes return with their renders queued.
++    */
++   if ((flags & PIPE_FLUSH_END_OF_FRAME) && !pctx->screen->caps.native_fence_fd)
++      xd_wait_point(dev, point, -1);
+    if (fence) {
+-      struct pipe_fence_handle *f = CALLOC_STRUCT(pipe_fence_handle);
+-
+-      pipe_reference_init(&f->reference, 1);
+       pctx->screen->fence_reference(pctx->screen, fence, NULL);
+-      *fence = f;
++      *fence = xd_fence_create(point, -1);
+    }
+ }
+ 
++/* another's fence (a sync_file): EGL_ANDROID_native_fence_sync, the buffer
++ * queue's fences */
++static void
++xd_create_fence_fd(struct pipe_context *pctx, struct pipe_fence_handle **fence, int fd,
++                   enum pipe_fd_type type)
++{
++   *fence = type == PIPE_FD_TYPE_NATIVE_SYNC ? xd_fence_create(0, os_dupfd_cloexec(fd)) : NULL;
++}
++
++/*
++ * The GPU should wait for a fence before the next job: another's is
++ * waited for here (renders queued meanwhile run in order anyway); ours
++ * are on the same queue, in order.
++ */
++static void
++xd_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *fence,
++                     uint64_t value)
++{
++   if (fence->fd >= 0)
++      sync_wait(fence->fd, -1);
++}
++
+ /* Called on a window surface's back buffer before it goes to the display
+  * (eglSwapBuffers, dri_flush) and on an EGL image's texture: the pending
+  * draws are flushed right after, and a render is in memory when its job
+@@ -576,6 +640,8 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
+    p->priv = priv;
+    p->destroy = xd_context_destroy;
+    p->flush = xd_flush;
++   p->create_fence_fd = xd_create_fence_fd;
++   p->fence_server_sync = xd_fence_server_sync;
+    p->flush_resource = xd_flush_resource;
+    p->buffer_map = xd_buffer_map;
+    p->invalidate_resource = xd_invalidate_resource;
+diff --git a/src/gallium/drivers/xdroid/xd_device.c b/src/gallium/drivers/xdroid/xd_device.c
+index 4e0843c..6888ab8 100644
+--- a/src/gallium/drivers/xdroid/xd_device.c
++++ b/src/gallium/drivers/xdroid/xd_device.c
+@@ -14,8 +14,17 @@
+ #include "drm-uapi/pvr_drm.h"
+ #include "util/macros.h"
+ #include "util/log.h"
++#include "util/os_time.h"
+ #include "util/u_math.h"
+ 
++/* a buffer freed while a queued job still used it: freed once point is reached */
++struct xd_zombie {
++   struct xd_bo *bo;
++   uint64_t point;
++};
++
++static void xd_bo_free(struct xd_device *dev, struct xd_bo *bo);
++
+ static int
+ xd_ioctl(struct xd_device *dev, unsigned long req, void *arg)
+ {
+@@ -82,8 +91,130 @@ xd_device_init(struct xd_device *dev, int fd)
+    dev->vm = vm.handle;
+    dev->fresh_va = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "fresh-va");
+    simple_mtx_init(&dev->lock, mtx_plain);
++   simple_mtx_init(&dev->sync_lock, mtx_plain);
++   util_dynarray_init(&dev->zombies, NULL);
+    for (unsigned h = 0; h < XD_HEAP_COUNT; ++h)
+       util_vma_heap_init(&dev->heap[h], dev->heap_base[h], dev->heap_size[h]);
++
++   /* queued renders: a render context and the timeline its jobs signal */
++   if (!(getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "sync"))) {
++      struct drm_pvr_ioctl_create_context_args c = {
++         .type = DRM_PVR_CTX_TYPE_RENDER,
++         .priority = DRM_PVR_CTX_PRIORITY_NORMAL,
++         .vm_context_handle = dev->vm,
++      };
++      struct drm_syncobj_create sc = {0};
++
++      if (!xd_ioctl(dev, DRM_IOCTL_PVR_CREATE_CONTEXT, &c)) {
++         if (!xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_CREATE, &sc)) {
++            dev->rctx = c.handle;
++            dev->timeline = sc.handle;
++         } else {
++            struct drm_pvr_ioctl_destroy_context_args d = { .handle = c.handle };
++            xd_ioctl(dev, DRM_IOCTL_PVR_DESTROY_CONTEXT, &d);
++         }
++      }
++   }
++   return true;
++}
++
++/* the timeline's point reached (0 if it cannot be read) */
++static uint64_t
++xd_query_point(struct xd_device *dev)
++{
++   uint64_t v = 0;
++   struct drm_syncobj_timeline_array a = {
++      .handles = (uintptr_t)&dev->timeline,
++      .points = (uintptr_t)&v,
++      .count_handles = 1,
++   };
++
++   return xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_QUERY, &a) ? 0 : v;
++}
++
++/* free the buffers whose jobs have run; caller holds sync_lock */
++static void
++xd_reap(struct xd_device *dev)
++{
++   unsigned n = 0;
++   struct xd_zombie *z = dev->zombies.data;
++
++   for (unsigned i = 0; i < util_dynarray_num_elements(&dev->zombies, struct xd_zombie); ++i) {
++      if (z[i].point <= dev->done)
++         xd_bo_free(dev, z[i].bo);
++      else
++         z[n++] = z[i];
++   }
++   util_dynarray_resize(&dev->zombies, struct xd_zombie, n);
++}
++
++int
++xd_export_point(struct xd_device *dev, uint64_t point)
++{
++   struct drm_syncobj_create c = {0};
++
++   if (!point || !dev->rctx)
++      return -1;
++   simple_mtx_lock(&dev->sync_lock);
++   const bool reached = point <= dev->done;
++   simple_mtx_unlock(&dev->sync_lock);
++   if (reached)
++      return -1;
++   /* the timeline point's fence into a binary syncobj, exported from there */
++   if (!xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_CREATE, &c)) {
++      struct drm_syncobj_transfer t = {
++         .src_handle = dev->timeline, .dst_handle = c.handle, .src_point = point,
++         .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
++      };
++      struct drm_syncobj_handle h = {
++         .handle = c.handle, .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, .fd = -1,
++      };
++      struct drm_syncobj_destroy d = { .handle = c.handle };
++      int err = xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_TRANSFER, &t);
++
++      if (!err)
++         err = xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &h);
++      xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
++      if (!err && h.fd >= 0)
++         return h.fd;
++   }
++   xd_wait_point(dev, point, -1);
++   return -1;
++}
++
++uint64_t
++xd_last_point(struct xd_device *dev)
++{
++   simple_mtx_lock(&dev->sync_lock);
++   uint64_t p = dev->submitted;
++   simple_mtx_unlock(&dev->sync_lock);
++   return p;
++}
++
++bool
++xd_wait_point(struct xd_device *dev, uint64_t point, int64_t timeout_ns)
++{
++   if (!point || !dev->rctx)
++      return true;
++   simple_mtx_lock(&dev->sync_lock);
++   const bool reached = point <= dev->done;
++   simple_mtx_unlock(&dev->sync_lock);
++   if (reached)
++      return true;
++
++   struct drm_syncobj_timeline_wait w = {
++      .handles = (uintptr_t)&dev->timeline,
++      .points = (uintptr_t)&point,
++      .timeout_nsec = timeout_ns < 0 ? INT64_MAX : (int64_t)os_time_get_absolute_timeout(timeout_ns),
++      .count_handles = 1,
++      .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
++   };
++   if (xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &w))
++      return false;
++   simple_mtx_lock(&dev->sync_lock);
++   dev->done = MAX2(dev->done, point);
++   xd_reap(dev);
++   simple_mtx_unlock(&dev->sync_lock);
+    return true;
+ }
+ 
+@@ -92,6 +223,20 @@ xd_device_fini(struct xd_device *dev)
+ {
+    struct drm_pvr_ioctl_destroy_vm_context_args vm = { .handle = dev->vm };
+ 
++   if (dev->rctx) {
++      struct drm_pvr_ioctl_destroy_context_args c = { .handle = dev->rctx };
++      struct drm_syncobj_destroy t = { .handle = dev->timeline };
++
++      xd_wait_point(dev, xd_last_point(dev), -1);
++      simple_mtx_lock(&dev->sync_lock);
++      dev->done = dev->submitted;
++      xd_reap(dev);
++      simple_mtx_unlock(&dev->sync_lock);
++      xd_ioctl(dev, DRM_IOCTL_PVR_DESTROY_CONTEXT, &c);
++      xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_DESTROY, &t);
++   }
++   util_dynarray_fini(&dev->zombies);
++   simple_mtx_destroy(&dev->sync_lock);
+    xd_ioctl(dev, DRM_IOCTL_PVR_DESTROY_VM_CONTEXT, &vm);
+    for (unsigned h = 0; h < XD_HEAP_COUNT; ++h)
+       util_vma_heap_finish(&dev->heap[h]);
+@@ -300,11 +445,30 @@ xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil, boo
+    return bo;
+ }
+ 
++/* A buffer a queued job still uses is freed once that job has run. */
+ void
+ xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
+ {
+    if (!bo)
+       return;
++   if (bo->busy && dev->rctx) {
++      simple_mtx_lock(&dev->sync_lock);
++      if (bo->busy > dev->done)
++         dev->done = MAX2(dev->done, xd_query_point(dev));
++      if (bo->busy > dev->done) {
++         struct xd_zombie z = { bo, bo->busy };
++         util_dynarray_append(&dev->zombies, struct xd_zombie, z);
++         simple_mtx_unlock(&dev->sync_lock);
++         return;
++      }
++      simple_mtx_unlock(&dev->sync_lock);
++   }
++   xd_bo_free(dev, bo);
++}
++
++static void
++xd_bo_free(struct xd_device *dev, struct xd_bo *bo)
++{
+    if (bo->va_size) {   /* mapped page by page */
+       for (unsigned i = 0; i < bo->npages; ++i) {
+          struct drm_pvr_ioctl_vm_unmap_args pu = {
+@@ -348,6 +512,8 @@ xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
+ int
+ xd_submit_compute(struct xd_device *dev, uint64_t stream_va)
+ {
++   /* compute jobs run in their ioctl: the queued renders go first */
++   xd_wait_point(dev, xd_last_point(dev), -1);
+    struct xd_apple_compute cmd = {
+       .magic = XD_APPLE_COMPUTE_MAGIC,
+       .vm_context_handle = dev->vm,
+@@ -367,7 +533,7 @@ xd_submit_compute(struct xd_device *dev, uint64_t stream_va)
+ }
+ 
+ int
+-xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r)
++xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r, uint64_t *point)
+ {
+    struct xd_apple_render cmd = *r;
+    struct drm_pvr_job job = {
+@@ -388,6 +554,35 @@ xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r)
+    };
+ 
+    cmd.magic = XD_APPLE_RENDER_MAGIC;
+-   cmd.vm_context_handle = dev->vm;
+-   return xd_ioctl(dev, DRM_IOCTL_PVR_SUBMIT_JOBS, &args);
++   *point = 0;
++   if (!dev->rctx) {
++      cmd.vm_context_handle = dev->vm;
++      return xd_ioctl(dev, DRM_IOCTL_PVR_SUBMIT_JOBS, &args);
++   }
++
++   /* queued: the context's VM; the job signals the next timeline point.
++    * Points must be queued in order, so the lock spans the ioctl. */
++   struct drm_pvr_sync_op op = {
++      .handle = dev->timeline,
++      .flags = DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ | DRM_PVR_SYNC_OP_FLAG_SIGNAL,
++   };
++   int err;
++
++   cmd.vm_context_handle = 0;
++   job.context_handle = dev->rctx;
++   job.sync_ops.count = 1;
++   job.sync_ops.array = (uintptr_t)&op;
++   simple_mtx_lock(&dev->sync_lock);
++   op.value = dev->submitted + 1;
++   err = xd_ioctl(dev, DRM_IOCTL_PVR_SUBMIT_JOBS, &args);
++   if (!err) {
++      dev->submitted = op.value;
++      *point = op.value;
++      if (util_dynarray_num_elements(&dev->zombies, struct xd_zombie)) {
++         dev->done = MAX2(dev->done, xd_query_point(dev));
++         xd_reap(dev);
++      }
++   }
++   simple_mtx_unlock(&dev->sync_lock);
++   return err;
+ }
+diff --git a/src/gallium/drivers/xdroid/xd_device.h b/src/gallium/drivers/xdroid/xd_device.h
+index 30d6810..b2ee5dd 100644
+--- a/src/gallium/drivers/xdroid/xd_device.h
++++ b/src/gallium/drivers/xdroid/xd_device.h
+@@ -14,6 +14,7 @@
+ #include <stdint.h>
+ 
+ #include "util/simple_mtx.h"
++#include "util/u_dynarray.h"
+ #include "util/vma.h"
+ 
+ /* the heaps the kernel reports for the A11 (drivers/gpu/drm/imagination/pvr_apple.h) */
+@@ -158,6 +159,16 @@ struct xd_device {
+    struct util_vma_heap heap[XD_HEAP_COUNT];
+    uint64_t heap_base[XD_HEAP_COUNT], heap_size[XD_HEAP_COUNT];
+    bool fresh_va; /* XD_DEBUG=fresh-va: never reuse a GPU address (cache experiments) */
++   /*
++    * Queued jobs (x-droid kernel K2c-4): renders go to a render context,
++    * which the kernel's scheduler runs while the submitting thread goes
++    * on; job n signals point n of the timeline syncobj. rctx 0: every job
++    * runs in its ioctl, as before (an older kernel, or XD_DEBUG=sync).
++    */
++   uint32_t rctx, timeline;
++   simple_mtx_t sync_lock;        /* submitted, done, zombies */
++   uint64_t submitted, done;      /* the last point queued, the last known reached */
++   struct util_dynarray zombies;  /* struct xd_zombie: buffers freed while jobs used them */
+ };
+ 
+ struct xd_bo {
+@@ -171,6 +182,7 @@ struct xd_bo {
+    uint64_t va_size;
+    uint64_t *pages;
+    unsigned npages;
++   uint64_t busy;  /* the last queued job that uses it (0: none) */
+ };
+ 
+ bool xd_device_init(struct xd_device *dev, int fd);
+@@ -180,16 +192,44 @@ struct xd_bo *xd_bo_create(struct xd_device *dev, uint64_t size, enum xd_heap he
+ void xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo);
+ 
+ /*
+- * A dma-buf (e.g. the display's scanout buffer) mapped into the GPU VM;
+- * not CPU-mapped (map NULL).
++ * A dma-buf (e.g. the display's scanout buffer) mapped into the GPU VM,
++ * and for the CPU through the dma-buf where the exporter allows it.
+  */
+ struct xd_bo *xd_bo_import(struct xd_device *dev, int fd, uint64_t size, enum xd_heap heap);
+ 
+-/* Run a CDM control stream at stream_va to completion (synchronous). 0 or -errno. */
++/* Run a CDM control stream at stream_va to completion (synchronous; queued
++ * renders finish first). 0 or -errno. */
+ int xd_submit_compute(struct xd_device *dev, uint64_t stream_va);
+ 
+-/* Run a render (VDM stream, target) to completion (synchronous). 0 or -errno. */
+-int xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r);
++/* Submit a render (VDM stream, target). With queued jobs it runs later:
++ * *point is its timeline point, which the caller marks on every buffer the
++ * render uses (xd_bo_use); without, it has run and *point is 0. 0 or -errno
++ * (the kernel refused it, or a hung job ended the context's jobs). */
++int xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r, uint64_t *point);
++
++/* The job at point (0: none) has run, waiting at most timeout_ns (negative:
++ * no limit). */
++bool xd_wait_point(struct xd_device *dev, uint64_t point, int64_t timeout_ns);
++/* the last point queued (what a fence for "everything so far" waits for) */
++uint64_t xd_last_point(struct xd_device *dev);
++/* a sync_file that signals when the job at point has run (-1: it has; or
++ * the export failed, after waiting for it) */
++int xd_export_point(struct xd_device *dev, uint64_t point);
++
++static inline void
++xd_bo_use(struct xd_bo *bo, uint64_t point)
++{
++   if (bo && point > bo->busy)
++      bo->busy = point;
++}
++
++/* The CPU is about to access bo: the queued jobs using it have run. */
++static inline void
++xd_bo_wait(struct xd_device *dev, struct xd_bo *bo)
++{
++   if (bo && bo->busy)
++      xd_wait_point(dev, bo->busy, -1);
++}
+ /* a depth (and stencil) buffer for a w x h render: the render job's tile
+  * layout, with only the pages the image touches backed (as iOS's) */
+ struct xd_bo *xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil,
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 3c2f676..8cfd7db 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -1224,6 +1224,53 @@ uniform_chunks(unsigned size)
+    return MAX2(DIV_ROUND_UP(size, 4 * XD_ULOAD_WORDS), 1) << 1;
+ }
+ 
++/* the code buffer of sh that holds va: busy until point */
++static void
++mark_code(struct xd_gfx_shader *sh, uint64_t va, uint64_t point)
++{
++#define XD_MARK(b) \
++   if ((b) && (b)->va <= va && va < (b)->va + (b)->size) xd_bo_use((b), point)
++   if (!sh)
++      return;
++   XD_MARK(sh->code);
++   for (unsigned i = 0; i < sh->nvariants; ++i)
++      XD_MARK(sh->variants[i].code);
++   for (unsigned i = 0; i < sh->nfs_variants; ++i)
++      XD_MARK(sh->fs_variants[i].code);
++#undef XD_MARK
++}
++
++/*
++ * A queued render's buffers (xd_device.h): the CPU waits for point before
++ * it touches one, and a freed one lives until then. Everything the pass
++ * reads or writes: its own stream and USC memory, the target, depth and
++ * stencil, the draws' textures, index buffers, vertex and uniform
++ * buffers, shader code, and storage a write replaced meanwhile (retired).
++ */
++static void
++mark_pass(struct xd_context *ctx, uint64_t point, struct xd_bo *usc, struct xd_bo *stream)
++{
++   xd_bo_use(usc, point);
++   xd_bo_use(stream, point);
++   if (ctx->target)
++      xd_bo_use(xd_resource(ctx->target)->bo, point);
++   if (ctx->zs)
++      xd_bo_use(xd_resource(ctx->zs)->bo, point);
++   util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
++      for (unsigned t = 0; t < dr->ntex; ++t)
++         if (dr->tex[t])
++            xd_bo_use(xd_resource(dr->tex[t])->bo, point);
++      if (dr->ib)
++         xd_bo_use(xd_resource(dr->ib)->bo, point);
++      mark_code(dr->vs, dr->vs_code_va, point);
++      mark_code(dr->fs, dr->fs_code_va, point);
++   }
++   util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r)
++      xd_bo_use(xd_resource(*r)->bo, point);
++   util_dynarray_foreach(&ctx->retired, struct xd_bo *, b)
++      xd_bo_use(*b, point);
++}
++
+ void
+ xd_draw_flush(struct xd_context *ctx)
+ {
+@@ -1237,6 +1284,7 @@ xd_draw_flush(struct xd_context *ctx)
+    float *db_table;
+    unsigned nsc = 0, ndb = 0;
+    bool any_scissor = false, any_dbias = false;
++   uint64_t point = 0;
+    int err;
+ 
+    if (!ndraws && !ctx->clear)
+@@ -1540,7 +1588,7 @@ xd_draw_flush(struct xd_context *ctx)
+       if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace") && zs)
+          fprintf(stderr, "xdroid: depth buffer %#" PRIx64 ": %s, stored\n", zs->bo->va,
+                  r.flags & XD_RENDER_DEPTH_LOAD ? "loaded" : "cleared");
+-      err = xd_submit_render(dev, &r);
++      err = xd_submit_render(dev, &r, &point);
+       if (err == -EINVAL && r.flags) {
+          static bool warned;
+          if (!warned)
+@@ -1548,12 +1596,17 @@ xd_draw_flush(struct xd_context *ctx)
+                       "0035, 0036): clearing instead");
+          warned = true;
+          r.flags = 0;
+-         err = xd_submit_render(dev, &r);
++         err = xd_submit_render(dev, &r, &point);
+       }
+       if (!err && zs && (r.flags & XD_RENDER_DEPTH_STORE))
+          zs->depth_valid = true;
+       if (!err && zs && (r.flags & XD_RENDER_STENCIL_STORE))
+          zs->stencil_valid = true;
++      if (!err && point)
++         mark_pass(ctx, point, usc, stream);
++      /* the debugging readbacks below read what the render wrote */
++      if (point && (getenv("XD_DEPTH_PAD") || getenv("XD_DUMP_PASSES")))
++         xd_wait_point(dev, point, -1);
+       if (zs && getenv("XD_DEPTH_PAD")) {   /* how far the store wrote */
+          const uint32_t *m = zs->bo->map;
+          const uint64_t dsize = zs->depth16 ? XD_DEPTH16_SIZE(W, H) : XD_DEPTH_SIZE(W, H);
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 3eefa1b..cde6d2f 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -15,7 +15,13 @@
+ #include "util/u_screen.h"
+ #include "drm-uapi/drm.h"
+ #include "frontend/winsys_handle.h"
++#include "util/detect_os.h"
++#include "util/libsync.h"
++#include "util/os_file.h"
++#include "util/os_time.h"
++#include <unistd.h>
+ #include "xd_compiler.h"
++#include "xd_context.h"
+ #include "xd_gl.h"
+ #include "xd_public.h"
+ #include "xd_texture.h"
+@@ -178,16 +184,47 @@ static void
+ xd_fence_reference(struct pipe_screen *pscreen, struct pipe_fence_handle **ptr,
+                    struct pipe_fence_handle *fence)
+ {
+-   if (pipe_reference(*ptr ? &(*ptr)->reference : NULL, fence ? &fence->reference : NULL))
++   if (pipe_reference(*ptr ? &(*ptr)->reference : NULL, fence ? &fence->reference : NULL)) {
++      if ((*ptr)->fd >= 0)
++         close((*ptr)->fd);
+       FREE(*ptr);
++   }
+    *ptr = fence;
+ }
+ 
++struct pipe_fence_handle *
++xd_fence_create(uint64_t point, int fd)
++{
++   struct pipe_fence_handle *f = CALLOC_STRUCT(pipe_fence_handle);
++
++   if (f) {
++      pipe_reference_init(&f->reference, 1);
++      f->point = point;
++      f->fd = fd;
++   }
++   return f;
++}
++
++/* EGL_ANDROID_native_fence_sync: our fence as a sync_file (-1: signalled) */
++static int
++xd_fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *fence)
++{
++   if (fence->fd >= 0)
++      return os_dupfd_cloexec(fence->fd);
++   return xd_export_point(&xd_screen(pscreen)->dev, fence->point);
++}
++
+ static bool
+ xd_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
+                 struct pipe_fence_handle *fence, uint64_t timeout)
+ {
+-   return true;
++   if (ctx)
++      xd_draw_flush(xd_context(ctx));
++   if (fence->fd >= 0)
++      return !sync_wait(fence->fd, timeout == OS_TIMEOUT_INFINITE ? -1
++                                   : (int)MIN2(DIV_ROUND_UP(timeout, 1000000), INT32_MAX));
++   return xd_wait_point(&xd_screen(pscreen)->dev, fence->point,
++                        timeout == OS_TIMEOUT_INFINITE ? -1 : (int64_t)MIN2(timeout, INT64_MAX));
+ }
+ 
+ static bool
+@@ -260,6 +297,13 @@ xd_init_caps(struct xd_screen *screen)
+ 
+    caps->compute = true;
+    caps->graphics = true;
++   /*
++    * Android: renders are handed on with fences (EGL_ANDROID_native_fence_sync,
++    * the buffer queue's acquire fences) instead of finishing at each
++    * eglSwapBuffers. Elsewhere nothing passes them on, and a frame's end
++    * waits (xd_flush).
++    */
++   caps->native_fence_fd = DETECT_OS_ANDROID && screen->dev.rctx;
+    /* GLES's primitives are native (xd_draw.c); st/mesa converts the rest
+     * (quads, polygons) into them. No primitive restart yet. */
+    caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_POINTS) | BITFIELD_BIT(MESA_PRIM_LINES) |
+@@ -383,6 +427,7 @@ xd_screen_create(int fd)
+    ps->resource_destroy = xd_resource_destroy;
+    ps->fence_reference = xd_fence_reference;
+    ps->fence_finish = xd_fence_finish;
++   ps->fence_get_fd = xd_fence_get_fd;
+    ps->is_format_supported = xd_is_format_supported;
+    ps->resource_get_address = xd_resource_get_address;
+    ps->resource_from_handle = xd_resource_from_handle;
+diff --git a/src/gallium/drivers/xdroid/xd_screen.h b/src/gallium/drivers/xdroid/xd_screen.h
+index 62e3f95..2afc275 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.h
++++ b/src/gallium/drivers/xdroid/xd_screen.h
+@@ -85,8 +85,12 @@ xd_format_renderable(enum pipe_format f)
+ /* every submission is synchronous so far: a fence is always signalled */
+ struct pipe_fence_handle {
+    struct pipe_reference reference;
++   uint64_t point;   /* the queued jobs up to this timeline point (0: none) */
++   int fd;           /* or another's fence: a sync_file (-1: none) */
+ };
+ 
++struct pipe_fence_handle *xd_fence_create(uint64_t point, int fd);
++
+ static inline struct xd_screen *
+ xd_screen(struct pipe_screen *s)
+ {
+diff --git a/src/gallium/drivers/xdroid/xd_texture.c b/src/gallium/drivers/xdroid/xd_texture.c
+index bc41dea..dc6618a 100644
+--- a/src/gallium/drivers/xdroid/xd_texture.c
++++ b/src/gallium/drivers/xdroid/xd_texture.c
+@@ -96,6 +96,8 @@ xd_zs_materialize(struct xd_resource *res)
+ 
+    if (!res->bo->map)
+       return;
++   if (!res->depth_valid || (res->stencil && !res->stencil_valid))
++      xd_bo_wait(&xd_screen(res->base.screen)->dev, res->bo);
+    if (!res->depth_valid) {
+       const uint64_t n = (res->depth16 ? XD_DEPTH16_SIZE(w, h) : XD_DEPTH_SIZE(w, h)) /
+                          (res->depth16 ? 2 : 4);
+-- 
+2.54.0 (Apple Git-157)
+

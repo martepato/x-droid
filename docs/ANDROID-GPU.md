@@ -434,17 +434,44 @@ tracing of the driver's waits:
   full-screen pass. An app frame and SurfaceFlinger's composition are each
   such a pass, one after the other, while the CPU waits.
 
-Next, by expected gain:
-1. **Asynchronous submission**: return from the flush once the job is
-   queued and hand Android a fence, so the CPU records the next frame
-   while the GPU draws (the kernel has syncobjs and a scheduler, K2c-4).
-2. **GPU performance states**: find out from iOS how the GPU firmware is
-   given its clock table and whether ours runs the GPU at its lowest
-   state; 4 ms for one full-screen pass looks slow for the A11.
-3. **What the 7 ms passes do**: likely loading the previous frame before
-   drawing; HWUI redraws the whole window, so a load can be skipped.
-4. Small: the kernel's completion polling (20-50 µs, then 200-500 µs
-   sleeps), `getenv` on the driver's draw path.
+**Second look (2026-11-26):**
+- Each Settings frame is one render pass, cleared (not loaded), 21 draws,
+  full screen; during scrolling SurfaceFlinger hands that layer to the
+  display directly, so the GPU draws only the app's frames: 4.05 ms each
+  (ftrace of `pvr_apple_render` with `funcgraph-proc`). The 7 ms renders
+  were SurfaceFlinger composing the lock screen's three layers. Nothing to
+  cut in the frame's structure.
+- **GPU performance state.** Fender + 0x1000 is the GPU's performance
+  state, 1 the slowest (Orchard's A10 notes, `power-display.md`; the A11
+  kext writes the same register). The driver requested 1 at power-on and
+  never changed it. Orchard's m1n1 (our pin) already copies the Apple
+  device tree's `sgx` `perf-states` into an empty GPU OPP table
+  (`kboot_gpu.c`), which our device tree did not have. `kernel/android-patches`
+  0009 adds it, phase-1 patch 0052 reads it and adds `apple_perf_state`
+  (default 1, writable at runtime). On the A10 the fastest state ran an
+  ALU-bound render 2.35x faster than state 1. Next build: read the table
+  in dmesg, then time the same render per state on the phone. The DDR/SoC
+  performance state (PMGR on the A10) is a second suspect, not looked at.
+- **Asynchronous submission** (Mesa `0070`, phase-1 patch 0053): renders
+  go to a kernel render context (K2c-4's scheduler) and signal a timeline
+  syncobj; the submitting thread goes on. Each buffer records the last
+  job using it: a map waits only for that one, a write to a buffer still
+  read gets new storage, a freed buffer lives until its job ran. Compute
+  jobs stay synchronous (after the queue). A frame's end
+  (`PIPE_FLUSH_END_OF_FRAME`) still waits except on Android, where the
+  driver now has native fences: eglSwapBuffers queues the buffer with a
+  sync_file exported from the timeline point, and SurfaceFlinger waits on
+  it. `XD_DEBUG=sync` brings back synchronous jobs. On the phone (musl
+  stack under Android) the renders run on the scheduler's worker, the
+  `gles-test` suites pass; dEQP below. The fences need the Android build.
+- **A regression loop under Android**: `scripts/host/gl-android.sh` runs
+  the Mac's musl GL stack, dEQP and our tests on the phone over adb next
+  to Android (musl's loader by path), no reboot. dEQP-GLES2 there
+  (2026-11-26, Mesa `0069`): 16701 pass, the 6 known cube-map failures,
+  as on phase 1; about 6 minutes.
+
+Still to do: what the kernel's completion polling costs (20-50 µs, then
+200-500 µs sleeps); `getenv` on the driver's draw path.
 
 **Exit:** SurfaceFlinger composes on the GPU, so `dumpsys SurfaceFlinger`
 shows RenderEngine on the GPU, not ANGLE. Launcher and Settings run at

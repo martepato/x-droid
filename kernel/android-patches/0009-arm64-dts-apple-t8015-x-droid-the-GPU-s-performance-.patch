@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 00:00:20 +0100
+Subject: [PATCH] arm64: dts: apple: t8015: x-droid: the GPU's
+ performance-state table
+
+The GPU runs in performance state 1, the slowest of the Fender's states
+(Fender + 0x1000, as on the A10), because the driver knows no others:
+their frequencies and count are in the Apple device tree's sgx
+perf-states, which iBoot fills at boot. m1n1 already copies them into
+the GPU's operating-points-v2 table (kboot_gpu.c, dt_set_gpu_pstates(),
+for A7-A11 GPUs), if the device tree has an empty table for the GPU
+node and a gpu alias to find it by. This adds both. The driver reads
+the table and requests a state from it (powervr-t8015, apple_perf_state).
+---
+ arch/arm64/boot/dts/apple/t8015.dtsi | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/apple/t8015.dtsi b/arch/arm64/boot/dts/apple/t8015.dtsi
+index e74731963..7f7d1af20 100644
+--- a/arch/arm64/boot/dts/apple/t8015.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015.dtsi
+@@ -248,6 +248,20 @@ opp08 {
+ #endif
+ 	};
+ 
++	/*
++	 * x-droid: the GPU's performance states. Empty here: m1n1 fills it at
++	 * boot from the Apple device tree's sgx perf-states (kboot_gpu.c,
++	 * dt_set_gpu_pstates(), found through the gpu alias), one entry per
++	 * powered state with the state number as opp-level.
++	 */
++	gpu_opp: opp-table-gpu {
++		compatible = "operating-points-v2";
++	};
++
++	aliases {
++		gpu = &gpu;
++	};
++
+ 	soc {
+ 		compatible = "simple-bus";
+ 		#address-cells = <2>;
+@@ -525,6 +539,7 @@ gpu: gpu@204000000 {
+ 			mboxes = <&gfx_kf_mbox>;
+ 			power-domains = <&ps_gfx>;
+ 			firmware-name = "apple/gfx-t8015.bin";
++			operating-points-v2 = <&gpu_opp>;
+ 		};
+ 
+ 

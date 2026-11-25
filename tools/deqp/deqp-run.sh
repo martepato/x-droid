@@ -14,6 +14,9 @@ LIST=$1; OUT=${2:-/tmp/deqp-out}
 mkdir -p "$OUT"; : > "$OUT/results.txt"
 cp "$LIST" "$OUT/remaining.txt"
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-/tmp/gl}
+# under Android (scripts/host/gl-android.sh) musl's loader runs the program:
+# LOADER="./ld-musl-aarch64.so.1 --library-path DIR"; empty on phase 1
+LOADER=${LOADER:-}
 # deqp opens libEGL.so and libGLESv2.so by these names
 for l in libEGL.so.1 libGLESv2.so.2; do
   [ -e "${l%.*}" ] || ln -s "$l" "${l%.*}"
@@ -23,7 +26,7 @@ while [ -s "$OUT/remaining.txt" ]; do
   round=$((round + 1))
   rm -f "$OUT/log.qpa"
   # stderr through a watcher: the first failed render job ends the process
-  ./deqp-gles2 --deqp-caselist-file="$OUT/remaining.txt" --deqp-log-filename="$OUT/log.qpa" \
+  $LOADER ./deqp-gles2 --deqp-caselist-file="$OUT/remaining.txt" --deqp-log-filename="$OUT/log.qpa" \
     --deqp-surface-type=pbuffer --deqp-gl-config-name=rgba8888d24s8ms0 \
     --deqp-surface-width=256 --deqp-surface-height=256 --deqp-visibility=hidden \
     --deqp-log-images=disable --deqp-log-shader-sources=disable --deqp-log-flush=enable \

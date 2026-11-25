@@ -1,0 +1,42 @@
+From 079dc12b1efe3a21a0f2506a8ec33a5dae10ab14 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 00:16:14 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: refuse jobs on a context
+ that hung
+
+A client on the synchronous path whose render hung the GPU gets -EIO
+for every later job (apple_hung), so it learns its renders fail: Mesa
+logs "render job failed", and dEQP's runner moves past the case. A
+queued job that hangs only marks its context's entity guilty, and the
+scheduler then drops the context's later jobs without a word.
+
+Submissions on such a context now fail with -EIO, as on the
+synchronous path. Mesa queues its renders on a context from now on.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index 493fc7243..1bef09a51 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -1826,6 +1826,16 @@ static int pvr_apple_queue_job(struct pvr_device *pvr_dev, struct pvr_file *pvr_
+ 		err = -EINVAL;
+ 		goto out_put_ctx;
+ 	}
++	/*
++	 * A context whose job hung the GPU (its entity's guilty flag, set by
++	 * pvr_apple_run_job()) gets no more jobs, as a client of the
++	 * synchronous path does (apple_hung): its later jobs would be dropped
++	 * silently, and the client would never learn its renders fail.
++	 */
++	if (atomic_read(&ctx->faulty)) {
++		err = -EIO;
++		goto out_put_ctx;
++	}
+ 	if (args->sync_ops.count) {
+ 		err = PVR_UOBJ_GET_ARRAY(sync_ops, &args->sync_ops);
+ 		if (err)
+-- 
+2.54.0 (Apple Git-157)
+
