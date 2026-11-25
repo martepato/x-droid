@@ -392,10 +392,25 @@ platform's ninja; `docs/ANDROID-BUILD.md`). On the phone:
   `VulkanManager` ("queueCount < kRequestedQueueCount"), so on this build
   HWUI has to use GL: that answers the open question below.
 
+**Second run (2026-11-25), Mesa `0068` in the build:** the new
+`vendor.img` went over USB with `scripts/host/android-update.sh` (adb, no
+reboot; `docs/ANDROID-BUILD.md`). The lock screen, the setup wizard and
+Settings are drawn by HWUI and composed by RenderEngine, all on the GPU,
+and come out right (screenshots checked: wallpaper gradient, text, icons,
+rounded cards). All layers are composed by the GPU (`CLIENT`); no crashes,
+no refused shaders in logcat, no GPU timeouts in dmesg. Frame times
+(`dumpsys gfxinfo`, medians): setup wizard 8 ms, launcher 5 ms, SystemUI
+21 ms, Settings while scrolling 23 ms (about 43 fps, 933 frames). Each
+render waits for the GPU before the next is queued, which is the "Speed"
+item below.
+
 **Exit:** SurfaceFlinger composes on the GPU, so `dumpsys SurfaceFlinger`
 shows RenderEngine on the GPU, not ANGLE. Launcher and Settings run at
 60 fps with apps drawing through HWUI on the GPU. Also check for compile
 failures (`xd: unsupported` in logcat) and GPU timeouts in dmesg.
+**Met except the frame rate (2026-11-25):** RenderEngine composes on the
+GPU, apps draw through HWUI on it, no compile failures or timeouts;
+Settings scrolls at about 43 fps, not 60.
 
 ## After the first draft
 

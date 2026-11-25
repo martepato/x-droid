@@ -136,6 +136,33 @@ What worked on our phone (2026-11-15):
 
 The images only need copying again after a new Android build.
 
+### Updating a running Android without iOS
+
+For most iterations (Mesa, other vendor libraries) the images do not have
+to go through iOS. With Android up and the cable plugged in, adb works over
+USB (the DCSD cable carries USB as well; this userdebug build needs no key
+authorization), at well over 100 MB/s:
+
+```bash
+scripts/host/android-update.sh
+```
+
+It pushes `out/android/vendor.img` into the phone's RAM, checks it against
+`SHA256SUMS`, loop-mounts it over `/vendor` and restarts SurfaceFlinger (and
+zygote with it), so SurfaceFlinger, the framework and the apps load the new
+files: about 12 s, no reboot, no DFU. HAL services started from the old
+image keep running it. The overlay lasts until the next reboot; the images in
+the iOS container stay as they were, so the next boot is back on those. It
+cannot replace `system.img` (the root) or `vendor_dlkm.img` (modules loaded
+at boot; the GPU module cannot be unloaded): those, and making a build the
+one the phone boots, still go through iOS as above. adb is Google's
+platform-tools for macOS, unpacked into `.cache/platform-tools-dl/`
+(git-ignored).
+
+Writing the images into the iOS container from Android (linux-apfs-rw) was
+ruled out: its write support is experimental, and the preboot volume is also
+what iBoot boots iOS from.
+
 ## What is verified
 
 Checked on 2026-11-14 against the commits in `pins.env`:
@@ -178,7 +205,6 @@ Not verified yet:
   before (its bootstrap toybox is in `/vendor/bin/bootstrap/`, not on its
   `PATH`); run by hand with the fix on 2026-11-25, `hKernelFWExtractor`
   got the PMP firmware out of iOS 16.1.1's kernelcache.
-- `adb shell` over USB.
 
 **Display driver on the Android kernel (2026-11-22):** the first boot with
 `kernel/android-patches/0007` (Orchard 7.3-rc1, LLVM 18 on the build
