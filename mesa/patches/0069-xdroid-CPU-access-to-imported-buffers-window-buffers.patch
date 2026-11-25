@@ -1,0 +1,60 @@
+From ab22d396c91708499a3ec505b87be3c658197a72 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 23:39:27 +0100
+Subject: [PATCH] xdroid: CPU access to imported buffers (window buffers)
+
+Android's NumberPicker (the setup wizard's language wheel) came out with
+black boxes over its rows. Its fading edges use Skia's save-behind:
+Skia copies what is in the window's buffer under the faded rows into a
+texture, clears that area, draws, and draws the copy back behind
+(DST_OVER). The copy is a blit from the window's buffer, an imported
+dma-buf, and the driver's blit maps both sides for the CPU; imported
+buffers had no CPU mapping, so texture_map returned NULL and the blit
+did nothing: the copy stayed empty and the cleared area transparent
+black. glReadPixels on a window failed the same way.
+
+An imported buffer is now also mapped through its dma-buf, the
+exporter's own mapping (read-only if the exporter allows no more).
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.c | 2 +-
+ src/gallium/drivers/xdroid/xd_device.c  | 9 +++++++++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+index dd8bc3d..1aeb69b 100644
+--- a/src/gallium/drivers/xdroid/xd_context.c
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -143,7 +143,7 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
+    struct pipe_transfer *t;
+ 
+    if (box->depth > 1 || !res->bo->map)
+-      return NULL; /* imported buffers are not CPU-mapped */
++      return NULL; /* an imported buffer its exporter would not map */
+    /* a recorded pass that samples a texture, or renders into a target,
+     * runs first; other uploads leave the pass (and its tile depth) alone */
+    if (res->twiddled) {
+diff --git a/src/gallium/drivers/xdroid/xd_device.c b/src/gallium/drivers/xdroid/xd_device.c
+index 152e645..4e0843c 100644
+--- a/src/gallium/drivers/xdroid/xd_device.c
++++ b/src/gallium/drivers/xdroid/xd_device.c
+@@ -186,6 +186,15 @@ xd_bo_import(struct xd_device *dev, int fd, uint64_t size, enum xd_heap heap)
+       free(bo);
+       return NULL;
+    }
++   /* A CPU mapping as well, through the dma-buf (the exporter's own): the
++    * blits, copies and readbacks that read a window's buffer (Skia's
++    * save-behind copies what it will draw behind, glReadPixels) map it.
++    * Without one they did nothing. */
++   bo->map = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   if (bo->map == MAP_FAILED)
++      bo->map = mmap(NULL, bo->size, PROT_READ, MAP_SHARED, fd, 0);
++   if (bo->map == MAP_FAILED)
++      bo->map = NULL;
+    return bo;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

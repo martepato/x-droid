@@ -404,6 +404,48 @@ no refused shaders in logcat, no GPU timeouts in dmesg. Frame times
 render waits for the GPU before the next is queued, which is the "Speed"
 item below.
 
+**The language wheel (2026-11-25):** the setup wizard's NumberPicker
+showed black boxes over its rows. Its fading edges use Skia's save-behind:
+copy the window's pixels under the faded rows into a texture, clear, draw,
+draw the copy back behind (`DST_OVER`). The copy is a blit from the
+window's buffer, an imported dma-buf, which the driver did not map for the
+CPU, so its CPU blit silently did nothing. Mesa `0069` maps imported
+buffers through the dma-buf (glReadPixels on a window failed the same
+way). Not yet on the phone.
+
+**Performance, first look (2026-11-25):** Settings, scrolling, measured
+with `dumpsys gfxinfo framestats`, simpleperf (`cpu-clock
+--trace-offcpu`; the kernel has no hardware counters) and function_graph
+tracing of the driver's waits:
+- A frame took 47 ms from its vsync: 17 ms on the UI thread (Java:
+  input, layout, recording), 11 ms of GL calls, 8 ms in `eglSwapBuffers`.
+- The UI thread ran on the efficiency cores (cpu0-3, 1.57 GHz) while the
+  performance cores (cpu4-5, 2.3 GHz) idled at 300 MHz: there is no energy
+  model, and the scheduler places by capacity (431 against 1024).
+  `cpu.uclamp.min` 50 on the top-app group puts its threads on the
+  performance cores: 29 ms a frame (UI thread 12 ms). snowcastle `0008`
+  sets it at boot. SurfaceFlinger stays on cpu0-3 (cpuset
+  `system-background`, from its service definition).
+- Of the render thread's time, 72% is waiting: 63% of that in the
+  kernel's synchronous render (`pvr_apple_wait_word`, polled with
+  `usleep_range`), 23% on the release fence of the next window buffer
+  (SurfaceFlinger's composition, also synchronous on the GPU).
+- Per render: tiler 0.36 ms, 3D 4.2 ms (median; a group at 7 ms) for a
+  full-screen pass. An app frame and SurfaceFlinger's composition are each
+  such a pass, one after the other, while the CPU waits.
+
+Next, by expected gain:
+1. **Asynchronous submission**: return from the flush once the job is
+   queued and hand Android a fence, so the CPU records the next frame
+   while the GPU draws (the kernel has syncobjs and a scheduler, K2c-4).
+2. **GPU performance states**: find out from iOS how the GPU firmware is
+   given its clock table and whether ours runs the GPU at its lowest
+   state; 4 ms for one full-screen pass looks slow for the A11.
+3. **What the 7 ms passes do**: likely loading the previous frame before
+   drawing; HWUI redraws the whole window, so a load can be skipped.
+4. Small: the kernel's completion polling (20-50 µs, then 200-500 µs
+   sleeps), `getenv` on the driver's draw path.
+
 **Exit:** SurfaceFlinger composes on the GPU, so `dumpsys SurfaceFlinger`
 shows RenderEngine on the GPU, not ANGLE. Launcher and Settings run at
 60 fps with apps drawing through HWUI on the GPU. Also check for compile
