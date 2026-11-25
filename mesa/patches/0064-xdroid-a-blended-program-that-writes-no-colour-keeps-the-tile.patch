@@ -1,0 +1,90 @@
+From 3796bec4c8d053e984926a76a75b0ee450985238 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 02:44:18 +0100
+Subject: [PATCH] xdroid: a blended program that writes no colour keeps the
+ tile
+
+Skia's stencil passes (its non-antialiased paths, stencil clips) run a
+fragment program that writes no colour, under a colour mask of 0.
+nir_lower_blend found no store to blend, and the program's tail stored
+zeros into the tile: every pixel a path's stencil pass touched lost its
+colour (innershapes_bw, complexclip_bw, largeclippedpath with their
+backgrounds gone there). Such a program now gets a store of 0 before
+the blend lowering, which with a colour mask of 0 keeps the tile.
+
+XD_DEBUG=trace also prints each clear.
+
+gles-test builtins: stencil then cover, the stencil pass's program
+with and without a colour write, window and texture framebuffers.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_draw.c |  4 ++++
+ src/gallium/drivers/xdroid/xd_gl.c   | 32 ++++++++++++++++++++++++++++
+ 2 files changed, 36 insertions(+)
+
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 943ae6d..7065ab9 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -772,6 +772,10 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
+ {
+    struct xd_context *ctx = xd_context(pctx);
+ 
++   if (xd_trace())
++      fprintf(stderr, "xdroid: clear %#x: colour %g %g %g %g, depth %g, stencil %u%s\n", buffers,
++              color->f[0], color->f[1], color->f[2], color->f[3], depth, stencil,
++              ctx->draws.size ? " (after draws)" : "");
+    if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)))
+       return;
+    /* without the clear_scissored cap st/mesa draws scissored clears as
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index 1d50927..c288b51 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -425,10 +425,42 @@ blend_constant(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+  * Apple's compiler appends the blend, reading the tile's colour): Mesa's
+  * nir_lower_blend, its framebuffer read becoming the tile read
+  */
++static bool
++is_colour_store(const nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   if (intr->intrinsic != nir_intrinsic_store_output)
++      return false;
++   const unsigned l = nir_intrinsic_io_semantics(intr).location;
++   return l == FRAG_RESULT_COLOR || l == FRAG_RESULT_DATA0;
++}
++
+ static void
+ lower_blend(nir_shader *nir, const struct xd_blend_key *bk)
+ {
+    nir_lower_blend_options o;
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   bool stores = false;
++
++   /* A program that writes no colour (Skia's stencil passes) under a
++    * blend or colour mask: nir_lower_blend finds no store to blend, and
++    * the program's tail would store zeros into the tile. It gets a store
++    * of 0, which the blend then applies (with a colour mask of 0: keeps
++    * the tile). */
++   nir_foreach_block(block, impl)
++      nir_foreach_instr(instr, block)
++         stores |= is_colour_store(instr);
++   if (!stores) {
++      nir_builder b = nir_builder_at(nir_after_impl(impl));
++      nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 0), nir_imm_int(&b, 0),
++                       .io_semantics = (nir_io_semantics){ .location = FRAG_RESULT_DATA0,
++                                                           .num_slots = 1 },
++                       .src_type = nir_type_float32, .write_mask = 0xf);
++      nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
++      nir_progress(true, impl, nir_metadata_control_flow);
++   }
+ 
+    memset(&o, 0, sizeof(o));
+    o.format[0] = bk->format;
+-- 
+2.54.0 (Apple Git-157)
+

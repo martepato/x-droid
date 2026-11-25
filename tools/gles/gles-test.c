@@ -836,12 +836,26 @@ static int tex_suite(void)
          { "RGBA5551 texture, two passes", GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, { 5, 5, 5 }, 0, 1, 0, 0 },
          { "RGB565 renderbuffer 36x22", 0x8D62 /* GL_RGB565 */, 0, { 5, 6, 5 }, 1, 0, 0, 0 },
          { "RGB565 renderbuffer, two passes", 0x8D62, 0, { 5, 6, 5 }, 1, 1, 0, 0 },
+         /* EXT_texture_rg: one and two bytes (the missing components read 0) */
+         { "R8 texture 36x22", 0x1903 /* GL_RED_EXT */, GL_UNSIGNED_BYTE, { 8, 0, 0 }, 0, 0, 0, 0 },
+         { "R8 texture, two passes", 0x1903, GL_UNSIGNED_BYTE, { 8, 0, 0 }, 0, 1, 0, 0 },
+         { "R8 texture, cleared", 0x1903, GL_UNSIGNED_BYTE, { 8, 0, 0 }, 0, 0, 0, 1 },
+         { "R8 texture, blended", 0x1903, GL_UNSIGNED_BYTE, { 8, 0, 0 }, 0, 0, 1, 0 },
+         { "RG8 texture 36x22", 0x8227 /* GL_RG_EXT */, GL_UNSIGNED_BYTE, { 8, 8, 0 }, 0, 0, 0, 0 },
+         { "RG8 texture, two passes", 0x8227, GL_UNSIGNED_BYTE, { 8, 8, 0 }, 0, 1, 0, 0 },
+         { "RG8 texture, blended", 0x8227, GL_UNSIGNED_BYTE, { 8, 8, 0 }, 0, 0, 1, 0 },
       };
+      const int has_rg = strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_texture_rg") != NULL;
       /* 36x22: the gradient never meets a rounding tie (k + 0.5) at 4, 5 or
        * 6 bits, where GL lets either neighbour be right */
       const int lw = 36, lh = 22;
       for (unsigned i = 0; i < sizeof(r16) / sizeof(r16[0]); ++i) {
          GLuint t = 0, rb = 0;
+         if (!r16[i].bits[2] && !has_rg) {
+            printf("tex: %-40s DIFFERS (no GL_EXT_texture_rg)\n", r16[i].n);
+            tex_bad++;
+            continue;
+         }
          glBindFramebuffer(GL_FRAMEBUFFER, fbo);
          if (r16[i].rb) {
             glGenRenderbuffers(1, &rb);
@@ -913,7 +927,7 @@ static int tex_suite(void)
                   const float s[3] = { u, 1 - v, 0.25f };
                   for (int k = 0; k < 3; ++k) {
                      float m = (float)((1 << r16[i].bits[k]) - 1);
-                     float d = floorf(cc[k] * m + 0.5f) / m; /* the cleared colour stored */
+                     float d = m ? floorf(cc[k] * m + 0.5f) / m : 0; /* the cleared colour stored */
                      c[k] = s[k] * 0.5f + d * 0.5f;
                   }
                } else {
@@ -921,7 +935,7 @@ static int tex_suite(void)
                }
                for (int k = 0; k < 3; ++k) {
                   float m = (float)((1 << r16[i].bits[k]) - 1);
-                  exp[4 * (y * lw + x) + k] = to8(floorf(c[k] * m + 0.5f) / m);
+                  exp[4 * (y * lw + x) + k] = m ? to8(floorf(c[k] * m + 0.5f) / m) : 0;
                }
                exp[4 * (y * lw + x) + 3] = 255;
             }
@@ -1161,6 +1175,44 @@ static int prim_suite(void)
       prim_draw(GL_POINTS, v, n);
       prim_read(got);
       prim_compare("points at pixel centres", got, ref, NULL);
+   }
+   /* degenerate triangles cover nothing: one point three times, two
+    * points, three on a line (Skia stencils zero-length paths so) */
+   {
+      static const float dv[9][6] = {
+         { 20.3f, 20.7f, 1, 1, 1, 1 }, { 20.3f, 20.7f, 1, 1, 1, 1 }, { 20.3f, 20.7f, 1, 1, 1, 1 },
+         { 10, 40, 1, 1, 1, 1 }, { 50, 12, 1, 1, 1, 1 }, { 10, 40, 1, 1, 1, 1 },
+         { 4, 4, 1, 1, 1, 1 }, { 30, 30, 1, 1, 1, 1 }, { 60, 60, 1, 1, 1, 1 } };
+      memset(ref, 0, sizeof(ref));
+      for (int i = 0; i < W * H; ++i)
+         ref[4 * i + 3] = 255;
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_TRIANGLES, &dv[0][0], 9);
+      prim_read(got);
+      int lit = 0;
+      for (int i = 0; i < W * H * 4; ++i)
+         lit += got[i] != ref[i];
+      printf("prim: %-45s %s (%d pixel values drawn)\n", "degenerate triangles",
+             lit ? "DIFFERS" : "identical", lit);
+      prim_bad += lit != 0;
+   }
+   /* triangles reaching far outside: a half plane, y > 20, from vertices
+    * 10^4, 10^6 and 10^8 pixels away (bug339297's huge path) */
+   for (int e = 0; e < 3; ++e) {
+      const float f = e == 0 ? 1e4f : e == 1 ? 1e6f : 1e8f;
+      const float hv[3][6] = { { -f, 20, 0, 1, 0, 1 }, { f, 20, 0, 1, 0, 1 }, { 0, 20 + f, 0, 1, 0, 1 } };
+      char name[64];
+      memset(ref, 0, sizeof(ref));
+      for (int y = 0; y < H; ++y)
+         for (int x = 0; x < W; ++x) {
+            ref[4 * (y * W + x) + 1] = y >= 20 ? 255 : 0;
+            ref[4 * (y * W + x) + 3] = 255;
+         }
+      glClear(GL_COLOR_BUFFER_BIT);
+      prim_draw(GL_TRIANGLES, &hv[0][0], 3);
+      prim_read(got);
+      snprintf(name, sizeof(name), "a half plane from vertices %g px away", f);
+      prim_compare(name, got, ref, NULL);
    }
    printf("prim: %s (GL error %#x)\n", prim_bad ? "FAILED" : "all as expected", glGetError());
    return prim_bad != 0;
@@ -1901,6 +1953,57 @@ static int builtin_suite(void)
                    : k == 2 ? "stencil clears, depth quads per viewport"
                    : k ? "scissored stencil clears, 16 values" : "scissored stencil clears, read back",
                    got, ref, NULL);
+   }
+   glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   /* Skia's stencil-then-cover (its non-antialiased paths): colour and
+    * stencil cleared together, a stencil-only draw (no colour, INVERT
+    * under write mask 0x7f), then a blended cover where the stencil is
+    * not 0, zeroing it; alpha included in the comparison */
+   for (int k = 0; k < 4; ++k) {
+      GLuint pc = uni_prog(vs_quad, "precision mediump float;\nvarying vec4 v_col;\n"
+                           "uniform vec4 u_col;\nvoid main() { gl_FragColor = u_col; }\n");
+      /* k 2, 3: the stencil pass's program writes no colour (Skia's) */
+      GLuint pn = uni_prog(vs_quad, "precision mediump float;\nvarying vec4 v_col;\n"
+                           "void main() { }\n");
+      const float left[6][6] = { { 0, 0, 0, 0, 0, 1 }, { W / 2, 0, 0, 0, 0, 1 }, { W / 2, H, 0, 0, 0, 1 },
+                                 { 0, 0, 0, 0, 0, 1 }, { W / 2, H, 0, 0, 0, 1 }, { 0, H, 0, 0, 0, 1 } };
+      glBindFramebuffer(GL_FRAMEBUFFER, k & 1 ? fbt : 0);
+      glUseProgram(k >= 2 ? pn : pc);
+      glClearColor(1, 1, 1, 1);
+      glClearStencil(0);
+      glStencilMask(0xff);
+      glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+      glEnable(GL_STENCIL_TEST);
+      glColorMask(0, 0, 0, 0);
+      glStencilMask(0x7f);
+      glStencilFunc(GL_ALWAYS, 0, 0x7f);
+      glStencilOp(GL_KEEP, GL_KEEP, GL_INVERT);
+      prim_draw(GL_TRIANGLES, &left[0][0], 6);
+      glColorMask(1, 1, 1, 1);
+      glUseProgram(pc);
+      glStencilFunc(GL_NOTEQUAL, 0, 0x7f);
+      glStencilOp(GL_ZERO, GL_ZERO, GL_ZERO);
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+      glUniform4f(glGetUniformLocation(pc, "u_col"), 0.5f, 0, 0, 0.5f);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      glDisable(GL_BLEND);
+      glDisable(GL_STENCIL_TEST);
+      glStencilMask(0xff);
+      static unsigned char got[W * H * 4], ref[W * H * 4];
+      prim_read(got);
+      for (int y = 0; y < H; ++y)
+         for (int x = 0; x < W; ++x) {
+            unsigned char *r = ref + 4 * (y * W + x);
+            r[0] = 255; r[1] = r[2] = x < W / 2 ? 128 : 255; r[3] = 255;
+         }
+      for (int i = 0; i < W * H * 4; ++i)
+         if (abs(got[i] - ref[i]) <= 1)
+            ref[i] = got[i];
+      prim_compare(k == 3 ? "stencil (no colour written) then cover (texture FBO)"
+                   : k == 2 ? "stencil (no colour written) then cover"
+                   : k ? "stencil then cover, white clear (texture FBO)"
+                   : "stencil then cover, white clear", got, ref, NULL);
    }
    glBindFramebuffer(GL_FRAMEBUFFER, 0);
    /* depth textures (GL_OES_depth_texture): an uploaded pattern sampled

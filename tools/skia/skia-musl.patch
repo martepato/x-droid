@@ -1,0 +1,40 @@
+--- a/tools/CrashHandler.cpp
++++ b/tools/CrashHandler.cpp
+@@ -94,13 +94,16 @@
+                 : "x0");
+           #endif
+         }
+-#else
++#elif defined(__GLIBC__)
+         #include <execinfo.h>
+ #endif
+ 
+         static void handler(int sig) {
+ #if defined(__Fuchsia__)
+             backtrace_request();
++#elif !defined(__GLIBC__)
++            /* musl has no backtrace(): the signal only (x-droid) */
++            SkDebugf("\nSignal %d [%s]\n", sig, strsignal(sig));
+ #else
+             void* stack[64];
+             const int count = backtrace(stack, std::size(stack));
+--- a/dm/DM.cpp
++++ b/dm/DM.cpp
+@@ -365,7 +365,7 @@
+     }
+ #else
+     #include <signal.h>
+-    #if !defined(SK_BUILD_FOR_ANDROID)
++    #if !defined(SK_BUILD_FOR_ANDROID) && defined(__GLIBC__)
+         #include <execinfo.h>
+     #endif
+ 
+@@ -389,7 +389,7 @@
+         }
+         find_culprit();
+ 
+-    #if !defined(SK_BUILD_FOR_ANDROID)
++    #if !defined(SK_BUILD_FOR_ANDROID) && defined(__GLIBC__)
+         void* stack[128];
+         int count = backtrace(stack, std::size(stack));
+         char** symbols = backtrace_symbols(stack, count);

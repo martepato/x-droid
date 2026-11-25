@@ -8,7 +8,7 @@
 // uniforms: words 0-2 the background state iOS loads (u0-u2), the
 // target's address at byte 16, its pitch in pixels at 24 (linear),
 // (width - 1) | (height - 1) << 16 at 28, the mode at 32 (bit 0 twiddled,
-// bit 2 16-bit pixels, bits 8-12 the smaller side's log2 (twiddled: its
+// bit 2 16-bit pixels, bit 3 8-bit pixels, bits 8-12 the smaller side's log2 (twiddled: its
 // padded power of two), bit 16 the wider side is x), at 36 each
 // component's lowest bit in the pixel (a byte each, R first) and at 40 its
 // width in bits (0: absent, alpha then 1). The colour goes to the tile as
@@ -52,7 +52,9 @@ void main() {
       i = q.y * pc.stride_px + q.x;
    }
    uint v;
-   if ((pc.mode & 4u) != 0u)
+   if ((pc.mode & 8u) != 0u)
+      v = (pc.img.p[i >> 2] >> ((i & 3u) * 8u)) & 0xffu;
+   else if ((pc.mode & 4u) != 0u)
       v = (pc.img.p[i >> 1] >> ((i & 1u) * 16u)) & 0xffffu;
    else
       v = pc.img.p[i];

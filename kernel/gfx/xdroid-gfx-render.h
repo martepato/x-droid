@@ -51,12 +51,13 @@ struct gfx_target {
 #define GFX_FMT_A4B4G4R4	4	/* GL's 4444: R in the top bits */
 #define GFX_FMT_A1B5G5R5	5	/* GL's 5551: R in the top bits, A in bit 0 */
 #define GFX_FMT_B5G5R5A1	6
-#define GFX_FMT_COUNT		7
+#define GFX_FMT_R8		7	/* one byte: GL's R8, or A8's alpha */
+#define GFX_FMT_COUNT		8
 
 /* bytes per pixel */
 static inline u32 gfx_fmt_bpp(u32 format)
 {
-	return format >= GFX_FMT_B5G6R5 ? 2 : 4;
+	return format == GFX_FMT_R8 ? 1 : format >= GFX_FMT_B5G6R5 ? 2 : 4;
 }
 
 /* IEEE single-precision bits of num / den (num, den > 0), round to nearest even */

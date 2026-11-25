@@ -1704,6 +1704,48 @@ Not covered: a firmware that crashes outright (RTKit's crash handler). The
 same restart path should apply, since RTKit is re-initialized when the
 firmware is crashed, but no reproducer exists yet.
 
+### K4l: render jobs into one-byte targets (2026-11-25)
+
+Skia draws its masks (blurs, shadows, clip masks, some glyphs) into A8
+surfaces, GL R8 textures. The render job had no one-byte format, and Mesa
+reported R8 renderable anyway (see below), so those draws went nowhere:
+32 of Skia's GMs came out entirely blank.
+
+**The descriptor's channel field, derived.** In the formats captured from
+iOS, the PBE descriptor's bits 6-12 hold the texture channel code shifted
+right by one:
+
+| Format | Texture code | PBE field |
+|---|---|---|
+| RGBA8 | `0x28` | `0x14` |
+| BGR10A2 | `0x26` | `0x13` |
+| RGBA16F | `0x32` | `0x19` |
+| R5G6B5 | `0x0b` | `5` |
+
+R8's texture code is 0, so its field is 0: `0x0072002a`, otherwise the
+16-bit formats' word. The 16-bit formats already measured that the PBE
+copies tile bytes, converting nothing (K4h).
+
+**Patch 0049** adds format 7, `GFX_FMT_R8`:
+- The client's shader puts the byte first in the 8-bit tile: red for R8,
+  alpha for A8 (Mesa's packing for the 16-bit formats handles both).
+- The PBE copies one byte per pixel.
+- Rows are a multiple of 16 bytes, or the target is a twiddled level.
+- The load shader (`kernel/gfx/shaders/bgload.frag`) gains mode bit 3,
+  8-bit pixels. It was recompiled with the current compiler: the store is
+  now from r5-r6, Apple's pack sequence still left out.
+
+It worked on the first try. `gles-test tex` draws into R8 textures, and
+into RG8 ones as a two-byte copy (format 3, whose words are the same).
+Each is drawn in one pass and in two, cleared and blended, then read back
+and sampled. All are identical, except RG8 blended, which is within
+1/255.
+
+**Mesa (`0062`).** `is_format_supported` answered a query for sampling
+and rendering with sampling alone, so st/mesa took any sampled format for
+a render target, Skia's R8 among them. Now a render-target bind needs a
+format the render job stores. R8 and A8 map to format 7, RG8 to format 3.
+
 ## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A
