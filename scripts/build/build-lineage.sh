@@ -173,8 +173,6 @@ if [ "$STEP_BUILD" = 1 ]; then
   want_llvm
   [ "$STEP_TOOLS" != 1 ] || want_file "$OUT_DIR/m1n1.bin" "out/m1n1.bin  (run scripts/build/build-bootchain.sh first)"
   # the GPU firmware's kernelcache is LZFSE-compressed (scripts/host/ios-files.py)
-  [ "$STEP_TOOLS" != 1 ] || [ -f "$REPO_DIR/firmware/apple/gfx-t8015.bin" ] || [ "$(uname)" = Darwin ] \
-    || want lzfse "apt: lzfse (not on Ubuntu 20.04), or copy firmware/apple/gfx-t8015.bin from a Mac that ran scripts/host/ios-files.py + gpu-firmware.py"
 fi
 report_missing
 
@@ -331,6 +329,14 @@ if [ "$STEP_TOOLS" = 1 ]; then
   cp "$REPO_DIR"/firmware/apple/d221-touch-*.bin "$DEVICE_DIR/prebuilts/firmware/apple/"
   gpu_fw="$REPO_DIR/firmware/apple/gfx-t8015.bin"
   if [ "$(sha256sum "$gpu_fw" 2>/dev/null | cut -d' ' -f1)" != "$GPU_FIRMWARE_SHA256" ]; then
+    # The kernelcache is LZFSE-compressed: on Linux ios-files.py runs the
+    # lzfse tool, which Ubuntu 20.04 does not package. Built from source
+    # (plain C, make) into the cache when the host has none.
+    if [ "$(uname)" != Darwin ] && ! command -v lzfse >/dev/null 2>&1; then
+      fetch_at "$CACHE_DIR/lzfse" "$LZFSE_REPO" "$LZFSE_COMMIT"
+      make -C "$CACHE_DIR/lzfse" -j"$(nproc)" >/dev/null || die "lzfse did not build"
+      export PATH="$CACHE_DIR/lzfse/build/bin:$PATH"
+    fi
     python3 "$REPO_DIR/scripts/host/ios-files.py" \
       && python3 "$REPO_DIR/scripts/host/gpu-firmware.py" \
       || die "GPU firmware: scripts/host/ios-files.py or gpu-firmware.py failed"
