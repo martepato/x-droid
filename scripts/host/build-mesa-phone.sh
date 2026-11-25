@@ -8,6 +8,11 @@
 #                                           with the driver; shared, musl) and
 #                                           tools/gles/gles-test; run them with
 #                                           scripts/host/gles-phone.sh
+#   scripts/host/build-mesa-phone.sh ref    the same GL stack with softpipe, Mesa's
+#                                           software rasterizer, instead of the
+#                                           driver (.cache/mesa-lineage/build-ref):
+#                                           a reference for Skia's GPU path
+#                                           (tools/skia/dm-run.sh REF=1)
 #
 # Writes xd-cl-run and xd-draw in .cache/mesa-lineage/build-phone/src/gallium/
 # drivers/xdroid (scripts/host/pvr-xdtests.py --gallium and
@@ -143,6 +148,24 @@ if [ ! -f "$B/build.ninja" ]; then
     -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
     -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dshader-cache=disabled \
     >/dev/null
+fi
+if [ "${1:-}" = ref ]; then
+  log "Mesa's GL stack with softpipe (the reference)"
+  export PATH="/opt/homebrew/opt/bison/bin:$PATH"
+  R=.cache/mesa-lineage/build-ref
+  if [ ! -f "$R/build.ninja" ]; then
+    meson setup "$R" .cache/mesa-lineage/src --cross-file "$S/aarch64-musl-dyn.cross" \
+      -Dbuildtype=release -Dgallium-drivers=softpipe -Dvulkan-drivers= -Dplatforms= \
+      -Degl=enabled -Dgles2=enabled -Dgles1=disabled -Dopengl=true -Dglx=disabled -Dgbm=disabled \
+      -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dzlib=disabled -Dzstd=disabled \
+      -Dexpat=disabled -Dxmlconfig=disabled -Dshader-cache=disabled -Dallow-fallback-for=libdrm \
+      -Dlibdrm:intel=disabled -Dlibdrm:radeon=disabled -Dlibdrm:amdgpu=disabled \
+      -Dlibdrm:nouveau=disabled -Dlibdrm:vmwgfx=disabled -Dlibdrm:tests=false \
+      -Dlibdrm:man-pages=disabled -Dlibdrm:valgrind=disabled -Dlibdrm:cairo-tests=disabled >/dev/null
+  fi
+  ninja -C "$R" >/dev/null
+  file "$R/src/gallium/targets/dri/libgallium-25.3.3.so"
+  exit 0
 fi
 if [ "${1:-}" != gl ]; then
   ninja -C "$B" src/gallium/drivers/xdroid/xd-cl-run src/gallium/drivers/xdroid/xd-draw >/dev/null

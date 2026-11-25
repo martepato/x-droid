@@ -8,11 +8,12 @@
 # PROGRAM is a path on the Mac (sent and run as /tmp/gl/<name>); extra files
 # go along with XD_GL_FILES="a b". XD_PHONE_ENV="VAR=value ..." is put before
 # the command on the phone. XD_GL_DIR picks another directory than /tmp/gl
-# (a second stack beside one a long run still uses). Needs the console
+# (a second stack beside one a long run still uses), XD_GL_BUILD another
+# build directory (.cache/mesa-lineage/build-ref: softpipe). Needs the console
 # server and the USB network.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-B=.cache/mesa-lineage/build-gl
+B=${XD_GL_BUILD:-.cache/mesa-lineage/build-gl}
 R=.cache/musl-sysroot/root/usr/lib
 ST=/opt/homebrew/opt/llvm/bin/llvm-strip
 S=$(mktemp -d)
