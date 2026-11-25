@@ -115,6 +115,20 @@ fetch_at() { # <dir> <repo> <commit> [recursive]
   echo "$(basename "$dir") checked out at $commit"
 }
 
+# A python >= 3.9 that can make a venv, for Mesa (GPU_STACK=xdroid): its meson
+# wants that version, and Ubuntu 20.04's python3 is 3.8. Prints nothing if
+# there is none.
+mesa_host_python() {
+  local p
+  for p in python3 python3.13 python3.12 python3.11 python3.10 python3.9; do
+    if command -v "$p" >/dev/null 2>&1 \
+       && "$p" -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+      echo "$p"
+      return
+    fi
+  done
+}
+
 # Put a git checkout at <base> plus the patches in <patch dir>. A stamp in
 # .git records what was applied, so an unchanged series is left alone (no
 # touched files, no needless rebuild) and a changed one is re-applied from
@@ -148,9 +162,12 @@ if [ "$STEP_DEPS" = 1 ]; then
   apt-get install -y --no-install-recommends \
     bc bison build-essential ca-certificates ccache cpio curl flex g++-multilib \
     gcc-multilib git git-lfs gnupg gperf imagemagick kmod libdw-dev libelf-dev \
-    libssl-dev libxml2 libxml2-utils lz4 lzop pngcrush protobuf-compiler \
-    python3 python3-protobuf python-is-python3 rsync schedtool squashfs-tools \
-    unzip xsltproc zip zlib1g-dev
+    libssl-dev libxml2 libxml2-utils lz4 lzop pkg-config pngcrush \
+    protobuf-compiler python3 python3-protobuf python-is-python3 rsync \
+    schedtool squashfs-tools unzip xsltproc zip zlib1g-dev
+  # Mesa (GPU_STACK=xdroid) wants python >= 3.9; Ubuntu 20.04's python3 is 3.8.
+  [ -n "$(mesa_host_python)" ] \
+    || apt-get install -y --no-install-recommends python3.9 python3.9-venv
   install_llvm18
 fi
 
@@ -171,6 +188,13 @@ if [ "$STEP_BUILD" = 1 ]; then
   want_file /usr/include/openssl/ssl.h "openssl headers  (apt: libssl-dev)"
   want_file /usr/include/libelf.h "libelf headers  (apt: libelf-dev)"
   want_llvm
+  if [ "$GPU_STACK" = xdroid ]; then
+    # Mesa's Android makefile writes /usr/bin/pkg-config into meson's cross
+    # file, for the .pc files it generates (cutils, log, ...).
+    want_file /usr/bin/pkg-config "/usr/bin/pkg-config, for Mesa  (apt: pkg-config)"
+    [ -n "$(mesa_host_python)" ] || [ -x "$CACHE_DIR/mesa-python/bin/python3" ] \
+      || missing="$missing\n  python >= 3.9 with venv, for Mesa  (apt on Ubuntu 20.04: python3.9 python3.9-venv)"
+  fi
   [ "$STEP_TOOLS" != 1 ] || want_file "$OUT_DIR/m1n1.bin" "out/m1n1.bin  (run scripts/build/build-bootchain.sh first)"
   # the GPU firmware's kernelcache is LZFSE-compressed (scripts/host/ios-files.py)
 fi
@@ -375,6 +399,25 @@ if [ "$STEP_BUILD" = 1 ]; then
   # .dts. Removing it makes the build compile the device trees again (about
   # a minute).
   rm -f "$PRODUCT_OUT/dtb.img"
+  if [ "$GPU_STACK" = xdroid ]; then
+    # Mesa's meson runs its code generators with the first python3 on the
+    # PATH Mesa's Android makefile gives it, prebuilts/mesa-build-dep/bin
+    # then /usr/bin, and wants >= 3.9 with mako and PyYAML. A venv with
+    # those, put first by a python3 in prebuilts/mesa-build-dep/bin (an
+    # untracked file there).
+    venv="$CACHE_DIR/mesa-python"
+    if [ "$(cat "$venv/.x-droid-pins" 2>/dev/null)" != "$MESA_PYTHON_PKGS" ]; then
+      log "Python modules for Mesa into $venv"
+      rm -rf "$venv"
+      "$(mesa_host_python)" -m venv "$venv"
+      # shellcheck disable=SC2086  # one word per package
+      "$venv/bin/python3" -m pip install -q $MESA_PYTHON_PKGS
+      echo "$MESA_PYTHON_PKGS" > "$venv/.x-droid-pins"
+    fi
+    printf '#!/bin/sh\nexec "%s/bin/python3" "$@"\n' "$venv" \
+      > "$ANDROID_DIR/prebuilts/mesa-build-dep/bin/python3"
+    chmod +x "$ANDROID_DIR/prebuilts/mesa-build-dep/bin/python3"
+  fi
   (
     cd "$ANDROID_DIR"
     # envsetup.sh and the functions it defines are not written for -e/-u.
