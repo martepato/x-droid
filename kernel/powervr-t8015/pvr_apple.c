@@ -147,6 +147,8 @@ struct pvr_apple {
 
 	struct mutex job_lock;	/* the jobs in the heap, the rings, next_frame/compute */
 	bool base_job;		/* a kernel job ran: its structures are in the heap */
+	void *own_target;	/* that job's target without a self-test (64x64) */
+	dma_addr_t own_target_dma;
 	bool wedged;		/* a job did not complete: no more jobs */
 };
 
@@ -327,11 +329,13 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 		return dev_err_probe(dev, err, "no 40-bit DMA\n");
 	apple->win = dmam_alloc_coherent(dev, GFX_WIN_SIZE, &apple->win_dma, GFP_KERNEL);
 	apple->heap = dmam_alloc_coherent(dev, APPLE_HEAP_SIZE, &apple->heap_dma, GFP_KERNEL);
-	if (!apple->win || !apple->heap)
+	apple->own_target = dmam_alloc_coherent(dev, SZ_16K, &apple->own_target_dma, GFP_KERNEL);
+	if (!apple->win || !apple->heap || !apple->own_target)
 		return dev_err_probe(dev, -ENOMEM, "no firmware window or heap (cma= too small?)\n");
-	if (!IS_ALIGNED(apple->win_dma, SZ_16K) || !IS_ALIGNED(apple->heap_dma, SZ_16K))
-		return dev_err_probe(dev, -EINVAL, "window %pad or heap %pad not 16 KiB aligned\n",
-				     &apple->win_dma, &apple->heap_dma);
+	if (!IS_ALIGNED(apple->win_dma, SZ_16K) || !IS_ALIGNED(apple->heap_dma, SZ_16K) ||
+	    !IS_ALIGNED(apple->own_target_dma, SZ_16K))
+		return dev_err_probe(dev, -EINVAL, "window %pad, heap %pad or target %pad not 16 KiB aligned\n",
+				     &apple->win_dma, &apple->heap_dma, &apple->own_target_dma);
 
 	err = of_property_read_string(dev->of_node, "firmware-name", &name);
 	if (err)
@@ -505,6 +509,26 @@ static int pvr_apple_fb_target(struct pvr_apple *apple, struct gfx_target *t, si
 	t->height += hidden;
 	t->rows = t->height;
 	*size = resource_size(&res) + (size_t)hidden * stride;
+	return 0;
+}
+
+/*
+ * The target of the kernel's first job, whose structures client frames
+ * reuse (gfx_client_frame() rewrites only the per-render part). With a
+ * self-test (1-3) the screen, as before; without one a 64x64 buffer of the
+ * driver's own: under Android the display driver owns the panel, and the
+ * simple-framebuffer m1n1 describes is no longer what is scanned out.
+ */
+#define APPLE_OWN_TARGET_PX	64	/* 64 x 64 x 4 bytes: one 16 KiB GPU page */
+
+static int pvr_apple_base_target(struct pvr_apple *apple, struct gfx_target *t, size_t *size)
+{
+	if (pvr_apple_selftest >= 1 && pvr_apple_selftest <= 3)
+		return pvr_apple_fb_target(apple, t, size);
+	memset(t, 0, sizeof(*t));
+	t->fb_pa = apple->own_target_dma;
+	t->stride_px = t->rows = t->width = t->height = APPLE_OWN_TARGET_PX;
+	*size = SZ_16K;
 	return 0;
 }
 
@@ -1046,10 +1070,10 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
 				    gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
 	struct pvr_apple *apple = pvr_dev->apple;
 	struct gfx_target t = {};
-	bool selftest = false;
+	bool base = false;
 	size_t fb_size = 0;
 	u32 mvp[16];
-	s64 init_us;
+	s64 init_us, ta_us, d3_us;
 	u64 msg;
 	int err;
 
@@ -1068,15 +1092,16 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
 		dev_info(apple->dev, "GPU page-table root: the kernel VM context's at %pad\n", &root);
 	}
 
-	if (pvr_apple_selftest >= 1 && pvr_apple_selftest <= 3) {
-		err = pvr_apple_fb_target(apple, &t, &fb_size);
+	if (pvr_apple_selftest <= 3) {
+		err = pvr_apple_base_target(apple, &t, &fb_size);
 		if (err) {
 			dev_err(apple->dev, "self-test: no usable simple-framebuffer: %d\n", err);
 		} else {
-			selftest = true;
-			dev_info(apple->dev, "self-test: %s %ux%u at %#llx (stride %u px)\n",
-				 pvr_apple_selftest >= 2 ? "cube on" : "clearing", t.width,
-				 t.height, t.fb_pa, t.stride_px);
+			base = true;
+			if (pvr_apple_selftest)
+				dev_info(apple->dev, "self-test: %s %ux%u at %#llx (stride %u px)\n",
+					 pvr_apple_selftest >= 2 ? "cube on" : "clearing", t.width,
+					 t.height, t.fb_pa, t.stride_px);
 			if (pvr_apple_selftest >= 2) {
 				gfx_cube_mvp(0, t.width, t.height, mvp);
 				gfx_job_cube(apple->heap, apple->heap_dma, &t, cube_rgba, mvp);
@@ -1093,7 +1118,7 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
 							      apple->heap_dma);
 					gfx_layout_set_gpu_root(apple->heap,
 						pvr_vm_get_page_table_root_addr(pvr_dev->kernel_vm_ctx));
-					selftest = false;
+					base = false;
 				}
 			}
 		}
@@ -1120,8 +1145,17 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
 		dev_err(apple->dev, "no scheduler for client contexts: %d\n", err);
 
 	/* A failing self-test leaves the device registered, for inspection. */
-	if (selftest)
+	if (base && pvr_apple_selftest) {
 		pvr_apple_selftest_run(apple, &t, fb_size);
+	} else if (base) {
+		err = pvr_apple_run_base_job(apple, &ta_us, &d3_us);
+		if (err)
+			dev_err(apple->dev, "first job (a clear of its own target) failed: %d; no client renders\n",
+				err);
+		else
+			dev_info(apple->dev, "first job: a clear of its own %ux%u target, tiler %lld us, 3D %lld us\n",
+				 t.width, t.height, ta_us, d3_us);
+	}
 	return 0;
 }
 
@@ -1198,7 +1232,7 @@ static int pvr_apple_restart(struct pvr_apple *apple)
 	root = pvr_vm_get_page_table_root_addr(pvr_dev->kernel_vm_ctx);
 	gfx_layout_set_gpu_root(apple->heap, root);
 	apple->vm_root = root;
-	err = pvr_apple_fb_target(apple, &t, &fb_size);
+	err = pvr_apple_base_target(apple, &t, &fb_size);
 	if (err)
 		return err;
 	gfx_job_clear(apple->heap, apple->heap_dma, &t, clear_rgba);
