@@ -50,26 +50,22 @@ the kernel log names the variant.
    The kernel is a different tree now, so the kernel part rebuilds from
    scratch; the rest of Android does not.
 
-2. **Firmware**, on the Mac or the build machine (needs python3 and git):
+2. **Firmware: built into the images** (since 2026-11-25). The build's
+   TOOLS step runs `scripts/host/touch-firmware.py` when
+   `firmware/apple/d221-touch-*.bin` is missing (it downloads only the touch
+   firmware member of Apple's IPSW, not the whole 6 GB, and converts it),
+   then puts the files into snowcastle's `prebuilts/firmware/apple/`.
+   snowcastle copies that folder into `vendor.img` and the boot ramdisk as
+   `/vendor/firmware/`, and snowcastle patch 0006 adds that to the firmware
+   search list. Touch no longer depends on
+   `/private/preboot/android/firmware/apple/` on the phone, which was lost
+   twice (with the whole `android` folder on 2026-11-22, and again by
+   2026-11-25). A copy there still works and is searched first. The files are
+   Apple's code: they stay out of git, and images built this way must not be
+   published.
 
-   ```
-   scripts/host/touch-firmware.py
-   ```
-
-   It downloads only the touch firmware member from Apple's IPSW (not the
-   whole 6 GB), converts it and writes `firmware/apple/d221-touch-*.bin`.
-   These are Apple's code: they stay out of git.
-
-3. **Copy to the phone**, jailbroken into iOS as for the system images. The
-   new `vendor.img` and `vendor_dlkm.img` (the kernel modules changed), and
-   the firmware into the folder Android searches for firmware:
-
-   ```
-   ssh -p 44 root@<phone IP> 'mkdir -p /private/preboot/android/firmware/apple'
-   for f in firmware/apple/d221-touch-*.bin; do
-     ssh -p 44 root@<phone IP> "cat > '/private/preboot/android/firmware/apple/$(basename "$f")'" < "$f"
-   done
-   ```
+3. **Copy to the phone**, jailbroken into iOS as for the system images: the
+   new `vendor.img` and `vendor_dlkm.img`.
 
 4. **Boot** with `MODE="android"` and the new payload.
 

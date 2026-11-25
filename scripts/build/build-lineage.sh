@@ -295,8 +295,8 @@ if [ "$STEP_TOOLS" = 1 ]; then
   [ -d "$DEVICE_DIR" ] || die "$DEVICE_DIR is missing; run with STEP_SYNC=1 first"
   # All of these paths are git-ignored by the device tree. The tools are
   # compiled into the Android images and run on the phone at boot, where they
-  # extract firmware from the phone's own iOS install. Nothing of Apple's is
-  # downloaded or packed here.
+  # extract firmware from the phone's own iOS install. Apart from the touch
+  # firmware below, nothing of Apple's is downloaded or packed here.
 
   fetch_at "$DEVICE_DIR/utilities/hKernelFWExtractor/hKernelFWExtractor" \
     "$HKFWEXTRACTOR_REPO" "$HKFWEXTRACTOR_COMMIT" recursive
@@ -309,6 +309,20 @@ if [ "$STEP_TOOLS" = 1 ]; then
   got="$(sha256sum "$CACHE_DIR/projectsandcastle/hcdpack/hcdpack.c" | cut -d' ' -f1)"
   [ "$got" = "$HCDPACK_SHA256" ] || die "hcdpack.c hash $got does not match pin"
   cp "$CACHE_DIR/projectsandcastle/hcdpack/hcdpack.c" "$DEVICE_DIR/utilities/hcdpack/hcdpack.c"
+
+  # The one exception: the touch firmware is not in the phone's kernelcache
+  # but in Apple's IPSW (docs/TOUCH.md). It used to live only in the preboot
+  # folder on the phone, and touch went whenever that folder was lost.
+  # snowcastle copies prebuilts/firmware/ (git-ignored) into the vendor image
+  # and the boot ramdisk as /vendor/firmware/, which patch 0006 adds to the
+  # firmware search list. The images then contain Apple's code: never
+  # publish them.
+  ls "$REPO_DIR"/firmware/apple/d221-touch-*.bin >/dev/null 2>&1 \
+    || python3 "$REPO_DIR/scripts/host/touch-firmware.py" \
+    || die "touch firmware: scripts/host/touch-firmware.py failed"
+  rm -rf "$DEVICE_DIR/prebuilts/firmware"
+  mkdir -p "$DEVICE_DIR/prebuilts/firmware/apple"
+  cp "$REPO_DIR"/firmware/apple/d221-touch-*.bin "$DEVICE_DIR/prebuilts/firmware/apple/"
 
   ipsw_tgz="$CACHE_DIR/$(basename "$IPSW_URL")"
   [ -f "$ipsw_tgz" ] || curl -fsSL -o "$ipsw_tgz" "$IPSW_URL"

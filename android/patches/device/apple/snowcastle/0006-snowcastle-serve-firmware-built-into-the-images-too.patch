@@ -1,0 +1,31 @@
+From 5eb153dcf5d548f352449e40e7e2bfae01493690 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 19:15:22 +0100
+Subject: [PATCH] snowcastle: serve firmware built into the images too
+
+prebuilts/firmware/ is copied into the vendor image and the boot ramdisk
+as /vendor/firmware/, but the firmware search list named only the
+preboot folder and generate_firmware's output. x-droid's build puts the
+iPhone X touch firmware there, so touch no longer depends on the preboot
+folder's copy, which has been lost before.
+---
+ configs/init/ueventd.snowcastle.rc | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/configs/init/ueventd.snowcastle.rc b/configs/init/ueventd.snowcastle.rc
+index bc56463..7806e38 100644
+--- a/configs/init/ueventd.snowcastle.rc
++++ b/configs/init/ueventd.snowcastle.rc
+@@ -3,5 +3,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ #
+ 
+-firmware_directories /mnt/vendor/firmware/ /mnt/vendor/firmware_gen/
++# /vendor/firmware/: files built into the images (prebuilts/firmware/, in
++# the vendor image and the boot ramdisk), for whichever init serves the
++# request; the preboot folder's copy goes first.
++firmware_directories /mnt/vendor/firmware/ /mnt/vendor/firmware_gen/ /vendor/firmware/
+ modalias_handling enabled
+-- 
+2.54.0 (Apple Git-157)
+
