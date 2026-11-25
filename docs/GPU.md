@@ -2487,6 +2487,19 @@ vec2 uv):
     border), pixel coordinates 38, compare function 39-41 (6 when unused),
     compare enable 42: Asahi's M1 layout. A plain sampler's upper word is
     `0x300`; the end-of-tile program's `0x340` adds pixel coordinates.
+  - *Samplers as Metal writes them* (iOS capture `cube-t48`, 2026-11-25):
+    `120e0000 00c00780` for trilinear. The compare field is 7 with
+    enable set, which is Metal's default compare function "never" and is
+    ignored by plain sampling. `-[AGXA11FamilySampler initWithDevice:
+    samplerDescriptor:...]` clears bits 43-55 after the encoder and sets
+    54-55 (other values with a QoS override).
+  - *No per-face cube filtering on the A11.* `newSamplerStateWithDescriptor:`
+    reads the private `forceSeamsOnCubemapFiltering` into its descriptor
+    (bit 24), but `SamplerStateEncoderGen3<G10>` never uses that bit (the
+    M1's seamful bit 57 does nothing here either), and iOS's OpenGL ES
+    (`AppleMetalGLRenderer`) never sets it. Cube maps always filter across
+    faces, as OpenGL ES 3 requires; ES 2's per-face clamping cannot be
+    had.
   - *Loads* (`ESLStateLoadEncoder::addImageStateDMA` and the sampler's):
     `opcode | first << 8 | count << 20 | address >> 2 << 26` (count 0 = 64),
     `0x17` image states 24 bytes apart, `0x13` samplers 8 bytes apart.

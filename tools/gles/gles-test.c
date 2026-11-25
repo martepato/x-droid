@@ -319,6 +319,8 @@ static float pat(int x, int y, int k)
    return ((x * m[k][0] + y * m[k][1] + (x ^ y) * m[k][2]) & 255) / 255.0f;
 }
 
+static int cube_check(int size, const char *mode, int highp, int computed, int map);
+
 static int tex_suite(void)
 {
    static unsigned char rgba[64 * 64 * 4], exp[W * H * 4];
@@ -998,6 +1000,18 @@ static int tex_suite(void)
             tex_check(name, W, H, exp, 0);
             glDeleteTextures(1, &t);
          }
+   }
+   /* cube maps sampled with a direction made in the program (dEQP's
+    * specification cases): one level everywhere, as Apple's renders
+    * (helper invocations kept for the derivatives: Mesa 0066) */
+   for (int k = 0; k < 3; ++k) {
+      const int sz = 64 >> k;
+      if (cube_check(sz, "nearest", 0, 1, 0)) {
+         printf("tex: %-40s DIFFERS (levels along the triangle edge)\n", "cube, computed direction");
+         tex_bad++;
+      } else {
+         printf("tex: cube %dx%d, computed direction        identical (one level)\n", sz, sz);
+      }
    }
    printf("tex: %s (GL error %#x)\n", tex_bad ? "FAILED" : "all as expected", glGetError());
    return tex_bad != 0;
@@ -3810,6 +3824,127 @@ static int demo_shot(const char *out, double t, unsigned w, unsigned h)
 
 /* ---- limits: GLES 2.0's queryable limits against the spec's minimums ---- */
 
+/* ---- cube: dEQP's cube-map quad, against Apple's renders (iOS capture
+ * tools/ios-capture/capture.m --cube): face +Z drawn at SIZE x SIZE from a
+ * 64x64 RGBA8 cube with every level, face f level l solid (40 f + 20, 36 l,
+ * 0x80 + 16 l); MODE nearest (mip nearest), linear (linear, mip nearest) or
+ * trilinear; magnification nearest. Prints how many pixels show each face
+ * and level (a blend shows as fractions), with "map" the level per pixel,
+ * with "highp" the direction at high precision (dEQP's is mediump), with
+ * "computed" the direction made in the fragment shader (dEQP's
+ * specification cases). OPTS is one word: e.g. highp,computed. ---- */
+
+static int cube_check(int size, const char *mode, int highp, int computed, int map)
+{
+   static const float pos[4][2] = { { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 } };
+   static const float dir[4][3] = { { -1, 1, 1 }, { -1, -1, 1 }, { 1, 1, 1 }, { 1, -1, 1 } };
+   static const int idx[6] = { 0, 1, 2, 2, 1, 3 };
+   float v[6 * 5];
+   for (int k = 0; k < 6; ++k) {
+      memcpy(v + 5 * k, pos[idx[k]], 8);
+      memcpy(v + 5 * k + 2, dir[idx[k]], 12);
+   }
+   char fs[320];
+   if (computed) /* dEQP's specification cases: the direction made in the fragment shader */
+      snprintf(fs, sizeof(fs), "precision mediump float;\nvarying %s vec3 v_dir;\n"
+               "uniform samplerCube u_s;\nvoid main() { float x = v_dir.x * 0.5 + 0.5;\n"
+               " float y = v_dir.y * 0.5 + 0.5;\n"
+               " gl_FragColor = textureCube(u_s, vec3(x * 2.0 - 1.0, y * 2.0 - 1.0, 1.0)); }\n",
+               highp ? "highp" : "mediump");
+   else
+      snprintf(fs, sizeof(fs), "precision mediump float;\nvarying %s vec3 v_dir;\n"
+               "uniform samplerCube u_s;\nvoid main() { gl_FragColor = textureCube(u_s, v_dir); }\n",
+               highp ? "highp" : "mediump");
+   char vs[256];
+   snprintf(vs, sizeof(vs), "attribute vec2 a_pos;\nattribute vec3 a_dir;\nvarying %s vec3 v_dir;\n"
+            "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); v_dir = a_dir; }\n",
+            highp ? "highp" : "mediump");
+   GLuint p = glCreateProgram();
+   glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   glBindAttribLocation(p, 0, "a_pos");
+   glBindAttribLocation(p, 1, "a_dir");
+   glLinkProgram(p);
+   glUseProgram(p);
+
+   GLuint t;
+   glGenTextures(1, &t);
+   glBindTexture(GL_TEXTURE_CUBE_MAP, t);
+   static unsigned char texels[64 * 64 * 4];
+   for (int l = 0; (64 >> l) >= 1; ++l)
+      for (int f = 0; f < 6; ++f) {
+         const int sz = 64 >> l;
+         for (int k = 0; k < sz * sz; ++k) {
+            texels[4 * k] = (unsigned char)(40 * f + 20);
+            texels[4 * k + 1] = (unsigned char)(36 * l);
+            texels[4 * k + 2] = (unsigned char)(0x80 + 16 * l);
+            texels[4 * k + 3] = 0xff;
+         }
+         glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, l, GL_RGBA, sz, sz, 0, GL_RGBA,
+                      GL_UNSIGNED_BYTE, texels);
+      }
+   const int m = !strcmp(mode, "trilinear") ? 2 : !strcmp(mode, "linear") ? 1 : 0;
+   glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER,
+                   m == 2 ? GL_LINEAR_MIPMAP_LINEAR : m ? GL_LINEAR_MIPMAP_NEAREST
+                          : GL_NEAREST_MIPMAP_NEAREST);
+   glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   glUniform1i(glGetUniformLocation(p, "u_s"), 0);
+
+   GLuint b;
+   glGenBuffers(1, &b);
+   glBindBuffer(GL_ARRAY_BUFFER, b);
+   glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STATIC_DRAW);
+   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 20, (void *)0);
+   glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 20, (void *)8);
+   glEnableVertexAttribArray(0);
+   glEnableVertexAttribArray(1);
+   glViewport(0, 0, size, size);
+   glClearColor(0, 0, 0, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glDrawArrays(GL_TRIANGLES, 0, 6);
+   static unsigned char px[W * H * 4];
+   glReadPixels(0, 0, size, size, GL_RGBA, GL_UNSIGNED_BYTE, px);
+
+   /* census: (face, level) as R = 40 f + 20, G = 36 l */
+   struct { int r, g, n; } c[64];
+   int nc = 0;
+   for (int i = 0; i < size * size; ++i) {
+      int k;
+      for (k = 0; k < nc && (c[k].r != px[4 * i] || c[k].g != px[4 * i + 1]); ++k)
+         ;
+      if (k == nc && nc < 64)
+         c[nc++] = (typeof(c[0])){ px[4 * i], px[4 * i + 1], 0 };
+      if (k < 64)
+         c[k].n++;
+   }
+   /* nearest at 64 >> k: every pixel face 4 (+Z), level k */
+   int want = -1, bad = 0;
+   for (int k = 0; k < 7; ++k)
+      if (size == 64 >> k)
+         want = k;
+   if (!m && want >= 0)
+      bad = nc != 1 || c[0].r != 180 || c[0].g != 36 * want;
+   printf("cube %d %s %s%s:", size, mode, highp ? "highp" : "mediump", computed ? " computed" : "");
+   for (int k = 0; k < nc && k < 8; ++k)
+      printf(" (face %.2f, level %.2f) x%d", (c[k].r - 20) / 40.0, c[k].g / 36.0, c[k].n);
+   printf("\n");
+   if (map)
+      for (int y = size - 1; y >= 0; --y) {   /* top row first, as Apple's dump */
+         for (int x = 0; x < size; ++x) {
+            const unsigned char *q = px + 4 * (y * size + x);
+            printf("%c", q[1] % 36 || (q[0] - 20) % 40 ? '*' : '0' + q[1] / 36);
+         }
+         printf("\n");
+      }
+   glDeleteTextures(1, &t);
+   glDeleteBuffers(1, &b);
+   glDeleteProgram(p);
+   glDisableVertexAttribArray(1);
+   return bad;
+}
+
 static int limits_check(EGLDisplay dpy)
 {
    static const struct { GLenum e; const char *name; int min; } lim[] = {
@@ -4932,15 +5067,16 @@ int main(int argc, char **argv)
    int builtining = argc > 1 && !strcmp(argv[1], "builtins");
    int pointing = argc > 1 && !strcmp(argv[1], "points");
    int limiting = argc > 1 && !strcmp(argv[1], "limits");
+   int cubing = argc > 3 && !strcmp(argv[1], "cube");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
    if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling && !priming &&
                     !scissoring && !offsetting && !uniforming && !scshot &&
-                    !builtining && !pointing && !limiting &&
+                    !builtining && !pointing && !limiting && !cubing &&
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
-                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins | points | showcase SECONDS [card] | showcase-shot OUT [T W H]\n");
+                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins | points | cube SIZE nearest|linear|trilinear [OPTS] [map] | showcase SECONDS [card] | showcase-shot OUT [T W H]\n");
       return 1;
    }
 
@@ -5007,6 +5143,10 @@ int main(int argc, char **argv)
       return point_suite();
    if (limiting)
       return limits_check(dpy);
+   if (cubing)
+      return cube_check(atoi(argv[2]), argv[3], argc > 4 && strstr(argv[4], "highp") != NULL,
+                        argc > 4 && strstr(argv[4], "computed") != NULL,
+                        argc > 4 && strstr(argv[argc - 1], "map") != NULL);
    if (suiting) {
       glViewport(0, 0, W, H);
       return suite(argc > 2 ? argv[2] : NULL);

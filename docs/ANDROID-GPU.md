@@ -170,8 +170,12 @@ are cheap to find on phase 1 and expensive to debug under Android.
      refused shader. Against softpipe running the same GPU path, what
      still differs is GL-legal: hairline and texel ties, and fp16
      mediump.
-   Next: the remaining dEQP cases (`tools/deqp/known-failures.txt`);
-   scratch memory for spilling.
+   - **The remaining dEQP cases** (2026-11-25, with iOS captures of
+     Apple's cube-map sampling; Mesa `0066`): 16701 pass. The 6 left are
+     cube maps with linear filtering, where dEQP expects ES 2's per-face
+     clamping and the A11 only filters seamlessly, as ES 3 requires
+     (`tools/deqp/known-failures.txt`).
+   Next: stage 2; scratch memory for spilling when a shader needs it.
 
 **Exit:** several concurrent clients run clean; a deliberately hung render
 leaves the GPU usable; dEQP-GLES2's pass rate is known and the corpus of

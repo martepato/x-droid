@@ -10,6 +10,7 @@
 // the clear colour, the texture's GPU address).
 //
 //   capture OUTDIR [W H] [--draw] [--vbuf] [--vary] [--tex] [--load] [--dontcare] [--all] [--fmt rgba8|rgba16f|bgr10a2|r8|...]
+//           [--cube nearest|linear|trilinear] [--face 0-5]
 //           [--depth d32|d16|d32s8] [--depth-load] [--depth-dontcare] [--depth-clear Z]
 //           [--depth-pattern SCALE] [--stencil-half] [--stencil-test]
 //
@@ -24,6 +25,11 @@
 // quad over the left half replaces it with 0xa5. --stencil-test (d32s8):
 // the triangle is drawn with stencil compare equal to 0x5a, then
 // increment-wrap on pass, invert on depth fail, replace on stencil fail.
+//
+// --cube draws dEQP's cube-map quad (one face, GL's face order, 64x64 RGBA8
+// with every level, each face and level a solid colour) with nearest or
+// linear minification, mip nearest (trilinear: mip linear), magnification
+// nearest, and writes the whole target to OUTDIR/pixels.bin.
 //
 // No Apple code or data; build with tools/ios-capture/build.sh.
 
@@ -71,7 +77,14 @@ static const char *kShader =
     "vertex V vhalf(uint vid [[vertex_id]]) {\n"
     "  float2 p[6] = { float2(-1.0, -1.0), float2(0.0, -1.0), float2(0.0, 1.0),\n"
     "                  float2(-1.0, -1.0), float2(0.0, 1.0), float2(-1.0, 1.0) };\n"
-    "  V o; o.pos = float4(p[vid], 0.5, 1.0); return o; }\n";
+    "  V o; o.pos = float4(p[vid], 0.5, 1.0); return o; }\n"
+    // --cube: a cube map sampled through a direction varying (x, y, dx, dy, dz per vertex)
+    "struct VQ { float4 pos [[position]]; float3 d; };\n"
+    "vertex VQ vcube(uint vid [[vertex_id]], const device float *v [[buffer(0)]]) {\n"
+    "  VQ o; o.pos = float4(v[5 * vid], v[5 * vid + 1], 0.0, 1.0);\n"
+    "  o.d = float3(v[5 * vid + 2], v[5 * vid + 3], v[5 * vid + 4]); return o; }\n"
+    "fragment half4 fcube(VQ in [[stage_in]], texturecube<half> t [[texture(0)]],\n"
+    "                     sampler s [[sampler(0)]]) { return t.sample(s, in.d); }\n";
 static char g_fcolor[128] = "0.0h, 1.0h, 0.0h, 1.0h";   // --fcolor r,g,b,a
 
 static int g_all = 0;   // --all: also every other readable+writable region
@@ -125,6 +138,7 @@ int main(int argc, char **argv) {
         const char *dir = argv[1];
         NSUInteger w = 64, h = 64;
         BOOL draw = NO, vbuf = NO, vary = NO, vtex = NO, load = NO, dontcare = NO;
+        int cube = 0, cubeface = 4;   // --cube nearest|linear|trilinear (1-3), --face 0-5
         MTLPixelFormat dfmt = MTLPixelFormatInvalid;   // --depth
         BOOL dload = NO, ddontcare = NO, shalf = NO, stest = NO;
         double dclear = 0.5, dscale = 0;
@@ -178,6 +192,12 @@ int main(int argc, char **argv) {
                 draw = vary = YES;
             else if (!strcmp(argv[i], "--tex"))        // texture through a uv varying (vtex/ftex)
                 draw = vtex = YES;
+            else if (!strcmp(argv[i], "--cube") && i + 1 < argc) {   // cube map (vcube/fcube)
+                const char *m = argv[++i];
+                cube = !strcmp(m, "trilinear") ? 3 : !strcmp(m, "linear") ? 2 : 1;
+                draw = YES;
+            } else if (!strcmp(argv[i], "--face") && i + 1 < argc)
+                cubeface = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--load"))       // loadAction Load instead of Clear
                 load = YES;
             else if (!strcmp(argv[i], "--all"))        // dump every read/write region too
@@ -247,10 +267,10 @@ int main(int argc, char **argv) {
                 return 1;
             }
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-            pd.vertexFunction = [lib newFunctionWithName:dscale ? @"vfull" : shalf ? @"vhalf"
+            pd.vertexFunction = [lib newFunctionWithName:cube ? @"vcube" : dscale ? @"vfull" : shalf ? @"vhalf"
                                                          : vary ? @"vcol" : vtex ? @"vtex"
                                                          : vbuf ? @"vbuf" : @"vmain"];
-            pd.fragmentFunction = [lib newFunctionWithName:dscale ? @"fpat" : vary ? @"fcol"
+            pd.fragmentFunction = [lib newFunctionWithName:cube ? @"fcube" : dscale ? @"fpat" : vary ? @"fcol"
                                                            : vtex ? @"ftex" : @"fmain"];
             pd.colorAttachments[0].pixelFormat = fmt;
             if (dfmt != MTLPixelFormatInvalid) {
@@ -364,7 +384,56 @@ int main(int argc, char **argv) {
                 [enc setFragmentTexture:tx atIndex:0];
                 [enc setFragmentSamplerState:ss atIndex:0];
             }
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:shalf ? 6 : 3];
+            if (cube) {
+                // dEQP's quad (gluTextureTestUtil renderQuad: corners (-1,-1) (-1,1) (1,-1)
+                // (1,1), triangles 0 1 2 and 2 1 3) with computeQuadTexCoordCube's
+                // directions for the face (GL order +X -X +Y -Y +Z -Z)
+                static const float dirs[6][12] = {
+                    { +1, 1, 1,  +1, -1, 1,  +1, 1, -1,  +1, -1, -1 },
+                    { -1, 1, -1, -1, -1, -1, -1, 1, 1,   -1, -1, 1 },
+                    { -1, +1, -1, -1, +1, 1, 1, +1, -1,  1, +1, 1 },
+                    { -1, -1, 1, -1, -1, -1, 1, -1, 1,   1, -1, -1 },
+                    { -1, 1, +1, -1, -1, +1, 1, 1, +1,   1, -1, +1 },
+                    { 1, 1, -1,  1, -1, -1,  -1, 1, -1,  -1, -1, -1 } };
+                static const float pos[4][2] = { { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 } };
+                static const int idx[6] = { 0, 1, 2, 2, 1, 3 };
+                float v[30];
+                const int f = cubeface % 6;
+                for (int k = 0; k < 6; k++) {
+                    v[5 * k] = pos[idx[k]][0];
+                    v[5 * k + 1] = pos[idx[k]][1];
+                    for (int c = 0; c < 3; c++)
+                        v[5 * k + 2 + c] = dirs[f][3 * idx[k] + c];
+                }
+                [enc setVertexBytes:v length:sizeof v atIndex:0];
+                // 64x64 RGBA8, every level; face f, level l solid (40 f + 20, 36 l, 0x80 + 16 l)
+                MTLTextureDescriptor *cd = [MTLTextureDescriptor
+                    textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm size:64 mipmapped:YES];
+                id<MTLTexture> ct = [dev newTextureWithDescriptor:cd];
+                static uint8_t texels[64 * 64 * 4];
+                for (NSUInteger l = 0; l < cd.mipmapLevelCount; l++)
+                    for (int fc = 0; fc < 6; fc++) {
+                        const NSUInteger sz = 64 >> l;
+                        for (NSUInteger k = 0; k < sz * sz; k++) {
+                            texels[4 * k] = (uint8_t)(40 * fc + 20);
+                            texels[4 * k + 1] = (uint8_t)(36 * l);
+                            texels[4 * k + 2] = (uint8_t)(0x80 + 16 * l);
+                            texels[4 * k + 3] = 0xff;
+                        }
+                        [ct replaceRegion:MTLRegionMake2D(0, 0, sz, sz) mipmapLevel:l slice:fc
+                                withBytes:texels bytesPerRow:4 * sz bytesPerImage:4 * sz * sz];
+                    }
+                printf("cube texture: %lu levels, gpuResourceID 0x%llx\n",
+                       (unsigned long)cd.mipmapLevelCount, (unsigned long long)ct.gpuResourceID._impl);
+                MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+                sd.minFilter = cube >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+                sd.magFilter = MTLSamplerMinMagFilterNearest;
+                sd.mipFilter = cube == 3 ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
+                [enc setFragmentTexture:ct atIndex:0];
+                [enc setFragmentSamplerState:[dev newSamplerStateWithDescriptor:sd] atIndex:0];
+            }
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0
+                    vertexCount:cube || shalf ? 6 : 3];
         }
         [enc endEncoding];
         {   // the encoded command buffer, before the driver submits it
@@ -415,6 +484,15 @@ int main(int argc, char **argv) {
             printf("pixel[centre] = %08x %08x\n", c[0], c[1]);
         }
 
+        if (cube) {   // the whole target, top row first
+            NSMutableData *all = [NSMutableData dataWithLength:w * h * bpp];
+            [tex getBytes:all.mutableBytes bytesPerRow:w * bpp fromRegion:MTLRegionMake2D(0, 0, w, h)
+              mipmapLevel:0];
+            char pp[512];
+            snprintf(pp, sizeof pp, "%s/pixels.bin", dir);
+            [all writeToFile:@(pp) atomically:NO];
+            printf("pixels written to %s\n", pp);
+        }
         char path[512];
         snprintf(path, sizeof path, "%s/regions.txt", dir);
         FILE *index = fopen(path, "w");

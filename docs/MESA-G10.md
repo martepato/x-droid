@@ -936,6 +936,7 @@ phase-1 Linux and run on the phone against the AOSP must-pass list
 | Mesa `0055`, kernel `0048` | 16675 (97%) | 32 | 0 | 0 | 454 |
 | Mesa `0059` | 16692 (97%) | 15 | 0 | 0 | 454 |
 | Mesa `0065`, kernel `0049` (after Skia) | 16691 (97%) | 16 | 0 | 0 | 454 |
+| Mesa `0066` | 16701 (97%) | 6 | 0 | 0 | 454 |
 
 The last run is 99.8% of the cases the driver supports, and it ran in
 one process: nothing crashed or hung. The `0056` fix for wide points
@@ -1002,20 +1003,43 @@ The third round (Mesa `0056` to `0059`):
 After the Skia work (Mesa `0060` to `0065`, kernel `0049`), one more
 case fails: basic_copytexsubimage2d.cube_luminance_alpha. L8A8 no longer
 counts as renderable (`0062`), so st/mesa copies with its software
-fallback instead of the driver's blit, and the cube seam below now shows
-on this case too, along the face's triangle diagonal.
-`tools/deqp/known-failures.txt` lists all 16.
+fallback instead of the driver's blit, and the cube seam (below) showed
+on this case too, along the face's triangle diagonal. `0066` fixes it.
 
-**Left (15 after `0059`), all mip level selection:**
-- **Cube maps (11):** linear filtering between levels (6), and the
-  sub-image cases (5), whose failing images are a small level drawn as
-  if from a smaller one. The layout is right (above). The error lines
-  follow the render's first row and column and face boundaries.
-  Neither the viewport scissor nor Asahi's "seamful cube maps" sampler
-  bit 57 changes a pixel; it needs the hardware's cube level
-  computation (an iOS capture of a cube map's derivatives).
-- **texture2DProj in fragment shaders (4):** pixels on primitive edges
-  pick a different level.
+**The fourth round (Mesa `0066`, with iOS captures, 2026-11-25).**
+`tools/ios-capture/capture.m --cube` draws dEQP's cube quad through
+Apple's Metal driver: every face and level a solid colour, the target
+written out. `gles-test cube` draws the same through ours.
+- **Apple's driver picks clean levels:** at 64, 48, 40 and 32 pixels,
+  every pixel at the right level, no diagonal; trilinear gives 0.42 where
+  log2(64/48) is 0.415. Its cube image state is ours word for word. Its
+  sampler differs only in Metal's default compare and bits 54-55
+  (`docs/GPU.md`). Our driver matched these renders exactly.
+- **The difference was dEQP's shader:** its specification cases make the
+  direction in the fragment program (`vec3(x*2-1, -(y*2-1), 1)` from a
+  vec2). Our first varying read carried the long form's `10`, which
+  Apple's sampling programs leave out. With it, helper invocations get
+  the varying but not the arithmetic after it, so the derivatives across
+  quads on triangle edges were garbage and picked levels up to 6 for 1:
+  the diagonal of the cube cases, and texture2DProj's edge pixels (its
+  divide is arithmetic too). `0066` leaves `10` out in programs that
+  sample. The six specification cases and the four texture2DProj cases
+  pass (`gles-test tex` checks the computed cube direction at 64, 32
+  and 16 pixels). In Skia's GMs, 7 images changed, only along the
+  triangle diagonals of drawn rectangles (the same wrong levels); the two
+  with CPU references moved closer to them (coordclampshader 1.80% to
+  1.68% bad, persp_shaders_aa 2.59% to 2.11%). All 942 still draw, with
+  no crash or hang.
+
+**Left (6), the A11's seamless cube filtering:**
+- **mipmap.cube's linear cases:** their errors are exactly the cells'
+  borders, where linear filtering reads across the face edge. dEQP
+  expects per-face clamping on a context that is not ES 3 compatible
+  (`seamlessCubeMap = isES3Compatible`). The A11 has no such mode:
+  Apple's sampler encoder drops `forceSeamsOnCubemapFiltering`, and
+  iOS's own OpenGL ES never asks for it (`docs/GPU.md`). With ES 3, as
+  Android's contexts are, dEQP expects seamless filtering and these
+  pass.
 - **Warnings, not failures:** line interpolation (2 QualityWarning) and
   flush_finish timing (2 CompatibilityWarning).
 - **"High precision not supported in fragment shaders"** in deqp's log

@@ -444,6 +444,14 @@ kernels:
   on the first read of a pipeline that has varyings (any kind; a pipeline
   without varyings reads z in 4 bytes), `02` centroid, `01` per-sample
   position; they combine (`12` = first + centroid).
+- **`10` ends the helper invocations** (measured on the GPU, 2026-11-25):
+  Apple sets it only in programs without texture samples. Its cube and 2D
+  sampling programs read their first varying in the short form (`51 03
+  c1 00`, iOS capture `cube-*`). With `10`, helper invocations still
+  receive that read's value but not the arithmetic after it: a sample
+  coordinate computed from a varying was garbage in them, and the
+  derivatives across 2x2 quads on triangle edges selected levels up to 6
+  for 1. Coordinates read straight from a varying were unaffected.
 - **16-bit varyings** travel as 32-bit floats: the vertex program rounds
   to fp16 and widens, the fragment program reads them into halves (size
   bit clear: `51 10 83 80` ...). Integer varyings are flat 32-bit.

@@ -1,0 +1,79 @@
+From 717e21fdebe72d401ea868d41f7dfef38a290184 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 08:32:15 +0100
+Subject: [PATCH] xdroid: compiler: helper invocations kept in programs that
+ sample
+
+The first varying read carried the long form's 10 in every fragment
+program. Apple sets it only in programs without texture samples
+(fs_col: 51 02 01 80 00 00 10 00); its cube and 2D sampling programs
+read with the short form (51 03 c1 00, captured on iOS 2026-11-25). It
+lets helper invocations stop at that read: they still got the varying,
+but not the arithmetic after it, so a coordinate computed in the
+program was garbage in them, and the hardware's derivatives across a
+2x2 quad on a triangle edge picked levels up to 6 for 1. dEQP's cube
+specification cases (a direction made from a vec2) showed a diagonal
+of wrong levels, and texture2DProj (the divide) wrong pixels along
+primitive edges. With 10 left out when the program samples, a cube
+drawn through a computed direction matches Apple's renders exactly.
+
+XD_DEBUG=isa also prints each program's code bytes.
+
+gles-test tex: a cube sampled through a computed direction, one level
+at 64, 32 and 16 pixels. dEQP: the 4 texture2DProj and 6 cube
+specification failures pass.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_draw.c |  6 ++++++
+ src/xdroid/compiler/xd_pack.c        | 10 +++++++++-
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index d1ccf70..3c2f676 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -347,6 +347,12 @@ xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, bool reads_z, bool re
+       return false;
+    }
+    ralloc_free(nir);
++   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa")) {
++      fprintf(stderr, "-- code (%u bytes):", bin.size);
++      for (unsigned i = 0; i < bin.size; ++i)
++         fprintf(stderr, " %02x", bin.code[i]);
++      fprintf(stderr, "\n");
++   }
+    if (xd_trace())
+       fprintf(stderr, "xdroid: compiled: %u bytes, %u register halves\n", bin.size, bin.nr_halves);
+    *code = xd_bo_create(xd_dev(pctx), bin.size, XD_HEAP_USC);
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index 9323273..bb96019 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -227,6 +227,14 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+    util_dynarray_init(&jumps, NULL);
+ 
+    bool first_var = true;
++   /* the first read's 10: Apple sets it in programs without texture
++    * samples only (fs_col: 51 02 01 80 00 00 10 00; a cube or 2D sample's
++    * program: 51 03 c1 00): it lets helper invocations stop there, and
++    * a coordinate computed after it came out wrong in them (the level
++    * along triangle edges: dEQP's cube specification cases) */
++   bool samples = false;
++   xd_foreach_ins(s, I)
++      samples |= I->op == XD_OP_TEX;
+    xd_foreach_ins(s, I) {
+       unsigned hi;
+       switch (I->op) {
+@@ -270,7 +278,7 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+          uint64_t raw = ops[I->mode] | (I->format == 16 ? 0 : 0x200) |
+                         ((uint64_t)(dh & 0x3f) << 10) |
+                         ((uint64_t)(((I->count & 3) << 6) | I->slot) << 16);
+-         unsigned flags = I->tt | (first_var && s->frag_vary ? 0x10 : 0);
++         unsigned flags = I->tt | (first_var && s->frag_vary && !samples ? 0x10 : 0);
+          first_var = false;
+          if (flags) {
+             raw |= (0x80ull << 24) | ((uint64_t)flags << 48);
+-- 
+2.54.0 (Apple Git-157)
+
