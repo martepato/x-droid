@@ -470,8 +470,50 @@ tracing of the driver's waits:
   (2026-11-26, Mesa `0069`): 16701 pass, the 6 known cube-map failures,
   as on phase 1; about 6 minutes.
 
+**On the phone (2026-11-26, build with Mesa `0070`, kernel 0009/0052/0053,
+snowcastle `0008`):**
+- m1n1 filled the GPU's table from the live device tree; the driver logs
+  "5 performance states from m1n1":
+
+  | State | Clock | Voltage |
+  |---|---|---|
+  | 1 | 326 MHz | 578 mV |
+  | 2 | 480 MHz | 650 mV |
+  | 3 | 632 MHz | 718 mV |
+  | 4 | 888 MHz | 825 mV |
+  | 5 | 1140 MHz | 940 mV |
+
+- The same Settings scroll per state (`apple_perf_state` written at
+  runtime; no GPU errors at any state):
+
+  | State | Render, median | Frame, median (vsync to done) |
+  |---|---|---|
+  | 1 | 4.77 ms | 28.4 ms |
+  | 2 | 3.71 ms | 25.2 ms |
+  | 3 | 3.37 ms | 10.1 ms |
+  | 4 | 3.09 ms | 8.7 ms |
+  | 5 | 2.91 ms | 8.3 ms |
+
+  47 ms before the CPU boost, queued renders and the clock. A render is
+  only 1.6x faster at 3.5x the clock: memory bandwidth (the DDR state, not
+  looked at) or per-render overhead. Launcher 8 ms, SystemUI 9 ms
+  (medians, state 5).
+- SurfaceFlinger: "Sync configuration: [using: EGL_ANDROID_native_fence_sync
+  EGL_KHR_wait_sync]": the native fences are in use.
+- Five minutes of stress (90 Settings pages, launcher drawer, notification
+  shade, quick settings, state 5): no crash, no refused shader, no failed
+  job. The one crash seen with the 0068 build (Settings' render thread
+  reading past a 16 KiB GPU buffer, in libgallium) did not come back; the
+  build's unstripped library (`out/android/libgallium_dri.so`, from the
+  build machine's `obj/MESON_MESA3D/install/usr/local/lib/`) symbolizes
+  the next one.
+- Phase-1 patch 0054 (not yet on the phone): the clock scaled with the
+  load by devfreq, as Orchard's A10 driver does; `apple_perf_state` 0, the
+  new default, scales.
+
 Still to do: what the kernel's completion polling costs (20-50 µs, then
-200-500 µs sleeps); `getenv` on the driver's draw path.
+200-500 µs sleeps); `getenv` on the driver's draw path; the DDR
+performance state.
 
 **Exit:** SurfaceFlinger composes on the GPU, so `dumpsys SurfaceFlinger`
 shows RenderEngine on the GPU, not ANGLE. Launcher and Settings run at

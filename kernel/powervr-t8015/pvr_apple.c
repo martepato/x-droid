@@ -46,6 +46,7 @@
 #include <drm/gpu_scheduler.h>
 #include <linux/dma-fence.h>
 #include <linux/delay.h>
+#include <linux/devfreq.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
@@ -56,6 +57,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -160,6 +162,19 @@ struct pvr_apple {
 	u32 perf_max;
 	u32 perf_mhz[16];
 	u32 perf_state;		/* the state requested, while booted */
+	/*
+	 * Scaling with the load (apple_perf_state 0), as Orchard's A10 driver
+	 * does: devfreq's simple_ondemand governor picks an OPP every 20 ms
+	 * from the time jobs ran (busy_ns, busy_since while one runs, under
+	 * busy_lock); its level is the state. perf_want: the one it picked,
+	 * which a firmware restart comes back in.
+	 */
+	struct devfreq *devfreq;
+	u32 perf_want;
+	spinlock_t busy_lock;
+	ktime_t busy_since;
+	u64 busy_ns;
+	ktime_t stat_since;
 };
 
 static bool pvr_apple_enable;
@@ -181,11 +196,12 @@ MODULE_PARM_DESC(apple_job_timeout_ms,
 		 "Apple A11: milliseconds a GPU job may run before the firmware is restarted (default 5000)");
 
 /*
- * The performance state to run the GPU in (0 or 1: the slowest, as before),
- * up to the highest state of the GPU's table. Writable at runtime: the
- * firmware takes a change between jobs.
+ * The performance state: 0 (default) scales it with the GPU's load
+ * (devfreq, from the GPU's table), 1 (the slowest) up to the highest state
+ * of the table fixes it. Without a table only state 1. Writable at
+ * runtime: the firmware takes a change between jobs.
  */
-static unsigned int pvr_apple_perf_state = 1;
+static unsigned int pvr_apple_perf_state;
 static struct pvr_apple *pvr_apple_the_gpu;	/* one GPU, for the parameter */
 static DEFINE_MUTEX(pvr_apple_perf_lock);
 static int pvr_apple_set_perf_state(struct pvr_apple *apple, u32 state);
@@ -200,8 +216,9 @@ static int pvr_apple_perf_state_set(const char *val, const struct kernel_param *
 	mutex_lock(&pvr_apple_perf_lock);
 	if (pvr_apple_the_gpu && state > max(pvr_apple_the_gpu->perf_max, 1u))
 		err = -ERANGE;
-	else if (pvr_apple_the_gpu)
-		err = pvr_apple_set_perf_state(pvr_apple_the_gpu, state);
+	else if (pvr_apple_the_gpu)	/* 0: back to what the scaling picked */
+		err = pvr_apple_set_perf_state(pvr_apple_the_gpu,
+					       state ? state : pvr_apple_the_gpu->perf_want);
 	if (!err)
 		pvr_apple_perf_state = state;
 	mutex_unlock(&pvr_apple_perf_lock);
@@ -214,7 +231,7 @@ static const struct kernel_param_ops pvr_apple_perf_state_ops = {
 };
 module_param_cb(apple_perf_state, &pvr_apple_perf_state_ops, &pvr_apple_perf_state, 0644);
 MODULE_PARM_DESC(apple_perf_state,
-		 "Apple A11: GPU performance state, 1 (slowest, default) up to the highest in the GPU's table (from m1n1)");
+		 "Apple A11: GPU performance state: 0 (default) scales it with the load, 1 (slowest) up to the highest in the GPU's table (from m1n1) fixes it");
 
 static bool pvr_apple_heap_tables;
 module_param_named(apple_heap_tables, pvr_apple_heap_tables, bool, 0400);
@@ -389,6 +406,112 @@ static int pvr_apple_set_perf_state(struct pvr_apple *apple, u32 state)
 	return err;
 }
 
+/* the time jobs run, for the scaling: around each render and compute job */
+static void pvr_apple_busy_begin(struct pvr_apple *apple)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&apple->busy_lock, flags);
+	apple->busy_since = ktime_get();
+	spin_unlock_irqrestore(&apple->busy_lock, flags);
+}
+
+static void pvr_apple_busy_end(struct pvr_apple *apple)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&apple->busy_lock, flags);
+	if (apple->busy_since)
+		apple->busy_ns += ktime_to_ns(ktime_sub(ktime_get(), apple->busy_since));
+	apple->busy_since = 0;
+	spin_unlock_irqrestore(&apple->busy_lock, flags);
+}
+
+/* devfreq: the OPP's level is the state; a fixed apple_perf_state wins */
+static int pvr_apple_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
+{
+	struct dev_pm_opp *opp = devfreq_recommended_opp(dev, freq, flags);
+	u32 level;
+	int err = 0;
+
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	level = dev_pm_opp_get_level(opp);
+	*freq = dev_pm_opp_get_freq(opp);
+	dev_pm_opp_put(opp);
+
+	mutex_lock(&pvr_apple_perf_lock);
+	if (pvr_apple_the_gpu && pvr_apple_the_gpu->dev == dev &&
+	    level >= 1 && level <= pvr_apple_the_gpu->perf_max) {
+		pvr_apple_the_gpu->perf_want = level;
+		if (!pvr_apple_perf_state)
+			err = pvr_apple_set_perf_state(pvr_apple_the_gpu, level);
+	}
+	mutex_unlock(&pvr_apple_perf_lock);
+	return err;
+}
+
+static int pvr_apple_devfreq_status(struct device *dev, struct devfreq_dev_status *status)
+{
+	struct pvr_apple *apple = pvr_apple_the_gpu;
+	ktime_t now = ktime_get();
+	unsigned long flags;
+	u64 busy = 0;
+
+	if (!apple || apple->dev != dev)
+		return -ENODEV;
+	spin_lock_irqsave(&apple->busy_lock, flags);
+	busy = apple->busy_ns;
+	if (apple->busy_since) {
+		busy += ktime_to_ns(ktime_sub(now, apple->busy_since));
+		apple->busy_since = now;
+	}
+	apple->busy_ns = 0;
+	spin_unlock_irqrestore(&apple->busy_lock, flags);
+
+	status->busy_time = busy;
+	status->total_time = ktime_to_ns(ktime_sub(now, apple->stat_since));
+	apple->stat_since = now;
+	status->current_frequency = apple->devfreq ? apple->devfreq->previous_freq : 0;
+	return 0;
+}
+
+static struct devfreq_simple_ondemand_data pvr_apple_ondemand = {
+	/* a frame must finish well inside 16.7 ms: fast early (Orchard's A10 values) */
+	.upthreshold = 40,
+	.downdifferential = 10,
+};
+
+/* Scale the clock once the firmware runs and its first job went through. */
+static void pvr_apple_devfreq_start(struct pvr_apple *apple)
+{
+	static struct devfreq_dev_profile profile = {
+		.polling_ms = 20,
+		.target = pvr_apple_devfreq_target,
+		.get_dev_status = pvr_apple_devfreq_status,
+	};
+	unsigned long freq = 0;
+	struct dev_pm_opp *opp;
+
+	if (apple->devfreq || !apple->perf_max || dev_pm_opp_get_opp_count(apple->dev) <= 0)
+		return;
+	opp = dev_pm_opp_find_freq_ceil(apple->dev, &freq);	/* the slowest: state 1 */
+	if (IS_ERR(opp))
+		return;
+	dev_pm_opp_put(opp);
+	profile.initial_freq = freq;
+	apple->perf_want = 1;
+	apple->stat_since = ktime_get();
+	apple->devfreq = devm_devfreq_add_device(apple->dev, &profile, DEVFREQ_GOV_SIMPLE_ONDEMAND,
+						 &pvr_apple_ondemand);
+	if (IS_ERR(apple->devfreq)) {
+		dev_warn(apple->dev, "no GPU frequency scaling: %pe\n", apple->devfreq);
+		apple->devfreq = NULL;
+		return;
+	}
+	dev_info(apple->dev, "GPU frequency scaling with the load (apple_perf_state 0)\n");
+}
+
 static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 {
 	struct device *dev = from_pvr_device(pvr_dev)->dev;
@@ -417,6 +540,7 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	if (err)
 		return err;
 	spin_lock_init(&apple->fence_lock);
+	spin_lock_init(&apple->busy_lock);
 
 	/* Mapped without claiming it: the mailbox claims its part (+0x8000). */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "iop");
@@ -429,6 +553,9 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	if (IS_ERR(apple->fender))
 		return PTR_ERR(apple->fender);
 	pvr_apple_read_perf_states(apple);
+	/* the same table for devfreq (pvr_apple_devfreq_start()) */
+	if (apple->perf_max && devm_pm_opp_of_add_table(dev))
+		dev_warn(dev, "the performance-state table is not usable for scaling\n");
 
 	/* The firmware addresses host memory physically through its own MMU. */
 	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
@@ -499,8 +626,9 @@ static int pvr_apple_power_on(struct pvr_device *pvr_dev)
 	err = apple_rtkit_start_ep(apple->rtk, EP_AGX_INIT);
 	if (!err)
 		err = apple_rtkit_start_ep(apple->rtk, EP_AGX_DOORBELL);
-	/* the state asked for, if the table has it (0 and 1: the slowest) */
-	state = pvr_apple_perf_state;
+	/* a fixed state, if the table has it; else what the scaling picked (a
+	 * restart), else the slowest */
+	state = pvr_apple_perf_state ? pvr_apple_perf_state : apple->perf_want;
 	if (state < 1 || state > max(apple->perf_max, 1u))
 		state = 1;
 	if (!err)
@@ -1274,6 +1402,8 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
 		else
 			dev_info(apple->dev, "first job: a clear of its own %ux%u target, tiler %lld us, 3D %lld us\n",
 				 t.width, t.height, ta_us, d3_us);
+		if (!err)
+			pvr_apple_devfreq_start(apple);
 	}
 	return 0;
 }
@@ -1570,7 +1700,9 @@ static int pvr_apple_render(struct pvr_apple *apple, struct pvr_vm_context *vm_c
 	if (!err) {
 		k = apple->next_frame++;
 		gfx_client_frame(apple->heap, k, t, rgba, stream_va, target_va);
+		pvr_apple_busy_begin(apple);
 		err = pvr_apple_run_frame(apple, k, &ta_us, &d3_us);
+		pvr_apple_busy_end(apple);
 		if (err) {
 			dev_err(apple->dev, "client render (frame %u) did not complete: %d\n", k, err);
 			apple->wedged = !pvr_apple_recover(apple);
@@ -1648,10 +1780,12 @@ static int pvr_apple_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_
 	if (!err) {
 		k = apple->next_compute++;
 		gfx_compute_submit(apple->heap, GFX_COMPUTE_BASE, GFX_RING2_ENT, k, stream_va);
+		pvr_apple_busy_begin(apple);
 		err = pvr_apple_doorbell(apple);
 		if (!err)
 			err = pvr_apple_wait_word(apple, GFX_COMPUTE_DONE_OFF(GFX_COMPUTE_BASE),
 						  gfx_compute_done(k), &us);
+		pvr_apple_busy_end(apple);
 		if (!err)
 			err = pvr_apple_wait_retired(apple);
 		if (err) {
