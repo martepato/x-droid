@@ -233,6 +233,14 @@ draw (above).
   - has `generate_firmware` cut the firmware out of the kernelcache: offset
     `0xbefbe8`, size `0x5d320`, checked against its hash for the pinned iOS
     build.
+- **LineageOS's external-module build, rehearsed** on the Mac against the
+  Android kernel, the way `vendor/lineage/build/tasks/kernel.mk`
+  (lineage-23.2) calls it: `make -C <module> M=<path relative to the
+  kernel>/powervr-t8015 KERNEL_SRC=... O=<kernel out>`, then
+  `modules_install INSTALL_MOD_PATH=... INSTALL_MOD_STRIP=1`. It builds
+  without a warning (the kernel has no `-Werror` either) and installs
+  `updates/powervr-t8015.ko`, which kernel.mk puts into vendor_dlkm with
+  the other modules; its name clashes with none.
 - **`build-lineage.sh`:** copies the module next to `linux-apfs-rw` and adds
   `powervr_t8015.apple_enable=1`.
 - **Firmware and device node:** hKernelFWExtractor knows only the PMP
