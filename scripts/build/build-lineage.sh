@@ -404,7 +404,7 @@ if [ "$STEP_BUILD" = 1 ]; then
     # PATH Mesa's Android makefile gives it, prebuilts/mesa-build-dep/bin
     # then /usr/bin, and wants >= 3.9 with mako and PyYAML. A venv with
     # those, put first by a python3 in prebuilts/mesa-build-dep/bin (an
-    # untracked file there).
+    # untracked file there, like the ninja link below).
     venv="$CACHE_DIR/mesa-python"
     if [ "$(cat "$venv/.x-droid-pins" 2>/dev/null)" != "$MESA_PYTHON_PKGS" ]; then
       log "Python modules for Mesa into $venv"
@@ -417,6 +417,12 @@ if [ "$STEP_BUILD" = 1 ]; then
     printf '#!/bin/sh\nexec "%s/bin/python3" "$@"\n' "$venv" \
       > "$ANDROID_DIR/prebuilts/mesa-build-dep/bin/python3"
     chmod +x "$ANDROID_DIR/prebuilts/mesa-build-dep/bin/python3"
+    # meson also looks for ninja on that PATH, and the build host need not
+    # have one: the platform's own (the one that runs this build) goes there.
+    [ -x "$ANDROID_DIR/prebuilts/build-tools/linux-x86/bin/ninja" ] \
+      || die "no prebuilts/build-tools/linux-x86/bin/ninja in $ANDROID_DIR"
+    ln -sf "$ANDROID_DIR/prebuilts/build-tools/linux-x86/bin/ninja" \
+      "$ANDROID_DIR/prebuilts/mesa-build-dep/bin/ninja"
   fi
   (
     cd "$ANDROID_DIR"
