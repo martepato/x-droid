@@ -245,12 +245,31 @@ draw (above).
   `powervr_t8015.apple_enable=1`.
 - **Firmware and device node:** hKernelFWExtractor knows only the PMP
   firmware. `/dev/dri/*` is already 0666 in Android's own ueventd rules.
-- **Not yet tested on the phone.** The plan is a Mac-assembled payload (the
-  Mac kernel and device trees, the build's ramdisk) in
-  `out/android/m1n1-android-d221.bin`, with the build machine's payload kept
-  as `.build`. The module, firmware and `xd-draw` then go over the serial
-  console (`gpu-draw-check.py --serial`), followed by `insmod
-  apple_enable=1` and the five renders against Apple's.
+- **On the phone (2026-11-25):** the Mac-assembled payload (Mac kernel
+  with `CONFIG_DRM_POWERVR=y`, the Mac device trees with patch 0008, the
+  build's ramdisk), the module and firmware pushed over the serial console,
+  the firmware served through `firmware_class.path`, then
+  `insmod powervr-t8015.ko apple_enable=1`: firmware running, initialized
+  in 226 us, DRM on minor 0 (`/dev/dri/card0` and `renderD128`; simpledrm
+  had card0 until the display driver retired it at 0.76 s, `apple-h10p`
+  keeps card1, which snowcastle 0003 gives drm_hwcomposer and minigbm).
+  ueventd's "unable to load of:...apple,t8015-gpu" is the blocklist at
+  work.
+  - **First run: all five renders failed with -ENODEV.** Client render
+    jobs reuse the kernel's first job, and that ran only with a self-test
+    (`apple_selftest=1`, clearing the screen), which phase 1 always booted
+    with. Phase-1 patch 0051: without a self-test the first job clears a
+    64x64 buffer of the driver's own.
+  - **With 0051:** "first job: a clear of its own 64x64 target, tiler
+    281 us, 3D 169 us", then `gpu-draw-check.py --serial /data/local/tmp`:
+    **5 of 5 renders identical to Apple's** through Mesa's gallium driver
+    (`xd-draw`, the musl build), with Android running on SwiftShader.
+  - Still to see with the build's own images: the module loaded from
+    `modules.load.normal` at early-boot, and `generate_firmware` writing
+    `apple/gfx-t8015.bin` (in this boot's ramdisk, from before snowcastle
+    0004, `/mnt/vendor/firmware_gen` was not there).
+  - `scripts/host/push-file.py` now streams md5-checked blocks: `xd-draw`
+    (1.35 MB) in about 4 minutes instead of 17.
 
 **Exit:** Android boots with `powervr` bound and the boot self-test passing,
 seen in `dmesg`. `gles-test` (bionic build, or the musl one with its own
