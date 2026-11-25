@@ -148,7 +148,7 @@ if [ "$STEP_DEPS" = 1 ]; then
   apt-get install -y --no-install-recommends \
     bc bison build-essential ca-certificates ccache cpio curl flex g++-multilib \
     gcc-multilib git git-lfs gnupg gperf imagemagick kmod libdw-dev libelf-dev \
-    libssl-dev libxml2 libxml2-utils lz4 lzfse lzop pngcrush protobuf-compiler \
+    libssl-dev libxml2 libxml2-utils lz4 lzop pngcrush protobuf-compiler \
     python3 python3-protobuf python-is-python3 rsync schedtool squashfs-tools \
     unzip xsltproc zip zlib1g-dev
   install_llvm18
@@ -173,7 +173,8 @@ if [ "$STEP_BUILD" = 1 ]; then
   want_llvm
   [ "$STEP_TOOLS" != 1 ] || want_file "$OUT_DIR/m1n1.bin" "out/m1n1.bin  (run scripts/build/build-bootchain.sh first)"
   # the GPU firmware's kernelcache is LZFSE-compressed (scripts/host/ios-files.py)
-  [ "$STEP_TOOLS" != 1 ] || [ -f "$REPO_DIR/firmware/apple/gfx-t8015.bin" ] || want lzfse "apt: lzfse"
+  [ "$STEP_TOOLS" != 1 ] || [ -f "$REPO_DIR/firmware/apple/gfx-t8015.bin" ] || [ "$(uname)" = Darwin ] \
+    || want lzfse "apt: lzfse (not on Ubuntu 20.04), or copy firmware/apple/gfx-t8015.bin from a Mac that ran scripts/host/ios-files.py + gpu-firmware.py"
 fi
 report_missing
 
