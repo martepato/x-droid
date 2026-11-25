@@ -288,6 +288,15 @@ draw (above).
     device bound again, the image's own module came up: "first job: a
     clear of its own 64x64 target", and `gpu-draw-check.py --serial`
     gave 5 of 5 renders identical to Apple's.
+- **Stage 2 met in the build itself (2026-11-25, second build of the
+  day, nothing done by hand):** `generate_firmware` ran at 8.6 s (0007)
+  and wrote `apple/pmp-t8015.bin` to `/mnt/vendor/firmware_gen`, a first
+  on our builds; touch loaded its firmware from the images at 13.7 s;
+  `modprobe` loaded `powervr-t8015` at 33.9 s, which took
+  `apple/gfx-t8015.bin` from `/vendor/firmware/` and ran its first job;
+  the display driver bypassed the ColorManager (colours seen right on the
+  panel with the same driver an hour before). `gpu-draw-check.py
+  --serial`: 5 of 5 renders identical to Apple's.
   - `scripts/host/push-file.py` now streams md5-checked blocks: `xd-draw`
     (1.35 MB) in about 4 minutes instead of 17.
 
