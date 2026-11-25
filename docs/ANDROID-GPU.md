@@ -157,11 +157,26 @@ are cheap to find on phase 1 and expensive to debug under Android.
      to `0059` and kernel `0048` it passes 16692 (99.9% of the
      supported ones). No case crashes or hangs; the 15 that fail are mip
      level selection (cube maps, projected lookups at edges).
-   Next: the Skia shader corpus; the remaining dEQP cases as they matter.
+   - **Skia's GM suite runs on the phone** (`scripts/host/build-skia-phone.sh`,
+     `tools/skia/dm-run.sh`; `docs/MESA-G10.md` "Skia's GMs"), which is
+     better than an offline corpus: Skia's own shaders and draws, through
+     the whole driver. Kernel `0049` and Mesa `0060` to `0065` fixed:
+     - one-byte render targets, Skia's masks (31 GMs were blank);
+     - stencil passes that wiped the colour;
+     - spills (197 shaders refused, now none);
+     - a pass whose geometry overflowed the parameter memory.
+
+     All 942 GPU images draw in one process, with no crash, hang or
+     refused shader. Against softpipe running the same GPU path, what
+     still differs is GL-legal: hairline and texel ties, and fp16
+     mediump.
+   Next: the remaining dEQP cases (`tools/deqp/known-failures.txt`);
+   scratch memory for spilling.
 
 **Exit:** several concurrent clients run clean; a deliberately hung render
 leaves the GPU usable; dEQP-GLES2's pass rate is known and the corpus of
-Skia shaders compiles.
+Skia shaders compiles. **Met (2026-11-25):** Skia's GMs all compile and
+draw (above).
 
 ### 2. The kernel driver in Android's kernel
 

@@ -1015,6 +1015,122 @@ The third round (Mesa `0056` to `0059`):
   the vertex shader does not declare. That is a link error in GLSL ES
   1.00, and Mesa's linker reports it on every driver.
 
+## Skia's GMs (2026-11-25)
+
+Skia is what Android draws with: HWUI, RenderEngine and SurfaceFlinger's
+compositing all go through it. Its DM tool draws the GM suite, 1051
+small test scenes; on the phone that is through our GLES2 driver (config
+`gles`) and through Skia's CPU rasterizer (`8888`).
+- **Build:** `scripts/host/build-skia-phone.sh` builds Skia (chrome/m138,
+  aarch64 musl, EGL surfaceless) against `build-mesa-phone.sh gl`. It
+  writes `.cache/skia/skia-dm.tar.gz` (DM and its resources), to be
+  unpacked into `/tmp/gl/skia` on the phone.
+- **Run:** `sh dm-run.sh OUTDIR` on the phone (`tools/skia/dm-run.sh`).
+  It draws the CPU images once, then runs the GPU config until DM
+  finishes. A round that crashes, or whose render job times out (the
+  kernel then refuses that process, K4k), names the GM that started last
+  a culprit, and the next round leaves it out along with the GMs already
+  drawn. `DM_MATCH="^a$ ^b$"` limits the GPU run to the GMs named.
+- **Compare:** `tools/skia/dm-compare.py DMDIR` compares the images GM by
+  GM. "same" means no pixel has a channel off by more than 32, "close"
+  means under 1% of pixels do, "differs" means more.
+- **Reference:** `tools/skia/dm-ref.sh` runs the same GPU config through
+  Mesa's softpipe (`build-mesa-phone.sh ref`), held to OpenGL ES 2.0 and to
+  our extensions. That separates Skia's GPU path from our driver (see
+  below). softpipe is slow on the phone's one CPU: about 4 GMs a minute.
+- **The phone's `/tmp`** is RAM: a full set of PNGs is about 250 MB.
+  Move the images off (`tar cz | nc`) before the next run; a full disk
+  truncates PNGs (dm-compare reports them as unreadable).
+
+**Results** (942 GPU images; 873 GMs compared with the CPU's, four of the
+rest skip themselves on GPUs):
+
+| run | same | close | differs | refused (spills) | hangs |
+| --- | --- | --- | --- | --- | --- |
+| first (Mesa `0059`) | | | | 197 | 1 |
+| Mesa `0060`, `0061` | 382 | 358 | 132 (31 blank) | 17 | 0 |
+| kernel `0049`, Mesa `0062` | 392 | 377 | 104 | 27 | 0 |
+| Mesa `0063`, `0064` | 394 | 395 | 84 | 0 | 0 |
+
+The last run drew every GM in one process: no crash, hang or refused
+shader.
+
+What it found:
+- **Spills** (`0060`, `0063`). 197 shaders were refused because they
+  would spill: the render job has no scratch memory yet. Two register
+  allocation fixes brought that to 27:
+  - a value written half by half before its first read no longer counts
+    as live across its whole loop;
+  - with more than four samples, the coordinates' copies stay next to
+    their sample.
+
+  `nir_schedule` caused the rest: Skia's perlin noise computed all 32
+  sample coordinates, then sampled 32 times, then used the results, with
+  250 halves live. A program that spills is now compiled again in its
+  own, unscheduled order, and the version with less scratch is kept.
+  Nothing spills now.
+- **A pass with too much geometry** (`0061`): longpathdash draws 4.7
+  million vertices into one target. The parameter memory overflowed and
+  the job hung. A pass now flushes after 256K vertices, and the next one
+  loads the target.
+- **One-byte render targets** (kernel `0049`, Mesa `0062`). Skia's masks
+  (blurs, shadows, clip masks) are R8 textures. `is_format_supported`
+  answered a query for sampler view plus render target with sampling
+  alone, so st/mesa took R8 for a render target and those draws were
+  lost: 31 GMs entirely blank. Now render targets need a format the
+  render job stores. The kernel gained format 7, a one-byte copy whose
+  PBE channel field was derived from iOS's captures (`docs/GPU-DRIVER.md`
+  K4l); RG8 reuses the 16-bit copy.
+- **Stencil passes** (`0064`). Skia's stencil-then-cover programs write
+  no colour. Under a colour mask of 0 the blend lowering found no store
+  to keep the tile with, and the program stored zeros: backgrounds
+  vanished wherever a path's stencil pass touched (innershapes_bw,
+  complexclip_bw, largeclippedpath). Such a program now gets a store of
+  0 first, which the blend turns into keeping the tile.
+
+**What still differs from the CPU, and why.** Most of the 84 GMs that
+differ, and the "close" ones with more than 0.1% bad pixels (209 GMs in
+all), were drawn through softpipe as well:
+
+| against softpipe | GMs |
+| --- | --- |
+| same | 99 |
+| close | 89 |
+| differs | 21 |
+
+So most CPU differences are Skia's GPU path itself:
+- gradients come from lookup textures with a mediump `t`;
+- SkMesh draws nothing on the CPU;
+- hugebitmapshader exceeds the texture size limit by design;
+- non-antialiased zero-length hairlines are GL lines that draw no
+  fragments;
+- bug339297 is slivers millions of pixels long.
+
+The 21 that differ from softpipe are cases where GL leaves the result to
+the implementation, or where our precision differs:
+- non-antialiased hairlines and edges on exact pixel boundaries
+  (points, dashing5_bw, bigrect, flippity, drawbitmaprect's frames,
+  filterfastbounds' grid). Our lines and edges land a pixel left of
+  softpipe's.
+- nearest sampling exactly on texel boundaries (BlurDrawImage: its
+  first-pass YUV conversion was dumped with `XD_DUMP_PASSES` and matches
+  a desktop JPEG decode; the scaled draw picks the other texel of a tie
+  where `v` < 0.25);
+- fp16 mediump against softpipe's fp32 (perlinnoise_layered).
+
+**Debugging aids:**
+- `XD_DEBUG=trace` prints each clear, draw and pass;
+- `XD_DUMP_PASSES=DIR` writes each pass's colour target;
+- `XD_RA_DEBUG=1` prints what is live where register allocation fails;
+- `MESA_GLSL=dump` prints the GLSL of each shader (the shader cache is
+  off, so `MESA_SHADER_DUMP_PATH` does nothing in this build).
+
+Not covered yet:
+- Skia's Graphite and Vulkan backends: this is Ganesh on GL only;
+- MSAA configs: the driver has no multisampling;
+- scratch memory, for programs that would still spill (iOS:
+  `AGXSpillBufferManager`).
+
 ## Stages, each checked on the phone
 
 1. **Compiler, offline:** compute shaders through `xd_compile`, compared

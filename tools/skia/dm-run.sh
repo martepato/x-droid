@@ -10,6 +10,7 @@
 # hang ("render job failed: -110") or a crash ends the round, and the GM
 # that had started last becomes a culprit. OUTDIR/culprits.txt lists them
 # ("name hang|crash"); compare the images with tools/skia/dm-compare.py.
+# DM_MATCH="^a$ ^b$ ..." limits the GPU run to those GMs.
 set -u
 OUT=$1
 mkdir -p "$OUT"
@@ -28,7 +29,7 @@ while :; do
   ex=$( (ls "$OUT/gles/gm" 2>/dev/null | sed 's/\.png$//'; cut -d' ' -f1 "$OUT/culprits.txt") |
         sed 's/^/~^/; s/$/$/' | tr '\n' ' ')
   log="$OUT/gpu-$round.log"
-  $DM --config gles --match $ex > "$log" 2>&1 &
+  $DM --config gles --match ${DM_MATCH:-} $ex > "$log" 2>&1 &
   pid=$!
   why=""
   while kill -0 $pid 2>/dev/null; do

@@ -958,6 +958,47 @@ static int tex_suite(void)
       glDeleteProgram(blendp);
    }
 
+   /* new contents at a used address: a texture re-uploaded in place, and
+    * one made where a deleted one was; each sampled (nearest, every texel
+    * one value) after the old contents were. Stale texels would show
+    * the old value. */
+   {
+      static unsigned char a[512 * 512 * 4], b[512 * 512 * 4];
+      static const struct { int w, h; GLenum fmt; int bpp; } tc[] = {
+         { 64, 64, GL_RGBA, 4 }, { 256, 256, GL_RGBA, 4 }, { 512, 512, GL_LUMINANCE, 1 },
+      };
+      glUseProgram(rgb_p);
+      glViewport(0, 0, W, H);
+      for (unsigned i = 0; i < sizeof(tc) / sizeof(tc[0]); ++i)
+         for (int how = 0; how < 2; ++how) {
+            const int n = tc[i].w * tc[i].h * tc[i].bpp;
+            memset(a, 200, n);
+            memset(b, 50, n);
+            GLuint t = mk_tex(0, tc[i].w, tc[i].h, tc[i].fmt, GL_UNSIGNED_BYTE, a, GL_NEAREST,
+                              GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+            glClear(GL_COLOR_BUFFER_BIT);
+            tex_quad(0, 0, 1, 1);
+            glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, exp);
+            if (how) {
+               glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tc[i].w, tc[i].h, tc[i].fmt,
+                               GL_UNSIGNED_BYTE, b);
+            } else {
+               glDeleteTextures(1, &t);
+               t = mk_tex(0, tc[i].w, tc[i].h, tc[i].fmt, GL_UNSIGNED_BYTE, b, GL_NEAREST,
+                          GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+            }
+            for (int k = 0; k < W * H; ++k) {
+               exp[4 * k] = exp[4 * k + 1] = exp[4 * k + 2] = 50;
+               exp[4 * k + 3] = 255;
+            }
+            glClear(GL_COLOR_BUFFER_BIT);
+            tex_quad(0, 0, 1, 1);
+            snprintf(name, sizeof(name), "%s %dx%d %s", tc[i].bpp == 1 ? "L8" : "RGBA8", tc[i].w,
+                     tc[i].h, how ? "re-uploaded" : "in a deleted one's place");
+            tex_check(name, W, H, exp, 0);
+            glDeleteTextures(1, &t);
+         }
+   }
    printf("tex: %s (GL error %#x)\n", tex_bad ? "FAILED" : "all as expected", glGetError());
    return tex_bad != 0;
 }
