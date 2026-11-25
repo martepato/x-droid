@@ -2018,6 +2018,119 @@ static int builtin_suite(void)
                 : k ? "mediump lessThan(v.wy, v.zw)" : "mediump varying components .wy",
                 k ? e1 : e0, 0, 0, W, H);
    }
+   /* cube map layout: every face and level a solid colour of its own
+    * (RGB565: faces under 16 KiB; RGBA8: over), each level drawn at its
+    * size so the sampler picks it; the colour read back names the face
+    * and level actually sampled */
+   for (int k = 0; k < 3; ++k) {
+      /* k = 2: L8A8 (dEQP's la88_cube), each face and level updated by
+       * glTexSubImage2D after the full uploads */
+      static const char *cfs =
+         "precision highp float;\nuniform samplerCube t;\nuniform vec3 u_dir;\n"
+         "uniform vec2 u_ax;\nuniform float u_s;\nuniform float u_la;\n"
+         "void main() { vec2 p = (gl_FragCoord.xy / u_s) * 2.0 - 1.0;\n"
+         "vec3 d = u_dir;\n"
+         "if (u_ax.x == 0.0) d += vec3(0.0, p.x, p.y); else if (u_ax.x == 1.0) d += vec3(p.x, 0.0, p.y);"
+         " else d += vec3(p.x, p.y, 0.0);\n"
+         "vec4 c = textureCube(t, d);\n"
+         "gl_FragColor = u_la > 0.5 ? vec4(c.r, c.a, c.b, 1.0) : c; }\n";
+      GLuint cp = uni_prog(vs_quad, cfs), ct;
+      static const float dirs[6][4] = { { 1, 0, 0, 0 }, { -1, 0, 0, 0 }, { 0, 1, 0, 1 },
+                                        { 0, -1, 0, 1 }, { 0, 0, 1, 2 }, { 0, 0, -1, 2 } };
+      static unsigned char px[64 * 64 * 4];
+      unsigned bad = 0, firstf = 99, firstl = 99, gotc = 0, wantc = 0;
+      glGenTextures(1, &ct);
+      glBindTexture(GL_TEXTURE_CUBE_MAP, ct);
+      for (int f = 0; f < 6; ++f)
+         for (int l = 0, s = 64; s >= 1; ++l, s /= 2) {
+            /* colour: red = face * 40, green = level * 36, blue 200 */
+            const unsigned r = f * 40, g = l * 36, b = 200;
+            for (int i = 0; i < s * s; ++i) {
+               if (k == 2) {
+                  px[2 * i] = r; px[2 * i + 1] = g;
+               } else if (k) {
+                  px[4 * i] = r; px[4 * i + 1] = g; px[4 * i + 2] = b; px[4 * i + 3] = 255;
+               } else {
+                  const uint16_t v = (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
+                  memcpy(px + 2 * i, &v, 2);
+               }
+            }
+            if (k == 2) {
+               glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+               glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, l, GL_LUMINANCE_ALPHA, s, s, 0,
+                            GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, NULL);
+               glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, l, 0, 0, s, s,
+                               GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, px);
+               glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+               continue;
+            }
+            glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, l, k ? GL_RGBA : GL_RGB, s, s, 0,
+                         k ? GL_RGBA : GL_RGB, k ? GL_UNSIGNED_BYTE : GL_UNSIGNED_SHORT_5_6_5, px);
+         }
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      glUseProgram(cp);
+      glUniform1i(glGetUniformLocation(cp, "t"), 0);
+      for (int f = 0; f < 6; ++f)
+         for (int l = 0, s = 64; s >= 1; ++l, s /= 2) {
+            glViewport(0, 0, s, s);
+            glUniform3f(glGetUniformLocation(cp, "u_dir"), dirs[f][0], dirs[f][1], dirs[f][2]);
+            glUniform2f(glGetUniformLocation(cp, "u_ax"), dirs[f][3], 0);
+            glUniform1f(glGetUniformLocation(cp, "u_s"), (float)s);
+            glUniform1f(glGetUniformLocation(cp, "u_la"), k == 2 ? 1.0f : 0.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+            unsigned char c[4];
+            glReadPixels(s / 2, s / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c);
+            /* L8A8: red = luminance (face), alpha = level (moved to green) */
+            const int ef = c[0] / 40.0f + 0.5f, el = c[1] / 36.0f + 0.5f;
+            if (ef != f || el != l) {
+               if (!bad) {
+                  firstf = f; firstl = l; gotc = ef << 8 | el; wantc = f << 8 | l;
+               }
+               bad++;
+            }
+         }
+      glViewport(0, 0, W, H);
+      printf("prim: %-44s %s (%u of 42 face/levels wrong",
+             k == 2 ? "cube map layout, L8A8 sub-images" : k ? "cube map layout, RGBA8"
+                                                             : "cube map layout, RGB565",
+             bad ? "DIFFERS" : "identical", bad);
+      if (bad)
+         printf("; first face %u level %u read face %u level %u", firstf, firstl, gotc >> 8, gotc & 0xff);
+      printf(")\n");
+      (void)wantc;
+      prim_bad += bad != 0;
+      glDeleteTextures(1, &ct);
+   }
+   /* destination alpha (dEQP's dst_alpha cases), RGBA8 framebuffer object:
+    * clear (0, 0, 0, 0.5); draw (0.4, 0.2, 0.1, 0.3) with RGB (DST_ALPHA,
+    * ONE), alpha (ONE, ONE): (0.2, 0.1, 0.05, 0.8); then (0.6, 0.6, 0.6,
+    * 0.25) with RGB (DST_ALPHA, ZERO), alpha (ONE, ZERO): (0.48, 0.48,
+    * 0.48, 0.25) */
+   {
+      GLuint p = uni_prog(vs_quad, "precision mediump float;\nuniform vec4 u_col;\n"
+                          "void main() { gl_FragColor = u_col; }\n");
+      glBindFramebuffer(GL_FRAMEBUFFER, fb);
+      glClearColor(0, 0, 0, 0.5f);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glClearColor(0, 0, 0, 1);
+      glEnable(GL_BLEND);
+      glBlendFuncSeparate(GL_DST_ALPHA, GL_ONE, GL_ONE, GL_ONE);
+      glUniform4f(glGetUniformLocation(p, "u_col"), 0.4f, 0.2f, 0.1f, 0.3f);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      glBlendFuncSeparate(GL_DST_ALPHA, GL_ZERO, GL_ONE, GL_ZERO);
+      glUniform4f(glGetUniformLocation(p, "u_col"), 0.6f, 0.6f, 0.6f, 0.25f);
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      glDisable(GL_BLEND);
+      unsigned char c[4];
+      glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c);
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      const int ok = abs(c[0] - 122) <= 2 && abs(c[1] - 122) <= 2 && abs(c[3] - 64) <= 2;
+      printf("prim: %-44s %s (got %d %d %d %d, want 122 122 122 64)\n",
+             "blending with destination alpha", ok ? "identical" : "DIFFERS", c[0], c[1], c[2], c[3]);
+      prim_bad += !ok;
+   }
    /* masked clears (dEQP color_clear.masked_*): a full clear, then 30
     * clears of random colours through random colour masks, read back once
     * (k = 0) or after every clear (k = 1) */

@@ -1,0 +1,202 @@
+From cde4d093d12138e94fb54ceae1d333cb9b08bd6e Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 01:08:04 +0100
+Subject: [PATCH 57/58] xdroid: compiler: texture results out of the low
+ registers, vector phis, gl_FragCoord.w
+
+- A texture's result lands in r0-r31 (the instruction's 6-bit field)
+  and is never spilled. With eight samples live at once (dEQP's
+  sampler structs) the low registers ran out. In programs with more
+  than four samples each component is copied out right away (a MOV
+  marked keep, which the coalescer leaves alone), so it can live
+  anywhere.
+- All phis become scalar: a vector phi of two texture results (an if
+  choosing between samples) was left as a vector register the
+  selection does not take.
+- gl_FragCoord.w: read from w's slot (0) without perspective, as z is
+  from its own slot (Apple's position.w: 11 .. 40 80). The driver's
+  decision on w's slot comes in xd_binary.frag_w, as z's does.
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/xd_compile.c  |  6 +++--
+ src/xdroid/compiler/xd_compiler.h |  6 +++++
+ src/xdroid/compiler/xd_isel.c     | 39 ++++++++++++++++++++++++++-----
+ src/xdroid/compiler/xd_opt.c      |  4 ++--
+ 4 files changed, 45 insertions(+), 10 deletions(-)
+
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+index 5d3563a..8c9c570 100644
+--- a/src/xdroid/compiler/xd_compile.c
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -404,7 +404,9 @@ xd_preprocess_nir(nir_shader *nir)
+     * register read before any write */
+    NIR_PASS(_, nir, nir_lower_undef_to_zero);
+    /* phis to registers (copied in and out by the instruction selection) */
+-   NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
++   /* all of them: a vector phi of texture results (an if choosing between
++    * two samples) became a vector register the selection does not take */
++   NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
+ 
+    /* schedule within blocks to keep register pressure down (loads close to
+@@ -418,7 +420,7 @@ xd_preprocess_nir(nir_shader *nir)
+ bool
+ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
+ {
+-   struct xd_shader s = {.debug = debug, .frag_z_in = out->frag_z};
++   struct xd_shader s = {.debug = debug, .frag_z_in = out->frag_z, .frag_w_in = out->frag_w};
+    util_dynarray_init(&s.ins, NULL);
+    bool ok = xd_select(nir, &s);
+ 
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index efd5d35..457918e 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -140,6 +140,7 @@ struct xd_ins {
+    /* graphics I/O: varying slot, components, the last vertex output */
+    uint8_t slot, count;
+    bool last;
++   bool keep;      /* MOV: a copy the coalescer leaves alone (xd_opt.c) */
+ };
+ 
+ struct xd_shader {
+@@ -156,6 +157,7 @@ struct xd_shader {
+    unsigned nr_labels;
+    unsigned scratch_halves; /* thread-private scratch for spills, in halves */
+    int frag_z_in;      /* fragment: xd_binary.frag_z */
++   int frag_w_in;      /* fragment: xd_binary.frag_w */
+    bool frag_w;        /* fragment: slot 0 is w (perspective varyings) */
+    bool frag_vary;     /* fragment: there are varyings (the first read is
+                         * marked) */
+@@ -176,6 +178,10 @@ struct xd_binary {
+     * each variant optimized: they disagreed (the unoptimized program
+     * builds a vec4 of all four components for the y flip). */
+    int frag_z;
++   /* in, fragment shaders: whether the program reads gl_FragCoord.w (the
++    * varying table then has w's slot, 0, without perspective varyings
++    * too); 1 yes, -1 no, 0 decide from the program */
++   int frag_w;
+ };
+ 
+ void xd_preprocess_nir(nir_shader *nir);
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 2072a52..1fea055 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -82,6 +82,7 @@ struct isel {
+    int tile;          /* the tile's colour read for blending (r0), or -1 */
+    unsigned tile_bits; /* its components' size (32: r0-r3, 16: r0l-r1h) */
+    bool has_cf;       /* the program has control flow */
++   unsigned ntex;     /* texture instructions in the program */
+    int vertex_id;
+    int keep; /* discard: the keep variable (a sample mask: 0 or 0xffff), -1 without */
+    unsigned z_slot;
+@@ -296,7 +297,7 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
+       return xd_ssa(v->moved, 64);
+    }
+    case VAL_FRAGC: {
+-      /* x, y: the pixel (sr80/81) + 0.5, as Apple's fs_fragcoord; z: 11 */
++      /* x, y: the pixel (sr80/81) + 0.5, as Apple's fs_fragcoord; z, w: 11 */
+       if (!cached(c, v)) {
+          if (v->sr == 2) {
+             /* z: a varying slot of its own, read without perspective */
+@@ -314,8 +315,14 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
+             a.src[1] = xd_imm(0x20, 32); /* 0.5 */
+             set_cached(c, v, push_def(c, &a, 32));
+          } else {
+-            fail(c, user, "fragment position w");
+-            return xd_imm(0, 32);
++            /* w: slot 0, read without perspective, as z */
++            if (!c->s->frag_w) {
++               fail(c, user, "fragment position w");
++               return xd_imm(0, 32);
++            }
++            struct xd_ins t = {.op = XD_OP_LD_VAR, .count = 1, .slot = 0, .mode = 1,
++                               .format = 32};
++            set_cached(c, v, push_def(c, &t, 32));
+          }
+       }
+       return xd_ssa(v->moved, 32);
+@@ -1927,6 +1934,15 @@ select_tex(struct isel *c, nir_tex_instr *tex)
+          continue;
+       struct val r = ssa_val(d, rbits);
+       r.offset = (rbits / 16) * k++;
++      if (c->ntex > 4) {
++         /* a texture's result lands in r0-r31 (the instruction's 6-bit
++          * field) and nothing there spills: with many samples live at
++          * once (dEQP's eight samplers in one struct) they filled the low
++          * registers. Copied out at once, the components live anywhere. */
++         struct xd_ins m = {.op = XD_OP_MOV, .nr_srcs = 1, .keep = true};
++         m.src[0] = xd_ssa_part(d, rbits, r.offset);
++         r = ssa_val(push_def(c, &m, rbits), rbits);
++      }
+       *val_of(c, &tex->def, i) = r;
+    }
+ }
+@@ -1963,6 +1979,9 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+    struct isel c = {.s = s, .nr_regions = 1, .stage = nir->info.stage, .vertex_id = -1,
+                     .keep = -1, .tile = -1,
+                     .has_cf = exec_list_length(&impl->body) != 1};
++   nir_foreach_block(block, impl)
++      nir_foreach_instr(instr, block)
++         c.ntex += instr->type == nir_instr_type_tex;
+    c.vals = calloc(impl->ssa_alloc * 4, sizeof(struct val));
+    c.parent = calloc(1, sizeof(uint32_t));
+ 
+@@ -1976,12 +1995,15 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+       if (c.stage == MESA_SHADER_FRAGMENT) {
+          /* Apple's fragment layout: slot 0 = w if there are varyings, then
+           * z if the program reads it, then the varyings */
+-         bool z = false;
++         bool z = false, w = false;
+          nir_foreach_block(block, impl) {
+             nir_foreach_instr(instr, block) {
+                if (instr->type == nir_instr_type_intrinsic &&
+-                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_frag_coord)
+-                  z |= nir_def_components_read(&nir_instr_as_intrinsic(instr)->def) & 4;
++                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_frag_coord) {
++                  const unsigned r = nir_def_components_read(&nir_instr_as_intrinsic(instr)->def);
++                  z |= r & 4;
++                  w |= r & 8;
++               }
+             }
+          }
+          /* w: only with perspective varyings (flat or noperspective alone:
+@@ -1994,6 +2016,11 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+             s->frag_w |= var->data.interpolation != INTERP_MODE_FLAT &&
+                          var->data.interpolation != INTERP_MODE_NOPERSPECTIVE;
+          }
++         /* gl_FragCoord.w: w's slot even without perspective varyings (as
++          * Apple's position.w: 11 .. 40 80 from slot 0) */
++         if (s->frag_w_in)
++            w = s->frag_w_in > 0;
++         s->frag_w |= w;
+          next = s->frag_w ? 1 : 0;
+          if (s->frag_z_in)
+             z = s->frag_z_in > 0;   /* the driver's varying table */
+diff --git a/src/xdroid/compiler/xd_opt.c b/src/xdroid/compiler/xd_opt.c
+index c2b32cb..f097215 100644
+--- a/src/xdroid/compiler/xd_opt.c
++++ b/src/xdroid/compiler/xd_opt.c
+@@ -69,7 +69,7 @@ reads_part(const struct xd_ins *I, unsigned v, unsigned off, unsigned n)
+ static bool
+ whole_copy(const struct xd_ins *I)
+ {
+-   return I->op == XD_OP_MOV && I->nr_srcs == 1 && I->dst.kind == XD_REF_SSA &&
++   return I->op == XD_OP_MOV && !I->keep && I->nr_srcs == 1 && I->dst.kind == XD_REF_SSA &&
+           I->src[0].kind == XD_REF_SSA && I->dst.offset == 0 && I->src[0].offset == 0 &&
+           !I->src[0].neg && !I->src[0].abs && I->dst.bits == I->src[0].bits &&
+           I->dst.index != I->src[0].index;
+@@ -79,7 +79,7 @@ whole_copy(const struct xd_ins *I)
+ static bool
+ part_copy(const struct xd_ins *I, const struct xd_shader *s)
+ {
+-   return I->op == XD_OP_MOV && I->nr_srcs == 1 && I->dst.kind == XD_REF_SSA &&
++   return I->op == XD_OP_MOV && !I->keep && I->nr_srcs == 1 && I->dst.kind == XD_REF_SSA &&
+           I->src[0].kind == XD_REF_SSA && I->src[0].offset == 0 && !I->src[0].neg &&
+           !I->src[0].abs && I->dst.bits == I->src[0].bits &&
+           s->ssa_bits[I->src[0].index] == I->src[0].bits && I->dst.index != I->src[0].index;
+-- 
+2.54.0 (Apple Git-157)
+

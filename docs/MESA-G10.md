@@ -934,6 +934,7 @@ phase-1 Linux and run on the phone against the AOSP must-pass list
 | first (Mesa `0050`) | 12765 (74%) | 3871 | 73 | 3 | 449 |
 | Mesa `0052` | 16468 (96%) | 169 | 72 | 4 | 449 |
 | Mesa `0055`, kernel `0048` | 16675 (97%) | 32 | 0 | 0 | 454 |
+| Mesa `0059` | 16692 (97%) | 15 | 0 | 0 | 454 |
 
 The last run is 99.8% of the cases the driver supports, and it ran in
 one process: nothing crashed or hung. The `0056` fix for wide points
@@ -978,22 +979,41 @@ What the second round found (Mesa `0053` to `0056`, kernel `0048`):
 - **The job timeout** is 5 s (kernel `0048`): flush_finish rendered past
   1 s on purpose.
 
-**Left (32 after `0055`, 28 after `0056`):**
-- **Cube maps (11):**
-  - linear filtering across mip levels (6);
-  - sub-image uploads and copies into faces under 16 KiB, which come out
-    wrong at the small levels (5). These depend on the order cases run in.
-- **Single cases:**
-  - texture2DProj in fragment shaders: wrong mip level at primitive
-    edges (4);
-  - samplerCube uniforms in structs (4);
-  - gl_FragCoord (2);
-  - blending with SRC_ALPHA_SATURATE and dst-alpha one (2);
-  - fragment_ops interaction (2);
-  - random all_features (2);
-  - a dynamic gl_FragData index (1).
+The third round (Mesa `0056` to `0059`):
+- **Points clip at the viewport** (4).
+- **Texture results out of the low registers:** eight samples live at
+  once filled r0-r31, where TEX results must land and nothing spills. In
+  programs with more than four samples each component is copied out
+  (a MOV the coalescer leaves alone) (4).
+- **Vector phis:** all are now scalar; a phi of two texture results
+  was left as a vector register (2).
+- **gl_FragCoord.w** is read from w's slot as z is from its own (Apple's
+  `11 .. 40 80`). z and w get their table entries without varyings too
+  (2).
+- **Vertex outputs the fragment shader does not read:** the vertex
+  variant drops them, where the draw used to refuse unequal lists (1).
+- **Destination alpha:** without control flow the tile and the colour
+  share r0-r3. The coalescer wrote the new alpha before the tile's alpha
+  was read (2).
+- **Measured as fine:** gles-test reads every face and level of RGB565,
+  RGBA8 and L8A8 cube maps (the last through glTexSubImage2D) correctly.
+
+**Left (15 after `0059`), all mip level selection:**
+- **Cube maps (11):** linear filtering between levels (6), and the
+  sub-image cases (5), whose failing images are a small level drawn as
+  if from a smaller one. The layout is right (above). The error lines
+  follow the render's first row and column and face boundaries.
+  Neither the viewport scissor nor Asahi's "seamful cube maps" sampler
+  bit 57 changes a pixel; it needs the hardware's cube level
+  computation (an iOS capture of a cube map's derivatives).
+- **texture2DProj in fragment shaders (4):** pixels on primitive edges
+  pick a different level.
 - **Warnings, not failures:** line interpolation (2 QualityWarning) and
   flush_finish timing (2 CompatibilityWarning).
+- **"High precision not supported in fragment shaders"** in deqp's log
+  is not ours: its probe links a fragment shader that reads a varying
+  the vertex shader does not declare. That is a link error in GLSL ES
+  1.00, and Mesa's linker reports it on every driver.
 
 ## Stages, each checked on the phone
 

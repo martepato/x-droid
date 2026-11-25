@@ -154,9 +154,9 @@ are cheap to find on phase 1 and expensive to debug under Android.
    - **dEQP-GLES2 runs on the phone** (`scripts/host/build-deqp-phone.sh`,
      `tools/deqp/deqp-run.sh`; `docs/MESA-G10.md` "dEQP-GLES2"). The
      first run passed 74% of the 17165 must-pass cases; with Mesa `0051`
-     to `0055` and kernel `0048` it passes 97% (16675, 99.8% of the
-     supported ones). No case crashes or hangs; 32 fail, most of them
-     cube maps (11).
+     to `0059` and kernel `0048` it passes 16692 (99.9% of the
+     supported ones). No case crashes or hangs; the 15 that fail are mip
+     level selection (cube maps, projected lookups at edges).
    Next: the Skia shader corpus; the remaining dEQP cases as they matter.
 
 **Exit:** several concurrent clients run clean; a deliberately hung render
