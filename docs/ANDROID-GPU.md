@@ -41,8 +41,11 @@ GLES 2 driver instead.
     pages.
 - **The firmware comes from iOS's kernelcache.** It sits in the kext
   `com.apple.AGXFirmwareKextG10PRTBuddy` (`scripts/host/gpu-firmware.py`).
-  Android's boot-time `generate_firmware` already extracts the PMP
-  firmware from the phone's own kernelcache.
+  The driver is built against iOS 16.7.16's (the IPSW Orchard's recipe
+  pins); the phone runs iOS 16.1.1, whose kernelcache carries another
+  version. So Android's `generate_firmware`, which extracts the PMP
+  firmware from the phone's own kernelcache, does not take the GPU's: the
+  build puts 16.7.16's into the images (see stage 2, firmware).
 
 ## The kernel: where it comes from, and options
 
@@ -230,9 +233,9 @@ draw (above).
   - builds the module as `TARGET_KERNEL_EXT_MODULES`;
   - loads it from `modules.load.normal` at early-boot and blocklists it for
     modalias loading, as `pmp_t8015_v1`;
-  - has `generate_firmware` cut the firmware out of the kernelcache: offset
-    `0xbefbe8`, size `0x5d320`, checked against its hash for the pinned iOS
-    build.
+  - (first version: had `generate_firmware` cut the firmware out of the
+    phone's kernelcache at 16.7.16's offset. On the phone the hash check
+    refused it: the phone runs 16.1.1. Dropped, see below.)
 - **LineageOS's external-module build, rehearsed** on the Mac against the
   Android kernel, the way `vendor/lineage/build/tasks/kernel.mk`
   (lineage-23.2) calls it: `make -C <module> M=<path relative to the
@@ -264,10 +267,26 @@ draw (above).
     281 us, 3D 169 us", then `gpu-draw-check.py --serial /data/local/tmp`:
     **5 of 5 renders identical to Apple's** through Mesa's gallium driver
     (`xd-draw`, the musl build), with Android running on SwiftShader.
-  - Still to see with the build's own images: the module loaded from
-    `modules.load.normal` at early-boot, and `generate_firmware` writing
-    `apple/gfx-t8015.bin` (in this boot's ramdisk, from before snowcastle
-    0004, `/mnt/vendor/firmware_gen` was not there).
+- **The build's own images (2026-11-25, evening):** the module loaded by
+  itself from `modules.load.normal` (`modprobe` at 31.5 s with
+  `apple_enable=1`), but found no firmware. Two causes:
+  - `generate_firmware` never ran a single tool: it sets
+    `PATH=/vendor/bin:/vendor/xbin` and calls `toybox_vendor_bootstrap`,
+    which LineageOS 23 installs in `/vendor/bin/bootstrap/`
+    ("inaccessible or not found"; `/mnt/vendor/firmware_gen` never
+    mounted). snowcastle patch 0007 puts the bootstrap directory first.
+    By hand, so fixed, it extracts the PMP firmware (127136 bytes) from
+    the phone's kernelcache.
+  - Its GPU step (0004's first version) refused the phone's kernelcache:
+    iOS 16.1.1's, 50397212 bytes, not 16.7.16's (50937856). The driver
+    needs 16.7.16's firmware, so the build now puts it into the images
+    like the touch firmware (`prebuilts/firmware/apple/gfx-t8015.bin`,
+    from `ios-files.py` + `gpu-firmware.py`, checked against
+    `GPU_FIRMWARE_SHA256` in `pins.env`), and 0004 no longer touches
+    `generate_firmware`.
+  - With the firmware supplied by hand (`firmware_class.path`) and the
+    device bound again, the image's own module came up: "first job: a
+    clear of its own 64x64 target".
   - `scripts/host/push-file.py` now streams md5-checked blocks: `xd-draw`
     (1.35 MB) in about 4 minutes instead of 17.
 

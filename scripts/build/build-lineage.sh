@@ -148,7 +148,7 @@ if [ "$STEP_DEPS" = 1 ]; then
   apt-get install -y --no-install-recommends \
     bc bison build-essential ca-certificates ccache cpio curl flex g++-multilib \
     gcc-multilib git git-lfs gnupg gperf imagemagick kmod libdw-dev libelf-dev \
-    libssl-dev libxml2 libxml2-utils lz4 lzop pngcrush protobuf-compiler \
+    libssl-dev libxml2 libxml2-utils lz4 lzfse lzop pngcrush protobuf-compiler \
     python3 python3-protobuf python-is-python3 rsync schedtool squashfs-tools \
     unzip xsltproc zip zlib1g-dev
   install_llvm18
@@ -172,6 +172,8 @@ if [ "$STEP_BUILD" = 1 ]; then
   want_file /usr/include/libelf.h "libelf headers  (apt: libelf-dev)"
   want_llvm
   [ "$STEP_TOOLS" != 1 ] || want_file "$OUT_DIR/m1n1.bin" "out/m1n1.bin  (run scripts/build/build-bootchain.sh first)"
+  # the GPU firmware's kernelcache is LZFSE-compressed (scripts/host/ios-files.py)
+  [ "$STEP_TOOLS" != 1 ] || [ -f "$REPO_DIR/firmware/apple/gfx-t8015.bin" ] || want lzfse "apt: lzfse"
 fi
 report_missing
 
@@ -296,7 +298,7 @@ if [ "$STEP_TOOLS" = 1 ]; then
   # All of these paths are git-ignored by the device tree. The tools are
   # compiled into the Android images and run on the phone at boot, where they
   # extract firmware from the phone's own iOS install. Apart from the touch
-  # firmware below, nothing of Apple's is downloaded or packed here.
+  # and GPU firmware below, nothing of Apple's is downloaded or packed here.
 
   fetch_at "$DEVICE_DIR/utilities/hKernelFWExtractor/hKernelFWExtractor" \
     "$HKFWEXTRACTOR_REPO" "$HKFWEXTRACTOR_COMMIT" recursive
@@ -310,19 +312,31 @@ if [ "$STEP_TOOLS" = 1 ]; then
   [ "$got" = "$HCDPACK_SHA256" ] || die "hcdpack.c hash $got does not match pin"
   cp "$CACHE_DIR/projectsandcastle/hcdpack/hcdpack.c" "$DEVICE_DIR/utilities/hcdpack/hcdpack.c"
 
-  # The one exception: the touch firmware is not in the phone's kernelcache
-  # but in Apple's IPSW (docs/TOUCH.md). It used to live only in the preboot
-  # folder on the phone, and touch went whenever that folder was lost.
-  # snowcastle copies prebuilts/firmware/ (git-ignored) into the vendor image
-  # and the boot ramdisk as /vendor/firmware/, which patch 0006 adds to the
-  # firmware search list. The images then contain Apple's code: never
-  # publish them.
+  # The exceptions, both from the IPSW that Orchard's recipe pins (iOS
+  # 16.7.16) and put into snowcastle's prebuilts/firmware/ (git-ignored),
+  # which goes into the vendor image and the boot ramdisk as
+  # /vendor/firmware/ (patch 0006 adds that to the firmware search list).
+  # The images then contain Apple's code: never publish them.
+  # - The touch firmware is not in any kernelcache (docs/TOUCH.md). It used
+  #   to live only in the preboot folder on the phone, and touch went
+  #   whenever that folder was lost.
+  # - The GPU firmware is, but x-droid's driver is built against 16.7.16's,
+  #   and the phone's own iOS (16.1.1 on ours) carries another version.
   ls "$REPO_DIR"/firmware/apple/d221-touch-*.bin >/dev/null 2>&1 \
     || python3 "$REPO_DIR/scripts/host/touch-firmware.py" \
     || die "touch firmware: scripts/host/touch-firmware.py failed"
   rm -rf "$DEVICE_DIR/prebuilts/firmware"
   mkdir -p "$DEVICE_DIR/prebuilts/firmware/apple"
   cp "$REPO_DIR"/firmware/apple/d221-touch-*.bin "$DEVICE_DIR/prebuilts/firmware/apple/"
+  gpu_fw="$REPO_DIR/firmware/apple/gfx-t8015.bin"
+  if [ "$(sha256sum "$gpu_fw" 2>/dev/null | cut -d' ' -f1)" != "$GPU_FIRMWARE_SHA256" ]; then
+    python3 "$REPO_DIR/scripts/host/ios-files.py" \
+      && python3 "$REPO_DIR/scripts/host/gpu-firmware.py" \
+      || die "GPU firmware: scripts/host/ios-files.py or gpu-firmware.py failed"
+  fi
+  got="$(sha256sum "$gpu_fw" | cut -d' ' -f1)"
+  [ "$got" = "$GPU_FIRMWARE_SHA256" ] || die "GPU firmware hash $got does not match pin"
+  cp "$gpu_fw" "$DEVICE_DIR/prebuilts/firmware/apple/gfx-t8015.bin"
 
   ipsw_tgz="$CACHE_DIR/$(basename "$IPSW_URL")"
   [ -f "$ipsw_tgz" ] || curl -fsSL -o "$ipsw_tgz" "$IPSW_URL"

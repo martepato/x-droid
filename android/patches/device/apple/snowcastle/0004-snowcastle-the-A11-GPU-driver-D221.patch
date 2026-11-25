@@ -16,20 +16,20 @@ script fills.
 * modprobe: powervr-t8015 is loaded from modules.load.normal at early-boot
   and blocklisted for modalias loading, as pmp_t8015_v1: its firmware
   must be there first.
-* generate_firmware: on D22/D221 the GPU coprocessor's firmware
-  (apple/gfx-t8015.bin) is cut out of the kernelcache at its place in
-  the pinned iOS build and checked against its hash; another build
-  leaves it out and the GPU stays off.
+* firmware: apple/gfx-t8015.bin comes with the images
+  (prebuilts/firmware/, filled by x-droid's build script): the driver is
+  built against iOS 16.7.16's GPU firmware, while the phone's own iOS
+  (16.1.1 on x-droid's unit) carries another version, so
+  generate_firmware does not take it from the phone's kernelcache.
 
 The driver starts the GPU only with powervr_t8015.apple_enable=1 on the
 kernel command line (x-droid's build script adds it).
 ---
- BoardConfig.mk                       |  8 ++++++++
- configs/kernel/x-droid.config        |  8 ++++++++
- configs/modprobe/modules.blocklist   |  1 +
- configs/modprobe/modules.load.normal |  3 +++
- configs/scripts/generate_firmware    | 24 ++++++++++++++++++++++++
- 5 files changed, 44 insertions(+)
+ BoardConfig.mk                       | 8 ++++++++
+ configs/kernel/x-droid.config        | 8 ++++++++
+ configs/modprobe/modules.blocklist   | 1 +
+ configs/modprobe/modules.load.normal | 3 +++
+ 4 files changed, 20 insertions(+)
 
 diff --git a/BoardConfig.mk b/BoardConfig.mk
 index f368d2c..9f9a5d6 100644
@@ -86,59 +86,3 @@ index 17d305b..7bb3abd 100644
 +
 +# GPU (the A11's, from x-droid; its firmware comes from generate_firmware)
 +powervr-t8015
-diff --git a/configs/scripts/generate_firmware b/configs/scripts/generate_firmware
-index 458d287..4a4169b 100644
---- a/configs/scripts/generate_firmware
-+++ b/configs/scripts/generate_firmware
-@@ -46,6 +46,11 @@ FW_SMARTIO_SIZE=
- FW_SMARTIO_PATH=
- FW_SMARTIO_SHA256=
- 
-+FW_GPU_OFFSET=
-+FW_GPU_SIZE=
-+FW_GPU_PATH=
-+FW_GPU_SHA256=
-+
- # Utility functions
- function verify_sha256() {
-     local file_sha256=$($TOYBOX sha256sum $1 | $TOYBOX cut -d ' ' -f 1)
-@@ -93,6 +98,17 @@ function initialize() {
-             APFS_DEVICE=/dev/block/nvme0n1p1
-             APFS_ROOT_VOL=0
-             APFS_PREBOOT_VOL=5
-+            # The GPU coprocessor's firmware for x-droid's GPU driver: the
-+            # raw image in com.apple.AGXFirmwareKextG10PRTBuddy's
-+            # __TEXT,__const, after its "\0Release\0" header (x-droid's
-+            # scripts/host/gpu-firmware.py), at a fixed place in this
-+            # kernelcache. Another iOS build moves it: the hash check then
-+            # removes the file and the GPU stays off.
-+            KERNELCACHE_SHA256=2ec297bac95bcba01046fd0148e97e7e5885c05a6c18827f39f534ba375c1221
-+            FW_GPU_OFFSET=$((0x00befbe8))
-+            FW_GPU_SIZE=$((0x0005d320))
-+            FW_GPU_PATH="apple/gfx-t8015.bin"
-+            FW_GPU_SHA256=bd7b98e2833142d834bf3ac08dfc4a1d1f00d25a06ce04a67731a808a92bcc5c
-             ;;
-         "J172")
-             APFS_DEVICE=/dev/block/nvme0n1p1
-@@ -156,6 +172,13 @@ function extract_smartio() {
-     if ! verify_sha256 $out $FW_SMARTIO_SHA256; then $TOYBOX rm $out; fi
- }
- 
-+function extract_gpu() {
-+    if [ ! "$FW_GPU_PATH" ]; then return; fi
-+    local out=$FW_GEN_DIR/$FW_GPU_PATH
-+    $TOYBOX dd if=$TMP_DIR/kernelcache.payload of=$out bs=1 skip=$FW_GPU_OFFSET count=$FW_GPU_SIZE
-+    if ! verify_sha256 $out $FW_GPU_SHA256; then $TOYBOX rm $out; fi
-+}
-+
- function do_hKernelFWExtractor() {
-     # Usage: hKernelFWExtractor <output directory> <input kernel>...
-     hKernelFWExtractor $FW_GEN_DIR $TMP_DIR/kernelcache.payload
-@@ -298,6 +321,7 @@ cd $MNT_APFS_DIR
- mount_apfs
- extract_kernel_cache
- extract_smartio
-+extract_gpu
- do_hKernelFWExtractor
- do_makez2fw
- 

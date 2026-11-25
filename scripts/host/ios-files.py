@@ -10,7 +10,8 @@ into .cache/ios/ (git-ignored: Apple's files, never committed):
     kernelcache.macho   the arm64 kernel with all kexts (prelinked)
     adt.bin             DeviceTree.d221ap, decompressed (Apple's device tree)
 
-Decompression uses macOS's libcompression (LZFSE), so this runs on macOS.
+Decompression (LZFSE) uses macOS's libcompression, or on Linux the lzfse
+tool (apt: lzfse); the Android build runs this for the GPU firmware.
 Used for the GPU bring-up (docs/GPU.md, "iOS side").
 """
 
@@ -21,6 +22,7 @@ import json
 import os
 import re
 import struct
+import subprocess
 import sys
 import urllib.request
 import zipfile
@@ -89,6 +91,18 @@ class HTTPRange(io.RawIOBase):
 
 
 def lzfse(blob, capacity):
+    if sys.platform != "darwin":
+        start = blob.find(b"bvx2")
+        if start < 0:
+            die("no LZFSE payload in the IM4P")
+        try:
+            out = subprocess.run(["lzfse", "-decode"], input=blob[start:], stdout=subprocess.PIPE,
+                                 check=True).stdout
+        except (OSError, subprocess.CalledProcessError) as e:
+            die("lzfse -decode failed (apt: lzfse): %s" % e)
+        if not out:
+            die("LZFSE decompression failed")
+        return out
     lib = ctypes.CDLL("/usr/lib/libcompression.dylib")
     lib.compression_decode_buffer.restype = ctypes.c_size_t
     lib.compression_decode_buffer.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
@@ -112,8 +126,6 @@ def thin(macho):
 
 
 def main():
-    if sys.platform != "darwin":
-        die("decompression uses macOS's libcompression; run this on the Mac")
     pin = pins()
     url = "https://raw.githubusercontent.com/OrchardLinux/orchard/%s/devices/d221/firmware.json" % pin["ORCHARD_COMMIT"]
     with urllib.request.urlopen(url, timeout=60) as r:
