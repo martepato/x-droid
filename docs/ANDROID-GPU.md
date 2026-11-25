@@ -365,6 +365,33 @@ SwiftShader.
   their formats); RenderEngine and HWUI actually on GL; and whether apps
   that ask for GLES 3 cope with 2.0.
 
+**First run (2026-11-25):** the build needed Mesa's host tools on Ubuntu
+20.04 (pkg-config, a python ≥ 3.9 venv with mako and PyYAML, the
+platform's ninja; `docs/ANDROID-BUILD.md`). On the phone:
+- SurfaceFlinger's RenderEngine runs on the driver: `dumpsys
+  SurfaceFlinger` shows `GLES: x-droid, Apple A11 (G10), OpenGL ES 2.0
+  Mesa 25.3.3`, and the GPU firmware's first job and the colour fix come
+  up as in stage 2.
+- Every app (SystemUI, the launcher, the setup wizard) crashed at its
+  first `eglSwapBuffers`: Mesa's DRI frontend calls the context's
+  `flush_resource` on the back buffer without a NULL check, and the
+  driver had none. Our tests had drawn into EGL images and pbuffers, never
+  a window surface. With the two calls patched out of the phone's library
+  (bind-mounted copy, zygote restarted) the apps ran: SystemUI drew 359
+  frames on the GPU, median 9 ms, with no GPU errors in dmesg.
+- The screen and `screencap` were black: RenderEngine samples every layer
+  as `samplerExternalOES`, which the compiler refused ("texture
+  dimension"), so each layer draw was dropped and only the clear reached
+  the screen. Found by running SurfaceFlinger by hand with
+  `XD_DEBUG=trace,formats` (`stop surfaceflinger`, then
+  `XD_DEBUG=... setsid /system/bin/surfaceflinger 2>file`), since the
+  compiler's reasons went to stderr only.
+- Mesa `0068` fixes both (a no-op `flush_resource`; external sampled as
+  2D) and sends the compiler's reasons to logcat on Android.
+- HWUI on SwiftShader's Vulkan (`debug.hwui.renderer=skiavk`) aborts in
+  `VulkanManager` ("queueCount < kRequestedQueueCount"), so on this build
+  HWUI has to use GL: that answers the open question below.
+
 **Exit:** SurfaceFlinger composes on the GPU, so `dumpsys SurfaceFlinger`
 shows RenderEngine on the GPU, not ANGLE. Launcher and Settings run at
 60 fps with apps drawing through HWUI on the GPU. Also check for compile
@@ -386,5 +413,7 @@ failures (`xd: unsupported` in logcat) and GPU timeouts in dmesg.
 
 - **Which kernel and packaging** (the options above)?
 - **Which HWUI renderer** this Android version picks with a Vulkan driver
-  present, and whether the property switches it?
+  present, and whether the property switches it? *The property switches
+  it; on SwiftShader's Vulkan HWUI aborts at start, so GL it is (stage 3
+  first run).*
 - **Does hKernelFWExtractor** already extract the GPU firmware kext?
