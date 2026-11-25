@@ -209,6 +209,40 @@ draw (above).
    - A ueventd rule for `/dev/dri/renderD128` (graphics group, 0666 during
      bring-up; SELinux is permissive).
 
+**Progress (2026-11-25):**
+- **The module:** `kernel/xdroid-gpu`, the phase-1 sources copied by
+  `scripts/host/sync-xdroid-gpu.sh`, with the module's differences under
+  `XDROID_GPU_MODULE` (phase-1 patch 0050). It is `xdroid-gpu.ko`, platform
+  driver `xdroid-gpu`, matching only `apple,t8015-gpu`. The DRM driver keeps
+  powervr's name and UAPI, so Mesa is unchanged: on an A10, `xd_screen_create`
+  refuses Orchard's powervr. Parameters are `xdroid_gpu.*`.
+- **Built on the Mac** against the Android kernel: OrchardLinux plus
+  `kernel/android-patches`, with the build machine's own config (read from
+  its kernel's IKCONFIG) plus `CONFIG_DRM_POWERVR=y`. All symbols resolve;
+  vermagic is `7.3.0-rc1-16k+`.
+- **Kernel config:** `DRM_SCHED`, `DRM_GPUVM` and `DRM_EXEC` have no
+  prompt, so only a driver can select them. OrchardLinux's powervr does it
+  (its A10 variant off); it does not bind the A11's node.
+- **Device tree:** android patch 0008 adds the GPU node and its coprocessor
+  mailbox.
+- **snowcastle patch 0004:**
+  - builds the module as `TARGET_KERNEL_EXT_MODULES`;
+  - loads it from `modules.load.normal` at early-boot and blocklists it for
+    modalias loading, as `pmp_t8015_v1`;
+  - has `generate_firmware` cut the firmware out of the kernelcache: offset
+    `0xbefbe8`, size `0x5d320`, checked against its hash for the pinned iOS
+    build.
+- **`build-lineage.sh`:** copies the module next to `linux-apfs-rw` and adds
+  `xdroid_gpu.apple_enable=1`.
+- **Firmware and device node:** hKernelFWExtractor knows only the PMP
+  firmware. `/dev/dri/*` is already 0666 in Android's own ueventd rules.
+- **Not yet tested on the phone.** The plan is a Mac-assembled payload (the
+  Mac kernel and device trees, the build's ramdisk) in
+  `out/android/m1n1-android-d221.bin`, with the build machine's payload kept
+  as `.build`. The module, firmware and `xd-draw` then go over the serial
+  console (`gpu-draw-check.py --serial`), followed by `insmod
+  apple_enable=1` and the five renders against Apple's.
+
 **Exit:** Android boots with `powervr` bound and the boot self-test passing,
 seen in `dmesg`. `gles-test` (bionic build, or the musl one with its own
 libraries) renders through the render node while Android runs on
