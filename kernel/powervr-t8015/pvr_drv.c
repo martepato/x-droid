@@ -1527,7 +1527,7 @@ static const struct of_device_id dt_match[] = {
 		.data = &pvr_device_data_apple,
 	},
 #endif
-#ifndef XDROID_GPU_MODULE
+#ifndef PVR_T8015_MODULE
 	{
 		.compatible = "thead,th1520-gpu",
 		.data = &pvr_device_data_pwrseq,
@@ -1565,14 +1565,14 @@ static void pvr_shutdown(struct platform_device *plat_dev)
 }
 
 /*
- * x-droid's standalone module (kernel/xdroid-gpu, built with
- * XDROID_GPU_MODULE): the A11 alone, under its own platform driver name, so
- * it loads beside a kernel's own powervr (Orchard's tree has one for the
- * A10). The DRM driver keeps powervr's name and UAPI, which Mesa's xdroid
- * driver opens.
+ * The A11's standalone module, powervr-t8015 (x-droid's kernel/powervr-t8015,
+ * built with PVR_T8015_MODULE): the A11 alone, under its own platform driver
+ * name, so it loads beside a kernel's own powervr (Orchard's tree has one
+ * for the A10). The DRM driver keeps powervr's name and UAPI, which Mesa's
+ * xdroid driver opens.
  */
-#ifdef XDROID_GPU_MODULE
-#define PVR_PLATFORM_DRIVER_NAME "xdroid-gpu"
+#ifdef PVR_T8015_MODULE
+#define PVR_PLATFORM_DRIVER_NAME "powervr-t8015"
 #else
 #define PVR_PLATFORM_DRIVER_NAME PVR_DRIVER_NAME
 #endif
@@ -1593,7 +1593,7 @@ MODULE_AUTHOR("Imagination Technologies Ltd.");
 MODULE_DESCRIPTION(PVR_DRIVER_DESC);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_IMPORT_NS("DMA_BUF");
-#ifdef XDROID_GPU_MODULE
+#ifdef PVR_T8015_MODULE
 MODULE_FIRMWARE("apple/gfx-t8015.bin");
 #else
 MODULE_FIRMWARE("powervr/rogue_33.15.11.3_v1.fw");

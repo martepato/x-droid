@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 #
-# The out-of-tree build of xdroid-gpu.ko (Kbuild has the objects):
+# The out-of-tree build of powervr-t8015.ko (Kbuild has the objects):
 #
 #   make KERNEL_SRC=<configured kernel tree> [O=<its build directory>]
 #   make KERNEL_SRC=... modules_install [INSTALL_MOD_PATH=...]

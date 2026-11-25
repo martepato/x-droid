@@ -1,18 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 09:11:52 +0100
-Subject: [PATCH] snowcastle: x-droid's GPU driver for the A11 (D221)
+Subject: [PATCH] snowcastle: the A11 GPU driver (D221)
 
-x-droid's GPU driver is an external module, xdroid-gpu (powervr with
-x-droid's Apple A11 variant and the A11 GPU library), built like
-linux-apfs-rw from kernel/apple/HoolockLinux-modules/xdroid-gpu, which
-x-droid's build script fills.
+The A11 GPU driver from x-droid is an external module, powervr-t8015
+(powervr with x-droid's Apple A11 variant and the A11 GPU library),
+built like linux-apfs-rw from
+kernel/apple/HoolockLinux-modules/powervr-t8015, which x-droid's build
+script fills.
 
 * kernel: CONFIG_DRM_POWERVR=y for the DRM helpers powervr needs
   (DRM_SCHED, DRM_GPUVM, DRM_EXEC; only a driver can select them).
   OrchardLinux's powervr binds the A10's GPU, not the A11's
   (apple,t8015-gpu); its A10 variant stays off.
-* modprobe: xdroid-gpu is loaded from modules.load.normal at early-boot
+* modprobe: powervr-t8015 is loaded from modules.load.normal at early-boot
   and blocklisted for modalias loading, as pmp_t8015_v1: its firmware
   must be there first.
 * generate_firmware: on D22/D221 the GPU coprocessor's firmware
@@ -20,7 +21,7 @@ x-droid's build script fills.
   the pinned iOS build and checked against its hash; another build
   leaves it out and the GPU stays off.
 
-The driver starts the GPU only with xdroid_gpu.apple_enable=1 on the
+The driver starts the GPU only with powervr_t8015.apple_enable=1 on the
 kernel command line (x-droid's build script adds it).
 ---
  BoardConfig.mk                       |  8 ++++++++
@@ -31,26 +32,26 @@ kernel command line (x-droid's build script adds it).
  5 files changed, 44 insertions(+)
 
 diff --git a/BoardConfig.mk b/BoardConfig.mk
-index f368d2c..4427bc8 100644
+index f368d2c..9f9a5d6 100644
 --- a/BoardConfig.mk
 +++ b/BoardConfig.mk
 @@ -126,6 +126,14 @@ else
      TARGET_KERNEL_EXT_MODULES := linux-apfs-rw
  endif
  
-+# x-droid's GPU driver for the A11 (kernel/xdroid-gpu in x-droid, copied next
-+# to linux-apfs-rw by its build script); loaded from modules.load.normal
++# The A11 GPU driver, powervr-t8015 (kernel/powervr-t8015 in x-droid, copied
++# next to linux-apfs-rw by its build script); loaded from modules.load.normal
 +# once generate_firmware has extracted its firmware.
-+ifneq ($(wildcard $(TARGET_KERNEL_SOURCE)-modules/xdroid-gpu/Makefile),)
++ifneq ($(wildcard $(TARGET_KERNEL_SOURCE)-modules/powervr-t8015/Makefile),)
 +    TARGET_KERNEL_EXT_MODULE_ROOT := $(TARGET_KERNEL_SOURCE)-modules
-+    TARGET_KERNEL_EXT_MODULES += xdroid-gpu
++    TARGET_KERNEL_EXT_MODULES += powervr-t8015
 +endif
 +
  # OTA
  ifneq ($(SNOWCASTLE_PARTITION_SCHEME),normal)
  TARGET_SKIP_OTA_PACKAGE := true
 diff --git a/configs/kernel/x-droid.config b/configs/kernel/x-droid.config
-index cbd5939..9e60047 100644
+index cbd5939..1173d4e 100644
 --- a/configs/kernel/x-droid.config
 +++ b/configs/kernel/x-droid.config
 @@ -19,3 +19,11 @@ CONFIG_BACKLIGHT_APPLE_DSI=y
@@ -58,7 +59,7 @@ index cbd5939..9e60047 100644
  # 0007): replaces simpledrm; Android's framebuffer path runs on its fbdev.
  CONFIG_DRM_APPLE_H10P=y
 +
-+# x-droid's GPU driver for the A11 is the external module xdroid-gpu
++# The A11 GPU driver is the external module powervr-t8015
 +# (TARGET_KERNEL_EXT_MODULES; powervr with x-droid's A11 variant). It needs
 +# the DRM helpers powervr uses, which only a driver can select: OrchardLinux's
 +# own powervr (its A10 variant off) brings them in. It does not bind on the
@@ -66,16 +67,16 @@ index cbd5939..9e60047 100644
 +CONFIG_DRM_POWERVR=y
 +# CONFIG_DRM_POWERVR_APPLE is not set
 diff --git a/configs/modprobe/modules.blocklist b/configs/modprobe/modules.blocklist
-index 1955ca3..4c75633 100644
+index 1955ca3..39e611b 100644
 --- a/configs/modprobe/modules.blocklist
 +++ b/configs/modprobe/modules.blocklist
 @@ -2,3 +2,4 @@ blocklist apple-sio.ko
  blocklist apple-sio-dma.ko
  blocklist apple_z2.ko
  blocklist pmp_t8015_v1.ko
-+blocklist xdroid-gpu.ko
++blocklist powervr-t8015.ko
 diff --git a/configs/modprobe/modules.load.normal b/configs/modprobe/modules.load.normal
-index 17d305b..6939f06 100644
+index 17d305b..7bb3abd 100644
 --- a/configs/modprobe/modules.load.normal
 +++ b/configs/modprobe/modules.load.normal
 @@ -7,3 +7,6 @@ pmp_t8015_v1
@@ -83,8 +84,8 @@ index 17d305b..6939f06 100644
  # Touchscreen
  apple_z2
 +
-+# GPU (x-droid's driver for the A11; its firmware comes from generate_firmware)
-+xdroid-gpu
++# GPU (the A11's, from x-droid; its firmware comes from generate_firmware)
++powervr-t8015
 diff --git a/configs/scripts/generate_firmware b/configs/scripts/generate_firmware
 index 458d287..4a4169b 100644
 --- a/configs/scripts/generate_firmware

@@ -118,7 +118,7 @@ TRACE_EVENT(pvr_job_done,
 /* This part must be outside protection */
 #undef TRACE_INCLUDE_PATH
 #undef TRACE_INCLUDE_FILE
-#ifdef XDROID_GPU_MODULE	/* out of tree: the module's directory (-I$(src)) */
+#ifdef PVR_T8015_MODULE	/* out of tree: the module's directory (-I$(src)) */
 #define TRACE_INCLUDE_PATH .
 #else
 #define TRACE_INCLUDE_PATH ../../drivers/gpu/drm/imagination

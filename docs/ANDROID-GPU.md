@@ -210,12 +210,13 @@ draw (above).
      bring-up; SELinux is permissive).
 
 **Progress (2026-11-25):**
-- **The module:** `kernel/xdroid-gpu`, the phase-1 sources copied by
-  `scripts/host/sync-xdroid-gpu.sh`, with the module's differences under
-  `XDROID_GPU_MODULE` (phase-1 patch 0050). It is `xdroid-gpu.ko`, platform
-  driver `xdroid-gpu`, matching only `apple,t8015-gpu`. The DRM driver keeps
+- **The module:** `kernel/powervr-t8015`, the phase-1 sources copied by
+  `scripts/host/sync-powervr-t8015.sh`, with the module's differences under
+  `PVR_T8015_MODULE` (phase-1 patch 0050). It is `powervr-t8015.ko`, platform
+  driver `powervr-t8015`, matching only `apple,t8015-gpu`. It is named for
+  the hardware: it is the A11 GPU driver, not something x-droid-specific. The DRM driver keeps
   powervr's name and UAPI, so Mesa is unchanged: on an A10, `xd_screen_create`
-  refuses Orchard's powervr. Parameters are `xdroid_gpu.*`.
+  refuses Orchard's powervr. Parameters are `powervr_t8015.*` (phase 1: `powervr.*`).
 - **Built on the Mac** against the Android kernel: OrchardLinux plus
   `kernel/android-patches`, with the build machine's own config (read from
   its kernel's IKCONFIG) plus `CONFIG_DRM_POWERVR=y`. All symbols resolve;
@@ -233,7 +234,7 @@ draw (above).
     `0xbefbe8`, size `0x5d320`, checked against its hash for the pinned iOS
     build.
 - **`build-lineage.sh`:** copies the module next to `linux-apfs-rw` and adds
-  `xdroid_gpu.apple_enable=1`.
+  `powervr_t8015.apple_enable=1`.
 - **Firmware and device node:** hKernelFWExtractor knows only the PMP
   firmware. `/dev/dri/*` is already 0666 in Android's own ueventd rules.
 - **Not yet tested on the phone.** The plan is a Mac-assembled payload (the

@@ -264,10 +264,10 @@ if [ "$STEP_KERNEL" = 1 ]; then
   grep -q 'modules_install:' "$apfs/Makefile" \
     || sed -i 's|KERNEL_DIR|KERNEL_SRC|g;s|make |$(MAKE) |g;s|install:|modules_install:|g' "$apfs/Makefile"
 
-  # x-droid's GPU driver for the A11, the external module xdroid-gpu
-  # (kernel/xdroid-gpu; snowcastle patch 0004 builds and loads it).
-  rm -rf "$KERNEL_DIR-modules/xdroid-gpu"
-  cp -r "$REPO_DIR/kernel/xdroid-gpu" "$KERNEL_DIR-modules/xdroid-gpu"
+  # The A11 GPU driver, the external module powervr-t8015
+  # (kernel/powervr-t8015; snowcastle patch 0004 builds and loads it).
+  rm -rf "$KERNEL_DIR-modules/powervr-t8015"
+  cp -r "$REPO_DIR/kernel/powervr-t8015" "$KERNEL_DIR-modules/powervr-t8015"
 fi
 
 # --- 4. firmware tools and m1n1 -------------------------------------------------
@@ -374,7 +374,7 @@ PY
   # androidboot.x_droid_board (ro.boot.x_droid_board) is always added, even
   # when EXTRA_BOOTARGS is overridden: our snowcastle patches key D221-only
   # settings on it (the CPU split and the DRM node in init.snowcastle.rc).
-  # So is xdroid_gpu.apple_enable=1: x-droid's GPU driver (xdroid-gpu.ko)
+  # So is powervr_t8015.apple_enable=1: the A11 GPU driver (powervr-t8015.ko)
   # starts the GPU only with it.
   # With the DRM display every graphics buffer is a contiguous buffer of the
   # display driver, from the CMA pool (16 MiB by default; one full-screen
@@ -385,7 +385,7 @@ PY
   assemble() { # <vars file> <ramdisk> <output>
     {
       cat "$dst/m1n1.bin"
-      printf '%s androidboot.x_droid_board=%s xdroid_gpu.apple_enable=1 %s %s\n' \
+      printf '%s androidboot.x_droid_board=%s powervr_t8015.apple_enable=1 %s %s\n' \
         "$(tr -d '\n' < "$dst/$1")" "$BOARD" "$cma" "$EXTRA_BOOTARGS" | sed 's/  */ /g; s/ *$//'
       cat "$dst/dtb.img" "$dst/kernel" "$dst/$2"
     } > "$dst/$3"
