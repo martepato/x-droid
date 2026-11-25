@@ -133,7 +133,18 @@ def serve(dev, baud, tag):
                     clients.remove(r)
                     r.close()
                     continue
-                os.write(fd, data)
+                write_all(fd, data)
+
+
+def write_all(fd, data):
+    # The port is non-blocking: a write larger than the free output buffer
+    # is partial, and a bulk push (push-file.py) would lose the rest. Block
+    # until it is out; the socket then holds clients to the line rate.
+    while data:
+        try:
+            data = data[os.write(fd, data):]
+        except BlockingIOError:
+            select.select([], [fd], [], 1.0)
 
 
 def start_detached(dev, baud, tag):
