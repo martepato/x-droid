@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 18:33:31 +0100
+Subject: [PATCH] snowcastle: the brightness slider's minimum at 152, measured
+ (D221)
+
+With the slider starting at 0.031 (about 64 of 2047, 0011) its lowest
+third still changed nothing visible. Stepping the backlight on the
+phone and looking showed the panel's first visible step at 152; the
+slider now starts there (0.0745, the lights HAL's 8-bit 19, which it
+writes as 152), and the dim level before the screen times out (0.05,
+about 102) no lower.
+---
+ .../SnowcastleD221FrameworkOverlay/res/values/config.xml | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml
+index 63c3275..9e3695d 100644
+--- a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml
++++ b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml
+@@ -22,9 +22,12 @@
+         M -330,0 L -330,90 L 330,90 L 330,0 Z
+     </string>
+     <!-- The OLED panel's brightness is an 11-bit DCS value (apple_dsi_bl);
+-         below about 64 of 2047 it shows no difference, which with Android's
+-         perceptual slider was its lowest 30 %. The slider starts there. -->
+-    <item name="config_screenBrightnessSettingMinimumFloat" format="float" type="dimen">0.031</item>
++         below 152 of 2047 it shows no difference (stepped on the phone, by
++         eye). The slider starts there: 0.0745 is the lights HAL's 8-bit 19,
++         which it writes as 152. The dim level before the screen times out
++         goes no lower either. -->
++    <item name="config_screenBrightnessSettingMinimumFloat" format="float" type="dimen">0.0745</item>
++    <item name="config_screenBrightnessDimFloat" format="float" type="dimen">0.0745</item>
+     <item name="config_screenBrightnessSettingMaximumFloat" format="float" type="dimen">1.0</item>
+     <item name="config_screenBrightnessSettingDefaultFloat" format="float" type="dimen">0.36</item>
+ </resources>
