@@ -1217,6 +1217,30 @@ Apple compiler for encodings):**
 iOS's GL must do on hardware without it); 4x MSAA (the specification asks
 for it, Mesa's check does not).
 
+**Progress (2026-11-26):**
+
+- `0071` uniform buffers: a shader that reads them gets the address of a
+  table in the pass's uniform memory (per constant buffer: GPU address,
+  size); each load_ubo becomes word-sized constant loads at the buffer's
+  base plus the offset, kept inside the buffer (an unbound one reads the
+  table itself). Block i is constant buffer 1 + i. On the phone, under
+  Android with the ES 3.0 override: **all 2357 dEQP-GLES3.functional.ubo
+  cases pass.** Getting there: the compiler had no 64-bit pack of two
+  loaded words (now: a vector's two registers as a pair); the driver had
+  never declared `indirect_const_addr`, which st/mesa needs for UBOs; whole
+  vec3/vec4 loads and per-load 64-bit addresses could not be spilled and
+  ran large struct-array shaders out of registers.
+- `0072` instancing: a draw per instance for now (gl_InstanceID and the
+  per-instance attributes' rows in push constants).
+- `0073` the register allocator scanned every value for the few pinned
+  ones at each candidate register: large shaders took minutes, now
+  seconds (simpleperf on the phone). Same registers chosen; the 92 offline
+  equivalence tests pass.
+- `0074` primitive restart, split on the CPU.
+- dEQP-GLES2 with 0071-0074: 16702 pass, the six known cube-map failures,
+  no regression.
+- Hardware facts for the rest, from Apple's Metal driver: `docs/G10-GLES3-FACTS.md`.
+
 Testing before ES 3.0 is complete: `MESA_GLES_VERSION_OVERRIDE=3.0` and
 `MESA_GLSL_VERSION_OVERRIDE` make an ES 3 context anyway, so dEQP-GLES3's
 groups for each feature can run as it lands.

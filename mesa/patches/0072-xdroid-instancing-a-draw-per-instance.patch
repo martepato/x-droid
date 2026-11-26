@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 21:23:13 +0100
+Subject: [PATCH 72/74] xdroid: instancing, a draw per instance
+
+OpenGL ES 3.0 needs instanced draws and per-instance attributes. The A11's
+vertex shaders get the instance in r6 (iOS's code), but the draw
+command's instance count is not known yet, so each instance is a draw of
+its own: gl_InstanceID comes from a push-constant word the draw sets, and
+a per-instance attribute (a divisor) reads the row the draw puts in its
+attribute's spare word (start_instance + instance / divisor) instead of
+the pulled vertex. Each copy of the draw holds its own references.
+
+Caps: vs_instanceid, vertex_element_instance_divisor.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_draw.c   | 43 +++++++++++++++++++++++---
+ src/gallium/drivers/xdroid/xd_gl.c     | 25 +++++++++++++--
+ src/gallium/drivers/xdroid/xd_gl.h     |  3 ++
+ src/gallium/drivers/xdroid/xd_screen.c |  3 ++
+ 4 files changed, 67 insertions(+), 7 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 21ba05f..93d7281 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -587,7 +587,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+                   (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
+    sh->ntex = ntex;
+    sh->gl_fs = gl_fs;
+-   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1 };
++   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1, -1 };
+    if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, &sh->code, &sh->size, &sh->chunks)) {
+       ralloc_free(gl_fs);
+       FREE(sh);
+@@ -883,7 +883,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+    const bool prim_ok = info->mode < MESA_PRIM_COUNT &&
+                         (info->mode == MESA_PRIM_TRIANGLES ||
+                          (ctx->vs->gl_nir && (prims[info->mode].min != 0)));
+-   if (indirect || !prim_ok || info->instance_count > 1 ||
++   if (indirect || !prim_ok || (info->instance_count > 1 && !ctx->vs->gl_nir) ||
+        info->primitive_restart || (info->index_size && !ctx->vs->gl_nir)) {
+       mesa_loge("xdroid: draw not supported yet: indirect %d, mode %u, instances %u, restart %d, "
+                 "indexed %u (indexed draws: OpenGL vertex shaders only)", indirect != NULL,
+@@ -928,6 +928,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+    uint64_t vs_code_va = ctx->vs->code ? ctx->vs->code->va : 0;
+    unsigned vs_chunks = ctx->vs->chunks;
+    uint8_t attrs[16 * 16] = {0};
++   unsigned divisor[16] = {0};   /* per-instance attributes' divisors */
+    unsigned n = ctx->vs->gl_attribs;
+    if (ctx->vs->gl_nir) {
+       struct xd_vertex_layout vl;
+@@ -953,8 +954,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+ 
+          vl.format[a] = (enum pipe_format)e->src_format;
+          if (!xd_gl_vertex_format_supported(vl.format[a]) ||
+-             e->vertex_buffer_index >= ctx->num_vb || b->is_user_buffer || !b->buffer.resource ||
+-             e->instance_divisor) {
++             e->vertex_buffer_index >= ctx->num_vb || b->is_user_buffer || !b->buffer.resource) {
+             mesa_loge("xdroid: vertex attribute %u (%s) not supported yet", a,
+                       util_format_name(vl.format[a]));
+             return;
+@@ -962,6 +962,10 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+          addr = xd_resource(b->buffer.resource)->bo->va + b->buffer_offset + e->src_offset;
+          if ((addr | stride) & 3)
+             vl.unaligned |= 1u << a;
++         if (e->instance_divisor) {
++            vl.per_instance |= 1u << a;
++            divisor[a] = e->instance_divisor;
++         }
+          if (xd_trace() && a == 0 && xd_resource(b->buffer.resource)->bo->map) {
+             const float *f = (const float *)((const uint8_t *)xd_resource(b->buffer.resource)->bo->map +
+                                              b->buffer_offset + e->src_offset +
+@@ -1196,7 +1200,36 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+          xd_image_state((struct xd_sampler_view *)ctx->fs_views[t], d.tex_state[t]);
+          d.sampler[t] = ctx->fs_samplers[t] ? ctx->fs_samplers[t] : XD_SAMPLER_NEAREST_CLAMP;
+       }
+-      util_dynarray_append(&ctx->draws, struct xd_draw, d);
++      /* instances: a draw each until the draw command's instance count is
++       * known (docs/MESA-G10.md "OpenGL ES 3.0"), with gl_InstanceID and the
++       * per-instance attributes' rows in its push constants */
++      for (unsigned inst = 0; inst < info->instance_count; ++inst) {
++         struct xd_draw di = d;
++         if (inst + 1 < info->instance_count) {
++            /* every copy holds its own references (released per draw) */
++            for (unsigned t = 0; t < di.ntex; ++t)
++               if (di.tex[t])
++                  p_atomic_inc(&di.tex[t]->reference.count);
++            if (di.ib)
++               p_atomic_inc(&di.ib->reference.count);
++         }
++         if (ctx->vs->gl_nir) {
++            for (unsigned a = 0; a < n; ++a) {
++               if (!divisor[a])
++                  continue;
++               const uint32_t row = info->start_instance + inst / divisor[a];
++               memcpy(di.vcb.data + 16 + 16 * a + 12, &row, 4);
++            }
++            if (ctx->vs->ul.inst >= 0)
++               memcpy(di.vcb.data + ctx->vs->ul.inst, &inst, 4);
++         }
++         util_dynarray_append(&ctx->draws, struct xd_draw, di);
++      }
++      if (!info->instance_count) {
++         for (unsigned t = 0; t < d.ntex; ++t)
++            pipe_resource_reference(&d.tex[t], NULL);
++         pipe_resource_reference(&d.ib, NULL);
++      }
+    }
+ }
+ 
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index d3f99e9..7da03c9 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -64,6 +64,8 @@ scan_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+       ul->l.face = 1;   /* marked */
+    if (intr->intrinsic == nir_intrinsic_load_ubo)
+       ul->l.ubo_ptr = 1;   /* marked */
++   if (intr->intrinsic == nir_intrinsic_load_instance_id)
++      ul->l.inst = 1;      /* marked */
+    if (intr->intrinsic != nir_intrinsic_load_uniform)
+       return false;
+    ul->size = MAX2(ul->size, uniform_end(intr, &direct));
+@@ -88,7 +90,15 @@ xd_gl_uniform_layout(nir_shader *nir)
+    ul.l.mem_ptr = 0;
+    ul.l.face = 0;
+    ul.l.ubo_ptr = 0;
++   ul.l.inst = 0;
+    nir_shader_intrinsics_pass(nir, scan_uniform, nir_metadata_all, &ul);
++   /* gl_InstanceID: a word (one draw per instance, xd_draw.c) */
++   if (ul.l.inst) {
++      ul.l.inst = ul.l.base;
++      ul.l.base += 16;
++   } else {
++      ul.l.inst = -1;
++   }
+    /* gl_FrontFacing: a word first */
+    if (ul.l.face) {
+       ul.l.face = ul.l.base;
+@@ -130,6 +140,13 @@ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+       nir_def_rewrite_uses_after(&intr->def, f);
+       return true;
+    }
++   /* gl_InstanceID: the draw's (each instance is a draw of its own) */
++   if (intr->intrinsic == nir_intrinsic_load_instance_id && ul->l.inst >= 0) {
++      b->cursor = nir_before_instr(&intr->instr);
++      nir_def_replace(&intr->def, nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0),
++                                                         .base = ul->l.inst, .range = 4));
++      return true;
++   }
+    /* a uniform buffer: its address and size from the table, the offset
+     * kept inside the buffer; an unbound or too small buffer (size 0)
+     * reads the table itself, so the GPU never faults */
+@@ -274,8 +291,12 @@ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+                                           .range = 8);
+    nir_def *stride = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 16 + 16 * a + 8,
+                                             .range = 4);
+-   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul(b, pulled_vertex(b, vl->index_size),
+-                                                           stride)));
++   /* a per-instance attribute: the row the draw sets (instance / divisor) */
++   nir_def *row = vl->per_instance >> a & 1
++                     ? nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0),
++                                              .base = 16 + 16 * a + 12, .range = 4)
++                     : pulled_vertex(b, vl->index_size);
++   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul(b, row, stride)));
+    nir_def *c[4];
+ 
+    assert(intr->def.bit_size == 32 && nir_src_as_uint(intr->src[0]) == 0);
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+index 1cc65ba..7f33957 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.h
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -28,6 +28,8 @@ struct xd_vertex_layout {
+    bool points;                   /* a point draw: the vertex writes its size (1.0) */
+    uint16_t unaligned;            /* attributes whose address or stride is not 4-byte
+                                    * aligned: read byte by byte */
++   uint16_t per_instance;         /* attributes read per instance (a divisor): their row
++                                   * is the u32 at push 16 + 16 * i + 12, set per draw */
+    uint64_t fs_locs;              /* the fragment shader's varyings (bit = location -
+                                    * VARYING_SLOT_VAR0): the vertex shader's others are
+                                    * dropped */
+@@ -68,6 +70,7 @@ struct xd_uniform_layout {
+    int mem_ptr;     /* push offset of the uniforms' memory address, or -1: all pushed */
+    int face;        /* push offset of the front-face word (XD_FACE_*), or -1 */
+    int ubo_ptr;     /* push offset of the uniform buffers' table address, or -1 */
++   int inst;        /* push offset of gl_InstanceID (u32, set per draw), or -1 */
+ };
+ /* the uniform buffers' table in the pass's uniform memory: per constant
+  * buffer index, its GPU address (u64) and size in bytes (u32), 16 bytes */
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index c7342a6..6673751 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -314,6 +314,9 @@ xd_init_caps(struct xd_screen *screen)
+                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN);
+    caps->supported_prim_modes_with_restart = 0;
+    caps->max_vertex_buffers = 16;
++   /* instancing: a draw per instance (xd_draw.c) */
++   caps->vs_instanceid = true;
++   caps->vertex_element_instance_divisor = true;
+    caps->max_vertex_element_src_offset = 2047;
+    caps->packed_uniforms = true;
+    /* gl_FrontFacing as load_front_face (sr62), gl_PointCoord as
+-- 
+2.54.0 (Apple Git-157)
+
