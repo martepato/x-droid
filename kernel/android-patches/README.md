@@ -4,7 +4,9 @@ Applied in order by `scripts/build/build-lineage.sh` on top of the kernel
 commit pinned in `pins.env` (`ANDROID_LINUX_COMMIT`, OrchardLinux's tree).
 0001-0004 are the patches the snowcastle device tree asks for; they are kept
 here instead of downloaded because the upstream copies track a different
-mainline and do not apply as-is. 0005-0009 are ours, for Orchard's 7.3 tree.
+mainline and do not apply as-is. 0005-0010 and 0013-0015 are ours, for
+Orchard's 7.3 tree; 0011 and 0012 are Orchard patches newer than our pin
+(Wi-Fi, `docs/WIFI.md`).
 
 | Patch | Why Android needs it | Source |
 | --- | --- | --- |
@@ -18,8 +20,15 @@ mainline and do not apply as-is. 0005-0009 are ours, for Orchard's 7.3 tree.
 | 0008 the A11 GPU's device-tree nodes | The GPU node (`apple,t8015-gpu`) and its coprocessor's mailbox for the A11 GPU driver, the external module `powervr-t8015` (`kernel/powervr-t8015`, built and loaded by snowcastle patch 0004) | ours: the nodes of phase 1's `kernel/phase1-patches/0001` and `0009`, without the boot-test node |
 | 0009 the GPU's performance-state table | An empty `operating-points-v2` table on the GPU node and a `gpu` alias: m1n1 fills the table at boot from the Apple device tree's `sgx` `perf-states` (`kboot_gpu.c`, `dt_set_gpu_pstates()`), so the driver knows the GPU's performance states (phase-1 patch 0052, `apple_perf_state`). | ours |
 | 0010 log charger events | A DCSD cable sometimes leaves the SMC sending three charger events every 6 s (charger online, battery charging) until it is replugged. The driver logs each SMC power event with CHIS, CHNC, AC-i, AC-n and B0AC, at most 20 lines a minute, so the next cycle shows what the SMC reports. See `docs/POWER.md` | ours |
+| 0011 T8015 DART | Wi-Fi: the DART in front of the Wi-Fi's PCIe port (`dart-apcie3`, `apple,t8015-dart`) was driven with the S5L8960X register layout, so `translation setup for streams 1 failed: -5` in every boot and all Wi-Fi DMA blocked. Gives it its own hardware data, the T8020-like layout of iOS's `AppleT8015DART`, and the reload path the H9P PCIe driver calls for the port. See `docs/WIFI.md` | OrchardLinux/orchard `kernel/patches/drivers/iommu/0016` (Orchard commit `b1dada0`, PR #251, from iPhOmarchy, by Dugs), unchanged; tested there on the iPhone 8 Plus only |
+| 0012 brcmfmac BCM4357 | Wi-Fi: brcmfmac did not know the chip (`14e4:440a`). Chip ID 0x4357, RAM base 0x170000, the random seed, firmware `brcmfmac4357-pcie`, and no OTP read (reading the OTP shadow resets the SoC) | OrchardLinux/orchard `kernel/patches/drivers/wifi/0019` (Orchard commit `26291fa`, PR #252, by Dugs), unchanged |
+| 0013 Wi-Fi module name and `wifi0` alias | Wi-Fi: `brcm,board-type = "apple,herculesk"` (the ADT's module) so brcmfmac asks for `brcm/brcmfmac4357-pcie.apple,herculesk.*`, and the alias m1n1 needs to pass the MAC address and the unit's calibration | ours, as Orchard's D21 change |
+| 0014 Bluetooth on uart1 | Bluetooth: `serial1` (ADT uart1) in `t8015.dtsi`; for the D221 its pins, RTS/CTS, the `hci_bcm` serdev child at 3 Mbit/s (BT_REG_ON SMC GPIO 9, BT_WAKE AP GPIO 2) and the `bluetooth0` alias m1n1 needs for the device address and calibration. RX/CTS pins are inferred. See `docs/BLUETOOTH.md` | ours |
+| 0015 btbcm: BCM4357B1 default address | Bluetooth: Apple's BCM4357B1 Patchram sets 43:47:B1:00:1F:AC; marked invalid, `hci_bcm` takes the unit's address from the device tree instead | ours |
 
-When `ANDROID_LINUX_COMMIT` moves, re-check that all seven still apply.
+When `ANDROID_LINUX_COMMIT` moves, re-check that all of them still apply
+(OrchardLinux/linux's newer main has 0012 as `837d69f`, and per Orchard
+PR #251 probably 0011 too: drop what the new base already has).
 
 ## 0005: PID 1's filesystem state
 

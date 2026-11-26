@@ -1,14 +1,97 @@
 # Wi-Fi
 
-**Status (2026-11-26): research only, nothing changed yet.** The Wi-Fi chip
-already shows up on the PCIe bus in every Android boot, but no driver binds:
-brcmfmac does not know the chip, and the DART in front of it blocks all DMA.
-The two pieces that fix this exist since today (2026-11-26) as Orchard
-patches for the iPhone 8 Plus, which has the same chip and the same SoC. We
-did not write a driver and should not need to. This note says what the
-hardware is, what is missing, and the steps to get there.
+**Status (2026-11-26): implemented, not yet tested on the phone.** The
+Wi-Fi chip already shows up on the PCIe bus in every Android boot, but no
+driver binds: brcmfmac does not know the chip, and the DART in front of it
+blocks all DMA. The two pieces that fix this exist since today (2026-11-26)
+as Orchard patches for the iPhone 8 Plus, which has the same chip and the
+same SoC; they are now in our kernel patches together with the device-tree
+change and a firmware step. See
+[Implemented (not yet tested on the phone)](#implemented-not-yet-tested-on-the-phone).
+We did not write a driver. The rest of this note says what the hardware is,
+what was missing, and the plan the implementation follows.
 
 PLAN.md guessed "BCM4357 over PCIe, brcmfmac". That is correct.
+
+## Implemented (not yet tested on the phone)
+
+Done on 2026-11-26; compiled on the Mac, never booted.
+
+- **Kernel** (`kernel/android-patches/`, README there):
+  - 0011 T8015 DART: Orchard's `drivers/iommu/0016` (PR #251), unchanged.
+    Its register offsets were not re-derived from iOS's `AppleT8015DART`
+    here; they are the D21-tested ones.
+  - 0012 brcmfmac BCM4357: Orchard's `drivers/wifi/0019` (PR #252),
+    unchanged (chip 0x4357, PCI ID 0x440a, RAM base 0x170000, `WCC_SEED`,
+    no OTP read).
+  - 0013 D221 device tree: `brcm,board-type = "apple,herculesk"` on
+    `wifi0` and a `wifi0` alias (in `t8015-d221.dts`), so m1n1 passes the
+    MAC address, `brcm,cal-blob` and the antenna SKU.
+  - Compile check (Mac, LLVM, the Android build's `.config`, also `W=1`):
+    `apple-dart.o`, all of `brcmfmac/` and `t8015-d221.dtb` build without
+    errors or new warnings; the dtb has the alias and the board type.
+- **Firmware:** `scripts/host/brcm-firmware.py` reads `herculesk.trx`,
+  `.clmb`, `.txcb` and the Murata (`m-5.3`) and USI (`u-6.1`) NVRAMs out of
+  the pinned IPSW's root filesystem with Orchard's range reader (about
+  22 MB of the 6 GB; `--dmg .cache/ios/os.dmg` reads a local copy
+  instead), checks them against Orchard's d221 recipe and the
+  `BRCM_WIFI_*` hashes in `pins.env`, and writes `firmware/brcm/`
+  (git-ignored): `brcmfmac4357-pcie.apple,herculesk.{bin,clm_blob,txcap_blob}`,
+  `...-GINS-m-5.3.txt`, `...-GINS-u-6.1.txt`, and
+  `brcmfmac4357-pcie.apple,herculesk.txt`, a copy of the NVRAM of
+  `BRCM_MODULE_VENDOR` (`murata` by default, as on the D21; `usi` for the
+  other module; open question 1). Tested on the Mac both ways (remote and
+  local image): all hashes match.
+- **Build:** `build-lineage.sh`'s TOOLS step runs it and copies the files
+  into snowcastle's `prebuilts/firmware/brcm/`, which ends up in
+  `vendor.img` as `/vendor/firmware/brcm/`. snowcastle patch 0015 keeps
+  them out of the boot and recovery ramdisks (brcmfmac loads from
+  `vendor_dlkm`). These are Apple's files: images built with them must
+  never be published.
+- Nothing else on the Android side (no HAL, no rc change).
+
+### First test
+
+On the build machine (for a USI module: `BRCM_MODULE_VENDOR=usi` in front):
+
+```
+STEP_SYNC=0 scripts/build/build-lineage.sh
+```
+
+Copy `out/android/` to the Mac. The kernel modules and the firmware are in
+`vendor_dlkm.img` and `vendor.img`, which `android-update.sh` cannot
+replace, so they go through iOS (`docs/ANDROID-BUILD.md`). With Android
+running, `adb reboot` first, then from the repo on the Mac:
+
+```
+.cache/bin/palera1n -l
+scripts/host/ios-ssh.sh 'cat > /private/preboot/android/vendor.img' < out/android/vendor.img
+scripts/host/ios-ssh.sh 'cat > /private/preboot/android/vendor_dlkm.img' < out/android/vendor_dlkm.img
+scripts/host/ios-ssh.sh 'ls -l /private/preboot/android/'
+ls -l out/android/vendor.img out/android/vendor_dlkm.img
+MODE=android scripts/host/boot.sh
+```
+
+Then on the serial console:
+
+```
+dmesg | grep -i -E 'dart|h9p|0000:01:00|brcmf|ieee80211'
+lsmod | grep -E 'brcmfmac|cfg80211'
+ls /sys/class/net
+cat /sys/firmware/devicetree/base/soc/pcie@610000000/pci@3,0/wifi@0,0/brcm,board-type
+ls -l /sys/firmware/devicetree/base/soc/pcie@610000000/pci@3,0/wifi@0,0/brcm,cal-blob
+ls -l /sys/firmware/devicetree/base/soc/pcie@610000000/pci@3,0/wifi@0,0/local-mac-address
+cmd wifi set-wifi-enabled enabled
+cmd wifi start-scan; sleep 5; cmd wifi list-scan-results
+cmd wifi connect-network <ssid> wpa2 <passphrase>
+cmd wifi status
+ping -c 3 8.8.8.8
+dmesg | grep -i -E 'brcmf.*(trap|halted|fail)'
+```
+
+Success and failure signs are listed under "First test" in the plan below.
+Never copy `brcm,cal-blob`'s bytes or the MAC address into notes or logs
+that go into git.
 
 ## What the hardware is
 

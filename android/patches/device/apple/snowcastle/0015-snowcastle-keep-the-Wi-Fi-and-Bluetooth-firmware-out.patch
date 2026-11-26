@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 23:50:37 +0100
+Subject: [PATCH] snowcastle: keep the Wi-Fi and Bluetooth firmware out of the
+ ramdisks
+
+x-droid's build now also puts the iPhone X's Wi-Fi and Bluetooth
+firmware into prebuilts/firmware/brcm/ (brcmfmac4357-pcie.apple,herculesk.*
+and BCM.apple,d221*.hcd, about 1.5 MB). Like everything there, it was
+copied into the vendor image, the boot ramdisk and the recovery ramdisk.
+brcmfmac and hci_uart are modules from vendor_dlkm that load once
+/vendor is mounted, where /vendor/firmware/brcm/ has the files, so the
+ramdisk copies only made every boot payload, which travels over USB at
+each boot, and recovery larger. The ramdisks keep prebuilts/firmware/apple/
+(the touch firmware first-stage init's touch module needs, and the GPU
+firmware); the vendor image keeps everything.
+---
+ device.mk | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/device.mk b/device.mk
+index 8d8503c..4183fac 100644
+--- a/device.mk
++++ b/device.mk
+@@ -190,13 +190,16 @@ PRODUCT_COPY_FILES += \
+     frameworks/native/data/etc/handheld_core_hardware.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/handheld_core_hardware.xml
+ 
+ # Ramdisk
++# Only apple/: what first-stage init's modules (touch) need before the vendor
++# image is mounted. The Wi-Fi/Bluetooth files in brcm/ are for modules from
++# vendor_dlkm and stay out of the boot payload.
+ PRODUCT_COPY_FILES += \
+-    $(call find-copy-subdir-files,*,$(DEVICE_PATH)/prebuilts/firmware/,$(TARGET_COPY_OUT_RAMDISK)/vendor/firmware/) \
++    $(call find-copy-subdir-files,*,$(DEVICE_PATH)/prebuilts/firmware/apple/,$(TARGET_COPY_OUT_RAMDISK)/vendor/firmware/apple/) \
+     $(DEVICE_PATH)/configs/fstab/fstab.$(SNOWCASTLE_PARTITION_SCHEME):$(TARGET_COPY_OUT_RAMDISK)/fstab.$(SNOWCASTLE_PARTITION_SCHEME)
+ 
+ # Recovery
+ PRODUCT_COPY_FILES += \
+-    $(call find-copy-subdir-files,*,$(DEVICE_PATH)/prebuilts/firmware/,$(TARGET_COPY_OUT_RECOVERY)/root/vendor/firmware/) \
++    $(call find-copy-subdir-files,*,$(DEVICE_PATH)/prebuilts/firmware/apple/,$(TARGET_COPY_OUT_RECOVERY)/root/vendor/firmware/apple/) \
+     $(DEVICE_PATH)/configs/init/init.recovery.snowcastle.rc:$(TARGET_COPY_OUT_RECOVERY)/root/init.recovery.snowcastle.rc
+ 
+ # Shipping API level
+-- 
+2.54.0 (Apple Git-157)
+

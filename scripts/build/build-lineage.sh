@@ -57,6 +57,10 @@ DISPLAY_STACK="${DISPLAY_STACK:-drm}"  # drm or framebuffer (snowcastle's SNOWCA
 # A11 GPU driver (snowcastle's SNOWCASTLE_GPU, patch 0005; mesa/patches on
 # external/mesa; needs DISPLAY_STACK=drm)
 GPU_STACK="${GPU_STACK:-angle}"
+# The phone's Wi-Fi/Bluetooth module vendor, murata or usi: which NVRAM and
+# Bluetooth Patchram go under the names brcmfmac and btbcm load
+# (scripts/host/brcm-firmware.py; docs/WIFI.md, open question 1)
+export BRCM_MODULE_VENDOR="${BRCM_MODULE_VENDOR:-murata}"
 STEP_BUILD="${STEP_BUILD:-1}"     # breakfast + m snow
 STEP_COLLECT="${STEP_COLLECT:-1}" # copy results to out/android/, assemble payloads
 FORCE="${FORCE:-0}"               # 1 = continue despite too little disk or RAM
@@ -320,8 +324,9 @@ if [ "$STEP_TOOLS" = 1 ]; then
   [ -d "$DEVICE_DIR" ] || die "$DEVICE_DIR is missing; run with STEP_SYNC=1 first"
   # All of these paths are git-ignored by the device tree. The tools are
   # compiled into the Android images and run on the phone at boot, where they
-  # extract firmware from the phone's own iOS install. Apart from the touch
-  # and GPU firmware below, nothing of Apple's is downloaded or packed here.
+  # extract firmware from the phone's own iOS install. Apart from the touch,
+  # GPU, Wi-Fi and Bluetooth firmware below, nothing of Apple's is
+  # downloaded or packed here.
 
   fetch_at "$DEVICE_DIR/utilities/hKernelFWExtractor/hKernelFWExtractor" \
     "$HKFWEXTRACTOR_REPO" "$HKFWEXTRACTOR_COMMIT" recursive
@@ -335,7 +340,7 @@ if [ "$STEP_TOOLS" = 1 ]; then
   [ "$got" = "$HCDPACK_SHA256" ] || die "hcdpack.c hash $got does not match pin"
   cp "$CACHE_DIR/projectsandcastle/hcdpack/hcdpack.c" "$DEVICE_DIR/utilities/hcdpack/hcdpack.c"
 
-  # The exceptions, both from the IPSW that Orchard's recipe pins (iOS
+  # The exceptions, all from the IPSW that Orchard's recipe pins (iOS
   # 16.7.16) and put into snowcastle's prebuilts/firmware/ (git-ignored),
   # which goes into the vendor image and the boot ramdisk as
   # /vendor/firmware/ (patch 0006 adds that to the firmware search list).
@@ -368,6 +373,20 @@ if [ "$STEP_TOOLS" = 1 ]; then
   got="$(sha256sum "$gpu_fw" | cut -d' ' -f1)"
   [ "$got" = "$GPU_FIRMWARE_SHA256" ] || die "GPU firmware hash $got does not match pin"
   cp "$gpu_fw" "$DEVICE_DIR/prebuilts/firmware/apple/gfx-t8015.bin"
+  # - The BCM4357B1's Wi-Fi firmware, CLM/TxCap blobs and NVRAMs (from the
+  #   AppleBCMWLAN DriverKit extension) and its Bluetooth Patchram (from
+  #   /usr/sbin/BlueTool), read from the IPSW's root filesystem image and
+  #   checked against the BRCM_* hashes in pins.env (docs/WIFI.md,
+  #   docs/BLUETOOTH.md). The script fetches nothing when firmware/brcm/
+  #   already has them. BRCM_MODULE_VENDOR (murata, the default, or usi)
+  #   picks the NVRAM and Patchram installed under the names brcmfmac and
+  #   btbcm load. They go into the vendor image only (snowcastle 0015):
+  #   brcmfmac and hci_uart load from vendor_dlkm, after /vendor is up.
+  python3 "$REPO_DIR/scripts/host/brcm-firmware.py" \
+    || die "Wi-Fi/Bluetooth firmware: scripts/host/brcm-firmware.py failed"
+  mkdir -p "$DEVICE_DIR/prebuilts/firmware/brcm"
+  cp "$REPO_DIR"/firmware/brcm/brcmfmac4357-pcie.apple,herculesk* \
+    "$REPO_DIR"/firmware/brcm/BCM.apple,d221*.hcd "$DEVICE_DIR/prebuilts/firmware/brcm/"
 
   ipsw_tgz="$CACHE_DIR/$(basename "$IPSW_URL")"
   [ -f "$ipsw_tgz" ] || curl -fsSL -o "$ipsw_tgz" "$IPSW_URL"

@@ -1,16 +1,81 @@
 # Bluetooth
 
-**Status (2026-11-26): research only, nothing built or tested.** Bluetooth
-does not work. Android's Bluetooth HAL is already in the image and running,
-but the kernel has no `hci0` for it: the device tree has no node for the
-Bluetooth UART. `docs/POWER.md` reports that the Bluetooth app crashes now and
-then. Most of what we need already exists: the kernel driver (`hci_uart` +
-`hci_bcm`), the m1n1 code that passes calibration and the device address, a
-firmware extractor (Orchard), and the Android HAL. The missing pieces are a
-UART node, a Bluetooth node, one `btbcm` table entry and a firmware step.
+**Status (2026-11-26): implemented, not yet tested on the phone.** Until
+now Bluetooth did not work: Android's Bluetooth HAL is in the image and
+running, but the kernel had no `hci0` for it because the device tree had no
+node for the Bluetooth UART. `docs/POWER.md` reports that the Bluetooth app
+crashes now and then. The kernel driver (`hci_uart` + `hci_bcm`), the m1n1
+code that passes calibration and the device address, and the Android HAL
+already existed; the UART node, the Bluetooth node, one `btbcm` table entry
+and a firmware step are now added. See
+[Implemented (not yet tested on the phone)](#implemented-not-yet-tested-on-the-phone).
 
 The chip is shared with Wi-Fi (`docs/WIFI.md` covers that side). See
 [What Bluetooth shares with Wi-Fi](#what-bluetooth-shares-with-wi-fi).
+
+## Implemented (not yet tested on the phone)
+
+Done on 2026-11-26; compiled on the Mac, never booted.
+
+- **Kernel** (`kernel/android-patches/`, README there):
+  - 0014 device tree: `serial1: serial@22e604000` in `t8015.dtsi`
+    (`"apple,t8015-uart", "apple,t8010-uart", "apple,s5l-uart"`, AIC 283,
+    `clkref`, `ps_uart1`, disabled); in `t8015-d221.dts` the pin group
+    `APPLE_PINMUX(211..214, 1)`, `&serial1` with `uart-has-rtscts`, and
+    the child `bluetooth` (`"apple,d221-bcm4357b1-bt", "brcm,bcm4345c5"`,
+    `current-speed = <115200>`, `max-speed = <3000000>`,
+    `shutdown-gpios = <&smc_gpio 9 GPIO_ACTIVE_HIGH>`,
+    `device-wakeup-gpios = <&pinctrl_ap 2 GPIO_ACTIVE_HIGH>`), plus the
+    aliases `serial1` (so it is `ttySAC1`) and `bluetooth0` (for m1n1). The
+    ADT check behind the pins: uart1 names TX 211 and RTS 213, uart4 TX 215
+    and RTS 217, and no ADT function uses 212 or 214; RX 212/CTS 214 stay
+    inferred.
+  - 0015 `btbcm`: 43:47:B1:00:1F:AC (the Patchram's default address) is
+    marked invalid, so `hci_bcm` uses m1n1's `local-bd-address`.
+  - No `hci_bcm` C change: the `brcm,bcm4345c5` fallback matches.
+  - Compile check (Mac, LLVM, the Android build's `.config`, also `W=1`):
+    `btbcm.o`, `hci_bcm.o` and `t8015-d221.dtb` build without errors or
+    new warnings; the dtb has both aliases and the node.
+- **Firmware:** `scripts/host/brcm-firmware.py` (shared with Wi-Fi) reads
+  `/usr/sbin/BlueTool` out of the pinned IPSW's root filesystem (Orchard's
+  range reader, or `--dmg .cache/ios/os.dmg`), checks it against
+  `BRCM_BLUETOOL_SHA256`, cuts out both Hercules Patchram streams with
+  Orchard's `bluetool-hcd@1` step, checks them against
+  `BRCM_BT_HCD_MURATA_SHA256`/`_USI_SHA256` (`pins.env`, the hashes in the
+  table below), and writes `firmware/brcm/BCM.apple,d221-MUR.hcd`,
+  `-USI.hcd` and `BCM.apple,d221.hcd`, the name `btbcm` asks for, a copy
+  of `BRCM_MODULE_VENDOR`'s (`murata` by default; set it to `usi` for a USI
+  module, the same setting picks the Wi-Fi NVRAM). Tested on the Mac: the
+  hashes match.
+- **Build:** the TOOLS step copies them into snowcastle's
+  `prebuilts/firmware/brcm/`, i.e. `/vendor/firmware/brcm/` in `vendor.img`
+  (snowcastle 0015 keeps them out of the ramdisks; `hci_uart` loads from
+  `vendor_dlkm`). Apple's code: images built with it must never be
+  published.
+- Nothing on the Android side: the default AIDL HAL is in the image.
+
+### First test
+
+Build and install exactly as in `docs/WIFI.md`, "First test" (one build
+carries both): `STEP_SYNC=0 scripts/build/build-lineage.sh` on the build
+machine, then `vendor.img` and `vendor_dlkm.img` through iOS and
+`MODE=android scripts/host/boot.sh`. Then on the serial console:
+
+```
+dmesg | grep -i -E 'bluetooth|hci|bcm|serial@22e604000|ttySAC1'
+lsmod | grep -E 'hci_uart|btbcm|bluetooth|rfkill'
+ls /sys/bus/serial/devices /sys/class/bluetooth
+ls /sys/firmware/devicetree/base/soc/serial@22e604000/bluetooth
+cat /sys/kernel/debug/bluetooth/hci0/identity /sys/kernel/debug/bluetooth/hci0/hci_version
+logcat -d | grep -i -E 'android.hardware.bluetooth|hci interface|bt_hci'
+cmd bluetooth_manager enable; sleep 3; dumpsys bluetooth_manager | head -40
+```
+
+Success: `BCM 'brcm/BCM.apple,d221.hcd' Patch`, the local name
+`BCM4357B1 Olympic Hercules-E Murata` (or `USI`), `hci0` with the unit's
+address (not 43:47:B1:00:1F:AC; the device-tree node has
+`local-bd-address`), and the HAL reporting the interface ready. Failure
+signs are under "First test" in the plan below.
 
 ## The hardware (from Apple's device tree)
 
