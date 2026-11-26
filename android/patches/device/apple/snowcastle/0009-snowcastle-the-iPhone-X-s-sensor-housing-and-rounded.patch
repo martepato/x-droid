@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 01:15:51 +0100
+Subject: [PATCH] snowcastle: the iPhone X's sensor housing and rounded corners
+ (D221)
+
+Android took the iPhone X's panel for a plain rectangle: the status bar
+was 28 dp (70 px) of the 90 px tall housing, its items sat high, the
+clock started inside the rounded corner, and content such as Settings'
+search bar began right at the housing's lower edge.
+
+Two static overlays, enabled only when ro.boot.x_droid_board is d221 (so
+the iPhone 8 and 8 Plus are unchanged):
+- framework: the housing as the display cutout (209 x 30 points at 3x,
+  627 x 90 px, with its rounded lower corners and the flares at the top
+  edge), a 132 px status bar (iOS's 44 points) so its items are centred
+  beside the housing and content starts clear of it, and the panel's
+  117 px (39 point) corners;
+- SystemUI: 50 px of padding at the corners, which keeps the status bar
+  items clear of the curve and puts the clock in the ear left of the
+  housing, about where iOS has it.
+---
+ device.mk                                     |  6 +++++
+ overlays/rro_overlays/Android.bp              | 25 +++++++++++++++++++
+ .../AndroidManifest.xml                       | 15 +++++++++++
+ .../res/values/config.xml                     | 24 ++++++++++++++++++
+ .../res/values/dimens.xml                     | 14 +++++++++++
+ .../AndroidManifest.xml                       | 15 +++++++++++
+ .../res/values/dimens.xml                     | 12 +++++++++
+ 7 files changed, 111 insertions(+)
+ create mode 100644 overlays/rro_overlays/Android.bp
+ create mode 100644 overlays/rro_overlays/SnowcastleD221FrameworkOverlay/AndroidManifest.xml
+ create mode 100644 overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml
+ create mode 100644 overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/dimens.xml
+ create mode 100644 overlays/rro_overlays/SnowcastleD221SystemUIOverlay/AndroidManifest.xml
+ create mode 100644 overlays/rro_overlays/SnowcastleD221SystemUIOverlay/res/values/dimens.xml
+
+diff --git a/device.mk b/device.mk
+index 3094c98..8d8503c 100644
+--- a/device.mk
++++ b/device.mk
+@@ -170,6 +170,12 @@ DEVICE_PACKAGE_OVERLAYS += \
+ PRODUCT_PACKAGES += \
+     MainlineGenericWifiOverlay
+ 
++# iPhone X (D221): the sensor housing and rounded corners; the overlays
++# enable themselves only on that board (ro.boot.x_droid_board)
++PRODUCT_PACKAGES += \
++    SnowcastleD221FrameworkOverlay \
++    SnowcastleD221SystemUIOverlay
++
+ ifneq ($(LINEAGE_BUILD),)
+ DEVICE_PACKAGE_OVERLAYS += \
+     $(DEVICE_PATH)/overlays/overlay-lineage
+diff --git a/overlays/rro_overlays/Android.bp b/overlays/rro_overlays/Android.bp
+new file mode 100644
+index 0000000..3f7bc0e
+--- /dev/null
++++ b/overlays/rro_overlays/Android.bp
+@@ -0,0 +1,25 @@
++//
++// SPDX-FileCopyrightText: The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++//
++
++// iPhone X (D221): the sensor housing ("notch") and the rounded corners.
++// Static overlays, enabled only when the x-droid boot payload says the
++// board is D221 (ro.boot.x_droid_board), so the iPhone 8 and 8 Plus keep
++// their plain status bar.
++
++runtime_resource_overlay {
++    name: "SnowcastleD221FrameworkOverlay",
++    manifest: "SnowcastleD221FrameworkOverlay/AndroidManifest.xml",
++    resource_dirs: ["SnowcastleD221FrameworkOverlay/res"],
++    vendor: true,
++    sdk_version: "current",
++}
++
++runtime_resource_overlay {
++    name: "SnowcastleD221SystemUIOverlay",
++    manifest: "SnowcastleD221SystemUIOverlay/AndroidManifest.xml",
++    resource_dirs: ["SnowcastleD221SystemUIOverlay/res"],
++    vendor: true,
++    sdk_version: "current",
++}
+diff --git a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/AndroidManifest.xml b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/AndroidManifest.xml
+new file mode 100644
+index 0000000..eb9cba6
+--- /dev/null
++++ b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/AndroidManifest.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++    SPDX-FileCopyrightText: The LineageOS Project
++    SPDX-License-Identifier: Apache-2.0
++-->
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    package="org.lineageos.overlay.snowcastle.d221.framework">
++    <application android:hasCode="false" />
++    <overlay
++        android:targetPackage="android"
++        android:isStatic="true"
++        android:priority="10"
++        android:requiredSystemPropertyName="ro.boot.x_droid_board"
++        android:requiredSystemPropertyValue="d221" />
++</manifest>
+diff --git a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml
+new file mode 100644
+index 0000000..3778843
+--- /dev/null
++++ b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml
+@@ -0,0 +1,24 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++    SPDX-FileCopyrightText: The LineageOS Project
++    SPDX-License-Identifier: Apache-2.0
++-->
++<resources>
++    <!-- The sensor housing, in pixels from the top centre of the 1125x2436
++         panel: 209 x 30 points at 3x (627 x 90 px) with rounded lower
++         corners, and the flares where it meets the top edge. -->
++    <string name="config_mainBuiltInDisplayCutout" translatable="false">
++        M -330,0
++        C -318,0 -313.5,6 -313.5,18
++        L -313.5,69
++        Q -313.5,90 -292.5,90
++        L 292.5,90
++        Q 313.5,90 313.5,69
++        L 313.5,18
++        C 313.5,6 318,0 330,0
++        Z
++    </string>
++    <string name="config_mainBuiltInDisplayCutoutRectApproximation" translatable="false">
++        M -330,0 L -330,90 L 330,90 L 330,0 Z
++    </string>
++</resources>
+diff --git a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/dimens.xml b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/dimens.xml
+new file mode 100644
+index 0000000..5e76a03
+--- /dev/null
++++ b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/dimens.xml
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++    SPDX-FileCopyrightText: The LineageOS Project
++    SPDX-License-Identifier: Apache-2.0
++-->
++<resources>
++    <!-- iOS's status bar on the iPhone X: 44 points (132 px), so its items
++         are centred beside the housing and content starts clear of it. -->
++    <dimen name="status_bar_height_portrait">132px</dimen>
++    <!-- The panel's corners: 39 points (117 px). -->
++    <dimen name="rounded_corner_radius">117px</dimen>
++    <dimen name="rounded_corner_radius_top">117px</dimen>
++    <dimen name="rounded_corner_radius_bottom">117px</dimen>
++</resources>
+diff --git a/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/AndroidManifest.xml b/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/AndroidManifest.xml
+new file mode 100644
+index 0000000..fcf5743
+--- /dev/null
++++ b/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/AndroidManifest.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++    SPDX-FileCopyrightText: The LineageOS Project
++    SPDX-License-Identifier: Apache-2.0
++-->
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    package="org.lineageos.overlay.snowcastle.d221.systemui">
++    <application android:hasCode="false" />
++    <overlay
++        android:targetPackage="com.android.systemui"
++        android:isStatic="true"
++        android:priority="10"
++        android:requiredSystemPropertyName="ro.boot.x_droid_board"
++        android:requiredSystemPropertyValue="d221" />
++</manifest>
+diff --git a/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/res/values/dimens.xml b/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/res/values/dimens.xml
+new file mode 100644
+index 0000000..62cee08
+--- /dev/null
++++ b/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/res/values/dimens.xml
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++    SPDX-FileCopyrightText: The LineageOS Project
++    SPDX-License-Identifier: Apache-2.0
++-->
++<resources>
++    <!-- Status bar items clear of the 117 px corners: at the items' height
++         (centred at 66 px in the 132 px bar) the corner's curve reaches
++         about 25 px in; 50 px puts the clock about where iOS has it, in the
++         ear left of the housing (x 0-232). -->
++    <dimen name="rounded_corner_content_padding">50px</dimen>
++</resources>
