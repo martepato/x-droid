@@ -544,11 +544,13 @@ Settings scrolls at about 43 fps, not 60.
   can run on top for GLES, and Android 16 devices' Vulkan requirements are
   met. This is a new driver, the largest item.
 - **GPU power management**: the GPU stays powered today.
-- **More display planes.** The display driver (`h10p`, `docs/GPU-DRIVER.md`
-  K3d) has one plane, so drm_hwcomposer cannot give app layers to the
-  hardware: SurfaceFlinger composes every frame on the GPU, which costs GPU
-  time and power each frame. iOS's pipe has more layers; their registers
-  would come from iOS, as the flip register did (K3c).
+- **Display layers.** The A11's pipe has two layers, the hardware's
+  limit (iOS refuses a third), and the display driver already offers both
+  (`docs/GPU-DRIVER.md` K3e: GenPipe 1 as a DRM overlay, used by
+  drm_hwcomposer). Left: the layer scaler (1/4x to 4x), straight and
+  premultiplied alpha, YUV on the overlay, and a check of the 2048-pixel
+  source line limit the driver does not make yet (`docs/DISPLAY-LAYERS.md`,
+  from iOS's kernelcache).
 
 ## Open questions
 
