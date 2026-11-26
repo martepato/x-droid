@@ -107,6 +107,23 @@ DFU/checkm8 boot over the same cable.
   CHIS, CHNC, AC-i, AC-n and B0AC (`charger event 0x71...` in dmesg, at most
   20 a minute), so the next cycle shows what the SMC reports.
 
+First log (2026-11-26, 20:10 boot, battery about 35%, DCSD cable). It is
+not a full cycle, but it shows what happens: setting full brightness
+(2047) at 63 s made the charger drop out, and it came back 5 s later.
+
+| t | event | CHIS | CHNC | B0AC |
+| --- | --- | --- | --- | --- |
+| 63.0 s | 0x71010100 | 0 (offline) | 0x80 (no charger) | -1066 mA |
+| 68.0 s | 0x71010101 | 1 | 0x80 | -531 mA |
+| 68.0 s | 0x71060000 | 1 | 0 | -531 mA |
+
+So under a high draw the cable's USB supply sags and the charger cuts
+out, retrying after about 5 s. At low battery during early boot that
+repeats, which matches the cycle's timing. AC-i and AC-n do not exist on the
+A11's SMC (reads fail with -5), so its input current limit cannot be
+seen this way. Unconfirmed guess: a replug resets a limit that the
+charger had set too high for the port.
+
 ## Plan, by expected gain
 
 1. **CPU idle**, in steps that each stand alone:
