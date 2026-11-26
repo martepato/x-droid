@@ -119,8 +119,8 @@ if [ ! -f "$D/build/build.ninja" ]; then
     -DGLES3_INCLUDE_PATH="$REPO/.cache/mesa-lineage/src/include" \
     -DPython3_EXECUTABLE="$REPO/$D/venv/bin/python" >/dev/null
 fi
-log "build deqp-gles2"
-/opt/homebrew/bin/ninja -C "$D/build" deqp-gles2 | tail -1
+log "build deqp-gles2, deqp-gles3"
+/opt/homebrew/bin/ninja -C "$D/build" deqp-gles2 deqp-gles3 | tail -1
 
 log "package"
 P=$D/pkg
@@ -128,6 +128,11 @@ rm -rf "$P"; mkdir -p "$P"
 "$LLVM/llvm-strip" -o "$P/deqp-gles2" "$D/build/modules/gles2/deqp-gles2"
 cp -R "$D/build/modules/gles2/gles2" "$P/"
 cp "$D/src/external/openglcts/data/gl_cts/data/mustpass/gles/aosp_mustpass/main/gles2-main.txt" "$P/"
+# GLES 3 (docs/MESA-G10.md "OpenGL ES 3.0"): run with MESA_GLES_VERSION_OVERRIDE=3.0
+# until the driver offers ES 3.0 itself
+"$LLVM/llvm-strip" -o "$P/deqp-gles3" "$D/build/modules/gles3/deqp-gles3"
+cp -R "$D/build/modules/gles3/gles3" "$P/"
+cp "$D/src/external/openglcts/data/gl_cts/data/mustpass/gles/aosp_mustpass/main/gles3-main.txt" "$P/"
 cp tools/deqp/deqp-run.sh "$P/"
 "$S/cc-aarch64-musl-dyn" -O1 -g -shared -o "$P/crashtrace.so" tools/deqp/crashtrace.c
 tar czf "$D/deqp.tar.gz" -C "$P" .

@@ -1,9 +1,10 @@
 #!/bin/sh
 # Run a dEQP case list on the phone, surviving crashes and GPU hangs:
 #
-#   sh deqp-run.sh LIST [OUTDIR]       (in the directory with deqp-gles2)
+#   sh deqp-run.sh LIST [OUTDIR]       (in the directory with deqp-gles2/3)
 #
-# deqp-gles2 runs the remaining cases; its log (TestResults.qpa) gives each
+# deqp-gles2 (deqp-gles3 for a list of dEQP-GLES3 cases) runs the
+# remaining cases; its log (TestResults.qpa) gives each
 # finished case's status. A case that began but did not finish crashed the
 # process (status Crash). After a render job failed, the kernel refuses that
 # process every later job (a client that hung the GPU): the run then stops
@@ -17,6 +18,9 @@ export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-/tmp/gl}
 # under Android (scripts/host/gl-android.sh) musl's loader runs the program:
 # LOADER="./ld-musl-aarch64.so.1 --library-path DIR"; empty on phase 1
 LOADER=${LOADER:-}
+# the suite the list's cases belong to
+DEQP=./deqp-gles2
+grep -q '^dEQP-GLES3\.' "$LIST" && DEQP=./deqp-gles3
 # deqp opens libEGL.so and libGLESv2.so by these names
 for l in libEGL.so.1 libGLESv2.so.2; do
   [ -e "${l%.*}" ] || ln -s "$l" "${l%.*}"
@@ -26,7 +30,7 @@ while [ -s "$OUT/remaining.txt" ]; do
   round=$((round + 1))
   rm -f "$OUT/log.qpa"
   # stderr through a watcher: the first failed render job ends the process
-  $LOADER ./deqp-gles2 --deqp-caselist-file="$OUT/remaining.txt" --deqp-log-filename="$OUT/log.qpa" \
+  $LOADER $DEQP --deqp-caselist-file="$OUT/remaining.txt" --deqp-log-filename="$OUT/log.qpa" \
     --deqp-surface-type=pbuffer --deqp-gl-config-name=rgba8888d24s8ms0 \
     --deqp-surface-width=256 --deqp-surface-height=256 --deqp-visibility=hidden \
     --deqp-log-images=disable --deqp-log-shader-sources=disable --deqp-log-flush=enable \
