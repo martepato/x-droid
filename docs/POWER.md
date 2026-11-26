@@ -1,6 +1,7 @@
 # Power on the iPhone X (Android)
 
-**Status (2026-11-26):** measured, not fixed. Left unplugged for a day with
+**Status (2026-11-26):** measured, not fixed; how iOS idles the cores is
+established (below). Left unplugged for a day with
 the display off, the phone ran warm and lost most of its charge.
 
 ## Measurements
@@ -46,12 +47,66 @@ device via USB" with a sound (the media decoder) and the vibration motor,
 and SystemUI animated. That is the cable or its port, not the idle drain:
 unplugged, the USB controller reads `not attached`.
 
+## How iOS idles the A11's cores (2026-11-26)
+
+From Apple's open-source XNU (xnu-6153.141.1, xnu-7195.141.2, xnu-12377.1.9),
+m1n1 at our pin, Asahi's kernel and Orchard's tree; the A11-specific chip
+headers (T8015.h, H10.h) were never published:
+- **Our cores never power down.** `SYS_IMP_APL_CYC_OVRD` bits 24-25 are
+  the core's power-down permission (XNU `apple_arm64_regs.h`: 2 =
+  `ok2pwrdn_force_up`, 3 = `ok2pwrdn_force_down`, bit 0 `disWfiRetn`).
+  m1n1 sets 2 on the A11 (`chickens.c`), so every idle core stays powered
+  and only clock-gated.
+- **iOS idles in a plain WFI** with the field at its reset value
+  (`cpu.c` `cpu_idle`; `force_down` is written only for CPU offline and
+  system sleep in `arm64_prepare_for_sleep`, `force_up` only for the
+  `wfi=2` debug boot-arg). The hardware then power-gates idle A11 cores:
+  XNU has an A11 P-core workaround for a prefetcher bug that "can prevent
+  the core from power-gating" in idle (toggling `HID10.DisHwpGups` before
+  WFI), and a "resume from non-retention WFI, called from the reset
+  vector" path.
+- **A power-gated A11 core loses all its state** (m1n1 `utils.c`: "A7 -
+  A11 does not support state retention across deep WFI i.e. CPU always
+  ends up at rvbar"). It restarts at its reset vector (IORVBAR), and XNU
+  re-applies every errata and tuning bit, rebuilds the MMU state and
+  restores the saved context (`start.s` `reset_vector` -> `resume_idle_cpu`
+  -> `start_cpu` -> `cpu_idle_exit`). Asahi's M1 idle state does not carry
+  over: it relies on M1's state retention across deep WFI.
+- **Cluster power-down** (`ACC_OVRD` / `ACC_EBLK_OVRD`: `enDeepSleep`,
+  `ok2PwrDnSRM`, `ok2TrDnLnk`, `ok2PwrDnCPM`) appears only on the system
+  sleep path, as in m1n1's `cpu_sleep(true)`.
+- **Today a core that powered down would be lost**: m1n1 points each
+  secondary's IORVBAR at its own spin loop, so such a core would restart
+  in m1n1, not in Linux.
+- Orchard's `drivers/cpuidle/cpuidle-apple.c` (in our tree, not enabled in
+  the Android kernel config) offers plain WFI twice, for suspend-to-idle
+  only.
+
 ## Plan, by expected gain
 
-1. **CPU idle**: find how iOS puts the A11's cores to sleep (the WFI mode
-   and retention bits, cluster power-down; m1n1's `deep_wfi()` in `smp.c`
-   for the other chips) and add idle states. Largest expected gain; needs
-   kernel work and reboots to test.
+1. **CPU idle**, in steps that each stand alone:
+   1. *Measure the gain first, with no resume code*: m1n1 parks chosen
+      secondary cores in its deep sleep (`smp_stop_secondaries(true)`)
+      before booting Linux, which then never sees them (kboot drops dead
+      CPUs from the device tree). Parking both P-cores shows a whole
+      cluster powered down, parking E-cores 1-3 core power-down;
+      `current_now` against today's 361 mA. An m1n1 change and one boot.
+   2. *A resume path*: each core's IORVBAR pointing at a stub that
+      re-applies m1n1's A11 setup (`init_t8015_*`, the CYC_OVRD fields,
+      `ACC_CFG` branch-predictor sleep, the fast-IPI setup) and jumps to
+      Linux's `cpu_resume`; best done in m1n1 (a per-CPU resume address
+      next to its spin table, its reset code kept reserved), so the errata
+      bits live in one place.
+   3. *A power-down idle state* in `cpuidle-apple` for t8015:
+      `cpu_pm_enter()`, then `cpu_suspend()` whose finisher toggles
+      `HID10.DisHwpGups` on P-cores, sets CYC_OVRD's power-down field to 3
+      (IRQ/FIQ left enabled), `dsb; wfi`, and sets it back to 2 if the core
+      did not power down. CPU0 first left out.
+   Risks: a locked or wrong IORVBAR loses the core; a missing errata bit
+   after reset can corrupt silently; spurious wakes (XNU's T8015 entry
+   carries `BROKEN_FRIGGING_SLEEP`); the core's timer and AIC fast-IPI state
+   after a reset. Unknown: whether an A11 core's own timer wakes it from
+   power-down, and what decides when iOS's hardware gates.
 2. **The GPU off when idle**: Fender state 0 after a short idle, back up
    before the next job (Orchard's notes: the A10 firmware still answers in
    state 0). A driver change, like devfreq (phase-1 patch 0054).
