@@ -82,6 +82,31 @@ headers (T8015.h, H10.h) were never published:
   the Android kernel config) offers plain WFI twice, for suspend-to-idle
   only.
 
+## Charger events from the DCSD cable (2026-11-26)
+
+Since the battery ran flat on 2026-11-26, every Android boot over the DCSD
+cable (3 of 3; none in the 9 logged boots before) has stopped in first-stage
+init. From about 13 s in, the SMC sends three charger events every 6 s: two
+together, one a second later, then 4.95 s quiet. `macsmc-power` makes a
+power_supply `change` uevent for the battery and the AC supply on each one.
+First-stage ueventd waits for 5 s without uevents, so it never ended.
+Unplugging the cable for a few seconds ended the cycle each time.
+
+Once booted (19%, cable replugged), 40 samples over 20 s showed `online` 1
+throughout, `status` Charging, 190-500 mA into the battery at 3.75-3.78 V,
+and no uevents at all in 30 s. So the charger is not dropping out. Something
+the SMC reports keeps changing, and replugging resets it. Which event ID it
+sends and what changes is not known yet. Guesses: the input-current limit
+renegotiated against a 500 mA USB port, or port state left by the
+DFU/checkm8 boot over the same cable.
+
+- `device/mainline/generic` patch 0001: power_supply `change` uevents no
+  longer restart first-stage ueventd's 5 s wait, so the boot goes on with
+  the cycle running.
+- Android kernel patch 0010: `macsmc-power` logs each SMC power event with
+  CHIS, CHNC, AC-i, AC-n and B0AC (`charger event 0x71...` in dmesg, at most
+  20 a minute), so the next cycle shows what the SMC reports.
+
 ## Plan, by expected gain
 
 1. **CPU idle**, in steps that each stand alone:
