@@ -398,8 +398,9 @@ static int pvr_apple_set_perf_state(struct pvr_apple *apple, u32 state)
 		err = pvr_apple_request_power_state(apple, state);
 		if (!err) {
 			apple->perf_state = state;
-			dev_info(apple->dev, "performance state %u (%u MHz)\n", state,
-				 apple->perf_mhz[state]);
+			/* devfreq changes it many times a second: debug only */
+			dev_dbg(apple->dev, "performance state %u (%u MHz)\n", state,
+				apple->perf_mhz[state]);
 		}
 	}
 	mutex_unlock(&apple->job_lock);
