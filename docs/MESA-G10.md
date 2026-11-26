@@ -1173,6 +1173,54 @@ Not covered yet:
 - scratch memory, for programs that would still spill (iOS:
   `AGXSpillBufferManager`).
 
+## OpenGL ES 3.0: what is missing (2026-11-26)
+
+Mesa offers an ES 3.0 context only when every feature in
+`compute_version_es2` (`src/mesa/main/version.c`) is there. On the phone
+(Android, 2026-11-26) the driver reports "OpenGL ES 2.0 Mesa 25.3.3" with
+58 extensions. Already there: integer, flat and noperspective varyings,
+3D, cube and shadow sampling with explicit levels, gradients and offsets
+in the compiler (`0012`, `0014`, `0029`); RG textures, map buffer range,
+half-float vertex data, depth textures in the driver. Missing, grouped
+by where the information comes from:
+
+**No new hardware facts (compiler and driver, offline tests, the Mac's
+Apple compiler for encodings):**
+
+1. Uniform buffers: at least 12 per stage of 16 KB. Uniforms past the
+   push block already come from memory (`mem_ptr`, `xd_gl.c`); UBO loads
+   become loads from bound buffers' addresses.
+2. GLSL ES 3.00 (`essl_feature_level` 300, `glsl_feature_level` 130):
+   texelFetch, textureSize, textureLod in fragment shaders, the integer
+   and bit operations GLSL 1.30 adds, checked against Apple's compiler
+   output like the existing tests.
+3. Primitive restart with the fixed index: Mesa's CPU split
+   (`util_draw_vbo_without_prim_restart`) until the hardware's is known.
+4. Instancing: the vertex shader already pulls its attributes; per-instance
+   attributes read at `instance / divisor`. iOS's vertex shaders get the
+   instance in r6 (`docs/G10-ISA.md`); until the draw command's instance
+   count is known, one draw per instance with the instance pushed.
+
+**From iOS, captured in user space in one session (`docs/GPU.md`,
+"Capturing iOS's own render pass"):**
+
+5. The draw command's instance count (and any hardware index restart).
+6. Texture formats: float, half float (with linear filtering), sRGB,
+   snorm, R11G11B10F, RGB9E5, RGB10A2, integer, 32-bit float depth; the
+   texture words for 2D arrays and 3D textures (the compiler samples
+   them already) and cube depth.
+7. Render target formats: integer, sRGB, RGB10A2; four render targets
+   (the end-of-tile program and its pixel back-end words).
+8. Occlusion queries (not in Mesa's list, needed by the specification).
+
+**Later:** transform feedback (vertex shaders storing their outputs, as
+iOS's GL must do on hardware without it); 4x MSAA (the specification asks
+for it, Mesa's check does not).
+
+Testing before ES 3.0 is complete: `MESA_GLES_VERSION_OVERRIDE=3.0` and
+`MESA_GLSL_VERSION_OVERRIDE` make an ES 3 context anyway, so dEQP-GLES3's
+groups for each feature can run as it lands.
+
 ## Stages, each checked on the phone
 
 1. **Compiler, offline:** compute shaders through `xd_compile`, compared
