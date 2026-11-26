@@ -511,9 +511,19 @@ snowcastle `0008`):**
   load by devfreq, as Orchard's A10 driver does; `apple_perf_state` 0, the
   new default, scales.
 
+- Memory bandwidth (a static test over adb, CPUs at their top clock): a
+  performance core writes 10.0 GB/s and copies 6.4 GB/s (12.8 GB/s of
+  traffic), an efficiency core 6.8 and 4.6. Orchard's A10 measured 5.2 and
+  6.8 with its memory clock left low, 10.3 and 13.6 after raising it
+  (PMGR + 0x68000 on T8010). Our kernel sets no SoC or memory performance
+  state (PMGR has only its power-domain driver); a full-screen store of
+  11 MB at 10 GB/s is about 1.1 ms, close to the cube clear's 3D time.
+  Whether the A11's memory runs below its top state needs iOS's PMGR
+  driver (the A11's register is not known); not looked at yet.
+
 Still to do: what the kernel's completion polling costs (20-50 µs, then
-200-500 µs sleeps); `getenv` on the driver's draw path; the DDR
-performance state.
+200-500 µs sleeps); `getenv` on the driver's draw path; the memory
+performance state (above).
 
 **Exit:** SurfaceFlinger composes on the GPU, so `dumpsys SurfaceFlinger`
 shows RenderEngine on the GPU, not ANGLE. Launcher and Settings run at
