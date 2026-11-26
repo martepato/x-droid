@@ -544,6 +544,11 @@ Settings scrolls at about 43 fps, not 60.
   can run on top for GLES, and Android 16 devices' Vulkan requirements are
   met. This is a new driver, the largest item.
 - **GPU power management**: the GPU stays powered today.
+- **More display planes.** The display driver (`h10p`, `docs/GPU-DRIVER.md`
+  K3d) has one plane, so drm_hwcomposer cannot give app layers to the
+  hardware: SurfaceFlinger composes every frame on the GPU, which costs GPU
+  time and power each frame. iOS's pipe has more layers; their registers
+  would come from iOS, as the flip register did (K3c).
 
 ## Open questions
 
