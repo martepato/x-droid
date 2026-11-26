@@ -91,6 +91,15 @@ headers (T8015.h, H10.h) were never published:
       CPUs from the device tree). Parking both P-cores shows a whole
       cluster powered down, parking E-cores 1-3 core power-down;
       `current_now` against today's 361 mA. An m1n1 change and one boot.
+      *Prepared (2026-11-26)*: m1n1 patch 0002 adds the payload variable
+      `x-droid.park=<hex mask of CPU indices>` (CPUs 4 and 5 are the
+      P-cores: `30`; E-cores 1-3: `e`), off without it.
+      `scripts/host/payload-test.sh --m1n1 FILE x-droid.park=30` builds a
+      test copy of the build's payload with it (`MODE=android-test` boots
+      it); m1n1 itself is built on the build machine with
+      `STEP_KERNEL=0 STEP_INITRAMFS=0 STEP_PAYLOAD=0
+      scripts/build/build-bootchain.sh` (its Rust part needs `cargo`). The
+      m1n1 changes compile on the Mac; not yet run.
    2. *A resume path*: each core's IORVBAR pointing at a stub that
       re-applies m1n1's A11 setup (`init_t8015_*`, the CYC_OVRD fields,
       `ACC_CFG` branch-predictor sleep, the fast-IPI setup) and jumps to

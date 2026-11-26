@@ -20,6 +20,8 @@ MODE="${MODE:-linux}"  # "m1n1"  = boot m1n1 only (first smoke test)
                        # "android" = Android from out/android/ (needs the
                        #   system images on the phone, docs/ANDROID-BUILD.md)
                        # "android-recovery" = Android recovery
+                       # "android-test" = the build's payload with extra m1n1
+                       #   variables (scripts/host/payload-test.sh)
 CONSOLE="${CONSOLE:-screen}"
                        # "screen" = open an interactive serial shell at the end
                        # "agent"  = hand the serial port to scripts/host/console.py,
@@ -55,7 +57,9 @@ case "$MODE" in
   linux-nofw) PAYLOAD="$OUT_DIR/m1n1-linux-$BOARD-nofw.bin" ;;
   android) PAYLOAD="$OUT_DIR/android/m1n1-android-$BOARD.bin" ;;
   android-recovery) PAYLOAD="$OUT_DIR/android/m1n1-android-recovery-$BOARD.bin" ;;
-  *)     die "MODE must be m1n1, linux, linux-nofw, android or android-recovery" ;;
+  # scripts/host/payload-test.sh: the build's payload with extra m1n1 variables
+  android-test) PAYLOAD="$OUT_DIR/android/m1n1-android-$BOARD-test.bin" ;;
+  *)     die "MODE must be m1n1, linux, linux-nofw, android, android-recovery or android-test" ;;
 esac
 case "$CONSOLE" in
   screen|agent) ;;
@@ -77,8 +81,10 @@ case "$MODE" in
     # git: out/android/SHA256SUMS comes from the build machine with the files.
     # Only the payload is needed here; the system images go onto the phone.
     echo "$PONGO_SHA256  $PONGO" | shasum -a 256 -c - || die "Pongo.bin does not match the pin"
-    ( cd "$OUT_DIR/android" && grep " $(basename "$PAYLOAD")\$" SHA256SUMS | shasum -a 256 -c - ) \
-      || die "$(basename "$PAYLOAD") does not match out/android/SHA256SUMS"
+    sums=SHA256SUMS
+    [ "$MODE" = android-test ] && sums=SHA256SUMS.test
+    ( cd "$OUT_DIR/android" && grep " $(basename "$PAYLOAD")\$" "$sums" | shasum -a 256 -c - ) \
+      || die "$(basename "$PAYLOAD") does not match out/android/$sums"
     ;;
   *)
     ( cd "$OUT_DIR" && shasum -a 256 -c SHA256SUMS ) || die "out/ does not match SHA256SUMS"
