@@ -1239,6 +1239,21 @@ for it, Mesa's check does not).
 - `0074` primitive restart, split on the CPU.
 - dEQP-GLES2 with 0071-0074: 16702 pass, the six known cube-map failures,
   no regression.
+- On the phone with 0072/0074: dEQP-GLES3 instanced 45/45, draw
+  instanced 66/66, primitive_restart 504/504.
+- `0075` texture formats (AGXMetalA11's table): every colour format passes
+  in 2D and cube maps (texture.format.sized.2d 110/112).
+- `0076` rendering into the four-byte formats (sRGB, RGB10A2, integers):
+  the shader packs the pixel the kernel's end of tile copies; every
+  fbo.color / fragment_out case that runs passes (the rest NotSupported:
+  wider integer formats need a wider tile pixel in the kernel).
+- `0077` 2D arrays and 3D textures: layers and slices each holding all
+  their levels (texture.format.sized.2d_array 102/112, .3d 102/102,
+  filtering.2d_array 222/222, filtering.3d 438/438, fbo.color.tex2darray
+  and tex3d 22/22). Also: a texture transfer may now span several layers
+  (glTexImage3D in one go had been refused).
+- Left for ES 3.0: four render targets with the wider tile pixel (kernel),
+  transform feedback, depth cube maps and depth32f_stencil8 (crash).
 - Hardware facts for the rest, from Apple's Metal driver: `docs/G10-GLES3-FACTS.md`.
 
 Testing before ES 3.0 is complete: `MESA_GLES_VERSION_OVERRIDE=3.0` and

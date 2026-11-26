@@ -260,6 +260,11 @@ implied (the slice size rounded to 128 bytes or 16 KiB). What one slice
 holds for a mipmapped 3D texture (each level's depth halves) is open: the
 cube/array rule "each slice holds all its levels" is known, for 3D it is
 not (see `InterchangeTiledMemory::getPlaneSize` `0x209f581cc`, not read).
+**Settled on the phone (2026-11-27, Mesa `0077`):** each 3D slice holds
+all its levels too, exactly as array layers do: dEQP-GLES3's
+texture.filtering.3d (438 cases, mipmapped) and texture.format.sized.3d
+(102) all pass with that layout, and 2D arrays with dimension 3 and
+layers - 1 at word 1 bits 46-61 (filtering.2d_array 222/222).
 
 **Cube depth textures** (likely): nothing special in the encoder: dimension
 6 with the depth format's channel code (`0x21` float / `0x09` unorm), as
