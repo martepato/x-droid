@@ -1,0 +1,152 @@
+From 1abe246c74692cdb90c8369e67d24af1f607d956 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 23:13:43 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: occlusion query results
+
+A render command of 104 bytes may give a buffer for occlusion query
+results (PVR_APPLE_RENDER_OCCLUSION): its address goes to the 3D pass's
+ISP_OCLQRY_BASE (0x15310), as iOS's 3D builder sets it from the render
+command's visibility buffer. A draw whose ISPCTL enables the visibility
+test counts its passing samples into the slot it names (or sets it with
+the Boolean bit); the client zeroes the slots. Shorter commands keep
+working as before. The driver's patch level becomes 1 with the Apple
+variant, so user space knows it may set the visibility bits (with no
+buffer the hardware would write its counts at address 0).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 12 +++++++++---
+ drivers/gpu/drm/imagination/pvr_apple.h | 11 +++++++++++
+ drivers/gpu/drm/imagination/pvr_drv.h   |  6 ++++++
+ drivers/soc/apple/xdroid-gfx-render.c   |  1 +
+ drivers/soc/apple/xdroid-gfx-render.h   |  1 +
+ 5 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index 245d61183..57e4e7911 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -1601,7 +1601,8 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
+ 
+ /* ---- client jobs: renders (K2c-3) and compute jobs ---- */
+ 
+-static_assert(sizeof(struct pvr_apple_render) == 96);
++static_assert(sizeof(struct pvr_apple_render) == 104);
++static_assert(offsetof(struct pvr_apple_render, oclqry_va) == 96);
+ static_assert(offsetof(struct pvr_apple_render, scissor_va) == 80);
+ static_assert(offsetof(struct pvr_apple_render, depth_va) == 64);
+ 
+@@ -1628,11 +1629,13 @@ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_a
+ 	    r->stencil_clear > 0xff ||
+ 	    (r->flags & ~(PVR_APPLE_RENDER_LOAD | depth | stencil | PVR_APPLE_RENDER_DEPTH_16 |
+ 			  PVR_APPLE_RENDER_TWIDDLED | PVR_APPLE_RENDER_SCISSOR |
+-			  PVR_APPLE_RENDER_DEPTH_BIAS)) ||
++			  PVR_APPLE_RENDER_DEPTH_BIAS | PVR_APPLE_RENDER_OCCLUSION)) ||
+ 	    ((r->flags & PVR_APPLE_RENDER_SCISSOR) && (r->scissor_va % 16 ||
+ 	      !pvr_find_heap_containing(pvr_dev, r->scissor_va, PVR_APPLE_RENDER_TABLE_SIZE))) ||
+ 	    ((r->flags & PVR_APPLE_RENDER_DEPTH_BIAS) && (r->dbias_va % 16 ||
+ 	      !pvr_find_heap_containing(pvr_dev, r->dbias_va, PVR_APPLE_RENDER_TABLE_SIZE))) ||
++	    ((r->flags & PVR_APPLE_RENDER_OCCLUSION) && (r->oclqry_va % 16 ||
++	      !pvr_find_heap_containing(pvr_dev, r->oclqry_va, PVR_APPLE_RENDER_OCCLUSION_SIZE))) ||
+ 	    (twiddled && (r->format == GFX_FMT_X2R10G10B10 || r->stride_px)) ||
+ 	    ((r->flags & PVR_APPLE_RENDER_DEPTH_16) &&
+ 	     ((r->flags & stencil) || !(r->flags & depth) || r->depth_clear > 0xffff)) ||
+@@ -1657,6 +1660,7 @@ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_a
+ 	t->twiddled = twiddled;
+ 	t->scissor_va = r->flags & PVR_APPLE_RENDER_SCISSOR ? r->scissor_va : 0;
+ 	t->dbias_va = r->flags & PVR_APPLE_RENDER_DEPTH_BIAS ? r->dbias_va : 0;
++	t->oclqry_va = r->flags & PVR_APPLE_RENDER_OCCLUSION ? r->oclqry_va : 0;
+ 	t->depth_va = r->flags & (depth | stencil) ? r->depth_va : 0;
+ 	t->depth_clear = r->depth_clear;
+ 	t->depth_load = !!(r->flags & PVR_APPLE_RENDER_DEPTH_LOAD);
+@@ -2102,10 +2106,12 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+ 			atomic_set(&pvr_file->apple_hung, 1);
+ 		return err;
+ 	}
+-	/* the 64-byte command (no depth buffer) or the whole one */
++	/* the 64-byte command (no depth buffer), the 96-byte one (no
++	 * occlusion queries) or the whole one */
+ 	if (job.type != DRM_PVR_JOB_TYPE_GEOMETRY || job.flags ||
+ 	    job.hwrt.set_handle || job.hwrt.data_index ||
+ 	    (job.cmd_stream_len != sizeof(r) &&
++	     job.cmd_stream_len != offsetof(struct pvr_apple_render, oclqry_va) &&
+ 	     job.cmd_stream_len != offsetof(struct pvr_apple_render, scissor_va) &&
+ 	     job.cmd_stream_len != offsetof(struct pvr_apple_render, depth_va)))
+ 		return -EINVAL;
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.h b/drivers/gpu/drm/imagination/pvr_apple.h
+index 66e9df8db..5cf88a3f0 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.h
++++ b/drivers/gpu/drm/imagination/pvr_apple.h
+@@ -76,6 +76,8 @@ struct pvr_apple_render {
+ 	/* from here on optional too: a 96-byte command */
+ 	__u64 scissor_va;		/* PVR_APPLE_RENDER_SCISSOR: the scissor table */
+ 	__u64 dbias_va;			/* PVR_APPLE_RENDER_DEPTH_BIAS: the depth-bias table */
++	/* from here on optional too: a 104-byte command */
++	__u64 oclqry_va;		/* PVR_APPLE_RENDER_OCCLUSION: the query results */
+ };
+ 
+ /* tiles start as the target's pixels instead of the clear colour (xrgb8888) */
+@@ -101,6 +103,15 @@ struct pvr_apple_render {
+ #define PVR_APPLE_RENDER_SCISSOR	(1 << 7)
+ #define PVR_APPLE_RENDER_DEPTH_BIAS	(1 << 8)
+ #define PVR_APPLE_RENDER_TABLE_SIZE	8192
++/*
++ * Occlusion queries (ISP_OCLQRY_BASE, 0x15310: iOS's 3D builder takes it
++ * from the command's visibility buffer, docs/G10-GLES3-FACTS.md): a draw
++ * whose ISPCTL has vistest (bit 15) counts its passing samples into the
++ * 32-bit slot visreg (bits 0-13) of this buffer, or sets it non-zero with
++ * visbool (bit 14). The client zeroes the slots; 16384 of them.
++ */
++#define PVR_APPLE_RENDER_OCCLUSION	(1 << 9)
++#define PVR_APPLE_RENDER_OCCLUSION_SIZE	65536
+ /*
+  * A depth tile's place: the texture twiddle over the tile grid (Asahi's
+  * "twiddled" layout): Morton order, the y bit first, while both sides'
+diff --git a/drivers/gpu/drm/imagination/pvr_drv.h b/drivers/gpu/drm/imagination/pvr_drv.h
+index 7fa147312..6156044ba 100644
+--- a/drivers/gpu/drm/imagination/pvr_drv.h
++++ b/drivers/gpu/drm/imagination/pvr_drv.h
+@@ -13,10 +13,16 @@
+ /*
+  * Driver interface version:
+  *  - 1.0: Initial interface
++ *  - 1.0.1 (x-droid, the Apple A11 alone): render commands take an occlusion
++ *    query buffer (104 bytes, PVR_APPLE_RENDER_OCCLUSION)
+  */
+ #define PVR_DRIVER_MAJOR 1
+ #define PVR_DRIVER_MINOR 0
++#ifdef CONFIG_DRM_POWERVR_APPLE
++#define PVR_DRIVER_PATCHLEVEL 1
++#else
+ #define PVR_DRIVER_PATCHLEVEL 0
++#endif
+ 
+ int pvr_get_uobj(u64 usr_ptr, u32 usr_size, u32 min_size, u32 obj_size, void *out);
+ int pvr_set_uobj(u64 usr_ptr, u32 usr_size, u32 min_size, u32 obj_size, const void *in);
+diff --git a/drivers/soc/apple/xdroid-gfx-render.c b/drivers/soc/apple/xdroid-gfx-render.c
+index 17b1ccd75..1291bbc2b 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.c
++++ b/drivers/soc/apple/xdroid-gfx-render.c
+@@ -767,6 +767,7 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
+ 	blk_b[3] = 0x88;			/* 0x10018 */
+ 	blk_b[4] = t->scissor_va ? t->scissor_va : data_va(11);	/* 0x15108 scissor base */
+ 	blk_b[5] = t->dbias_va ? t->dbias_va : data_va(12);	/* 0x15100 depth-bias base */
++	blk_b[10] = t->oclqry_va;	/* 0x15310 ISP_OCLQRY_BASE (iOS: desc +0x438 & ~0xf) */
+ 	blk_b[16] = data_va(MTILE_PAGE);	/* 0x16040: the PM's macro-tile array */
+ 	blk_b[17] = rgn;			/* 0x16048 ISP_RGN */
+ 	blk_b[18] = 0x10280;			/* 0x10038 tile_config (process empty tiles) */
+diff --git a/drivers/soc/apple/xdroid-gfx-render.h b/drivers/soc/apple/xdroid-gfx-render.h
+index ffdf3aacc..3810eb8eb 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.h
++++ b/drivers/soc/apple/xdroid-gfx-render.h
+@@ -41,6 +41,7 @@ struct gfx_target {
+ 	u32 twiddled;		/* 1: a twiddled texture level (stride_px unused) */
+ 	u64 scissor_va;		/* 0, or the client's scissor table */
+ 	u64 dbias_va;		/* 0, or the client's depth-bias table */
++	u64 oclqry_va;		/* 0, or the client's occlusion query results */
+ };
+ 
+ #define GFX_FMT_X2R10G10B10	0	/* B in bits 0-9 (BGR10A2): iBoot's scanout */
+-- 
+2.54.0 (Apple Git-157)
+

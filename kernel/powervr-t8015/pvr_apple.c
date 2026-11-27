@@ -1601,7 +1601,8 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
 
 /* ---- client jobs: renders (K2c-3) and compute jobs ---- */
 
-static_assert(sizeof(struct pvr_apple_render) == 96);
+static_assert(sizeof(struct pvr_apple_render) == 104);
+static_assert(offsetof(struct pvr_apple_render, oclqry_va) == 96);
 static_assert(offsetof(struct pvr_apple_render, scissor_va) == 80);
 static_assert(offsetof(struct pvr_apple_render, depth_va) == 64);
 
@@ -1628,11 +1629,13 @@ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_a
 	    r->stencil_clear > 0xff ||
 	    (r->flags & ~(PVR_APPLE_RENDER_LOAD | depth | stencil | PVR_APPLE_RENDER_DEPTH_16 |
 			  PVR_APPLE_RENDER_TWIDDLED | PVR_APPLE_RENDER_SCISSOR |
-			  PVR_APPLE_RENDER_DEPTH_BIAS)) ||
+			  PVR_APPLE_RENDER_DEPTH_BIAS | PVR_APPLE_RENDER_OCCLUSION)) ||
 	    ((r->flags & PVR_APPLE_RENDER_SCISSOR) && (r->scissor_va % 16 ||
 	      !pvr_find_heap_containing(pvr_dev, r->scissor_va, PVR_APPLE_RENDER_TABLE_SIZE))) ||
 	    ((r->flags & PVR_APPLE_RENDER_DEPTH_BIAS) && (r->dbias_va % 16 ||
 	      !pvr_find_heap_containing(pvr_dev, r->dbias_va, PVR_APPLE_RENDER_TABLE_SIZE))) ||
+	    ((r->flags & PVR_APPLE_RENDER_OCCLUSION) && (r->oclqry_va % 16 ||
+	      !pvr_find_heap_containing(pvr_dev, r->oclqry_va, PVR_APPLE_RENDER_OCCLUSION_SIZE))) ||
 	    (twiddled && (r->format == GFX_FMT_X2R10G10B10 || r->stride_px)) ||
 	    ((r->flags & PVR_APPLE_RENDER_DEPTH_16) &&
 	     ((r->flags & stencil) || !(r->flags & depth) || r->depth_clear > 0xffff)) ||
@@ -1657,6 +1660,7 @@ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_a
 	t->twiddled = twiddled;
 	t->scissor_va = r->flags & PVR_APPLE_RENDER_SCISSOR ? r->scissor_va : 0;
 	t->dbias_va = r->flags & PVR_APPLE_RENDER_DEPTH_BIAS ? r->dbias_va : 0;
+	t->oclqry_va = r->flags & PVR_APPLE_RENDER_OCCLUSION ? r->oclqry_va : 0;
 	t->depth_va = r->flags & (depth | stencil) ? r->depth_va : 0;
 	t->depth_clear = r->depth_clear;
 	t->depth_load = !!(r->flags & PVR_APPLE_RENDER_DEPTH_LOAD);
@@ -2102,10 +2106,12 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
 			atomic_set(&pvr_file->apple_hung, 1);
 		return err;
 	}
-	/* the 64-byte command (no depth buffer) or the whole one */
+	/* the 64-byte command (no depth buffer), the 96-byte one (no
+	 * occlusion queries) or the whole one */
 	if (job.type != DRM_PVR_JOB_TYPE_GEOMETRY || job.flags ||
 	    job.hwrt.set_handle || job.hwrt.data_index ||
 	    (job.cmd_stream_len != sizeof(r) &&
+	     job.cmd_stream_len != offsetof(struct pvr_apple_render, oclqry_va) &&
 	     job.cmd_stream_len != offsetof(struct pvr_apple_render, scissor_va) &&
 	     job.cmd_stream_len != offsetof(struct pvr_apple_render, depth_va)))
 		return -EINVAL;

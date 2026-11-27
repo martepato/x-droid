@@ -76,6 +76,8 @@ struct pvr_apple_render {
 	/* from here on optional too: a 96-byte command */
 	__u64 scissor_va;		/* PVR_APPLE_RENDER_SCISSOR: the scissor table */
 	__u64 dbias_va;			/* PVR_APPLE_RENDER_DEPTH_BIAS: the depth-bias table */
+	/* from here on optional too: a 104-byte command */
+	__u64 oclqry_va;		/* PVR_APPLE_RENDER_OCCLUSION: the query results */
 };
 
 /* tiles start as the target's pixels instead of the clear colour (xrgb8888) */
@@ -101,6 +103,15 @@ struct pvr_apple_render {
 #define PVR_APPLE_RENDER_SCISSOR	(1 << 7)
 #define PVR_APPLE_RENDER_DEPTH_BIAS	(1 << 8)
 #define PVR_APPLE_RENDER_TABLE_SIZE	8192
+/*
+ * Occlusion queries (ISP_OCLQRY_BASE, 0x15310: iOS's 3D builder takes it
+ * from the command's visibility buffer, docs/G10-GLES3-FACTS.md): a draw
+ * whose ISPCTL has vistest (bit 15) counts its passing samples into the
+ * 32-bit slot visreg (bits 0-13) of this buffer, or sets it non-zero with
+ * visbool (bit 14). The client zeroes the slots; 16384 of them.
+ */
+#define PVR_APPLE_RENDER_OCCLUSION	(1 << 9)
+#define PVR_APPLE_RENDER_OCCLUSION_SIZE	65536
 /*
  * A depth tile's place: the texture twiddle over the tile grid (Asahi's
  * "twiddled" layout): Morton order, the y bit first, while both sides'

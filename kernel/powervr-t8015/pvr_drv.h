@@ -13,10 +13,16 @@
 /*
  * Driver interface version:
  *  - 1.0: Initial interface
+ *  - 1.0.1 (x-droid, the Apple A11 alone): render commands take an occlusion
+ *    query buffer (104 bytes, PVR_APPLE_RENDER_OCCLUSION)
  */
 #define PVR_DRIVER_MAJOR 1
 #define PVR_DRIVER_MINOR 0
+#ifdef CONFIG_DRM_POWERVR_APPLE
+#define PVR_DRIVER_PATCHLEVEL 1
+#else
 #define PVR_DRIVER_PATCHLEVEL 0
+#endif
 
 int pvr_get_uobj(u64 usr_ptr, u32 usr_size, u32 min_size, u32 obj_size, void *out);
 int pvr_set_uobj(u64 usr_ptr, u32 usr_size, u32 min_size, u32 obj_size, const void *in);
