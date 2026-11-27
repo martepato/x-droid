@@ -2471,6 +2471,58 @@ static int builtin_suite(void)
       const float e[3] = { 0.2f + 0.3f, 0.3f, 0.4f - 0.4f + 0.2f };
       uni_check("mat2 and vec3[2] varyings", e, 0, 0, W, H);
    }
+   /* sixteen vec4 varyings (vertex slots 4-67, fragment slots 1-64: past
+    * the 6-bit slot fields' 63), each picked in turn; then fifteen and a
+    * flat vec4 with gl_FragCoord.z, whose flat components are read one by
+    * one from fragment slots 62-65 (GLSL ES 3.00, for flat; Mesa's context
+    * is 3.0 under MESA_GLES_VERSION_OVERRIDE). Each is a_col (0.1, 0.2, 0.3,
+    * 0.4), rotated by i, times 0.5 + 0.1 (i % 5) plus i / 40 */
+   for (int k = 0; k < 2; ++k) {
+      static char vs[4096], fs[4096];
+      int nv = 0, nf = 0;
+      nv += snprintf(vs + nv, sizeof(vs) - nv, k ? "#version 300 es\nin vec2 a_pos;\nin vec4 a_col;\n"
+                                                    : "attribute vec2 a_pos;\nattribute vec4 a_col;\n");
+      nf += snprintf(fs + nf, sizeof(fs) - nf, k ? "#version 300 es\nprecision highp float;\n"
+                                                    "uniform int n;\nout vec4 o;\n"
+                                                  : "precision highp float;\nuniform int n;\n");
+      for (int i = 0; i < 16; ++i) {
+         const char *q = !k ? "varying" : i == 15 ? "flat out" : "out";
+         nv += snprintf(vs + nv, sizeof(vs) - nv, "%s vec4 v%d;\n", q, i);
+         q = !k ? "varying" : i == 15 ? "flat in" : "in";
+         nf += snprintf(fs + nf, sizeof(fs) - nf, "%s vec4 v%d;\n", q, i);
+      }
+      nv += snprintf(vs + nv, sizeof(vs) - nv, "void main() { gl_Position = vec4(a_pos, 0.25, 1.0);\n");
+      for (int i = 0; i < 16; ++i) {
+         static const char *rot[4] = { "rgba", "gbar", "barg", "argb" };
+         nv += snprintf(vs + nv, sizeof(vs) - nv, "v%d = a_col.%s * %.1f + %.3f;\n", i,
+                        rot[i % 4], 0.5 + 0.1 * (i % 5), i / 40.0);
+      }
+      nv += snprintf(vs + nv, sizeof(vs) - nv, "}\n");
+      nf += snprintf(fs + nf, sizeof(fs) - nf, "void main() { vec4 v = v0;\n");
+      for (int i = 1; i < 16; ++i)
+         nf += snprintf(fs + nf, sizeof(fs) - nf, "if (n == %d) v = v%d;\n", i, i);
+      nf += snprintf(fs + nf, sizeof(fs) - nf, k ? "if (n == 16) v = vec4(gl_FragCoord.z);\n"
+                                                    "o = vec4(v.rgb, 1.0); }\n"
+                                                  : "gl_FragColor = vec4(v.rgb, 1.0); }\n");
+      GLuint p = uni_prog(vs, fs);
+      GLint un = glGetUniformLocation(p, "n");
+      unsigned before = prim_bad;
+      for (int i = 0; i < 16 + k; ++i) {
+         static const float col[4] = { 0.1f, 0.2f, 0.3f, 0.4f };
+         float e[3];
+         char name[64];
+         for (int c = 0; c < 3; ++c)
+            e[c] = i == 16 ? 0.625f : col[(c + i) % 4] * (0.5f + 0.1f * (i % 5)) + i / 40.0f;
+         glUniform1i(un, i);
+         glClear(GL_COLOR_BUFFER_BIT);
+         prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+         snprintf(name, sizeof(name), "%s: %s %d", k ? "15 + flat vec4, z" : "16 vec4 varyings",
+                  i == 16 ? "z" : "varying", i);
+         uni_check(name, e, 0, 0, W, H);
+      }
+      if (prim_bad == before)
+         printf("prim: %-44s identical\n", k ? "16 varyings with flat and z" : "16 vec4 varyings");
+   }
    /* gl_PointCoord: one-pixel points, (0.5, 0.5) */
    {
       GLuint p = uni_prog(vs_plain, "precision mediump float;\nvarying vec4 v_col;\n"

@@ -420,6 +420,22 @@ kernels:
   varyings: fs_mul (uv 1-2, col 3-6) reads slots 1-4 (uv.xy, col.xy) with
   `51 02 01 80`, multiplies, then col.zw with `51 12 85 00`. Checked with
   the emulator on Apple's fragment programs (`tools/re/g10gfx.py`).
+- **More than 64 slots, registers above r31** (2026-11-27, Apple's
+  compiler on pipelines with 6 to 20 vec4 varyings,
+  `scripts/host/g10-compile.py`): the vertex output's byte 3 holds the
+  register's bits 7:6 (bits 24-25) and the slot's bit 6 (bit 26): the
+  position from r80 is `01 81 40 82`, slot 64 `01 81 40 84`. The varying
+  read's long form does the same in byte 7 (destination bits 7:6 in bits
+  56-57, slot bit 6 in bit 58): r72 from slot 1 is `51 42 01 80 00 00 10
+  02`, r38 from slot 65 `51 62 01 80 00 00 00 04`; Apple takes the long
+  form for these even without flags. Slots go up to 127 (Metal's 124
+  fragment input components on the A11, plus w and z).
+- **`08 00` between the vertex outputs:** past 32 output slots Apple's
+  programs store the outputs in slot order with `08 00` before the first
+  store to slot 32 and before the first to slot 64 (6 and 7 vec4: none;
+  8 to 12: one; 20: two); only the final store has bit 7. Ours do the same
+  (`ST_VAR_FENCE`). What `08 00` does on the GPU is not known; `08 01` is
+  the stop.
 - **Constant buffers:** a small Metal `constant T &x [[buffer(1)]]` (a
   float4x4) is not read from memory: Apple's vertex program expects its
   contents preloaded in uniforms from half 8 (`mov r8, u4`, ...), i.e. the

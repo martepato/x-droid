@@ -257,12 +257,16 @@ def step(t, b, g10_len):
 
     # graphics I/O (docs/G10-ISA.md "Graphics I/O")
     if op & 0x7f == 0x01:                           # vertex output
-        bits = 32 if w0 & 0x100 else 16
-        t.out[b[2] & 0x3f] = t.get((w0 >> 10) & 0x3f, bits)
+        bits = 32 if w0 & 0x100 else 16             # byte 3: register bits 7:6
+        t.out[(b[2] & 0x3f) | (b[3] & 4) << 4] = \
+            t.get((w0 >> 10) & 0x3f | (b[3] & 3) << 6, bits)  # and slot bit 6
         return n
     if op in (0x51, 0x11, 0x91):                    # varying -> registers (51
                                                     # perspective, 11 linear, 91 flat)
         d, cnt, slot = (w0 >> 10) & 0x3f, (b[2] >> 6) or 4, b[2] & 0x3f
+        if n == 8:                                  # long form, byte 7: register
+            d |= (b[7] & 3) << 6                    # bits 7:6, slot bit 6 (Apple's
+            slot |= (b[7] & 4) << 4                 # 20 vec4 varyings)
         if op == 0x91:                              # flat: three 32-bit registers
             t.put(d, 32, 0)                         # from the destination, the
             t.put(d + 2, 32, 0)                     # value in the third (the
@@ -279,6 +283,13 @@ def step(t, b, g10_len):
         return n
     if op == 0x48 or op == 0x58:                    # wait_pix, 58 (after discard)
         return n
+    if op == 0x41 and b[1] == 0xfe and b[3] == 0x23:  # depth output ([[depth(any)]]):
+        t.depth = t.get(b[2] >> 2, 32)              # the float's register as a
+        return n                                    # header's destination
+    if op == 0xc1 and b[2] == 0x02 and b[3] == 0x20:  # Apple's discard before a depth
+        if t.get(b[1] >> 2, 16):                    # output (c1 20 02 20): a
+            t.keep = 0                              # nonzero flag drops the pixel
+        return n                                    # (Apple's flag, read so)
     if op == 0xc1:                                  # discard: keep flag (fs_discard
         if b[1] != 0xfe or b[3] != 0x23:            # c1 fe 00 23, flag in r0l)
             raise Unsupported("c1 form %s" % b[:4].hex(" "))
@@ -620,6 +631,9 @@ def run_group(threads, code, start, g10_len, limit=1000000):
         if not b:
             raise IndexError("ran off the end of the program")
         op = b[0]
+        if op == 0x08 and b[1] == 0x00:              # between the vertex outputs
+            p += 2                                  # before slots 32 and 64 (Apple's)
+            continue
         if op == 0x08:
             if b[1] != 0x01:
                 raise Unsupported("trap")
@@ -707,7 +721,7 @@ def run_graphics(code, buffers, threads, g10_len, vary=None, fragz=None, udata=N
             sr = {80: tid, 81: 0, 48: tid % SIMD, 0: tid // SIMD}
             t = Thread(uniforms, mem, sr)
             t.r = [rng.getrandbits(16) for _ in range(256)]
-            t.out, t.tile, t.tile_bits, t.keep = {}, None, 0, 1
+            t.out, t.tile, t.tile_bits, t.keep, t.depth = {}, None, 0, 1, None
             if vary is None:
                 t.put(10, 32, tid)                  # r5 = vertex_id
                 t.put(12, 32, 0)                    # r6 = instance_id

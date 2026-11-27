@@ -365,6 +365,54 @@ TESTS = [
      "layout(location = 1) flat in vec4 col;\n" + FRAG_OUT +
      "void main() { o = col * gl_FragCoord.z; }\n", [4 * (N + 3)], {"zflat": True}),
 ] + [
+    # sixteen vec4 varyings: vertex slots 4-67 and fragment slots past 63
+    # (the varying instructions' slot bit 6); max is exact in any order. With
+    # z and the last one flat, its components are read one by one from 62-65
+    (name, 64,
+     "struct W { float4 pos [[position]];\n" +
+     "".join("   float4 v%d%s;\n" % (i, " [[flat]]" if fz and i == 15 else "") for i in range(16)) +
+     "};\nvertex W vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]]) {\n"
+     "   W v; v.pos = p[vid];\n" +
+     "".join("   v.v%d = p[vid + %d];\n" % (i, i + 1) for i in range(16)) + "   return v; }\n",
+     "fragment float4 fs_t(W in [[stage_in]]) {\n   float4 m = in.v0;\n" +
+     "".join("   m = max(m, in.v%d);\n" % i for i in range(1, 16)) +
+     ("   return m * in.pos.z; }\n" if fz else "   return m; }\n"),
+     PUSH1 + "".join("layout(location = %d) %sout vec4 v%d;\n" % (i, "flat " if fz and i == 15 else "", i)
+                     for i in range(16)) +
+     "void main() { gl_Position = pc.p.v[gl_VertexIndex];\n" +
+     "".join("   v%d = pc.p.v[gl_VertexIndex + %d];\n" % (i, i + 1) for i in range(16)) + "}\n",
+     "".join("layout(location = %d) %sin vec4 v%d;\n" % (i, "flat " if fz and i == 15 else "", i)
+             for i in range(16)) + FRAG_OUT +
+     "void main() { vec4 m = v0;\n" + "".join("   m = max(m, v%d);\n" % i for i in range(1, 16)) +
+     ("   o = m * gl_FragCoord.z; }\n" if fz else "   o = m; }\n"),
+     [4 * (N + 16)], {"z": True} if fz else {})
+    for name, fz in [("vary16", False), ("vary16fz", True)]
+] + [
+    # gl_FragDepth (Apple's [[depth(any)]]: 41 fe RR 23 after wait_pix 01),
+    # alone, with discard, and with control flow; values kept inside [0, 1]
+    # (ES 3.0 clamps, so ours always saturates)
+    (name, 4,
+     "struct W { float4 pos [[position]]; float4 col; };\n"
+     "struct O { float4 c [[color(0)]]; float d [[depth(any)]]; };\n"
+     "vertex W vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]]) {\n"
+     "   W v; v.pos = p[vid]; v.col = p[vid + 1]; return v; }\n",
+     "fragment O fs_t(W in [[stage_in]]) { O o; %s }\n" % mbody,
+     PUSH1 + COL_OUT +
+     "void main() { gl_Position = pc.p.v[gl_VertexIndex]; col = pc.p.v[gl_VertexIndex + 1]; }\n",
+     COL_IN + FRAG_OUT + "void main() { %s }\n" % gbody,
+     [4 * (N + 1)], {"ulp": 1})                   # Apple fuses the multiply-add
+    for name, mbody, gbody in [
+        ("depth", "o.c = in.col; o.d = saturate(in.col.w * 0.004 + 0.5); return o;",
+         "o = col; gl_FragDepth = clamp(col.w * 0.004 + 0.5, 0.0, 1.0);"),
+        ("depthdisc", "if (in.col.x > in.col.y) discard_fragment(); o.c = in.col;\n"
+         "   o.d = saturate(in.col.w * 0.004 + 0.5); return o;",
+         "if (col.x > col.y) discard; o = col; gl_FragDepth = clamp(col.w * 0.004 + 0.5, 0.0, 1.0);"),
+        ("depthcf", "o.c = in.col; float d = 0.25; if (in.col.z > 0.0) d = saturate(in.col.w * 0.004 + 0.5);\n"
+         "   o.d = d; return o;",
+         "o = col; float d = 0.25; if (col.z > 0.0) d = clamp(col.w * 0.004 + 0.5, 0.0, 1.0);\n"
+         "   gl_FragDepth = d;"),
+    ]
+] + [
     ("mvp", 4,
      "vertex P vs_t(uint vid [[vertex_id]], device const float4 *p [[buffer(0)]],\n"
      "              constant float4x4 &m [[buffer(1)]]) {\n"
@@ -506,6 +554,11 @@ def run_test(t, verbose):
         if not fa[i].keep:
             continue
         kept += 1
+        if fa[i].depth != fo[i].depth and not (
+                fa[i].depth is not None and fo[i].depth is not None and
+                floats_close(fa[i].depth, fo[i].depth, ulp)):
+            return "FAIL", "fragment %d: depth Apple %r, ours %r" % (
+                i, fa[i].depth and g10emu.f32(fa[i].depth), fo[i].depth and g10emu.f32(fo[i].depth))
         if fa[i].tile is None or fo[i].tile is None:
             return "FAIL", "fragment %d: no tile store (Apple %s, ours %s)" % (
                 i, fa[i].tile is not None, fo[i].tile is not None)

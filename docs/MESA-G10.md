@@ -1305,8 +1305,28 @@ for it, Mesa's check does not).
     occlusion queries. dEQP's state reset asks for `GL_ANY_SAMPLES_PASSED`
     after every capture case, gets GL_INVALID_ENUM and restarts the
     process, so these runs take about 30 minutes.
+- `0080` (2026-11-27) 16 varyings (ES 3.0 asks for 15; was 8). Sixteen
+  vec4 need vertex slots up to 68 and fragment slots up to 67, past the
+  varying instructions' 6-bit slot fields. Apple's compiler on pipelines
+  with 6 to 20 vec4 varyings gave the rest (`docs/G10-ISA.md` "More than
+  64 slots"): slot bit 6 and register bits 7:6 in byte 3 of the vertex
+  output and byte 7 of the varying read's long form, and `08 00` before
+  the first store to slot 32 and to 64. The register bits also let the
+  allocator keep outputs in r32 and up (16 vec4 did not fit in r0-r31).
+  The varying table block grows to 0x180 bytes per draw, and the pass
+  budget counts vertex output words. Also b2b32 (a bool in a struct
+  varying). Checked offline: `g10gfx.py` vary16 and vary16fz match
+  Apple's programs (55 of 55 pipelines). On the phone: gles-test's 16 vec4
+  varyings, and 15 plus a flat vec4 with gl_FragCoord.z (flat components
+  read from slots 62-65), all identical; the varying cases of dEQP
+  (linkage, varying_array indexing, limits, xfb random) **208 of 219** (4
+  not supported, 7 xfb random with array elements);
+  **transform_feedback 1123 pass, 67 fail, 130 not supported** (was
+  919/99/302: before the `08 00`, vertex shaders with more than 32 output
+  slots went wrong). The 2974 regression cases fail the same 58 as before.
+  The 67 xfb failures are array elements and random cases with them.
 - Left for ES 3.0: four render targets with the wider tile pixel (kernel),
-  gl_FragDepth, 16 varyings (8 now), occlusion queries.
+  gl_FragDepth, occlusion queries.
 - Hardware facts for the rest, from Apple's Metal driver: `docs/G10-GLES3-FACTS.md`.
 
 Testing before ES 3.0 is complete: `MESA_GLES_VERSION_OVERRIDE=3.0` and
