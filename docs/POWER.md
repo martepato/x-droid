@@ -168,6 +168,10 @@ it. Unplugging for a few seconds ended it then; still to try here.
   So the cycle comes from what the Linux side does or leaves undone (the
   input current the charger is allowed, or Apple's power-sink request), not
   from the cable alone. Which one is not established.
+- Back in Android after a DFU boot, unplugging the cable for a few
+  seconds ended the cycle again: no charger events and no USB bus resets
+  since boot, adb stayed connected through hours of tests, and the battery
+  read Full.
 - Long GPU test runs start detached on the phone (`setsid nohup`), with
   the display off, so a drop does not lose them.
 
