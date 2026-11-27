@@ -448,6 +448,14 @@ kernels:
   non-zero drops the pixel) right after wait `00c2` or the tile read, and
   the `41` at the end; ours keeps its `c1 fe RR 23` (the keep flag) in
   that early place. Apple does not clamp the depth in the shader.
+- **Derivatives** (2026-11-28, Apple's compiler on dfdx/dfdy/fwidth):
+  single-operand fp ops of the `0a` class, `0a DD AA 24` dfdx and `0a DD
+  AA 34` dfdy (fop 4 and 6 in bits 7:3 of byte 3, with sin_pt_1 `54` and
+  sin_pt_2 `74`; 6 bytes with `80 00` on a last use), 16-bit with the size
+  bits clear (`0a 00 c0 a0 80 00`); fwidth is fabs(dfdx) + fabs(dfdy)
+  (`8a 01 c6 c0 2d 00`). A program with derivatives reads its first varying
+  without the long form's `10`, as sampling programs do (the quad's helper
+  invocations must keep running).
 - **Constant buffers:** a small Metal `constant T &x [[buffer(1)]]` (a
   float4x4) is not read from memory: Apple's vertex program expects its
   contents preloaded in uniforms from half 8 (`mov r8, u4`, ...), i.e. the

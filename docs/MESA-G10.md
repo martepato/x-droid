@@ -1377,8 +1377,33 @@ for it, Mesa's check does not).
   2_10_10_10 vertex formats, 3 vertex-shader samplers in structs, 4
   draw.random; the 10 gl_FragDepth cases now pass); gles-test builtins,
   suite, prim, tex and uniforms all identical.
-- Left for ES 3.0: four render targets with the wider tile pixel (kernel),
-  the 2_10_10_10 vertex formats, vertex-shader samplers in structs.
+- **The whole dEQP-GLES3 main list** (2026-11-28, 0080-0084, 44768 cases,
+  one dEQP process per crash: **11.6 minutes**): **40291 pass**, 2870 fail,
+  1588 not supported, 18 quality warnings, 1 crash
+  (negative_api.vertex_array.vertex_attrib_pointer). The failures by cause:
+  - render targets the driver cannot make: dEQP's shader executor writes
+    each result into its own 32-bit integer target (R32UI to RGBA32UI,
+    several at once), so builtin_functions (1248, among them all of
+    precision and common), fragment_out (408), the float and multisampled
+    derivative cases, fbo.blit/completeness/msaa;
+  - vertex-shader textures (none yet; ES 3.0 asks for 16 units):
+    texture_functions (237, the vertex variants), texture.units (100),
+    implementation_limits.max_vertex_texture_image_units;
+  - derivatives (487) and the 2_10_10_10 vertex formats (41): 0085.
+- `0085` (2026-11-28) derivatives and 2_10_10_10 vertex formats. Apple's
+  compiler emits dfdx as `0a DD AA 24` and dfdy as `34` (fop 4 and 6 of
+  the single-operand class, sin_pt's family; `docs/G10-ISA.md`), and reads
+  the first varying without the `10` that ends helper invocations, as
+  sampling programs do; ours does the same for NIR's derivative
+  intrinsics. **shaders.derivate 273 of 556** (was 69): the rest render
+  into float or multisampled framebuffers, and 16 texture.basic cases.
+  Packed vertex channels come from their 32-bit word by shifts (the
+  compiler has no bitfield extract yet), sign-extended for the signed
+  formats: **2_10_10_10 54 of 54** (was 13). The 2974-case regression set
+  now fails **3** (vertex-shader samplers in structs).
+- Left for ES 3.0: 32-bit integer and float render targets and several
+  targets at once (the wider tile pixel: kernel), vertex-shader textures,
+  multisampled framebuffers.
 - Hardware facts for the rest, from Apple's Metal driver: `docs/G10-GLES3-FACTS.md`.
 
 Testing before ES 3.0 is complete: `MESA_GLES_VERSION_OVERRIDE=3.0` and
