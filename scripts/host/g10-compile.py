@@ -88,8 +88,10 @@ def compile_kernel(source, function, out, arch="applegpu_g10p"):
 
 
 def compile_render(source, vertex, fragment, out, pixel_format="BGRA8Unorm",
-                   arch="applegpu_g10p"):
-    """A render pipeline (vertex + fragment, one colour attachment): the
+                   arch="applegpu_g10p", color_formats=None, color_attrs=None,
+                   pipeline_attrs=None):
+    """A render pipeline (vertex + fragment; one BGRA8Unorm colour attachment
+    unless color_formats {index: MTLPixelFormat name} says otherwise): the
     executable's __TEXT,__vertex and __TEXT,__fragment sections are GPU
     objects like __compute (code in __TEXT,__text, compiler metadata in
     __GPU_METADATA etc., the fields the Metal driver turns into program
@@ -97,15 +99,22 @@ def compile_render(source, vertex, fragment, out, pixel_format="BGRA8Unorm",
     tc = toolchain()
     with tempfile.TemporaryDirectory() as tmp:
         air, lib, script = (os.path.join(tmp, n) for n in ("r.air", "r.metallib", "r.mtlp-json"))
+        # colour attachment i's pixel format (color_formats {i: name}, gaps
+        # are Invalid); default one BGRA8Unorm attachment
+        fmts = color_formats or {0: pixel_format}
+        attachments = [{"pixel_format": fmts.get(i, "Invalid")} for i in range(max(fmts) + 1)]
+        for i, k, v in color_attrs or ():         # e.g. write_mask, blending_enabled
+            attachments[i][k] = v
+        pipe = {"vertex_function": "alias:lib#%s" % vertex,
+                "fragment_function": "alias:lib#%s" % fragment,
+                "color_attachments": attachments}
+        pipe.update(pipeline_attrs or {})          # e.g. raster_sample_count
         subprocess.run([os.path.join(tc, "metal"), "-w", "-target", "air64-apple-ios16.0", "-c",
                         source, "-o", air], check=True)
         subprocess.run([os.path.join(tc, "metallib"), air, "-o", lib], check=True)
         with open(script, "w") as f:
             json.dump({"libraries": {"paths": [{"path": lib, "label": "lib"}]},
-                       "pipelines": {"render_pipelines": [
-                           {"vertex_function": "alias:lib#%s" % vertex,
-                            "fragment_function": "alias:lib#%s" % fragment,
-                            "color_attachments": [{"pixel_format": pixel_format}]}]}}, f)
+                       "pipelines": {"render_pipelines": [pipe]}}, f)
         subprocess.run([os.path.join(tc, "applegpu-nt"), "-arch", arch,
                         "-platform_version", "ios", "16.0", "16.0", "-N", script, lib,
                         "-o", out], check=True)
@@ -125,12 +134,25 @@ def main():
     ap.add_argument("function", help="compute kernel, or the fragment function with --vertex")
     ap.add_argument("--vertex", help="vertex function: compile a render pipeline")
     ap.add_argument("--arch", default="applegpu_g10p", help="target (default applegpu_g10p)")
+    ap.add_argument("--color-format", action="append", default=[], metavar="I=NAME",
+                    help="colour attachment I's pixel format (MTLPixelFormat name without "
+                    "the prefix, e.g. 0=RGBA32Uint); repeatable; default 0=BGRA8Unorm")
+    ap.add_argument("--color-attr", action="append", default=[], metavar="I:KEY=JSON",
+                    help="another key of colour attachment I (metal-pipelines-script(5)), "
+                    "e.g. '0:write_mask=\"Red Alpha\"', '0:blending_enabled=true'")
+    ap.add_argument("--pipeline-attr", action="append", default=[], metavar="KEY=JSON",
+                    help="another render pipeline key, e.g. raster_sample_count=4")
     ap.add_argument("-o", default=None)
     args = ap.parse_args()
+    cattr = [(int(a.split(":", 1)[0]), a.split(":", 1)[1].split("=", 1)[0],
+              json.loads(a.split("=", 1)[1])) for a in args.color_attr]
+    pattr = {k: json.loads(v) for k, v in (a.split("=", 1) for a in args.pipeline_attr)}
+    cfmt = {int(k): v for k, v in (c.split("=", 1) for c in args.color_format)} or None
     out = args.o or os.path.splitext(args.source)[0] + "." + args.arch.split("_")[-1]
     if args.vertex:
         for stage, obj in compile_render(args.source, args.vertex, args.function, out,
-                                         arch=args.arch).items():
+                                         arch=args.arch, color_formats=cfmt,
+                                         color_attrs=cattr, pipeline_attrs=pattr).items():
             text = sections(obj).get(("__TEXT", "__text"), (0, b""))[1]
             print("%s.%s.obj: %d bytes of %s code" % (out, stage, len(text), args.arch))
             print(text.hex(" "))
