@@ -124,6 +124,35 @@ A11's SMC (reads fail with -5), so its input current limit cannot be
 seen this way. Unconfirmed guess: a replug resets a limit that the
 charger had set too high for the port.
 
+Second log (2026-11-27, a dEQP-GLES3 run of about 10 minutes, display on,
+battery 46% at the start). Midway through, adb and the DCSD's own serial
+adapter both left the Mac, so the cable's internal hub lost power too, not
+only the phone's USB link. After reconnecting:
+- the battery had fallen to 22% while plugged in;
+- with the display on (backlight 690) the charger cycled as above (CHIS 0
+  with B0AC -766 to -1301 mA at 3.57 V, back 5 s later), and the phone's
+  USB re-enumerated at each drop (`dwc2 ... new device is high-speed` every
+  6 s);
+- with the display off, `online` stayed 1 for 30 s and the battery took
+  540-620 mA.
+
+The cable sat behind four hubs on the Mac (a VIA Labs USB-C adapter, two
+Genesys Logic hubs, then the DCSD's own), and macOS allots the phone
+500 mA. A sagging hub chain explains the drops under a high draw and the
+serial adapter vanishing, but not everything:
+- Moved to one Apple USB-C adapter (two hubs with the DCSD's own), display
+  off, battery 30%: the cycle went on at a low draw. Every 6 s the phone's
+  USB enumerates, the charger comes on (CHIS 1) about 0.4 s later and goes
+  off again 1 s after that (CHIS 0, CHNC 0x80, B0AC only -268 to -650 mA),
+  then 4.6 s of quiet until the next enumeration. adb cannot stay
+  connected through that.
+- During the detached depth run (old hub chain, display off) the battery
+  rose from 23% to 30%, so the charger was mostly on then.
+So the 6 s cycle of 2026-11-26 is back, and the draw is at most part of
+it. Unplugging for a few seconds ended it then; still to try here.
+- Long GPU test runs start detached on the phone (`setsid nohup`), with
+  the display off, so a drop does not lose them.
+
 ## Plan, by expected gain
 
 1. **CPU idle**, in steps that each stand alone:

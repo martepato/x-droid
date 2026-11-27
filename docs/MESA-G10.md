@@ -1252,8 +1252,23 @@ for it, Mesa's check does not).
   filtering.2d_array 222/222, filtering.3d 438/438, fbo.color.tex2darray
   and tex3d 22/22). Also: a texture transfer may now span several layers
   (glTexImage3D in one go had been refused).
+- `0078` (2026-11-27) depth cube maps, depth 2D arrays, depth32f_stencil8
+  and shadow samplers: layered and mipmapped depth textures are twiddled
+  like colour ones (Depth16Unorm 0x09, Depth32Float 0x21; Z24 and Z32F_S8
+  stored as floats, converted in the transfers); the sampler word's compare
+  function at bits 39-41 (less 0, greater 1, lequal 2, gequal 3, equal 4,
+  notequal 5, always 6, never 7) and enable at bit 42. Depth texture
+  formats, texture.shadow (2D, 2D array, cube) and fbo.depth/stencil:
+  **476/486 pass**. The first run failed every depth24_stencil8 shadow
+  case: reading a stored depth back as 24-bit unorm rounded in float,
+  where 1.0 * 16777215 + 0.5 is 2^24, so depth 1.0 became 0 in the stencil
+  byte whenever st/mesa copied level 0 into the full mipmap chain.
+- The 10 left (fbo.depth.depth_write_clamp, depth_test_clamp) write
+  gl_FragDepth, which the compiler cannot do yet ("fragment output",
+  FRAG_RESULT_DEPTH): the A11's depth output instruction has to come from
+  iOS's compiler first (a Metal fragment function with [[depth(any)]]).
 - Left for ES 3.0: four render targets with the wider tile pixel (kernel),
-  transform feedback, depth cube maps and depth32f_stencil8 (crash).
+  transform feedback, gl_FragDepth.
 - Hardware facts for the rest, from Apple's Metal driver: `docs/G10-GLES3-FACTS.md`.
 
 Testing before ES 3.0 is complete: `MESA_GLES_VERSION_OVERRIDE=3.0` and
