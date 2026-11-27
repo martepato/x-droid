@@ -436,6 +436,18 @@ kernels:
   8 to 12: one; 20: two); only the final store has bit 7. Ours do the same
   (`ST_VAR_FENCE`). What `08 00` does on the GPU is not known; `08 01` is
   the stop.
+- **Depth output** (2026-11-27, Apple's compiler on fragment functions
+  with `[[depth(any)]]`/`[[depth(greater)]]`: the same code): `41 fe RR
+  23`, the 32-bit float's register as a header's destination (`20` = r4,
+  `10` = r2, so r0-r31), all samples (`fe`), between `48 01 00 00` and
+  `58 01 00 00` where a discard alone has its `c1 fe RR 23`: after wait
+  `00c2` (and the tile read and blend, then wait `04` before the store),
+  after control flow. A depth-only function (no colour) ends with the
+  `41` and the stop (no `58 01`, no store). With a discard as well, the
+  discard comes early as `c1 20 02 20` (the flag register `20` = r4l,
+  non-zero drops the pixel) right after wait `00c2` or the tile read, and
+  the `41` at the end; ours keeps its `c1 fe RR 23` (the keep flag) in
+  that early place. Apple does not clamp the depth in the shader.
 - **Constant buffers:** a small Metal `constant T &x [[buffer(1)]]` (a
   float4x4) is not read from memory: Apple's vertex program expects its
   contents preloaded in uniforms from half 8 (`mov r8, u4`, ...), i.e. the

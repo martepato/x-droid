@@ -439,6 +439,16 @@ clear ran in the tiler pass; Metal reads the slot as 64 bits with the upper
 half left zero. Whether it adds or ORs, and per tile or once per pass, is
 for the capture.
 
+**Ours (2026-11-27):** iOS's 3D builder writes block B in the order
+`0x10008, 0x15368, 0x15370, 0x10018, 0x15108, 0x15100, 0x15110, 0x15020,
+0x15048, 0x15320, 0x15310, ...` (docs/GPU.md), so ISP_OCLQRY_BASE is block
+B word 10, which our kernel had left 0. Phase-1 patch 0056 fills it from a
+104-byte render command, and Mesa 0083 sets the ISPCTL bits above and
+zeroes the slots from the CPU instead of a clear draw. Capture 3 below is
+`scripts/host/ios-capture-set3.sh` (`capture --vis`), together with the
+state for depth-writing pipelines (`--fragdepth`), which Mesa 0081 still
+lacks.
+
 ## 5. Instanced draws and primitive restart
 
 **Non-indexed** (`-[AGXA11FamilyRenderContext drawPrimitives:vertexStart:

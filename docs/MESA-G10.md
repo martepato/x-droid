@@ -1325,8 +1325,44 @@ for it, Mesa's check does not).
   919/99/302: before the `08 00`, vertex shaders with more than 32 output
   slots went wrong). The 2974 regression cases fail the same 58 as before.
   The 67 xfb failures are array elements and random cases with them.
+- `0081` (2026-11-27) gl_FragDepth. Apple's compiler on fragment functions
+  with `[[depth(any)]]` gave the depth output, `41 fe RR 23`
+  (`docs/G10-ISA.md` "Depth output"), between wait_pix 01 and 58 01,
+  where a discard alone has its sample mask; with both, the discard goes
+  first. The compiler does the same, the depth saturated to [0, 1], and
+  the driver draws such shaders with ISPA pass type 5 (Rogue's depth
+  feedback, as Mesa's PowerVR driver). Offline, `g10gfx.py` depth,
+  depthdisc and depthcf match Apple's programs. On the phone:
+  fbo.depth.depth_write_clamp **5 of 5**, shaders.fragdepth **4 of 18**
+  (no_write and fragcoord_z), depth_test_clamp 0 of 5. The stored depth is
+  the shader's, but the depth test seems to compare the interpolated
+  depth: writing gl_FragCoord.z passes, constants fail. The state iOS sets
+  for such pipelines is the next iOS capture (`ios-capture-set3.sh`).
+- `0082` (2026-11-27) packed stream output. Without the cap st/mesa turned
+  off xfb packing, and the linker copied each captured array element into
+  an output of its own (`v_varA@1@-xfb`), which took a varying slot and
+  shifted the fragment shader's. Our capture stores read each component's
+  xfb info, so packed outputs need nothing else. **transform_feedback
+  1212 pass, 0 fail, 108 not supported of 1320** (was 1123/67/130).
+- `0083` (2026-11-27) occlusion queries, with x-droid kernel patch 0056
+  (the driver's patch level 1): the render command carries a 64 KiB result
+  buffer for ISP_OCLQRY_BASE. Each query owns a 32-bit slot, zeroed by the
+  CPU at begin; the draws while it is active set ISPCTL's visibility test
+  (bit 15), Boolean (14) for the any-samples kinds and the slot (0-13), as
+  iOS's `setVisibilityResultMode` builds the word. Results wait for the
+  passes that wrote the slot. Without the kernel patch nothing changes.
+  Not yet on the GPU: the kernel module has to come from the build machine
+  (the Mac's clang 23 build does not load into its clang 18 kernel). Once
+  queries work, dEQP stops restarting after every case (its state reset
+  queries `GL_ANY_SAMPLES_PASSED`), which should cut runs from about a
+  second per case to a few minutes per thousand cases. Whether the
+  hardware adds per tile or per pass, and 32 or 64 bits, comes from the
+  same iOS capture set.
+- With 0081-0083 the regression is clean: gles-test builtins, suite,
+  prim, tex and uniforms all identical; the 2974-case set was last run
+  with 0080 (the same 58 failures).
 - Left for ES 3.0: four render targets with the wider tile pixel (kernel),
-  gl_FragDepth, occlusion queries.
+  gl_FragDepth's depth test, occlusion queries on the GPU.
 - Hardware facts for the rest, from Apple's Metal driver: `docs/G10-GLES3-FACTS.md`.
 
 Testing before ES 3.0 is complete: `MESA_GLES_VERSION_OVERRIDE=3.0` and

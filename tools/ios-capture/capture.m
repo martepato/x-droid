@@ -13,6 +13,7 @@
 //           [--cube nearest|linear|trilinear] [--face 0-5]
 //           [--depth d32|d16|d32s8] [--depth-load] [--depth-dontcare] [--depth-clear Z]
 //           [--depth-pattern SCALE] [--stencil-half] [--stencil-test]
+//           [--fragdepth Z] [--vis]
 //
 // --depth attaches a depth texture (private storage): cleared to Z
 // (default 0.5) or loaded (--depth-load), stored or not (--depth-dontcare);
@@ -25,6 +26,17 @@
 // quad over the left half replaces it with 0xa5. --stencil-test (d32s8):
 // the triangle is drawn with stencil compare equal to 0x5a, then
 // increment-wrap on pass, invert on depth fail, replace on stencil fail.
+//
+// --fragdepth Z: the triangle's fragment function also writes depth Z
+// ([[depth(any)]]), for the state iOS sets for such pipelines; with
+// --depth d32 the triangle (interpolated depth 0.25) is tested less against
+// the clear (0.5), so Z above the clear must leave the pixel and the depth
+// as they were.
+//
+// --vis: the visibility test (occlusion queries) through a 64-byte buffer
+// filled with 0xa5: Boolean at offset 8 (the triangle), Counting at 16 (the
+// same triangle), Counting at 24 (a triangle outside the target), Disabled
+// (the triangle again); the buffer is printed after the pass.
 //
 // --cube draws dEQP's cube-map quad (one face, GL's face order, 64x64 RGBA8
 // with every level, each face and level a solid colour) with nearest or
@@ -53,6 +65,10 @@ static const char *kShader =
     "vertex V vbuf(uint vid [[vertex_id]], const device float2 *p [[buffer(0)]]) {\n"
     "  V o; o.pos = float4(p[vid], 0.0, 1.0); return o; }\n"
     "fragment half4 fmain(V in [[stage_in]]) { return half4(FCOLOR); }\n"
+    // --fragdepth: the colour and a depth from buffer 0
+    "struct DO { half4 c [[color(0)]]; float d [[depth(any)]]; };\n"
+    "fragment DO fdep(V in [[stage_in]], constant float &z [[buffer(0)]]) {\n"
+    "  DO o; o.c = half4(FCOLOR); o.d = z; return o; }\n"
     // --vary: per-vertex colour (x, y, r, g, b, a per vertex in buffer 0)
     "struct VIn { packed_float2 pos; packed_float4 col; };\n"
     "struct VC { float4 pos [[position]]; float4 col; };\n"
@@ -142,6 +158,8 @@ int main(int argc, char **argv) {
         MTLPixelFormat dfmt = MTLPixelFormatInvalid;   // --depth
         BOOL dload = NO, ddontcare = NO, shalf = NO, stest = NO;
         double dclear = 0.5, dscale = 0;
+        float fragz = -1;   // --fragdepth Z (-1: off)
+        BOOL vis = NO;      // --vis
         MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;   // --fmt NAME: the render target's format
         NSUInteger bpp = 4;
         int pos = 0;
@@ -186,6 +204,11 @@ int main(int argc, char **argv) {
                 stest = draw = YES;
             else if (!strcmp(argv[i], "--draw"))
                 draw = YES;
+            else if (!strcmp(argv[i], "--fragdepth") && i + 1 < argc) {
+                fragz = atof(argv[++i]);
+                draw = YES;
+            } else if (!strcmp(argv[i], "--vis"))   // visibility results (vbuf's pipeline)
+                vis = vbuf = draw = YES;
             else if (!strcmp(argv[i], "--vbuf"))       // draw from a vertex buffer (vbuf, buffer 0)
                 draw = vbuf = YES;
             else if (!strcmp(argv[i], "--vary"))       // per-vertex colour varying (vcol/fcol)
@@ -271,7 +294,8 @@ int main(int argc, char **argv) {
                                                          : vary ? @"vcol" : vtex ? @"vtex"
                                                          : vbuf ? @"vbuf" : @"vmain"];
             pd.fragmentFunction = [lib newFunctionWithName:cube ? @"fcube" : dscale ? @"fpat" : vary ? @"fcol"
-                                                           : vtex ? @"ftex" : @"fmain"];
+                                                           : vtex ? @"ftex" : fragz >= 0 ? @"fdep"
+                                                           : @"fmain"];
             pd.colorAttachments[0].pixelFormat = fmt;
             if (dfmt != MTLPixelFormatInvalid) {
                 pd.depthAttachmentPixelFormat = dfmt;
@@ -312,6 +336,13 @@ int main(int argc, char **argv) {
                 rp.stencilAttachment.clearStencil = 0x5a;
             }
         }
+        id<MTLBuffer> visbuf = nil;
+        if (vis) {
+            visbuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            memset(visbuf.contents, 0xa5, 64);
+            rp.visibilityResultBuffer = visbuf;
+            printf("visibility buffer: gpuAddress 0x%llx\n", (unsigned long long)visbuf.gpuAddress);
+        }
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (draw) {
             [enc setRenderPipelineState:pso];
@@ -337,9 +368,27 @@ int main(int argc, char **argv) {
                 if (shalf || stest)
                     [enc setStencilReferenceValue:shalf ? 0xa5 : 0x5a];
             }
+            if (fragz >= 0)
+                [enc setFragmentBytes:&fragz length:sizeof fragz atIndex:0];
             if (dscale) {
                 float ws[2] = { (float)w, (float)dscale };
                 [enc setFragmentBytes:ws length:sizeof ws atIndex:0];
+            }
+            if (vis) {
+                // Boolean at 8, Counting at 16, Counting at 24 (outside), Disabled
+                static const float in[6] = { -0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f };
+                static const float out[6] = { 2.5f, 2.5f, 3.5f, 2.5f, 3.0f, 3.5f };
+                const struct { MTLVisibilityResultMode m; NSUInteger off; const float *v; } seq[4] = {
+                    { MTLVisibilityResultModeBoolean, 8, in },
+                    { MTLVisibilityResultModeCounting, 16, in },
+                    { MTLVisibilityResultModeCounting, 24, out },
+                    { MTLVisibilityResultModeDisabled, 0, in } };
+                for (int k = 0; k < 4; k++) {
+                    [enc setVisibilityResultMode:seq[k].m offset:seq[k].off];
+                    [enc setVertexBytes:seq[k].v length:6 * sizeof(float) atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
+                vbuf = NO;   // drawn already
             }
             if (vbuf) {
                 // the capture shader's triangle, then a marker tail to find the buffer
@@ -432,8 +481,9 @@ int main(int argc, char **argv) {
                 [enc setFragmentTexture:ct atIndex:0];
                 [enc setFragmentSamplerState:[dev newSamplerStateWithDescriptor:sd] atIndex:0];
             }
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0
-                    vertexCount:cube || shalf ? 6 : 3];
+            if (!vis)
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0
+                        vertexCount:cube || shalf ? 6 : 3];
         }
         [enc endEncoding];
         {   // the encoded command buffer, before the driver submits it
@@ -473,6 +523,13 @@ int main(int argc, char **argv) {
             printf("\ndepth centre: %08x\n", dfmt == MTLPixelFormatDepth16Unorm
                    ? ((const uint16_t *)(d + bpr * (h / 2)))[w / 2]
                    : ((const uint32_t *)(d + bpr * (h / 2)))[w / 2]);
+        }
+        if (visbuf) {
+            const uint32_t *vr = visbuf.contents;
+            printf("visibility buffer:");
+            for (int k = 0; k < 16; k++)
+                printf("%s %08x", k % 2 ? "" : " |", vr[k]);
+            printf("\n");
         }
         uint32_t px[4] = {0};
         [tex getBytes:px bytesPerRow:w * bpp fromRegion:MTLRegionMake2D(0, 0, 16 / bpp, 1) mipmapLevel:0];
