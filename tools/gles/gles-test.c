@@ -26,6 +26,8 @@
  *                                square), formats, wrap modes, filters,
  *                                mip levels, glGenerateMipmap, two
  *                                samplers, eight texture units
+ *   gles-test queries            occlusion queries (ES 3.0's any samples
+ *                                passed) against what each must answer
  *   gles-test prim               primitive types: strips and fans against
  *                                lists, lines (GL's rule), line strips and
  *                                loops against lines, points
@@ -2612,6 +2614,128 @@ static void pt_fill(unsigned char *ref, float x, float y, float sz, const unsign
             memcpy(ref + 4 * (j * W + i), rgb, 3);
 }
 
+/* ---- queries: occlusion (ES 3.0's GL_ANY_SAMPLES_PASSED) ---- */
+
+typedef void (GL_APIENTRY *gen_queries_fn)(GLsizei, GLuint *);
+typedef void (GL_APIENTRY *query_fn)(GLenum, GLuint);
+typedef void (GL_APIENTRY *end_query_fn)(GLenum);
+typedef void (GL_APIENTRY *query_result_fn)(GLuint, GLenum, GLuint *);
+#define XT_ANY_SAMPLES_PASSED              0x8C2F
+#define XT_ANY_SAMPLES_PASSED_CONSERVATIVE 0x8D6A
+#define XT_QUERY_RESULT                    0x8866
+
+/*
+ * Each answer against what must be: a visible quad, one failing the depth
+ * test (the same depth, GL_LESS), one outside the target, no draw at all,
+ * a query over a glFlush (two render passes) with the visible draw in the
+ * first or the second pass (a pass without visible samples must not undo
+ * the other's), two queries in one pass (separate slots), the conservative
+ * kind, and a query begun again (the old answer gone).
+ */
+static int query_suite(void)
+{
+   gen_queries_fn gen = (gen_queries_fn)eglGetProcAddress("glGenQueries");
+   query_fn begin = (query_fn)eglGetProcAddress("glBeginQuery");
+   end_query_fn end = (end_query_fn)eglGetProcAddress("glEndQuery");
+   query_result_fn result = (query_result_fn)eglGetProcAddress("glGetQueryObjectuiv");
+   if (!gen || !begin || !end || !result) {
+      printf("queries: no glGenQueries (an ES 3.0 context is needed)\n");
+      return 1;
+   }
+   glGenBuffers(1, &prim_vbo);
+   glViewport(0, 0, W, H);
+   glClearColor(0, 0, 0, 1);
+   uni_prog("attribute vec2 a_pos;\nattribute vec4 a_col;\nvarying vec4 v_col;\n"
+            "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); v_col = a_col; }\n",
+            "precision mediump float;\nvarying vec4 v_col;\n"
+            "void main() { gl_FragColor = v_col; }\n");
+   const float in[6][6] = { { 8, 8, 0, 1, 0, 1 },  { 40, 8, 0, 1, 0, 1 },  { 8, 40, 0, 1, 0, 1 },
+                            { 40, 8, 0, 1, 0, 1 }, { 40, 40, 0, 1, 0, 1 }, { 8, 40, 0, 1, 0, 1 } };
+   float out[6][6], hidden[6][6];
+   memcpy(out, in, sizeof(out));
+   memcpy(hidden, in, sizeof(hidden));
+   for (int v = 0; v < 6; ++v) {
+      out[v][0] += 3 * W;           /* off to the right */
+      hidden[v][0] += 16;           /* overlapping the visible quad's depth */
+   }
+   GLuint q[2];
+   gen(2, q);
+   GLenum err = glGetError();
+
+   /* the depth: everything at 0 where the hidden quad goes, written first */
+   struct { const char *name; int flush_first, vis_first, hid, conservative; GLuint want; } cases[] = {
+      { "visible quad", 0, 1, 0, 0, 1 },
+      { "quad failing the depth test", 0, 0, 1, 0, 0 },
+      { "quad outside the target", 0, 0, 0, 0, 0 },
+      { "no draw", 0, -1, 0, 0, 0 },
+      { "visible, glFlush, hidden", 1, 1, 1, 0, 1 },
+      { "hidden, glFlush, visible", 1, 0, 1, 0, 1 },
+      { "conservative, visible quad", 0, 1, 0, 1, 1 },
+   };
+   for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+      glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      glEnable(GL_DEPTH_TEST);
+      glDepthFunc(GL_ALWAYS);
+      prim_draw(GL_TRIANGLES, &hidden[0][0], 6);   /* depth 0.5 there */
+      glDepthFunc(GL_LESS);
+      begin(cases[c].conservative ? XT_ANY_SAMPLES_PASSED_CONSERVATIVE : XT_ANY_SAMPLES_PASSED,
+            q[0]);
+      if (cases[c].flush_first) {
+         prim_draw(GL_TRIANGLES, cases[c].vis_first ? &in[0][0] : &hidden[0][0], 6);
+         glFlush();
+         prim_draw(GL_TRIANGLES, cases[c].vis_first ? &hidden[0][0] : &in[0][0], 6);
+      } else if (cases[c].vis_first == 1) {
+         /* the visible quad, nearer than the hidden one's depth: draw it at
+          * the left, where the depth is still the clear */
+         prim_draw(GL_TRIANGLES, &in[0][0], 6);
+      } else if (cases[c].vis_first == 0) {
+         prim_draw(GL_TRIANGLES, cases[c].hid ? &hidden[0][0] : &out[0][0], 6);
+      }
+      end(cases[c].conservative ? XT_ANY_SAMPLES_PASSED_CONSERVATIVE : XT_ANY_SAMPLES_PASSED);
+      GLuint got = 2;
+      result(q[0], XT_QUERY_RESULT, &got);
+      glDisable(GL_DEPTH_TEST);
+      printf("queries: %-44s %s (got %u, want %u)\n", cases[c].name,
+             got == cases[c].want ? "as expected" : "WRONG", got, cases[c].want);
+      prim_bad += got != cases[c].want;
+   }
+   /* two queries in one pass: visible into q[0], hidden into q[1] */
+   {
+      glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      glEnable(GL_DEPTH_TEST);
+      glDepthFunc(GL_ALWAYS);
+      prim_draw(GL_TRIANGLES, &hidden[0][0], 6);
+      glDepthFunc(GL_LESS);
+      begin(XT_ANY_SAMPLES_PASSED, q[0]);
+      prim_draw(GL_TRIANGLES, &in[0][0], 6);
+      end(XT_ANY_SAMPLES_PASSED);
+      begin(XT_ANY_SAMPLES_PASSED, q[1]);
+      prim_draw(GL_TRIANGLES, &hidden[0][0], 6);
+      end(XT_ANY_SAMPLES_PASSED);
+      GLuint a = 2, b = 2;
+      result(q[0], XT_QUERY_RESULT, &a);
+      result(q[1], XT_QUERY_RESULT, &b);
+      glDisable(GL_DEPTH_TEST);
+      printf("queries: %-44s %s (got %u %u, want 1 0)\n", "two queries in one pass",
+             a == 1 && b == 0 ? "as expected" : "WRONG", a, b);
+      prim_bad += !(a == 1 && b == 0);
+      /* q[0] begun again over the hidden quad alone: its old 1 is gone */
+      begin(XT_ANY_SAMPLES_PASSED, q[0]);
+      glEnable(GL_DEPTH_TEST);
+      prim_draw(GL_TRIANGLES, &hidden[0][0], 6);
+      glDisable(GL_DEPTH_TEST);
+      end(XT_ANY_SAMPLES_PASSED);
+      a = 2;
+      result(q[0], XT_QUERY_RESULT, &a);
+      printf("queries: %-44s %s (got %u, want 0)\n", "a query begun again",
+             a == 0 ? "as expected" : "WRONG", a);
+      prim_bad += a != 0;
+   }
+   err |= glGetError();
+   printf("queries: %s (GL error %#x)\n", prim_bad ? "SOME WRONG" : "all as expected", err);
+   return prim_bad || err ? 1 : 0;
+}
+
 static int point_suite(void)
 {
    static unsigned char got[W * H * 4], ref[W * H * 4];
@@ -5119,16 +5243,17 @@ int main(int argc, char **argv)
    int builtining = argc > 1 && !strcmp(argv[1], "builtins");
    int pointing = argc > 1 && !strcmp(argv[1], "points");
    int limiting = argc > 1 && !strcmp(argv[1], "limits");
+   int querying = argc > 1 && !strcmp(argv[1], "queries");
    int cubing = argc > 3 && !strcmp(argv[1], "cube");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
    if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling && !priming &&
                     !scissoring && !offsetting && !uniforming && !scshot &&
-                    !builtining && !pointing && !limiting && !cubing &&
+                    !builtining && !pointing && !limiting && !cubing && !querying &&
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
-                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins | points | cube SIZE nearest|linear|trilinear [OPTS] [map] | showcase SECONDS [card] | showcase-shot OUT [T W H]\n");
+                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins | points | queries | cube SIZE nearest|linear|trilinear [OPTS] [map] | showcase SECONDS [card] | showcase-shot OUT [T W H]\n");
       return 1;
    }
 
@@ -5195,6 +5320,8 @@ int main(int argc, char **argv)
       return point_suite();
    if (limiting)
       return limits_check(dpy);
+   if (querying)
+      return query_suite();
    if (cubing)
       return cube_check(atoi(argv[2]), argv[3], argc > 4 && strstr(argv[4], "highp") != NULL,
                         argc > 4 && strstr(argv[4], "computed") != NULL,
