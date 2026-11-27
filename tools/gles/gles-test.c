@@ -2658,8 +2658,8 @@ static int query_suite(void)
       out[v][0] += 3 * W;           /* off to the right */
       hidden[v][0] += 16;           /* overlapping the visible quad's depth */
    }
-   GLuint q[2];
-   gen(2, q);
+   GLuint q[3];   /* q[2]: the conservative kind (a query's target stays its first) */
+   gen(3, q);
    GLenum err = glGetError();
 
    /* the depth: everything at 0 where the hidden quad goes, written first */
@@ -2678,8 +2678,9 @@ static int query_suite(void)
       glDepthFunc(GL_ALWAYS);
       prim_draw(GL_TRIANGLES, &hidden[0][0], 6);   /* depth 0.5 there */
       glDepthFunc(GL_LESS);
+      const GLuint qc = cases[c].conservative ? q[2] : q[0];
       begin(cases[c].conservative ? XT_ANY_SAMPLES_PASSED_CONSERVATIVE : XT_ANY_SAMPLES_PASSED,
-            q[0]);
+            qc);
       if (cases[c].flush_first) {
          prim_draw(GL_TRIANGLES, cases[c].vis_first ? &in[0][0] : &hidden[0][0], 6);
          glFlush();
@@ -2693,7 +2694,7 @@ static int query_suite(void)
       }
       end(cases[c].conservative ? XT_ANY_SAMPLES_PASSED_CONSERVATIVE : XT_ANY_SAMPLES_PASSED);
       GLuint got = 2;
-      result(q[0], XT_QUERY_RESULT, &got);
+      result(qc, XT_QUERY_RESULT, &got);
       glDisable(GL_DEPTH_TEST);
       printf("queries: %-44s %s (got %u, want %u)\n", cases[c].name,
              got == cases[c].want ? "as expected" : "WRONG", got, cases[c].want);

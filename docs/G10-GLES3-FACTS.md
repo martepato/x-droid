@@ -446,8 +446,31 @@ B word 10, which our kernel had left 0. Phase-1 patch 0056 fills it from a
 104-byte render command, and Mesa 0083 sets the ISPCTL bits above and
 zeroes the slots from the CPU instead of a clear draw. Capture 3 below is
 `scripts/host/ios-capture-set3.sh` (`capture --vis`), together with the
-state for depth-writing pipelines (`--fragdepth`), which Mesa 0081 still
-lacks.
+state for depth-writing pipelines (`--fragdepth`).
+
+**Captured (2026-11-28, iOS 16.1.1, user space only):**
+- The buffer after Boolean at 8, Counting at 16, Counting at 24 (a
+  triangle outside the target), Disabled: `a5a5a5a5 a5a5a5a5 | 00000001
+  00000000 | 00000200 00000000 | 00000000 00000000 | a5...`. The hardware
+  writes a 32-bit value: 1 for Boolean, the passing sample count for
+  Counting (`0x200` = 512, the triangle's 32x32/2 pixels at one sample);
+  the upper halves are Metal's clear draw's zeros; a disabled draw writes
+  nothing.
+- The draws' ISPCTL words: `0004c002` (Boolean, slot 2), `00048004` and
+  `00048006` (Counting, slots 4 and 6), bit for bit as above.
+- The render record: the buffer's GPU address at `+0x4c0` (the 16.7.16
+  offset, unchanged on 16.1.1).
+- Ours, with kernel 0056 and Mesa 0083 on the phone: dEQP occlusion_query
+  62 of 62, zeroing from the CPU and the hardware adding into the slot
+  across render passes.
+
+**Depth-writing pipelines (captured the same day):** the draw's ISPA is
+`02120f00` (the plain depth-tested draw `00020f00`): pass type 2
+(punch-through) and Rogue's `dfbztestenable` (bit 20); ISPCTL `04000000`
+(`validid` 1, bits 26-31; plain `00000000`). The render record differs in
+one word, `+0x4a8` = `0x01000000`, which the 16.1.1 3D builder copies
+(descriptor `+0x710`, 8 bytes) into `0x15300`/`0x15308`. Mesa 0084 sets
+the per-draw words only, and every dEQP gl_FragDepth case passes.
 
 ## 5. Instanced draws and primitive restart
 

@@ -1351,18 +1351,34 @@ for it, Mesa's check does not).
   (bit 15), Boolean (14) for the any-samples kinds and the slot (0-13), as
   iOS's `setVisibilityResultMode` builds the word. Results wait for the
   passes that wrote the slot. Without the kernel patch nothing changes.
-  Not yet on the GPU: the kernel module has to come from the build machine
-  (the Mac's clang 23 build does not load into its clang 18 kernel). Once
-  queries work, dEQP stops restarting after every case (its state reset
-  queries `GL_ANY_SAMPLES_PASSED`), which should cut runs from about a
-  second per case to a few minutes per thousand cases. Whether the
-  hardware adds per tile or per pass, and 32 or 64 bits, comes from the
-  same iOS capture set.
-- With 0081-0083 the regression is clean: gles-test builtins, suite,
-  prim, tex and uniforms all identical; the 2974-case set was last run
-  with 0080 (the same 58 failures).
+  **On the phone (2026-11-28, build with kernel 0056 and Mesa 0083):**
+  gles-test's queries all as expected (visible, depth-failed, outside the
+  target, no draw, over a glFlush either way round, conservative, two
+  queries in one pass, a query begun again); **occlusion_query 62 of 62**.
+  iOS captures the same ISPCTL words (`0004c002` Boolean at offset 8,
+  `00048004` Counting at 16) and shows the hardware writing a 32-bit 1
+  (Boolean) or the sample count (Counting: 512 for a 512-pixel triangle)
+  into the slot (`docs/G10-GLES3-FACTS.md` section 4).
+  **dEQP no longer restarts after every case:** its state reset queries
+  `GL_ANY_SAMPLES_PASSED`, which used to fail and abort the run. The
+  2974-case regression set now runs in one process in **38 s** (about an
+  hour before).
+- `0084` (2026-11-28) gl_FragDepth with iOS's ISP state. An iOS capture of
+  a `[[depth(any)]]` pipeline (`ios-capture-set3.sh` z-hi: the triangle at
+  0.25 writing 0.75, tested less against 0.5, leaves pixel and depth as
+  cleared, so iOS tests the shader's depth) shows ISPA `02120f00`: pass
+  type 2 (punch-through) with Rogue's `dfbztestenable` (bit 20), and
+  ISPCTL `validid` 1 (`04000000`). 0081's pass type 5 without that bit
+  tested the interpolated depth. **shaders.fragdepth 18 of 18,
+  fbo.depth.depth_write_clamp and depth_test_clamp 10 of 10.** iOS also
+  sets a per-pass word (render record `+0x4a8` = `0x01000000`, copied by
+  its 3D builder into `0x15300`/`0x15308`), not needed for these cases.
+- With 0080-0084: the 2974-case regression set fails **48** (the 41 packed
+  2_10_10_10 vertex formats, 3 vertex-shader samplers in structs, 4
+  draw.random; the 10 gl_FragDepth cases now pass); gles-test builtins,
+  suite, prim, tex and uniforms all identical.
 - Left for ES 3.0: four render targets with the wider tile pixel (kernel),
-  gl_FragDepth's depth test, occlusion queries on the GPU.
+  the 2_10_10_10 vertex formats, vertex-shader samplers in structs.
 - Hardware facts for the rest, from Apple's Metal driver: `docs/G10-GLES3-FACTS.md`.
 
 Testing before ES 3.0 is complete: `MESA_GLES_VERSION_OVERRIDE=3.0` and
