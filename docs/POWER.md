@@ -148,6 +148,12 @@ serial adapter vanishing, but not everything:
   connected through that.
 - During the detached depth run (old hub chain, display off) the battery
   rose from 23% to 30%, so the charger was mostly on then.
+- With Android's USB gadget unbound for 20 s (`echo "" >
+  /config/usb_gadget/g1/UDC` over the serial console), dwc2 still logged a
+  bus reset (`new device is high-speed`) every 6 s and the charger kept
+  the same rhythm. So the cycle does not come from Android's USB stack.
+  Rebinding (`echo 230100000.usbdev > .../UDC`, `setprop sys.usb.config
+  adb`) brought the gadget back.
 So the 6 s cycle of 2026-11-26 is back, and the draw is at most part of
 it. Unplugging for a few seconds ended it then; still to try here.
 - Long GPU test runs start detached on the phone (`setsid nohup`), with
