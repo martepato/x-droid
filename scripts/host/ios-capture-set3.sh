@@ -17,6 +17,9 @@
 #   bits), the records the ISPCTL words and the result buffer's address
 #   (docs/G10-GLES3-FACTS.md, section 4).
 #
+# - tex-ref / vstex: the 4x4 texture sampled in the fragment stage, then in
+#   the vertex stage (setVertexTexture): the vertex state program's loads.
+#
 # Captures land in .cache/ios-capture/<name> (git-ignored).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -31,3 +34,7 @@ run z-hi 64 64 --depth d32 --fragdepth 0.75
 run z-lo 64 64 --depth d32 --fragdepth 0.125
 run vis-ref 64 64 --vbuf
 run vis 64 64 --vis
+# vertex-stage textures: the vertex state program's texture loads and the
+# resource counts (tex-ref: the same texture in the fragment stage)
+run tex-ref 64 64 --tex
+run vstex 64 64 --vstex

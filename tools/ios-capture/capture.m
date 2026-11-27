@@ -13,7 +13,7 @@
 //           [--cube nearest|linear|trilinear] [--face 0-5]
 //           [--depth d32|d16|d32s8] [--depth-load] [--depth-dontcare] [--depth-clear Z]
 //           [--depth-pattern SCALE] [--stencil-half] [--stencil-test]
-//           [--fragdepth Z] [--vis]
+//           [--fragdepth Z] [--vis] [--vstex]
 //
 // --depth attaches a depth texture (private storage): cleared to Z
 // (default 0.5) or loaded (--depth-load), stored or not (--depth-dontcare);
@@ -37,6 +37,10 @@
 // filled with 0xa5: Boolean at offset 8 (the triangle), Counting at 16 (the
 // same triangle), Counting at 24 (a triangle outside the target), Disabled
 // (the triangle again); the buffer is printed after the pass.
+//
+// --vstex: --tex's texture and sampler bound to the vertex stage instead
+// (setVertexTexture): the vertex function samples them at level 0 and
+// passes the colour on, for the vertex stage's texture state loads.
 //
 // --cube draws dEQP's cube-map quad (one face, GL's face order, 64x64 RGBA8
 // with every level, each face and level a solid colour) with nearest or
@@ -79,6 +83,10 @@ static const char *kShader =
     "struct VT { float4 pos [[position]]; float2 uv; };\n"
     "vertex VT vtex(uint vid [[vertex_id]], const device float4 *v [[buffer(0)]]) {\n"
     "  VT o; o.pos = float4(v[vid].xy, 0.0, 1.0); o.uv = v[vid].zw; return o; }\n"
+    // --vstex: the vertex stage samples (level 0), the colour goes on as a varying
+    "vertex VC vstex(uint vid [[vertex_id]], const device float4 *v [[buffer(0)]],\n"
+    "                texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+    "  VC o; o.pos = float4(v[vid].xy, 0.0, 1.0); o.col = t.sample(s, v[vid].zw, level(0)); return o; }\n"
     "fragment half4 ftex(VT in [[stage_in]], texture2d<half> t [[texture(0)]],\n"
     "                    sampler s [[sampler(0)]]) { return t.sample(s, in.uv); }\n"
     // --depth-pattern: every pixel's index (y * w + x) * scale as its depth
@@ -160,6 +168,7 @@ int main(int argc, char **argv) {
         double dclear = 0.5, dscale = 0;
         float fragz = -1;   // --fragdepth Z (-1: off)
         BOOL vis = NO;      // --vis
+        BOOL vstex = NO;    // --vstex
         MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;   // --fmt NAME: the render target's format
         NSUInteger bpp = 4;
         int pos = 0;
@@ -215,6 +224,8 @@ int main(int argc, char **argv) {
                 draw = vary = YES;
             else if (!strcmp(argv[i], "--tex"))        // texture through a uv varying (vtex/ftex)
                 draw = vtex = YES;
+            else if (!strcmp(argv[i], "--vstex"))      // the texture in the vertex stage (vstex/fcol)
+                draw = vtex = vstex = YES;
             else if (!strcmp(argv[i], "--cube") && i + 1 < argc) {   // cube map (vcube/fcube)
                 const char *m = argv[++i];
                 cube = !strcmp(m, "trilinear") ? 3 : !strcmp(m, "linear") ? 2 : 1;
@@ -291,10 +302,11 @@ int main(int argc, char **argv) {
             }
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
             pd.vertexFunction = [lib newFunctionWithName:cube ? @"vcube" : dscale ? @"vfull" : shalf ? @"vhalf"
-                                                         : vary ? @"vcol" : vtex ? @"vtex"
+                                                         : vary ? @"vcol" : vstex ? @"vstex" : vtex ? @"vtex"
                                                          : vbuf ? @"vbuf" : @"vmain"];
             pd.fragmentFunction = [lib newFunctionWithName:cube ? @"fcube" : dscale ? @"fpat" : vary ? @"fcol"
-                                                           : vtex ? @"ftex" : fragz >= 0 ? @"fdep"
+                                                           : vstex ? @"fcol" : vtex ? @"ftex"
+                                                           : fragz >= 0 ? @"fdep"
                                                            : @"fmain"];
             pd.colorAttachments[0].pixelFormat = fmt;
             if (dfmt != MTLPixelFormatInvalid) {
@@ -430,8 +442,13 @@ int main(int argc, char **argv) {
                 printf("texture: gpuResourceID 0x%llx\n", (unsigned long long)tx.gpuResourceID._impl);
                 MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];   // nearest, clamp to edge
                 id<MTLSamplerState> ss = [dev newSamplerStateWithDescriptor:sd];
-                [enc setFragmentTexture:tx atIndex:0];
-                [enc setFragmentSamplerState:ss atIndex:0];
+                if (vstex) {
+                    [enc setVertexTexture:tx atIndex:0];
+                    [enc setVertexSamplerState:ss atIndex:0];
+                } else {
+                    [enc setFragmentTexture:tx atIndex:0];
+                    [enc setFragmentSamplerState:ss atIndex:0];
+                }
             }
             if (cube) {
                 // dEQP's quad (gluTextureTestUtil renderQuad: corners (-1,-1) (-1,1) (1,-1)
