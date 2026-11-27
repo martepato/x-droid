@@ -156,6 +156,18 @@ serial adapter vanishing, but not everything:
   adb`) brought the gadget back.
 So the 6 s cycle of 2026-11-26 is back, and the draw is at most part of
 it. Unplugging for a few seconds ended it then; still to try here.
+- Left on that cable (display off, serial console busy for four hours),
+  the phone lost charge despite being plugged in: Android shut down at low
+  battery (`reboot: Power down`), and iBoot logged `Starting low-battery
+  precharge` and booted iOS.
+- **Under iOS, on the same cable and port, nothing cycles.** The iPhone
+  stayed enumerated on the Mac with one USB session for over 20 s (and
+  through the following minutes), and macOS's registry showed what iOS
+  negotiated for power: `UsbPowerSinkCapability` 2400 (mA) and
+  `UsbPowerSinkAllocation` 500. Android's gadget asks for none of that.
+  So the cycle comes from what the Linux side does or leaves undone (the
+  input current the charger is allowed, or Apple's power-sink request), not
+  from the cable alone. Which one is not established.
 - Long GPU test runs start detached on the phone (`setsid nohup`), with
   the display off, so a drop does not lose them.
 
