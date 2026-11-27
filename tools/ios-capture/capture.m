@@ -13,7 +13,7 @@
 //           [--cube nearest|linear|trilinear] [--face 0-5]
 //           [--depth d32|d16|d32s8] [--depth-load] [--depth-dontcare] [--depth-clear Z]
 //           [--depth-pattern SCALE] [--stencil-half] [--stencil-test]
-//           [--fragdepth Z] [--vis] [--vstex]
+//           [--fragdepth Z] [--vis] [--vstex] [--mrt | --mrt4] [--msaa N]
 //
 // --depth attaches a depth texture (private storage): cleared to Z
 // (default 0.5) or loaded (--depth-load), stored or not (--depth-dontcare);
@@ -42,6 +42,17 @@
 // (setVertexTexture): the vertex function samples them at level 0 and
 // passes the colour on, for the vertex stage's texture state loads.
 //
+// --fmt with an integer format (rgba8ui, rgba16ui, rgba32ui, rg32ui,
+// r32ui, rgba32si, r32si) draws with a fragment function returning
+// uint4(1, 2, 3, 4) (int4(-1, 2, -3, 4) for the signed ones).
+//
+// --mrt: four colour attachments, RGBA8Unorm, RGBA32Uint, RGBA16Float and
+// R32Float, written by one fragment function ([[color(0..3)]]); --mrt4:
+// four RGBA8Unorm. Each attachment's centre pixel is printed.
+//
+// --msaa N: the target drawn as an N-sample texture, resolved into the
+// single-sample one (storeAction MultisampleResolve).
+//
 // --cube draws dEQP's cube-map quad (one face, GL's face order, 64x64 RGBA8
 // with every level, each face and level a solid colour) with nearest or
 // linear minification, mip nearest (trilinear: mip linear), magnification
@@ -69,6 +80,17 @@ static const char *kShader =
     "vertex V vbuf(uint vid [[vertex_id]], const device float2 *p [[buffer(0)]]) {\n"
     "  V o; o.pos = float4(p[vid], 0.0, 1.0); return o; }\n"
     "fragment half4 fmain(V in [[stage_in]]) { return half4(FCOLOR); }\n"
+    // integer targets, several targets
+    "fragment uint4 fmainu(V in [[stage_in]]) { return uint4(1, 2, 3, 4); }\n"
+    "fragment int4 fmaini(V in [[stage_in]]) { return int4(-1, 2, -3, 4); }\n"
+    "struct MO { float4 c0 [[color(0)]]; uint4 c1 [[color(1)]]; half4 c2 [[color(2)]];\n"
+    "            float c3 [[color(3)]]; };\n"
+    "fragment MO fmrt(V in [[stage_in]]) { MO o; o.c0 = float4(0.0, 1.0, 0.0, 1.0);\n"
+    "  o.c1 = uint4(1, 2, 3, 4); o.c2 = half4(0.5h, 0.25h, 2.0h, 1.0h); o.c3 = 1.5; return o; }\n"
+    "struct M4 { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float4 c2 [[color(2)]];\n"
+    "            float4 c3 [[color(3)]]; };\n"
+    "fragment M4 fmrt4(V in [[stage_in]]) { M4 o; o.c0 = float4(1, 0, 0, 1); o.c1 = float4(0, 1, 0, 1);\n"
+    "  o.c2 = float4(0, 0, 1, 1); o.c3 = float4(1, 1, 0, 1); return o; }\n"
     // --fragdepth: the colour and a depth from buffer 0
     "struct DO { half4 c [[color(0)]]; float d [[depth(any)]]; };\n"
     "fragment DO fdep(V in [[stage_in]], constant float &z [[buffer(0)]]) {\n"
@@ -169,6 +191,9 @@ int main(int argc, char **argv) {
         float fragz = -1;   // --fragdepth Z (-1: off)
         BOOL vis = NO;      // --vis
         BOOL vstex = NO;    // --vstex
+        int fint = 0;       // --fmt: 1 uint, 2 sint target
+        int mrt = 0;        // --mrt 1 (mixed), --mrt4 2
+        NSUInteger msaa = 0;   // --msaa N
         MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;   // --fmt NAME: the render target's format
         NSUInteger bpp = 4;
         int pos = 0;
@@ -187,6 +212,14 @@ int main(int argc, char **argv) {
                 else if (!strcmp(f, "abgr4")) { fmt = MTLPixelFormatABGR4Unorm; bpp = 2; }
                 else if (!strcmp(f, "a1bgr5")) { fmt = MTLPixelFormatA1BGR5Unorm; bpp = 2; }
                 else if (!strcmp(f, "bgr5a1")) { fmt = MTLPixelFormatBGR5A1Unorm; bpp = 2; }
+                else if (!strcmp(f, "rgba8ui")) { fmt = MTLPixelFormatRGBA8Uint; fint = 1; }
+                else if (!strcmp(f, "rgba16ui")) { fmt = MTLPixelFormatRGBA16Uint; bpp = 8; fint = 1; }
+                else if (!strcmp(f, "rgba32ui")) { fmt = MTLPixelFormatRGBA32Uint; bpp = 16; fint = 1; }
+                else if (!strcmp(f, "rg32ui")) { fmt = MTLPixelFormatRG32Uint; bpp = 8; fint = 1; }
+                else if (!strcmp(f, "r32ui")) { fmt = MTLPixelFormatR32Uint; fint = 1; }
+                else if (!strcmp(f, "rgba32si")) { fmt = MTLPixelFormatRGBA32Sint; bpp = 16; fint = 2; }
+                else if (!strcmp(f, "r32si")) { fmt = MTLPixelFormatR32Sint; fint = 2; }
+                else if (!strcmp(f, "rgba32f")) { fmt = MTLPixelFormatRGBA32Float; bpp = 16; }
                 else { fprintf(stderr, "unknown format %s\n", f); return 1; }
             } else if (!strcmp(argv[i], "--fcolor") && i + 1 < argc) {
                 float c[4] = {0};
@@ -224,7 +257,14 @@ int main(int argc, char **argv) {
                 draw = vary = YES;
             else if (!strcmp(argv[i], "--tex"))        // texture through a uv varying (vtex/ftex)
                 draw = vtex = YES;
-            else if (!strcmp(argv[i], "--vstex"))      // the texture in the vertex stage (vstex/fcol)
+            else if (!strcmp(argv[i], "--mrt"))
+                mrt = 1, draw = YES;
+            else if (!strcmp(argv[i], "--mrt4"))
+                mrt = 2, draw = YES;
+            else if (!strcmp(argv[i], "--msaa") && i + 1 < argc) {
+                msaa = (NSUInteger)atoi(argv[++i]);
+                draw = YES;
+            } else if (!strcmp(argv[i], "--vstex"))      // the texture in the vertex stage (vstex/fcol)
                 draw = vtex = vstex = YES;
             else if (!strcmp(argv[i], "--cube") && i + 1 < argc) {   // cube map (vcube/fcube)
                 const char *m = argv[++i];
@@ -287,6 +327,38 @@ int main(int argc, char **argv) {
         td.usage = MTLTextureUsageRenderTarget;
         td.storageMode = MTLStorageModeShared;
         id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        // --mrt: attachments 1-3 (attachment 0 is tex, RGBA8Unorm for --mrt)
+        static const MTLPixelFormat mrtf[2][4] = {
+            { MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA32Uint, MTLPixelFormatRGBA16Float,
+              MTLPixelFormatR32Float },
+            { MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Unorm,
+              MTLPixelFormatRGBA8Unorm } };
+        static const NSUInteger mrtb[2][4] = { { 4, 16, 8, 4 }, { 4, 4, 4, 4 } };
+        id<MTLTexture> mtex[4] = { nil, nil, nil, nil };
+        if (mrt) {
+            fmt = mrtf[mrt - 1][0];
+            td.pixelFormat = fmt;
+            tex = [dev newTextureWithDescriptor:td];
+            mtex[0] = tex;
+            for (int k = 1; k < 4; k++) {
+                MTLTextureDescriptor *t2 = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:mrtf[mrt - 1][k] width:w height:h mipmapped:NO];
+                t2.usage = MTLTextureUsageRenderTarget;
+                t2.storageMode = MTLStorageModeShared;
+                mtex[k] = [dev newTextureWithDescriptor:t2];
+            }
+        }
+        id<MTLTexture> mstex = nil;   // --msaa: the multisample target
+        if (msaa) {
+            MTLTextureDescriptor *md = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+            md.textureType = MTLTextureType2DMultisample;
+            md.sampleCount = msaa;
+            md.usage = MTLTextureUsageRenderTarget;
+            md.storageMode = MTLStorageModePrivate;
+            mstex = [dev newTextureWithDescriptor:md];
+            printf("multisample texture: %lu samples\n", (unsigned long)msaa);
+        }
         if ([tex respondsToSelector:@selector(gpuResourceID)])
             printf("texture created\n");
 
@@ -307,8 +379,14 @@ int main(int argc, char **argv) {
             pd.fragmentFunction = [lib newFunctionWithName:cube ? @"fcube" : dscale ? @"fpat" : vary ? @"fcol"
                                                            : vstex ? @"fcol" : vtex ? @"ftex"
                                                            : fragz >= 0 ? @"fdep"
+                                                           : mrt == 1 ? @"fmrt" : mrt == 2 ? @"fmrt4"
+                                                           : fint == 1 ? @"fmainu" : fint == 2 ? @"fmaini"
                                                            : @"fmain"];
             pd.colorAttachments[0].pixelFormat = fmt;
+            for (int k = 1; mrt && k < 4; k++)
+                pd.colorAttachments[k].pixelFormat = mrtf[mrt - 1][k];
+            if (msaa)
+                pd.rasterSampleCount = msaa;
             if (dfmt != MTLPixelFormatInvalid) {
                 pd.depthAttachmentPixelFormat = dfmt;
                 if (dfmt == MTLPixelFormatDepth32Float_Stencil8)
@@ -328,6 +406,17 @@ int main(int argc, char **argv) {
         rp.colorAttachments[0].loadAction = load ? MTLLoadActionLoad : MTLLoadActionClear;
         rp.colorAttachments[0].storeAction = dontcare ? MTLStoreActionDontCare : MTLStoreActionStore;
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
+        for (int k = 1; mrt && k < 4; k++) {
+            rp.colorAttachments[k].texture = mtex[k];
+            rp.colorAttachments[k].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[k].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[k].clearColor = MTLClearColorMake(0.125 * k, 0.25, 0.5, 1.0);
+        }
+        if (msaa) {
+            rp.colorAttachments[0].texture = mstex;
+            rp.colorAttachments[0].resolveTexture = tex;
+            rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        }
         id<MTLTexture> dtex = nil;
         if (dfmt != MTLPixelFormatInvalid) {
             MTLTextureDescriptor *dd = [MTLTextureDescriptor
@@ -556,6 +645,12 @@ int main(int argc, char **argv) {
             [tex getBytes:c bytesPerRow:w * bpp fromRegion:MTLRegionMake2D(w / 2, h / 2, 1, 1)
                 mipmapLevel:0];
             printf("pixel[centre] = %08x %08x\n", c[0], c[1]);
+            for (int k = 1; mrt && k < 4; k++) {
+                uint32_t m[4] = {0};
+                [mtex[k] getBytes:m bytesPerRow:w * mrtb[mrt - 1][k]
+                       fromRegion:MTLRegionMake2D(w / 2, h / 2, 1, 1) mipmapLevel:0];
+                printf("attachment %d centre = %08x %08x %08x %08x\n", k, m[0], m[1], m[2], m[3]);
+            }
         }
 
         if (cube) {   // the whole target, top row first
