@@ -1267,8 +1267,46 @@ for it, Mesa's check does not).
   gl_FragDepth, which the compiler cannot do yet ("fragment output",
   FRAG_RESULT_DEPTH): the A11's depth output instruction has to come from
   iOS's compiler first (a Metal fragment function with [[depth(any)]]).
+- `0079` (2026-11-27) transform feedback, centroid varyings, 16 vertex
+  attributes. No hardware support is needed: ES 3.0 captures only
+  DrawArrays of points, lines and triangles, so vertex k of a draw is
+  vertex k of the buffers, and a vertex shader variant stores each captured
+  component at base + vertex_id * stride + offset. A 48-byte push block
+  holds the four buffers' addresses at their fill, the vertex count of the
+  primitives that fit, and a spare buffer's address that the other
+  vertices store to (a select, not a branch). The primitive queries are
+  counted on the CPU, and the rasterizer's discard fails every fragment's
+  depth test. A buffer map or a draw that reads a buffer the pass captures
+  into flushes and waits first. On the phone: **transform_feedback 919
+  pass, 99 fail, 302 not supported of 1320**. No regression in 2974 cases
+  of vertex_arrays, draw, instanced, attribute_location, shaders.indexing,
+  shaders.struct, texture.shadow and fbo.depth: the 58 failures (packed
+  2_10_10_10 vertex formats, gl_FragDepth, vertex-shader samplers in
+  structs, four draw.random) fail on the previous build too. The first run
+  passed 519. What it took:
+  - Outputs written only for capture (`no_varying`) are dropped once
+    stored, or the vertex shader's varyings did not match the fragment
+    shader's (every array_element case).
+  - The compiler moves loads marked `ACCESS_CAN_REORDER` to their first
+    use before scheduling. nir_schedule keeps every global load and store
+    in program order, so attributes pulled at the top stayed live until
+    the first capture store, and two captured mat4s spilled (72 halves;
+    graphics jobs have no scratch memory yet). The vertex pulls and the
+    uniform copy's loads are marked, because no draw writes them while it
+    runs. The capture stores had been in branches, which also kept the
+    scheduler from interleaving them.
+  - Centroid is the pixel's centre with one sample per pixel. The
+    compiler already marked such reads, so the driver now takes them.
+  - 16 vertex attributes (ES 3.0's minimum, was 10): the draw block and
+    attributes take 272 of the 512 push bytes.
+  - Left: vec2/vec3 array elements, where the linker adds an xfb-only copy
+    of the array (`v_varA@1@-xfb`) that is not marked `no_varying` and
+    shifts the locations; more than 8 varyings (the random cases); and
+    occlusion queries. dEQP's state reset asks for `GL_ANY_SAMPLES_PASSED`
+    after every capture case, gets GL_INVALID_ENUM and restarts the
+    process, so these runs take about 30 minutes.
 - Left for ES 3.0: four render targets with the wider tile pixel (kernel),
-  transform feedback, gl_FragDepth.
+  gl_FragDepth, 16 varyings (8 now), occlusion queries.
 - Hardware facts for the rest, from Apple's Metal driver: `docs/G10-GLES3-FACTS.md`.
 
 Testing before ES 3.0 is complete: `MESA_GLES_VERSION_OVERRIDE=3.0` and
