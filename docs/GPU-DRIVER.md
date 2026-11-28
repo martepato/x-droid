@@ -1952,16 +1952,27 @@ The rerun with every round's log (Mesa 0116, 2026-11-28) gave 2 Pass
   (`mesa3d_cross.mk` leaves `gles1` at its default), so the test build now
   does too (`build-mesa-phone.sh`, which reconfigures an existing build
   directory), and `gl-android.sh` pushes `libGLESv1_CM`.
-- `render.*.rgb565_pbuffer`: only the 2- and 4-sample configs failed
+- `render.*.rgb565_pbuffer`: only the 2- and 4-sample configs fail
   (image difference about 900 against 0.05). A 16-bit packed format's tile
   holds the shader's packed bytes, and the end of tile resolves by
   averaging bytes (the PBE converts nothing, K4h), which mixes the packed
   fields. ES 3.0 requires MAX_SAMPLES for RGB565 renderbuffers, so the
-  sample counts stay. Instead, Mesa `0117` gives such multisampled
-  resources an 8-bit RGBA image (RGBX for 565): their passes render,
-  resolve and load it as that, and maps and blits read it as that. A
-  single-sample 565 texture under EXT_multisampled_render_to_texture
-  renders at one sample.
+  sample counts cannot simply go, and the driver cannot tell an EGL config
+  query from a renderbuffer query (`dri_fill_in_modes()` asks with the same
+  bind). **Open.** A first fix (Mesa `0117`: multisampled packed buffers
+  stored as 8-bit RGBA) was withdrawn:
+  - it keyed on `xd_format_rt16()`, which also covers sRGB, 10-bit, R8/RG8
+    and integer formats, so 10-bit and sRGB multisampled pbuffers turned
+    into RGBA8 and failed (the trace showed `b10g10r10a2` passes as
+    `r8g8b8a8_unorm`);
+  - with 565 stored as RGBX8, the 565 pbuffers still came out wrong
+    (color_clears too), for a reason not yet found.
+
+  The next attempt needs phone iterations: limit the change to the four
+  16-bit packed formats, then follow a 565 multisampled pbuffer's resolve
+  and readback (the pass stores RGBX8 correctly in the trace; the blit or
+  the readback is the suspect). Alternatively, a resolve in the end-of-tile
+  program that unpacks each sample.
 - `negative_api.create_pixmap_surface`: the surfaceless platform's spec
   behaviour (above), listed in `tools/deqp/egl-known-failures.txt`.
 
