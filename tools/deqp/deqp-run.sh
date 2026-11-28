@@ -55,6 +55,13 @@ while [ -s "$OUT/remaining.txt" ]; do
     END { if (cur != "") print cur, (hung ? "GpuHang" : "Crash") }
   ' "$OUT/log.qpa" 2>/dev/null > "$OUT/round.txt"
   if [ ! -s "$OUT/round.txt" ]; then
+    # dEQP's framework itself failed (no platform support, no EGL display):
+    # every further launch would fail the same way, one "Crash" per case
+    if grep -q 'FATAL ERROR' "$OUT/stdout.txt" "$OUT/stderr.txt" 2>/dev/null; then
+      echo "dEQP failed before any case ran:" >&2
+      grep -h 'FATAL ERROR' "$OUT/stdout.txt" "$OUT/stderr.txt" | head -3 >&2
+      exit 2
+    fi
     # nothing ran: the first remaining case kills the process at once
     head -1 "$OUT/remaining.txt" | awk -v hung=$hung '{ print $1, (hung ? "GpuHang" : "Crash") }' > "$OUT/round.txt"
   fi

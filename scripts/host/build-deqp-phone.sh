@@ -16,7 +16,9 @@
 # needs (zlib, libpng, a renderdoc header, SPIRV-Tools, SPIRV-Headers,
 # glslang: their configure steps are unconditional) at fetch_sources.py's
 # pins and checksums, cmake from PyPI in a venv, and tools/deqp's patch
-# that leaves the Vulkan and OpenGL CTS modules out. Writes
+# that leaves the Vulkan and OpenGL CTS modules out, and the one that gives
+# the surfaceless target an EGL platform (pbuffers on the surfaceless
+# display) for dEQP-EGL. Writes
 # .cache/deqp/deqp.tar.gz: the stripped binary, its data, the AOSP
 # must-pass list, tools/deqp/deqp-run.sh and crashtrace.so.
 set -euo pipefail
@@ -38,6 +40,12 @@ if [ ! -d "$D/src" ]; then
   tar xzf "$D/cts.tar.gz" -C "$D"
   mv "$D/VK-GL-CTS-$TAG" "$D/src"
   patch -s -d "$D/src" -p1 < tools/deqp/cts-gles-only.patch
+fi
+# an EGL platform for the surfaceless target (dEQP-EGL), also on a tree
+# unpacked before this patch existed
+if [ ! -e "$D/src/.xd-surfaceless-egl" ]; then
+  patch -s -d "$D/src" -p1 < tools/deqp/cts-surfaceless-egl.patch
+  touch "$D/src/.xd-surfaceless-egl"
 fi
 
 fetch() {   # name url sha256 [strip]

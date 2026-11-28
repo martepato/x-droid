@@ -40,7 +40,9 @@ echo "== 1. hang recovery"
 gl 'sh gpu-hang-test.sh 2' 2>&1 | tee "$OUT/hang.txt"
 
 echo "== 2. dEQP-EGL"
-gl 'sh deqp-run.sh egl-main.txt /data/local/tmp/dq-egl' 2>&1 | tail -15 | tee "$OUT/egl.txt"
+gl 'rm -rf /data/local/tmp/dq-egl; sh deqp-run.sh egl-main.txt /data/local/tmp/dq-egl; echo "deqp-run exit $?"' 2>&1 |
+  tail -15 | tee "$OUT/egl.txt"
+grep -q 'deqp-run exit 0' "$OUT/egl.txt" || echo "EGL: dEQP did not run through (egl.txt); the results below are partial"
 "$ADB" pull /data/local/tmp/dq-egl/results.txt "$OUT/egl-results.txt" >/dev/null
 grep -v -E ' (Pass|NotSupported|CompatibilityWarning|QualityWarning)$' "$OUT/egl-results.txt" > "$OUT/egl-failures.txt"
 echo "EGL: $(wc -l < "$OUT/egl-failures.txt") cases not passed (egl-failures.txt)"

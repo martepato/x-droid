@@ -1896,6 +1896,15 @@ dEQP-EGL and the multi-client stress (dEQP-GLES3 in the background while
 Settings and the launcher are opened in turn; dumpsys gpu, SurfaceFlinger,
 gfxinfo before and after).
 
+**dEQP-EGL.** VK-GL-CTS's surfaceless target has no EGL platform, so every
+deqp-egl launch stopped at "EGL is not supported" (`tcuPlatform.cpp:49`),
+and deqp-run.sh logged one Crash per case. `tools/deqp/cts-surfaceless-egl.patch`
+gives the target an `eglu::Platform`: one native display, the surfaceless
+one (`EGL_MESA_platform_surfaceless` through `eglGetPlatformDisplayEXT`),
+with pbuffers and no native windows or pixmaps (those cases report
+NotSupported). deqp-run.sh now stops at once when dEQP fails before any
+case runs ("FATAL ERROR"). Built and packaged; not yet run on the phone.
+
 **Test client: `tools/deqp/gpu-hang-test.sh`** (runs on the phone, in the
 GL stack's directory). In each round:
 - a bystander runs `gles-test suite` in a loop;
