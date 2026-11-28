@@ -306,25 +306,31 @@ like iOS's 80 C die target, and its power model would allow the
   (`0xfffffff006b7fb70`...`fc48`); the D221 ADT's `sgx` node sets none of
   them, so the defaults apply. The GPU core goes off 40 ms after it went
   idle and the firmware wakes it on the next kick.
-- The Fender does it in hardware: AGXFender (`agxk_fender_common.cpp`,
-  `site.AGXArmFenderKingfisher`) programs a timer
-  (`writeTimerSleepControl`, `readTimerPowerInterruptStatus`) and a
-  ConfigRAM sequence the Fender replays at power-up
-  (`writeConfigRAMCommand32/64`), and reads back `isPoweredOffWaitingForKicks`,
-  `isPoweredOffWaitingOnHost`, `didGPUWakeUp`. On the A10 (Orchard's
-  FENDER.md) these methods are panic stubs; on the A11 they are real. Their
-  register offsets and the ConfigRAM command format are not derived yet.
+- The firmware does it, not the kext: AGXG10P has AGXFender methods for
+  an idle timer and a ConfigRAM sequence (`writeTimerSleepControl`,
+  `readTimerPowerInterruptStatus`, `writeConfigRAMCommand32/64`,
+  `isPoweredOffWaitingForKicks`, `didGPUWakeUp`), but on the A11 as on the
+  A10 (Orchard's FENDER.md) every one of them is a panic stub
+  (`0xfffffff006b93d5c`... one per `0x34` bytes, each loading
+  `agxk_fender.h`). Only `G10::AGXFenderCommon::setGPCPerformanceState` is
+  real. So the delays reach the firmware, presumably through the init data
+  (where is not derived), and the firmware's own power code
+  (`agfPowerHandlePowerUp`, `agfPollFenderReg` on the A10) gates the core
+  through the Fender, which its I/O table maps.
 - The GFX coprocessor itself is shut down only for system sleep: its ADT
   node `iop-gfx-nub` has `shutdown-sleep` and `power-managed`, and
   AGXFirmwareKextRTBuddy changes RTKit's power state to Sleep
   (`"Power state change to Sleep did not complete!"`).
 
-**Why not the same way here:** a host-requested Fender state 0 under the
-running firmware powers the core off without the firmware knowing. Its
-power-up path (which reloads the MMU roots and runs the init sequences)
-only runs from its own power state machine (GPU.md, K2c-1: 2 s of idle
-never re-ran it). The Fender's own idle timer and ConfigRAM would be the
-real thing, but they are not known for the A11.
+**Why not the same way here:** our init data (the lab's, `kernel/gfx`)
+leaves the firmware's idle power-off unconfigured: 2 s of idle never re-ran
+its power-up path (GPU.md, K2c-1). A host-requested Fender state 0 under
+the running firmware would power the core off without the firmware
+knowing, and its power-up path (MMU roots, init sequences) would not run
+before the next job. Finding the init-data fields that carry
+`gpu-fender-idle-off-delay-ms` (AGXAccelerator `+0x1948`, read at
+`0xfffffff006b7fbc8`) would give iOS's 40 ms core power-off with the
+firmware kept running; that is the next step.
 
 **What the driver does (phase-1 0070, `kernel/powervr-t8015`):** the
 host does the whole of it, the way iOS sleeps:
@@ -404,6 +410,24 @@ CPU complex's SOCHOT level (115/125 C) in 10-15 s, where something
 (presumably SOCHOT) held it. The battery and board zones never notice a
 burst like that. Too hot for a test: from now on test loads stop at a
 90 C die reading.
+
+## power_allocator: not yet (2026-11-28)
+
+The `power_allocator` governor splits a power budget between cooling
+devices by their power models. There is none to give it: the CPU OPP
+tables (`mistral_opp`, `monsoon_opp`) have frequencies and levels but no
+voltages and no `dynamic-power-coefficient`, so `apple-soc-cpufreq`'s
+`cpufreq_register_em_with_opp` registers no energy model, and the GPU's
+table is m1n1's frequencies only. What Apple's files offer: the ADT's
+`sgx` node carries iOS's GPU power estimate (`gpu-pwr-calc-coeff0-2`,
+`gpu-pwr-calc-static`, `gpu-pwr-perf-scale0-4` as IEEE floats,
+`gpu-device-max-power` 0x1428 = 5160 mW), thermalmonitord's
+`powerZoneParams` cap the CPU at 4420 mW and the GPU at 5480 mW, and the
+PMGR node has `voltage-states*` tables and per-domain energy counters
+(`energy-counters`: "CPU0 Energy"... "GPU"), which would allow measuring
+the power per OPP instead of guessing it. Until such a model is derived,
+step_wise with the die zone (fast) and the battery zone (slow) is what
+throttles.
 
 ## System suspend: what it takes (2026-11-28)
 
