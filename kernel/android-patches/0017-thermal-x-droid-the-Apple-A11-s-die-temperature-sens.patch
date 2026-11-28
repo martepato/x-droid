@@ -1,0 +1,341 @@
+From c0cb32aa2cc559ca5743c75593bb276cbbea5f9a Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:32:07 +0100
+Subject: [PATCH 17/19] thermal: x-droid: the Apple A11's die temperature
+ sensors and a die zone
+
+The A11 has seven die sensors (ADT "tempsensor,t8015"): four in the PMGR
+(0x2320bc000) and three in the CPU complex (0x208eb0000). iOS's
+AppleT8015TempSensor reads each one's readBK register (ADT
+sensor-offset-readBK: PMGR sensor n at +0x4000 + 0x200 n, CPU complex
+sensor n at +0x4000 + 0x10 n), whose low 16 bits are the temperature in
+1/64 C; the sensors run as iBoot left them (CTL0 bit 0 set). On the phone
+(idle, display off) they read 46.5-50.8 C against the SMC's 40 C on the
+board next to the AP.
+
+apple_t8015_thermal exposes them as hwmon channels and thermal sensors 0-6,
+and sensor 7, the hottest of them. The die-thermal zone in t8015-x.dtsi
+uses sensor 7: passive at 80 C, iOS thermalmonitord's die target
+(D221AP-Info.plist), on both CPU clusters and the GPU, polled every 250 ms;
+critical at 105 C, below the sensors' own 100/120 C alarms' second step and
+the CPU complex's SOCHOT throttle (115 C).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/apple/t8015-x.dtsi |  48 +++++++
+ arch/arm64/boot/dts/apple/t8015.dtsi   |  13 ++
+ drivers/thermal/Kconfig                |  13 ++
+ drivers/thermal/Makefile               |   1 +
+ drivers/thermal/apple_t8015_thermal.c  | 184 +++++++++++++++++++++++++
+ 5 files changed, 259 insertions(+)
+ create mode 100644 drivers/thermal/apple_t8015_thermal.c
+
+diff --git a/arch/arm64/boot/dts/apple/t8015-x.dtsi b/arch/arm64/boot/dts/apple/t8015-x.dtsi
+index 38f4984e1..b3a0d0304 100644
+--- a/arch/arm64/boot/dts/apple/t8015-x.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015-x.dtsi
+@@ -188,5 +188,53 @@ map-gpu {
+ 				};
+ 			};
+ 		};
++
++		/*
++		 * The die: the hottest of the A11's seven die sensors. iOS's
++		 * thermalmonitord holds it at 80 C (D221AP-Info.plist); the
++		 * sensors' own alarms are at 100 and 120 C, the CPU complex's
++		 * hardware throttle (SOCHOT) at 115 C. Polled fast: the die
++		 * follows a burst within milliseconds.
++		 */
++		die-thermal {
++			polling-delay-passive = <250>;
++			polling-delay = <1000>;
++			thermal-sensors = <&die_temp 7>;
++
++			trips {
++				die_passive: die-passive {
++					temperature = <80000>;
++					hysteresis = <3000>;
++					type = "passive";
++				};
++
++				die-critical {
++					temperature = <105000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map-cpu-p {
++					trip = <&die_passive>;
++					cooling-device = <&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++
++				map-cpu-e {
++					trip = <&die_passive>;
++					cooling-device = <&cpu_e0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_e1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_e2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_e3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++
++				map-gpu {
++					trip = <&die_passive>;
++					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
+ 	};
+ };
+diff --git a/arch/arm64/boot/dts/apple/t8015.dtsi b/arch/arm64/boot/dts/apple/t8015.dtsi
+index 39166684f..64804d111 100644
+--- a/arch/arm64/boot/dts/apple/t8015.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015.dtsi
+@@ -469,6 +469,19 @@ pmgr: power-management@232000000 {
+ 			reg = <0x2 0x32000000 0 0x8c000>;
+ 		};
+ 
++		/*
++		 * x-droid: the die temperature sensors (ADT tempsensor0-3 in
++		 * the PMGR, tempsensor4-6 in the CPU complex). Sensor 7 is the
++		 * hottest of them (drivers/thermal/apple_t8015_thermal.c).
++		 */
++		die_temp: temperature-sensor@2320bc000 {
++			compatible = "apple,t8015-thermal";
++			reg = <0x2 0x320bc000 0x0 0x8000>,
++			      <0x2 0x08eb0000 0x0 0x8000>;
++			reg-names = "pmgr", "acc";
++			#thermal-sensor-cells = <1>;
++		};
++
+ 		/*
+ 		 * disp0, the A11's display pipe (x-droid, drivers/gpu/drm/h10p):
+ 		 * interrupts in the ADT's order; the driver takes the first two
+diff --git a/drivers/thermal/Kconfig b/drivers/thermal/Kconfig
+index dac319bb7..c5c9c2d5a 100644
+--- a/drivers/thermal/Kconfig
++++ b/drivers/thermal/Kconfig
+@@ -531,6 +531,19 @@ config APPLE_S8003_THERMAL
+ 
+ 	  If built as a module, it will be called apple_s8003_thermal.
+ 
++config APPLE_T8015_THERMAL
++	tristate "Apple A11 (T8015) on-die temperature sensors"
++	depends on ARCH_APPLE || COMPILE_TEST
++	depends on OF && THERMAL_OF && HWMON
++	help
++	  Support for the seven on-die temperature sensors of the Apple A11
++	  (T8015) SoC, four in its power manager and three in its CPU complex,
++	  as used in the iPhone 8 and iPhone X. Each sensor and the hottest of
++	  them are thermal zone sensors for the device tree and hwmon
++	  channels. The sensors run as the bootloader left them.
++
++	  If built as a module, it will be called apple_t8015_thermal.
++
+ config LOONGSON2_THERMAL
+ 	tristate "Loongson-2 SoC series thermal driver"
+ 	depends on LOONGARCH || COMPILE_TEST
+diff --git a/drivers/thermal/Makefile b/drivers/thermal/Makefile
+index 406dffd8f..2e090e92c 100644
+--- a/drivers/thermal/Makefile
++++ b/drivers/thermal/Makefile
+@@ -70,4 +70,5 @@ obj-$(CONFIG_SPRD_THERMAL)	+= sprd_thermal.o
+ obj-$(CONFIG_KHADAS_MCU_FAN_THERMAL)	+= khadas_mcu_fan.o
+ obj-$(CONFIG_LOONGSON2_THERMAL)	+= loongson2_thermal.o
+ obj-$(CONFIG_APPLE_S8003_THERMAL)	+= apple_s8003_thermal.o
++obj-$(CONFIG_APPLE_T8015_THERMAL)	+= apple_t8015_thermal.o
+ obj-$(CONFIG_THERMAL_CORE_TESTING)	+= testing/
+diff --git a/drivers/thermal/apple_t8015_thermal.c b/drivers/thermal/apple_t8015_thermal.c
+new file mode 100644
+index 000000000..57fe9499e
+--- /dev/null
++++ b/drivers/thermal/apple_t8015_thermal.c
+@@ -0,0 +1,184 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++/*
++ * Apple A11 (T8015) on-die temperature sensors.
++ *
++ * x-droid: the A11 has seven die sensors in its Apple device tree
++ * (compatible "tempsensor,t8015"): four in the PMGR ("PMGR SOC Die Temp
++ * Sensor0-3", 0x2320bc000) and three in the CPU complex ("ACC Temp
++ * Sensor0-2", 0x208eb0000). iOS's AppleT8015TempSensor (in
++ * AppleEmbeddedTempSensor) reads each one's "readBK" register, whose low
++ * 16 bits are the temperature in 1/64 C; the sensors run as iBoot left them
++ * (CTL0 bit 0 set, about one sample every 2.5 ms), and the conversion and
++ * calibration are the hardware's. The register offsets are the ADT's
++ * sensor-offset-readBK: PMGR sensor n at 0x4000 + 0x200 * n, ACC sensor n
++ * at 0x4000 + 0x10 * n. Their hardware alarms (100 and 120 C) and the
++ * SOCHOT throttle (ACC: 115 and 125 C) stay as iBoot programmed them.
++ *
++ * Sensors 0-3 are the PMGR's, 4-6 the CPU complex's, and sensor 7 is the
++ * hottest of the seven, which thermal zones use as the die temperature
++ * (iOS's thermalmonitord holds the die at 80 C). All appear through hwmon.
++ */
++
++#include <linux/bits.h>
++#include <linux/hwmon.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/thermal.h>
++
++#define T8015_PMGR_SENSORS	4
++#define T8015_ACC_SENSORS	3
++#define T8015_SENSORS		(T8015_PMGR_SENSORS + T8015_ACC_SENSORS)
++#define T8015_MAX_SENSOR	T8015_SENSORS	/* the hottest */
++
++#define T8015_READ_BK		0x4000
++#define T8015_PMGR_STRIDE	0x200
++#define T8015_ACC_STRIDE	0x10
++#define T8015_TEMP_MASK		GENMASK(15, 0)	/* 1/64 C */
++
++static const char *const t8015_labels[T8015_SENSORS + 1] = {
++	"SoC die 0", "SoC die 1", "SoC die 2", "SoC die 3",
++	"CPU complex 0", "CPU complex 1", "CPU complex 2", "die max",
++};
++
++struct t8015_thermal;
++
++struct t8015_sensor {
++	struct t8015_thermal *priv;
++	unsigned int id;
++};
++
++struct t8015_thermal {
++	void __iomem *pmgr;
++	void __iomem *acc;
++	struct t8015_sensor sensors[T8015_SENSORS + 1];
++};
++
++static int t8015_read(struct t8015_thermal *priv, unsigned int id)
++{
++	void __iomem *reg;
++	unsigned int i;
++	int max;
++
++	if (id == T8015_MAX_SENSOR) {
++		max = t8015_read(priv, 0);
++		for (i = 1; i < T8015_SENSORS; i++)
++			max = max_t(int, max, t8015_read(priv, i));
++		return max;
++	}
++	if (id < T8015_PMGR_SENSORS)
++		reg = priv->pmgr + T8015_READ_BK + T8015_PMGR_STRIDE * id;
++	else
++		reg = priv->acc + T8015_READ_BK + T8015_ACC_STRIDE * (id - T8015_PMGR_SENSORS);
++	/* millidegrees Celsius */
++	return (readl(reg) & T8015_TEMP_MASK) * 1000 / 64;
++}
++
++static int t8015_get_temp(struct thermal_zone_device *tz, int *temp)
++{
++	struct t8015_sensor *s = thermal_zone_device_priv(tz);
++
++	*temp = t8015_read(s->priv, s->id);
++	return 0;
++}
++
++static const struct thermal_zone_device_ops t8015_thermal_ops = {
++	.get_temp = t8015_get_temp,
++};
++
++static umode_t t8015_hwmon_visible(const void *data, enum hwmon_sensor_types type, u32 attr,
++				   int channel)
++{
++	return 0444;
++}
++
++static int t8015_hwmon_read(struct device *dev, enum hwmon_sensor_types type, u32 attr,
++			    int channel, long *val)
++{
++	*val = t8015_read(dev_get_drvdata(dev), channel);
++	return 0;
++}
++
++static int t8015_hwmon_read_string(struct device *dev, enum hwmon_sensor_types type, u32 attr,
++				   int channel, const char **str)
++{
++	*str = t8015_labels[channel];
++	return 0;
++}
++
++static const struct hwmon_ops t8015_hwmon_ops = {
++	.is_visible = t8015_hwmon_visible,
++	.read = t8015_hwmon_read,
++	.read_string = t8015_hwmon_read_string,
++};
++
++static const struct hwmon_channel_info *const t8015_hwmon_info[] = {
++	HWMON_CHANNEL_INFO(temp,
++			   HWMON_T_INPUT | HWMON_T_LABEL, HWMON_T_INPUT | HWMON_T_LABEL,
++			   HWMON_T_INPUT | HWMON_T_LABEL, HWMON_T_INPUT | HWMON_T_LABEL,
++			   HWMON_T_INPUT | HWMON_T_LABEL, HWMON_T_INPUT | HWMON_T_LABEL,
++			   HWMON_T_INPUT | HWMON_T_LABEL, HWMON_T_INPUT | HWMON_T_LABEL),
++	NULL
++};
++
++static const struct hwmon_chip_info t8015_hwmon_chip = {
++	.ops = &t8015_hwmon_ops,
++	.info = t8015_hwmon_info,
++};
++
++static int t8015_thermal_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct t8015_thermal *priv;
++	struct device *hwmon;
++	unsigned int i;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++	priv->pmgr = devm_platform_ioremap_resource_byname(pdev, "pmgr");
++	if (IS_ERR(priv->pmgr))
++		return PTR_ERR(priv->pmgr);
++	priv->acc = devm_platform_ioremap_resource_byname(pdev, "acc");
++	if (IS_ERR(priv->acc))
++		return PTR_ERR(priv->acc);
++	platform_set_drvdata(pdev, priv);
++
++	for (i = 0; i <= T8015_MAX_SENSOR; i++) {
++		struct thermal_zone_device *tz;
++
++		priv->sensors[i].priv = priv;
++		priv->sensors[i].id = i;
++		tz = devm_thermal_of_zone_register(dev, i, &priv->sensors[i], &t8015_thermal_ops);
++		/* a sensor no zone names */
++		if (IS_ERR(tz) && PTR_ERR(tz) != -ENODEV)
++			return dev_err_probe(dev, PTR_ERR(tz), "thermal zone for sensor %u\n", i);
++	}
++
++	hwmon = devm_hwmon_device_register_with_info(dev, "t8015_die", priv, &t8015_hwmon_chip,
++						     NULL);
++	if (IS_ERR(hwmon))
++		return dev_err_probe(dev, PTR_ERR(hwmon), "hwmon\n");
++	dev_info(dev, "die %d mC (hottest of %u sensors)\n", t8015_read(priv, T8015_MAX_SENSOR),
++		 T8015_SENSORS);
++	return 0;
++}
++
++static const struct of_device_id t8015_thermal_of_match[] = {
++	{ .compatible = "apple,t8015-thermal" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, t8015_thermal_of_match);
++
++static struct platform_driver t8015_thermal_driver = {
++	.probe = t8015_thermal_probe,
++	.driver = {
++		.name = "apple-t8015-thermal",
++		.of_match_table = t8015_thermal_of_match,
++	},
++};
++module_platform_driver(t8015_thermal_driver);
++
++MODULE_DESCRIPTION("Apple A11 (T8015) on-die temperature sensors");
++MODULE_LICENSE("Dual MIT/GPL");
+-- 
+2.54.0 (Apple Git-157)
+
