@@ -638,7 +638,15 @@ static u32 ta_regs(u8 *heap, const struct gfx_target *t, const struct job_params
 	blk_b[2] = data_va(TA_BIG_RGN);				/* 0x14c98 region headers */
 	blk_b[3] = data_va(TA_BIG_TPC);				/* 0x14ca0 TPC */
 	blk_b[4] = utile_config(&tp);				/* 0x10148 utile_config */
-	blk_b[5] = 0;						/* 0x10138 */
+	/*
+	 * 0x10138: the tiler's sample positions (0x10018's encoding). iOS's
+	 * 4-sample tiler command has eaa26e26 right after 0x10148 (kernel
+	 * reads, certain). Left 0 the tiler takes every sample at the pixel's
+	 * corner and drops multisampled triangles that cover no corner, e.g.
+	 * Skia's atlas masks of 1-pixel round caps (gles-test mswedge). One
+	 * sample keeps 0 (its draws are complete with it).
+	 */
+	blk_b[5] = tp.samples > 1 ? sample_positions(tp.samples) : 0;	/* 0x10138 */
 	blk_b[6] = data_va(PREEMPT1);				/* 0x10110 */
 	blk_b[7] = data_va(PREEMPT2);				/* 0x10118 */
 	blk_b[8] = 1;						/* 0x14c38 */
