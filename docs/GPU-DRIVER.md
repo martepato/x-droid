@@ -1941,7 +1941,29 @@ buffer_age, partial_update, pixmap, window), 21 Fail, 9 ResourceError.
   `render.*.rgb565_pbuffer` (8), `negative_api.create_pixmap_surface`:
   deqp-run.sh kept only the last round's log, so the cause is not in it.
   It now keeps every round's in `all.qpa`; `tools/deqp/egl-failing.txt`
-  lists the 30 cases for a rerun. Not fixed yet.
+  lists the 30 cases for a rerun.
+
+The rerun with every round's log (Mesa 0116, 2026-11-28) gave 2 Pass
+(wide_color), 19 Fail, 9 ResourceError:
+- `create_context.*` and `surfaceless_context.*`: every OpenGL ES 1 context
+  failed with EGL_BAD_ALLOC. The phone's test Mesa was built with
+  `-Dgles1=disabled`, but Mesa still offers `EGL_OPENGL_ES_BIT`: st works
+  out an ES 1 version whatever the build. Android's Mesa builds ES 1
+  (`mesa3d_cross.mk` leaves `gles1` at its default), so the test build now
+  does too (`build-mesa-phone.sh`, which reconfigures an existing build
+  directory), and `gl-android.sh` pushes `libGLESv1_CM`.
+- `render.*.rgb565_pbuffer`: only the 2- and 4-sample configs failed
+  (image difference about 900 against 0.05). A 16-bit packed format's tile
+  holds the shader's packed bytes, and the end of tile resolves by
+  averaging bytes (the PBE converts nothing, K4h), which mixes the packed
+  fields. ES 3.0 requires MAX_SAMPLES for RGB565 renderbuffers, so the
+  sample counts stay. Instead, Mesa `0117` gives such multisampled
+  resources an 8-bit RGBA image (RGBX for 565): their passes render,
+  resolve and load it as that, and maps and blits read it as that. A
+  single-sample 565 texture under EXT_multisampled_render_to_texture
+  renders at one sample.
+- `negative_api.create_pixmap_surface`: the surfaceless platform's spec
+  behaviour (above), listed in `tools/deqp/egl-known-failures.txt`.
 
 **Test client: `tools/deqp/gpu-hang-test.sh`** (runs on the phone, in the
 GL stack's directory). In each round:

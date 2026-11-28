@@ -1,0 +1,11 @@
+# dEQP-EGL cases known to fail on the phone's surfaceless test platform
+# (tools/deqp/cts-surfaceless-egl.patch; docs/GPU-DRIVER.md K4n). Not
+# driver bugs:
+# - negative_api.create_pixmap_surface: Mesa answers eglCreatePixmapSurface
+#   on a surfaceless display with EGL_BAD_NATIVE_PIXMAP before it checks the
+#   config, as EGL_MESA_platform_surfaceless requires; dEQP expects
+#   EGL_BAD_CONFIG or EGL_BAD_PARAMETER for its invalid config. Android's
+#   EGL platform takes the ordinary path.
+# Compare a run with:
+#   grep -vE ' (Pass|NotSupported)$' OUTDIR/results.txt | diff tools/deqp/egl-known-failures.txt -
+dEQP-EGL.functional.negative_api.create_pixmap_surface Fail

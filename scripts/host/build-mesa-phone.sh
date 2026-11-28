@@ -197,7 +197,7 @@ fi
 if [ ! -f "$G/build.ninja" ]; then
   meson setup "$G" .cache/mesa-lineage/src --cross-file "$S/aarch64-musl-dyn.cross" \
     -Dbuildtype=debugoptimized -Dgallium-drivers=xdroid -Dvulkan-drivers= -Dplatforms= \
-    -Degl=enabled -Dgles2=enabled -Dgles1=disabled -Dopengl=true -Dglx=disabled -Dgbm=disabled \
+    -Degl=enabled -Dgles2=enabled -Dgles1=enabled -Dopengl=true -Dglx=disabled -Dgbm=disabled \
     -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dzlib=enabled -Dzstd=disabled \
     -Dexpat=disabled -Dxmlconfig=disabled -Dshader-cache=enabled -Dallow-fallback-for=libdrm \
     -Dlibdrm:intel=disabled -Dlibdrm:radeon=disabled -Dlibdrm:amdgpu=disabled \
@@ -208,6 +208,15 @@ sys.exit(not any(o["name"] == "shader-cache" and o["value"] == "disabled"
                  for o in json.load(open(sys.argv[1]))))' "$G/meson-info/intro-buildoptions.json" 2>/dev/null; then
   # a build directory from before the shader cache
   meson configure "$G" -Dzlib=enabled -Dshader-cache=enabled >/dev/null
+fi
+# OpenGL ES 1 as Android's Mesa builds it (mesa3d_cross.mk leaves gles1 at
+# its default, enabled): without it Mesa still offers EGL_OPENGL_ES_BIT
+# (st computes an ES 1 version whatever the build) and every ES 1 context
+# fails with EGL_BAD_ALLOC (dEQP-EGL create_context, surfaceless_context)
+if python3 -c 'import json, sys
+sys.exit(not any(o["name"] == "gles1" and o["value"] == "disabled"
+                 for o in json.load(open(sys.argv[1]))))' "$G/meson-info/intro-buildoptions.json" 2>/dev/null; then
+  meson configure "$G" -Dgles1=enabled >/dev/null
 fi
 ninja -C "$G" >/dev/null
 "$S/cc-aarch64-musl-dyn" -O2 -g -Wall -I.cache/mesa-lineage/src/include -o "$G/gles-test" \

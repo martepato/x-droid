@@ -28,6 +28,9 @@ trap 'rm -rf "$S"' EXIT
 
 $ST -o "$S/libEGL.so.1" "$B/src/egl/libEGL.so.1.0.0"
 $ST -o "$S/libGLESv2.so.2" "$B/src/mesa/glapi/es2api/libGLESv2.so.2.0.0"
+# OpenGL ES 1 (build-mesa-phone.sh builds it, as Android's Mesa does)
+[ -f "$B/src/mesa/glapi/es1api/libGLESv1_CM.so.1.1.0" ] &&
+  $ST -o "$S/libGLESv1_CM.so.1" "$B/src/mesa/glapi/es1api/libGLESv1_CM.so.1.1.0"
 $ST -o "$S/libgallium-25.3.3.so" "$B/src/gallium/targets/dri/libgallium-25.3.3.so"
 $ST -o "$S/libdrm.so.2" "$B/subprojects/libdrm-2.4.123/libdrm.so.2.123.0"
 cp "$R/usr/lib/libc++.so.1.0" "$S/libc++.so.1"

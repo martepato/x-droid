@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 19:05:22 +0100
+Subject: [PATCH] xdroid: multisampled 565, 4444 and 5551 buffers keep 8-bit
+ RGBA
+
+A 16-bit packed colour buffer's tile holds the bytes the shader packs,
+and the end of tile resolves a multisampled tile by averaging it byte by
+byte (the PBE converts nothing): the packed fields mixed, and 2- and
+4-sample RGB565 pbuffers came out garbled (dEQP-EGL
+render.*.rgb565_pbuffer, image difference ~900 against 0.05). OpenGL ES
+3.0 requires MAX_SAMPLES for RGB565 renderbuffers, so their sample counts
+stay.
+
+Such a multisampled resource now keeps its resolved image as 8-bit RGBA
+(RGBX for 565, xd_resource.storage): its passes render, resolve and load
+it as that format, its maps and the blits that read it (the resolve into
+the single-sample buffer) take that format and convert. More precision
+than the format has, which GL allows. A single-sample packed texture
+rendered with EXT_multisampled_render_to_texture renders at one sample
+(its memory cannot hold the 8-bit image): correct, not antialiased.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.c | 10 +++++--
+ src/gallium/drivers/xdroid/xd_draw.c    | 16 +++++++---
+ src/gallium/drivers/xdroid/xd_screen.c  |  4 ++-
+ src/gallium/drivers/xdroid/xd_screen.h  | 40 +++++++++++++++++++++++++
+ 4 files changed, 63 insertions(+), 7 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+index 69557a7..5a5ce44 100644
+--- a/src/gallium/drivers/xdroid/xd_context.c
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -330,7 +330,7 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
+    t->layer_stride = (uintptr_t)res->stride * pres->height0;
+    *out = t;
+    return (uint8_t *)res->bo->map + box->y * res->stride +
+-          box->x * util_format_get_blocksize(pres->format);
++          box->x * util_format_get_blocksize(xd_storage_format(pres));
+ }
+ 
+ /*
+@@ -461,8 +461,14 @@ blit_clampi(int v, int hi)
+ }
+ 
+ static void
+-xd_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
++xd_blit(struct pipe_context *pctx, const struct pipe_blit_info *info_in)
+ {
++   /* a multisampled 16-bit packed source holds 8-bit RGBA (xd_screen.h):
++    * read as that, converted to the destination's format */
++   struct pipe_blit_info info_copy = *info_in;
++   const struct pipe_blit_info *info = &info_copy;
++   info_copy.src.format = xd_storage_view_format(info_in->src.resource, info_in->src.format);
++   info_copy.dst.format = xd_storage_view_format(info_in->dst.resource, info_in->dst.format);
+    const struct pipe_box *sb = &info->src.box, *db = &info->dst.box;
+    struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
+    const bool zs = util_format_is_depth_or_stencil(info->dst.format);
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 8513d51..d1a82c2 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -825,7 +825,7 @@ xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
+    if (!f || tex->target != templ->target ||
+        (tex->target != PIPE_TEXTURE_2D && tex->target != PIPE_TEXTURE_CUBE &&
+         tex->target != PIPE_TEXTURE_2D_ARRAY && tex->target != PIPE_TEXTURE_3D) ||
+-       (!zs && f->bpp != util_format_get_blocksize(tex->format) &&
++       (!zs && f->bpp != util_format_get_blocksize(xd_storage_format(tex)) &&
+         !(xd_format_depth(tex->format) && res->twiddled)) ||
+        (!zs && !res->twiddled && (res->stride & 15))) {
+       mesa_loge("xdroid: a view of %s as %s (target %u) is not supported yet",
+@@ -996,7 +996,8 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
+                 (b && (fb->cbufs[i].level != ctx->cbuf[i].level ||
+                        fb->cbufs[i].first_layer != ctx->cbuf[i].layer ||
+                        fb->cbufs[i].nr_samples != ctx->cbuf[i].samples ||
+-                       fb->cbufs[i].format != ctx->cbuf[i].format));
++                       xd_storage_view_format(fb->cbufs[i].texture, fb->cbufs[i].format) !=
++                          ctx->cbuf[i].format));
+    }
+    if (changed)
+       xd_draw_flush(ctx);
+@@ -1009,7 +1010,9 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
+       ctx->cbuf[i].level = b ? fb->cbufs[i].level : 0;
+       ctx->cbuf[i].layer = b ? fb->cbufs[i].first_layer : 0;
+       ctx->cbuf[i].samples = b ? fb->cbufs[i].nr_samples : 0;
+-      ctx->cbuf[i].format = b ? fb->cbufs[i].format : PIPE_FORMAT_NONE;
++      /* (a multisampled 16-bit packed buffer: its 8-bit image, xd_screen.h) */
++      ctx->cbuf[i].format = b ? xd_storage_view_format(fb->cbufs[i].texture, fb->cbufs[i].format)
++                              : PIPE_FORMAT_NONE;
+       fmt[i] = ctx->cbuf[i].format;
+       if (b) {
+          nbound++;
+@@ -1017,7 +1020,12 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
+          /* EXT_multisampled_render_to_texture: the surface's samples on a
+           * single-sampled texture; a pass keeps only the resolved image
+           * anyway, which is that extension's rule */
+-         samples = MAX2(samples, MAX2(fb->cbufs[i].texture->nr_samples, fb->cbufs[i].nr_samples));
++         /* (not for a 16-bit packed texture: its single-sample memory
++          * cannot take the 8-bit image a resolve needs, xd_screen.h; it
++          * renders at one sample, correct without antialiasing) */
++         samples = MAX2(samples, xd_format_rt16(ctx->cbuf[i].format)
++                                    ? MAX2(fb->cbufs[i].texture->nr_samples, 1)
++                                    : MAX2(fb->cbufs[i].texture->nr_samples, fb->cbufs[i].nr_samples));
+       }
+    }
+    ctx->nr_cbufs = nr;
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 23af95e..4ca3f5a 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -187,8 +187,10 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
+          size *= atoi(getenv("XD_DEPTH_PAD"));
+       res->depth_clear = res->depth16 ? 0xffff : 0x3f800000;
+    } else if (templ->target != PIPE_BUFFER) {
++      /* multisampled 565/4444/5551: an 8-bit RGBA image (xd_screen.h) */
++      res->storage = xd_ms_storage_format(templ->format, samples);
+       /* rows of 16-byte multiples (the PBE's pitch unit) */
+-      res->stride = ALIGN_POT(templ->width0 * util_format_get_blocksize(templ->format), 16);
++      res->stride = ALIGN_POT(templ->width0 * util_format_get_blocksize(xd_storage_format(&res->base)), 16);
+       size = (uint64_t)res->stride * templ->height0;
+    }
+    /* depth (and stencil): the tile layout's pages only (XD_DEPTH_PAD, for
+diff --git a/src/gallium/drivers/xdroid/xd_screen.h b/src/gallium/drivers/xdroid/xd_screen.h
+index e2e2b3d..a63369b 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.h
++++ b/src/gallium/drivers/xdroid/xd_screen.h
+@@ -50,6 +50,10 @@ struct xd_resource {
+    unsigned seq;
+    /* the recorded pass (xd_context.pass_id) that holds it in its buffers */
+    uint64_t pass_id;
++   /* the format of the memory when it is not the resource's own: a
++    * multisampled colour buffer of a 16-bit packed format keeps an 8-bit
++    * RGBA image (xd_ms_storage_format()); PIPE_FORMAT_NONE otherwise */
++   enum pipe_format storage;
+ };
+ 
+ /*
+@@ -148,6 +152,42 @@ xd_resource(struct pipe_resource *r)
+    return (struct xd_resource *)r;
+ }
+ 
++/*
++ * Multisampled colour buffers of the 16-bit packed formats (565, 4444,
++ * 5551): their tile holds the shader's packed bytes, and the end of tile's
++ * resolve averages the samples byte by byte (the PBE converts nothing,
++ * K4h), which mixes the packed fields: a 2- or 4-sample RGB565 pbuffer
++ * came out garbled (dEQP-EGL render.*.rgb565_pbuffer). Such a resource
++ * keeps its resolved image as 8-bit RGBA instead, which renders, resolves
++ * and blits as such; OpenGL ES 3.0 requires MAX_SAMPLES for RGB565
++ * renderbuffers, so they cannot simply go. More precision than the format
++ * has is allowed. NONE: no such storage.
++ */
++static inline enum pipe_format
++xd_ms_storage_format(enum pipe_format f, unsigned samples)
++{
++   if (samples <= 1 || !xd_format_rt16(f))
++      return PIPE_FORMAT_NONE;
++   return f == PIPE_FORMAT_B5G6R5_UNORM ? PIPE_FORMAT_R8G8B8X8_UNORM
++                                        : PIPE_FORMAT_R8G8B8A8_UNORM;
++}
++
++/* a view of the resource in format f, as its memory is laid out */
++static inline enum pipe_format
++xd_storage_view_format(const struct pipe_resource *r, enum pipe_format f)
++{
++   const struct xd_resource *res = (const struct xd_resource *)r;
++   return res->storage != PIPE_FORMAT_NONE && f == r->format ? res->storage : f;
++}
++
++/* the format of the resource's memory */
++static inline enum pipe_format
++xd_storage_format(const struct pipe_resource *r)
++{
++   const struct xd_resource *res = (const struct xd_resource *)r;
++   return res->storage != PIPE_FORMAT_NONE ? res->storage : r->format;
++}
++
+ struct pipe_context *xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags);
+ 
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+
