@@ -417,3 +417,43 @@ nothing else.
 - The tiler's utile config for MSAA (built from a kernel object).
 - Bit 9 of the MSAA fragment launch word; bit 18 of the end-of-tile state
   word (multisample store) beyond what the two MSAA copies show.
+
+## Kernel reads: iOS's own firmware 3D command (2026-11-28)
+
+With the user's OK, kernel memory was read on the jailbroken iOS 16.1.1
+for the first time without a panic. The two earlier panics (docs/GPU.md)
+came from reading an unbacked address and from `kscan`'s partial reads,
+which make `vm_map_copyin` clip atomic kernel-map entries.
+`tools/ios-capture/kscan2.m` reads only whole leaf entries of the kernel
+map, with the bounds `mach_vm_region_recurse` reports
+(`tools/ios-capture/krecurse.c` lists them, reading nothing). It reads
+only readable, fully resident entries of at most 16 MiB, and logs each one
+before reading it. Two kernel tags (118, 129) gave the reading process a
+bus error, presumably device memory, and are skipped. A full pass reads
+about 1212 of 1595 entries (112 MiB) in a few minutes. The kernel image is
+not a map entry (one `0xfffffff000000000` placeholder without access), so
+the slide is still unknown.
+
+The search marker was a render of an unusual size (72x40), so that
+`tan(15deg)/72` and `tan(15deg)/40` sit side by side only in that
+render's command. Every render adds two copies, `0x370` apart, to a ring
+of commands in one kernel-tag-132 entry (`0x6c000` bytes; renders `0x900`
+apart). The command holds tan(15)/W, tan(15)/H, tan(60)/W, tan(60)/H,
+16 W, 16 H, then the utile config, the `0xffff8212`/`0x74044` program
+pair, `0x88`, and the scissor and depth-bias table addresses.
+
+Comparing the plain clear, a 4-sample clear (resolved) and a clear of
+four RGBA32Uint targets (offsets from the tan(15)/W word):
+
+| offset | plain | msaa4 | mrtu4 | reading |
+| --- | --- | --- | --- | --- |
+| `+0x20` | `0000a000` | `00006002` | `00006000` | `0x10008` utile config: 32x16 tiles at 4 samples or 64-byte pixels, samples code 2 (certain) |
+| `+0x38c` | 4 | 8 | `0x10` | `0x11f70` = tile w x h x samples x pixel bytes / 2048 (certain; ours writes 0) |
+| `+0x388` | `00040004` | `00040008` | `00040008` | the macrotile grid, one count doubling with the halved tile |
+| `-0x0c` | 1 | 4 | 1 | the sample count, in the command header (certain) |
+| `-0x04`, `+0xa8` | `0x50`, `0x14` | `0xa0`, `0x28` | `0xa0`, `0x28` | tile/region counts, doubling with the smaller tiles |
+| `-0x08` | `00040004` | `00040008` | `00040008` | (as `+0x388`) |
+| `-0xbc` | 0 | 0 | 1 | a flag set with several attachments |
+| `+0x38` | `0x88` | other | `0x88` | `0x10018` replaced for MSAA (a sample-position word, likely) |
+
+The entries are kept in `.cache/ios-kscan2/` (git-ignored: kernel memory).
