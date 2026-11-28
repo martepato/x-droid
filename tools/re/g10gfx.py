@@ -16,7 +16,13 @@ Buffers: buffer(i) in Metal is push-constant address i (byte offset 8i) in
 GLSL; both arrive in uniforms 4i..4i+3. Floats must match bit for bit
 unless a test allows ulps (fma fusion differs).
 
-    tools/re/g10gfx.py [NAME...] [-v]
+Colour attachments (docs/G10-TILE-STORES.md; --mrt runs these instead):
+each attachment's store (format, offset, mask, register values) must
+match, the tile reads returning the same made-up contents on both sides
+(g10emu.tile_value). Options "formats" {i: MTLPixelFormat} for Apple's
+pipeline, "xd" [xd_compile options] (--rt, --blend, --fetch) for ours.
+
+    tools/re/g10gfx.py [NAME...] [-v] [--mrt]
 """
 import os
 import random
@@ -426,10 +432,94 @@ TESTS = [
 ]
 
 
-def apple_pair(name, vs, fs):
+# colour attachments of several formats (docs/G10-TILE-STORES.md): Apple's
+# pipeline with these MTLPixelFormats, ours with xd_compile's --rt I=F,
+# OFFSET,COMPONENTS,INT (the driver's layout: index order, each attachment
+# aligned to its component size) and --fetch I:MASK (colour mask: the
+# masked-out components are read back from the tile)
+VS_COL = TESTS[0][2]
+GVS_COL = TESTS[0][4]
+
+
+def mrt_test(name, mfs, formats, gouts, gmain, xd):
+    gfs = COL_IN + "".join("layout(location = %d) out %s o%d;\n" % (i, t, i)
+                           for i, t in sorted(gouts.items())) + "void main() { %s }\n" % gmain
+    return (name, 4, VS_COL, METAL_MRT + mfs, GVS_COL, gfs, [4 * (N + 1)],
+            {"formats": formats, "xd": xd})
+
+
+def rts(*specs):
+    return sum([["--rt", "%d=%s" % (i, sp)] for i, sp in enumerate(specs) if sp], [])
+
+
+METAL_MRT = """struct F4 { float4 a [[color(0)]]; float4 b [[color(1)]]; float4 c [[color(2)]];
+            float4 d [[color(3)]]; };
+struct FM { float4 a [[color(0)]]; uint4 b [[color(1)]]; half4 c [[color(2)]];
+            float d [[color(3)]]; };
+struct FMf { float4 a [[color(0)]]; uint4 b [[color(1)]]; float4 c [[color(2)]];
+             float d [[color(3)]]; };
+struct FI { uint4 a [[color(0)]]; int4 b [[color(1)]]; uint2 c [[color(2)]]; };
+struct F5 { float4 a [[color(0)]]; float4 b [[color(1)]]; float4 c [[color(2)]];
+            float4 d [[color(3)]]; float4 e [[color(4)]]; };
+"""
+RGBA8_4 = {i: "RGBA8Unorm" for i in range(4)}
+FM_FORMATS = {0: "RGBA8Unorm", 1: "RGBA32Uint", 2: "RGBA16Float", 3: "R32Float"}
+FM_RT = rts("4,0,4,0", "2,4,4,1", "1,20,4,0", "2,28,1,0")
+V4 = "vec4"
+MRT_TESTS = [
+    mrt_test("mrt_rgba16f", "fragment float4 fs_t(P in [[stage_in]]) { return in.col; }\n",
+             {0: "RGBA16Float"}, {0: V4}, "o0 = col;", rts("1,0,4,0")),
+    mrt_test("mrt_rg32f", "fragment float4 fs_t(P in [[stage_in]]) { return in.col; }\n",
+             {0: "RG32Float"}, {0: V4}, "o0 = col;", rts("2,0,2,0")),
+    mrt_test("mrt_srgb", "fragment float4 fs_t(P in [[stage_in]]) { return in.col; }\n",
+             {0: "RGBA8Unorm_sRGB"}, {0: V4}, "o0 = col;", rts("10,0,4,0")),
+    mrt_test("mrt_rgb10a2", "fragment float4 fs_t(P in [[stage_in]]) { return in.col; }\n",
+             {0: "RGB10A2Unorm"}, {0: V4}, "o0 = col;", rts("8,0,4,0")),
+    mrt_test("mrt_4", "fragment F4 fs_t(P in [[stage_in]]) { F4 o; o.a = in.col;\n"
+             "   o.b = in.col * 2.0; o.c = in.col * 3.0; o.d = in.col * 4.0; return o; }\n",
+             RGBA8_4, {i: V4 for i in range(4)},
+             "o0 = col; o1 = col * 2.0; o2 = col * 3.0; o3 = col * 4.0;",
+             rts("4,0,4,0", "4,4,4,0", "4,8,4,0", "4,12,4,0")),
+    mrt_test("mrt_mixed", "fragment FMf fs_t(P in [[stage_in]]) { FMf o; o.a = in.col;\n"
+             "   o.b = uint4(in.col * 255.0); o.c = in.col * 3.0; o.d = in.col.x * 4.0; return o; }\n",
+             FM_FORMATS, {0: V4, 1: "uvec4", 2: V4, 3: "float"},
+             "o0 = col; o1 = uvec4(col * 255.0); o2 = col * 3.0; o3 = col.x * 4.0;", FM_RT),
+    mrt_test("mrt_ints", "fragment FI fs_t(P in [[stage_in]]) { FI o; o.a = uint4(in.col * 255.0);\n"
+             "   o.b = int4(in.col * 255.0); o.c = uint2(in.col.xy * 1000.0); return o; }\n",
+             {0: "RGBA8Uint", 1: "RGBA16Sint", 2: "RG32Uint"}, {0: "uvec4", 1: "ivec4", 2: "uvec2"},
+             "o0 = uvec4(col * 255.0); o1 = ivec4(col * 255.0); o2 = uvec2(col.xy * 1000.0);",
+             rts("0,0,4,1", "1,4,4,2", "2,12,2,1")),
+    mrt_test("mrt_disc4", "fragment F4 fs_t(P in [[stage_in]]) { if (in.col.x > 0.5) discard_fragment();\n"
+             "   F4 o; o.a = in.col; o.b = in.col * 2.0; o.c = in.col * 3.0; o.d = in.col * 4.0;\n"
+             "   return o; }\n", RGBA8_4, {i: V4 for i in range(4)},
+             "if (col.x > 0.5) discard; o0 = col; o1 = col * 2.0; o2 = col * 3.0; o3 = col * 4.0;",
+             rts("4,0,4,0", "4,4,4,0", "4,8,4,0", "4,12,4,0")),
+    mrt_test("mrt_fetch16f", "fragment float4 fs_t(P in [[stage_in]], float4 d [[color(0)]]) {\n"
+             "   return float4(in.col.rgb, d.a); }\n", {0: "RGBA16Float"}, {0: V4}, "o0 = col;",
+             rts("1,0,4,0") + ["--fetch", "0:7"]),
+    mrt_test("mrt_fetch8i", "fragment int4 fs_t(P in [[stage_in]], int4 d [[color(0)]]) {\n"
+             "   return int4(int3(in.col.rgb * 255.0 - 128.0), d.a); }\n", {0: "RGBA8Sint"},
+             {0: "ivec4"}, "o0 = ivec4(col * 255.0 - 128.0);", rts("0,0,4,2") + ["--fetch", "0:7"]),
+    mrt_test("mrt_fetch4", "fragment FMf fs_t(P in [[stage_in]], float4 a [[color(0)]],\n"
+             "      uint4 b [[color(1)]], float4 c [[color(2)]]) { FMf o;\n"
+             "   o.a = float4(in.col.rgb, a.a); o.b = uint4(uint3(in.col.rgb * 255.0), b.a);\n"
+             "   o.c = float4(in.col.rgb, c.a); o.d = in.col.x; return o; }\n",
+             FM_FORMATS, {0: V4, 1: "uvec4", 2: V4, 3: "float"},
+             "o0 = col; o1 = uvec4(col * 255.0); o2 = col; o3 = col.x;",
+             FM_RT + ["--fetch", "0:7", "--fetch", "1:7", "--fetch", "2:7"]),
+    mrt_test("mrt_fetch34", "fragment F5 fs_t(P in [[stage_in]], float4 d [[color(3)]],\n"
+             "      float4 e [[color(4)]]) { F5 o; o.a = in.col; o.b = in.col * 2.0;\n"
+             "   o.c = in.col * 3.0; o.d = float4(in.col.rgb, d.a); o.e = float4(in.col.rgb, e.a);\n"
+             "   return o; }\n", {i: "RGBA8Unorm" for i in range(5)}, {i: V4 for i in range(5)},
+             "o0 = col; o1 = col * 2.0; o2 = col * 3.0; o3 = col; o4 = col;",
+             rts(*["4,%d,4,0" % (4 * i) for i in range(5)]) + ["--fetch", "3:7", "--fetch", "4:7"]),
+]
+
+
+def apple_pair(name, vs, fs, formats=None):
     src = METAL_HEAD + vs + fs
     import hashlib
-    h = hashlib.sha256(src.encode()).hexdigest()[:16]
+    h = hashlib.sha256((src + repr(sorted((formats or {}).items()))).encode()).hexdigest()[:16]
     os.makedirs(CACHE, exist_ok=True)
     paths = [os.path.join(CACHE, "%s-%s.apple.%s" % (name, h, k)) for k in ("vs", "fs")]
     if not all(os.path.exists(p) for p in paths):
@@ -438,14 +528,14 @@ def apple_pair(name, vs, fs):
         with open(msrc, "w") as f:
             f.write(src)
         tmp = os.path.join(CACHE, "%s-%s.exe" % (name, h))
-        objs = gc.compile_render(msrc, "vs_t", "fs_t", tmp)
+        objs = gc.compile_render(msrc, "vs_t", "fs_t", tmp, color_formats=formats)
         for p, k in zip(paths, ("vertex", "fragment")):
             with open(p, "wb") as f:
                 f.write(gc.sections(objs[k])[("__TEXT", "__text")][1])
     return [open(p, "rb").read() for p in paths]
 
 
-def our_pair(name, vert, frag):
+def our_pair(name, vert, frag, xd=()):
     os.makedirs(CACHE, exist_ok=True)
     out = []
     for st, body, head in (("vert", vert, GLSL_VERT_HEAD), ("frag", frag, GLSL_FRAG_HEAD)):
@@ -459,7 +549,8 @@ def our_pair(name, vert, frag):
         if os.path.exists(base + ".bin"):
             os.unlink(base + ".bin")
         r = subprocess.run([g10test.XD_COMPILE, base + ".spv", "main", base + ".bin", "-v",
-                            "--stage", st], capture_output=True, text=True)
+                            "--stage", st] + (list(xd) if st == "frag" else []),
+                           capture_output=True, text=True)
         with open(base + ".log", "w") as f:
             f.write(r.stderr)
         if r.returncode or not os.path.exists(base + ".bin"):
@@ -467,6 +558,11 @@ def our_pair(name, vert, frag):
             return "%s: %s" % (st, (lines or r.stderr.strip().splitlines()[-1:] or ["?"])[0])
         out.append(open(base + ".bin", "rb").read())
     return out
+
+
+def tiles_str(t):
+    return "{%s}" % ", ".join("off %d: F%d %d-bit mask %x [%s]" % (
+        k, v[0], v[1], v[2], " ".join("%x" % x for x in v[3])) for k, v in sorted(t.items()))
 
 
 def floats_close(a, b, ulp):
@@ -478,10 +574,10 @@ def floats_close(a, b, ulp):
 def run_test(t, verbose):
     name, ncomp, mvs, mfs, gvs, gfs, sizes, opts = t
     try:
-        apple = apple_pair(name, mvs, mfs)
+        apple = apple_pair(name, mvs, mfs, opts.get("formats"))
     except Exception as e:  # noqa: BLE001
         return "APPLE-FAIL", str(e)
-    ours = our_pair(name, gvs, gfs)
+    ours = our_pair(name, gvs, gfs, opts.get("xd", ()))
     if isinstance(ours, str):
         return "NO-COMPILE", ours
     rng = random.Random(name)
@@ -516,8 +612,8 @@ def run_test(t, verbose):
                 return "FAIL", "vertex %d slot %d: Apple %r, ours %r" % (
                     i, k, g10emu.f32(va[i].out[k]), g10emu.f32(vo[i].out[k]))
     # fragment
-    vary = [{1 + j: g10emu.u32f(rng.uniform(-100, 100)) for j in range(ncomp)}
-            for _ in range(N)]
+    vary = [{1 + j: g10emu.u32f(rng.random() if "formats" in opts else rng.uniform(-100, 100))
+             for j in range(ncomp)} for _ in range(N)]
     for v in vary:
         v[0] = g10emu.u32f(1.0)                   # the position's w
         if name == "halfvary":                    # half varyings hold fp16 values
@@ -559,6 +655,11 @@ def run_test(t, verbose):
                 floats_close(fa[i].depth, fo[i].depth, ulp)):
             return "FAIL", "fragment %d: depth Apple %r, ours %r" % (
                 i, fa[i].depth and g10emu.f32(fa[i].depth), fo[i].depth and g10emu.f32(fo[i].depth))
+        if "formats" in opts:                     # every attachment's store
+            ta, to = getattr(fa[i], "tiles", {}), getattr(fo[i], "tiles", {})
+            if ta != to:
+                return "FAIL", "fragment %d: Apple %s, ours %s" % (i, tiles_str(ta), tiles_str(to))
+            continue
         if fa[i].tile is None or fo[i].tile is None:
             return "FAIL", "fragment %d: no tile store (Apple %s, ours %s)" % (
                 i, fa[i].tile is not None, fo[i].tile is not None)
@@ -581,7 +682,8 @@ def run_test(t, verbose):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     verbose = "-v" in sys.argv
-    tests = [t for t in TESTS if not args or t[0] in args]
+    pool = MRT_TESTS if "--mrt" in sys.argv else TESTS + MRT_TESTS if args else TESTS
+    tests = [t for t in pool if not args or t[0] in args]
     results = {}
     for t in tests:
         status, why = run_test(t, verbose)

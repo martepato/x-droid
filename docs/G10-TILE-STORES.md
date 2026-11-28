@@ -353,3 +353,66 @@ then 3-7 under one `48 03`.
 - Whether a raw-16 store from 32-bit registers (or an fp32 source with an
   integer format) is legal on the GPU: Apple never emits it.
 - All of this is static; nothing was checked on the phone.
+
+## Ours (x-droid's compiler, 2026-11-28)
+
+What the compiler does with `xd_binary.rt_count` > 0 (xd_isel.c
+`emit_rt_tail`, `select_rt_read`, `rt_convert`; xd_pack.c `pack_tile`
+encodes section 6; rt_count 0 keeps the single RGBA8 tail byte for byte:
+all 58 `g10gfx.py` pipelines PASS and their 116 programs are unchanged):
+
+- one store per attachment written, mask = the components the format has
+  that the program wrote (unwritten ones keep the tile's contents; GL
+  leaves them undefined), registers anywhere in r0-r31, stored in place
+  when already consecutive in one vector (a varying read whole), else
+  moved into a new vector;
+- F 2: 32-bit registers (fp16 values widened, 16-bit integers extended);
+  F 0/1/12/13: halves (fp32 -> fp16 by convert, without Apple's +-65504
+  saturation; integers their low half, F 0 also `& 0xff`, as Apple's sint8
+  store does; no range clamp); other formats fp32 or fp16 as the values
+  are;
+- tail: `48 00 c2 00` once (or before the first read), discard / depth,
+  then 2, 1, 0, 7..3 with the waits of section 2. Two rules found while
+  comparing that the sections above did not have: a store's `58` signal is
+  emitted only when another wait follows it (Apple's r3d: attachment 3 read
+  and a discard leave attachment 3's store no wait, and attachment 0's
+  store no `58 0c`), and after a depth output with an attachment >= 3
+  stored Apple emits `08 00` (not `58 01`) in every case tried (4, 5 and
+  8 attachments; section 4's f8z without it was not reproduced: 8 x RGBA8
+  + depth here has the `08 00`);
+- reads: one `79` per attachment, all its components, 16-bit formats into
+  halves, then converted to what the program asked for. New: Apple's 8-bit
+  integer reads keep only the low byte (`& 0xff`, or `<< 24` then `>> 24`
+  for sint8): ours do the same;
+- reads in a group (3-7) wait `48 02` once (Apple, two of them read: one
+  wait, both reads after it).
+
+Comparison: GLSL through glslang and `xd_compile --stage frag --rt
+I=F,OFF,COMPS,INT [--blend I[:MASK]] [--fetch I:MASK]` against the same
+pipeline from Apple's compiler (`--color-format`), tile stores, reads,
+`48`/`58`/`c1`/`41`/`08 00`/`08 01` in program order, 54 cases. Results:
+
+| Cases | Result |
+|---|---|
+| single attachment: BGRA8 default path, RGBA8, R8, RG8, sRGB, RGB10A2, RGBA32F, R32F; 2 x RGBA8; color(1) alone; R8 + RGBA8 (offset 1); half4 into RGBA32F | byte-identical, registers too |
+| RGBA16F, RG16F, RGBA8UI, RGBA16I, RGBA32UI; 4 and 8 x RGBA8; FM (RGBA8, RGBA32UI, RGBA16F, R32F, half and float sources); RGBA8UI + RGBA16I + RG32UI; discard with 2 and 4 attachments; depth with 4; a loop (r0 reserved: stores and reads from r1 up, as Apple's r5) | identical except the register field (and `c1`/`41`'s register) |
+| reads (nir_lower_blend, and colour mask only): RGBA8 default path and rt path, RGBA16F, RGBA32F, sRGB, RGB10A2, R8, RGBA8/16/32UI, RGBA8/16I, color(1) of 2, color(3) of 4 with discard, color(3) and color(4) of 5, three of FM read | identical except registers (the default path's `79 02 .. fa ff` / `09 02 .. f2 ff` from r0 byte-identical) |
+| FM with all four read and blended | same instructions and waits; order differs: ours reads 0, 1, 2, 3 then stores 2, 1, 0, 3; Apple reads 2, stores 2, then reads 1, 0, 3 |
+| discard + depth with 4 attachments | ours keeps the existing discard form before a depth output (`c1 fe RR 23`, then `48 01, 41, 08 00`); Apple uses `c1 RR 02 20` there; the stores and waits are identical |
+| RGBA8 attachment written as .xy only | ours mask 3 (`.. 32 ff`), Apple (float2 return) stores all four |
+
+Values: `tools/re/g10emu.py` now runs `09`/`89`/`79`/`f9` with format,
+offset and mask (reads return made-up tile contents, the same for both),
+and `tools/re/g10gfx.py --mrt` runs 12 of the cases (vertex + fragment,
+every attachment's stored registers compared with Apple's): 12 PASS. In
+the scratch comparison every store-only and colour-mask case gives equal
+values, except negative values into RGBA16I: Apple's code saturates and
+moves into halves (`16 04 c4 c4 ..`) and the emulator gets 0xfe00 there
+for every negative input (ours: the value's low half); the emulator's,
+not checked further. `tools/re/g10isa.py`'s `g10_len` knows `79`/`f9` and
+`59` (8 bytes).
+
+Not done / open: Apple's integer clamps and fp16 saturation (GL leaves
+the results undefined); registers above r31 for tile accesses (kept out:
+ST_TILE/LD_TILE are not high_ok); MSAA sample masks (b7 always `ff`);
+nothing run on the GPU.

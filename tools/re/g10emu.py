@@ -295,16 +295,28 @@ def step(t, b, g10_len):
             raise Unsupported("c1 form %s" % b[:4].hex(" "))
         t.keep = int(t.get(b[2] >> 2, 16) != 0)     # register as a header's dst
         return n
-    if op == 0x09:                                  # tile store (st_tile)
+    if op & 0x7f in (0x09, 0x79):                   # tile store 09/89, read 79/f9
+        # docs/G10-TILE-STORES.md section 6: format F, byte offset, 32-bit
+        # registers or halves, components packed from the register
+        F = (op >> 7) | (b[1] & 3) << 1 | (b[6] & 1) << 3
+        off = (b[2] >> 4) | (b[4] & 3) << 4
         is32 = bool(b[6] & 2)
         r, mask = (w0 >> 10) & 0x3f, b[6] >> 4
+        bits = 32 if is32 else 16
         k = 0
-        t.tile = []
+        vals = []
         for c in range(4):
             if mask >> c & 1:
-                t.tile.append(t.get(r + (2 if is32 else 1) * k, 32 if is32 else 16))
+                if op & 0x70 == 0x70:               # read: the tile's (made-up) contents
+                    t.put(r + (2 if is32 else 1) * k, bits, tile_value(t.sr.get(80, 0), off, c, bits))
+                else:
+                    vals.append(t.get(r + (2 if is32 else 1) * k, bits))
                 k += 1
-        t.tile_bits = 32 if is32 else 16
+        if op & 0x70 != 0x70:
+            t.tile, t.tile_bits = vals, bits        # the last store (one attachment)
+            if not hasattr(t, "tiles"):
+                t.tiles = {}
+            t.tiles[off] = (F, bits, mask, vals)    # every attachment's
         return n
     if op & 0x1f == 0x02 or op & 0x3f == 0x12:      # x2 class
         d = b[1] & 0x7f
@@ -689,6 +701,14 @@ def main_offset(code, g10_len):
             return 0
         p += k
     return 0
+
+
+def tile_value(tid, off, comp, bits):
+    """What a tile read returns in the emulator: a small value in [0, 1),
+    the same for every program (fp32 or fp16 bits; as integers small
+    positive numbers)"""
+    v = ((tid * 7 + off * 3 + comp * 5) % 16) / 16.0
+    return u32f(v) if bits == 32 else u16f(v)
 
 
 def run_graphics(code, buffers, threads, g10_len, vary=None, fragz=None, udata=None):

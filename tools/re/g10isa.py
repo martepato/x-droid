@@ -138,7 +138,11 @@ def g10_len(b):
         return 10 if b[5] & 0x80 else 6         # 3D/array; long form: byte 5 bit 7
     if op == 0x48:                              # wait_pix, as on the A12
         return 4
-    if op & 0x7f == 0x09:                       # 09 st_tile (as on the A12), 89 tile load
+    if op & 0x7f == 0x09:                       # 09/89 tile store (format bit 0 in bit 7,
+        return 8                                # docs/G10-TILE-STORES.md)
+    if op & 0x7f == 0x79:                       # 79/f9 tile read (G10-TILE-STORES.md)
+        return 8
+    if op == 0x59:                              # MSAA coverage read before a sample loop
         return 8
     if op & 0x81 == 0x81 and len(b) > 5 and b[1] == 0xc0 and b[5] == 0x20:
         return 6                                # texture loads 81/83/87 c0 .. .. 00 20
