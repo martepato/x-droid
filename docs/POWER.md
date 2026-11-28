@@ -371,6 +371,20 @@ the cable):**
 
   About 35 mA less (300 against 265 mA at 4.16 V: 0.15 W, a tenth of the
   idle draw). Two earlier 30 s pairs: 314/248 and 287/276 mA.
+- `rmmod` of the module while the GPU was powered down panicked the phone
+  (2026-11-28): the devm action that clears the Fender run bit at unbind
+  read Fender `+0x2048` with `ps_gfx` off, an asynchronous SError. Phase-1
+  0062 (ROBUSTNESS) makes it act only while the firmware is booted. An
+  audit of every other path that reaches GPU registers found none that
+  can run with the domain off: register accesses are behind `booted`
+  (which implies the runtime PM reference) or inside a boot that holds
+  it (set/perf state, TLB and MMU-root writes, fault logs, waits,
+  restart); devfreq's status, the thermal cooling device (a PM QoS cap)
+  and the counters touch no hardware; debugfs has no Apple files;
+  shutdown, removal and system sleep stop the firmware only when booted;
+  a job racing the idle worker is serialized by `job_lock`, and the
+  worker re-checks the idle time and drops its reference after unlocking,
+  which a concurrent wake's `pm_runtime_resume_and_get()` balances.
 - With the firmware's own 40 ms core power-off (iOS's way, once its
   init-data fields are found) the saving would come during use too; the
   host's power-off costs a 12 ms boot after each idle second.
