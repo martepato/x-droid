@@ -477,6 +477,55 @@ static void mtile_dims(const struct gfx_target *t, u32 *tx, u32 *ty, u32 *mx, u3
 	*my = ((*ty + 3) / 4 + 3) / 4 * 4;
 }
 
+/*
+ * A render's tile parameters (docs/G10-CAPTURES-SET4.md 3.2, 5 and "Kernel
+ * reads"): samples S, the tile pixel's bytes P (all attachments at their
+ * tile offsets, rounded up to 8) and the ISP tile, 32 x tile_h pixels. The
+ * tiler keeps its 32x32 tiles and macrotiles (TE_SCREEN, TE_MTILE*, iOS's
+ * 32x16 renders leave them as they are); a 32x16 ISP tile is two ISP tiles
+ * per tiler tile (upt, Asahi's utiles_per_tile), which doubles the
+ * per-macrotile counts. The kernel's own programs: 1 sample, 8 bytes,
+ * 32x32, as before.
+ */
+struct tile_params {
+	u32 samples, pixel_bytes, tile_h;
+	u32 upt;		/* ISP tiles per tiler tile: 1 (32x32) or 2 (32x16) */
+};
+
+static void tile_params(const struct gfx_target *t, struct tile_params *tp)
+{
+	tp->samples = t->client_progs ? t->samples : 1;
+	tp->pixel_bytes = t->client_progs ? t->pixel_bytes : 8;
+	tp->tile_h = t->client_progs && t->tile_h == 16 ? 16 : 32;
+	tp->upt = 32 / tp->tile_h;
+}
+
+/*
+ * utile_config (0x10008, and the tiler's 0x10148): iOS's 3D builder
+ * (certain): tile width 32 0x2000 (16: 0x1000) | height 32 0x8000 (16:
+ * 0x4000) | the samples code (2 -> 1, 4 -> 2). Kernel reads: 0xa000 plain,
+ * 0x6002 4 samples, 0x6000 64-byte pixels. The tiler's word is built from
+ * a kernel object on iOS (not seen); the same value (likely; Asahi gives
+ * both units the same utile_config).
+ */
+static u32 utile_config(const struct tile_params *tp)
+{
+	return 0x2000 | (tp->tile_h == 32 ? 0x8000 : 0x4000) |
+	       (tp->samples == 4 ? 2 : tp->samples == 2 ? 1 : 0);
+}
+
+/*
+ * 0x10018: the sample positions, one byte per sample from the low byte up,
+ * x in 1/16 pixel in the low nibble, y in the high one. Kernel reads
+ * (certain): 0x88 for 1 sample (the centre), 0xeaa26e26 for iOS's 4-sample
+ * render, whose record has (6,2) (14,6) (2,10) (10,14). 2 samples: the
+ * record's (12,12) (4,4) in the same encoding (likely).
+ */
+static u32 sample_positions(u32 samples)
+{
+	return samples == 4 ? 0xeaa26e26 : samples == 2 ? 0x44cc : 0x88;
+}
+
 /* the 0x88-byte parameter-manager slot block */
 static void pm_slot_block(u8 *heap, u32 off, u64 pl_va, u32 pages)
 {
@@ -539,18 +588,24 @@ static u32 ta_regs(u8 *heap, const struct gfx_target *t, const struct job_params
 	const u32 stamp = S + 0xd000, misc = S + 0x10000, pb = S + 0x12000;
 	const u32 blka = cmd + 0x3b4, blkb = cmd + 0x30;
 	u32 tx, ty, mx, my, tpm, prog[96], n = 0, off35, i;
+	struct tile_params tp;
 	u64 blk_b[12];
 	u32 blk_a[8];
 
 	mtile_dims(t, &tx, &ty, &mx, &my);
 	tpm = mx * my;
+	tile_params(t, &tp);
 
 #define W(v) (prog[n++] = (u32)(v))
 #define ST(o, v) do { W(0x2000000e); W(gfx_fw_va(stamp + (o))); W(v); } while (0)
-	/* scissor / depth-bias bases (op 6), TE_TPC stride (op 5) */
+	/*
+	 * scissor / depth-bias bases (op 6), TE_TPC stride (op 5): 8 bytes
+	 * per ISP tile of a macrotile, in words (Asahi's tpc_mtile_stride;
+	 * twice as many ISP tiles with 32x16 tiles: likely)
+	 */
 	W(6 | 2 << 8 | 0x15108 << 12); W((u32)data_va(11)); W(data_va(11) >> 32);
 	W(6 | 2 << 8 | 0x15100 << 12); W((u32)data_va(12)); W(data_va(12) >> 32);
-	W(5 | 2 << 8 | 0x14ca8 << 12); W(8 * tpm / 4);
+	W(5 | 2 << 8 | 0x14ca8 << 12); W(8 * tpm * tp.upt / 4);
 	/* op 0x22: TA start */
 	W(0x22); W(gfx_fw_va(blka)); W(gfx_fw_va(blkb)); W(gfx_fw_va(misc + 0x10));
 	W(gfx_fw_va(pb)); W(gfx_fw_va(misc + 0x100)); W(0x5a5a); W(0); W(0); W(0);
@@ -582,7 +637,7 @@ static u32 ta_regs(u8 *heap, const struct gfx_target *t, const struct job_params
 	blk_b[1] = 0x1e3ce5081e3ce508ULL;			/* 0x14820 */
 	blk_b[2] = data_va(TA_BIG_RGN);				/* 0x14c98 region headers */
 	blk_b[3] = data_va(TA_BIG_TPC);				/* 0x14ca0 TPC */
-	blk_b[4] = 0x2000 | 0x8000;				/* 0x10148 utile_config */
+	blk_b[4] = utile_config(&tp);				/* 0x10148 utile_config */
 	blk_b[5] = 0;						/* 0x10138 */
 	blk_b[6] = data_va(PREEMPT1);				/* 0x10110 */
 	blk_b[7] = data_va(PREEMPT2);				/* 0x10118 */
@@ -737,34 +792,53 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
 	const u32 S = GFX_HEAP_SCRATCH + 0x30000;
 	const u32 cmd = S + 0x4000;
 	const u32 blka = cmd + 0x3b0, blkb = cmd + 0x68;
+	const u32 cp = t->client_progs;
 	u32 tx, ty, mx, my, rgn, blk_a[15], i;
 	u64 blk_b[20], pbe_va, w0, w1, pitch;
+	struct tile_params tp;
 	u8 *p;
 
 	mtile_dims(t, &tx, &ty, &mx, &my);
-	rgn = ((5 * mx * my + 3) / 4 * 4) / 4;
+	tile_params(t, &tp);
+	/*
+	 * ISP_RGN: the region headers' macrotile stride in words, 5 bytes per
+	 * ISP tile of a macrotile (Asahi's rgn_size; kernel reads, certain:
+	 * 0x14 for 4x4 tiles of 32x32, 0x28 with 32x16 tiles)
+	 */
+	rgn = ((5 * mx * my * tp.upt + 3) / 4 * 4) / 4;
 
 	/* register blocks: A (32-bit), B (64-bit) */
-	blk_a[0] = 0xffff8212;			/* 0x15378/0x15380: end of tile */
-	blk_a[1] = 0x300 | 1 << 2;
+	blk_a[0] = cp ? t->eot_prog[0] : 0xffff8212;	/* 0x15378/0x15380: end of tile */
+	blk_a[1] = cp ? t->eot_prog[1] : 0x300 | 1 << 2;
 	blk_a[2] = gfx_f32_ratio(267949, 1000000ULL * t->width);	/* tan 15 / W */
 	blk_a[3] = gfx_f32_ratio(267949, 1000000ULL * t->height);
 	blk_a[4] = gfx_f32_ratio(1732051, 1000000ULL * t->width);	/* tan 60 / W */
 	blk_a[5] = gfx_f32_ratio(1732051, 1000000ULL * t->height);
 	blk_a[6] = gfx_f32_ratio(16ULL * t->width, 1);
 	blk_a[7] = gfx_f32_ratio(16ULL * t->height, 1);
-	blk_a[8] = (mx & 0x3ff) << 16 | (my & 0x3ff);	/* 0x16038 */
-	blk_a[9] = 0;				/* 0x11f70 */
+	/*
+	 * 0x16038: ISP tiles per macrotile, x << 16 | y (Asahi's
+	 * isp_mtile_size; kernel reads, certain: 0x00040004, 0x00040008 with
+	 * 32x16 tiles)
+	 */
+	blk_a[8] = (mx & 0x3ff) << 16 | ((my * tp.upt) & 0x3ff);
+	/*
+	 * 0x11f70: the tile buffer in 2 KiB units, 32 x tile_h x S x P / 2048
+	 * (kernel reads, certain: 4 plain, 8 for 4 samples, 0x10 for 64-byte
+	 * pixels at 32x16). The kernel's own programs keep 0 (8-byte pixels
+	 * worked with it).
+	 */
+	blk_a[9] = cp ? 32 * tp.tile_h * tp.samples * tp.pixel_bytes / 2048 : 0;
 	blk_a[10] = t->depth_va ? t->depth_clear : 0x3f800000;	/* 0x15300 ISP_BGOBJDEPTH */
 	blk_a[11] = 0x300 | (t->stencil_va ? t->stencil_clear : 0);	/* 0x15308 ISP_BGOBJVALS */
 	blk_a[12] = 0x1f;			/* 0x15358 */
 	blk_a[13] = 0;
 	blk_a[14] = 0;
 	memset(blk_b, 0, sizeof(blk_b));
-	blk_b[0] = 0xa000;			/* 0x10008 utile_config */
-	blk_b[1] = 0x22;			/* 0x15368/0x15370: background */
-	blk_b[2] = (t->load ? LOAD_PROG : 0x100) | 1 << 2;
-	blk_b[3] = 0x88;			/* 0x10018 */
+	blk_b[0] = utile_config(&tp);		/* 0x10008 utile_config */
+	blk_b[1] = cp ? t->bg_prog[0] : 0x22;	/* 0x15368/0x15370: background */
+	blk_b[2] = cp ? t->bg_prog[1] : (t->load ? LOAD_PROG : 0x100) | 1 << 2;
+	blk_b[3] = sample_positions(tp.samples);	/* 0x10018 */
 	blk_b[4] = t->scissor_va ? t->scissor_va : data_va(11);	/* 0x15108 scissor base */
 	blk_b[5] = t->dbias_va ? t->dbias_va : data_va(12);	/* 0x15100 depth-bias base */
 	blk_b[10] = t->oclqry_va;	/* 0x15310 ISP_OCLQRY_BASE (iOS: desc +0x438 & ~0xf) */
@@ -807,6 +881,37 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
 	for (i = 0; i < 20; i++)
 		put64(heap, blkb + 8 * i, blk_b[i]);
 
+	/*
+	 * Fields of the firmware 3D command outside the register blocks that
+	 * iOS's kernel fills for every render (its own commands read back,
+	 * docs/G10-CAPTURES-SET4.md "Kernel reads": a plain, a 4-sample and a
+	 * four-RGBA32Uint render, whose blocks A/B sit at +0x3b0/+0x68 as
+	 * ours). The firmware's use of them is open; ours left them 0, which
+	 * worked for 1 sample and 8-byte pixels. Written with the client's
+	 * programs only (0 otherwise: the kernel's renders as before):
+	 *  +0x34  0x10018, the sample positions (certain: 0x88, 0xeaa26e26)
+	 *  +0x3c  S (certain: 1, 4, 1; desc +0x7c0 likely)
+	 *  +0x40  0x16038's value (certain: 0x00040004, 0x00040008)
+	 *  +0x44  4 x ISP_RGN, the macrotile stride in bytes (certain: 0x50,
+	 *         0xa0)
+	 *  +0x6b8 0x11f70's value (certain: 4, 8, 0x10; desc +0x6b8)
+	 *  +0x728 P (certain: 8, 8, 0x40; desc +0x418, record +0x6a4)
+	 *  +0x88c 1 for several samples (likely the MSAA flag of record
+	 *         +0x5c8 byte 1 / desc +0x78f: 1 in iOS's 4-sample command
+	 *         only; the +0x86c byte 3 the user-space notes named is 0
+	 *         there)
+	 * iOS also keeps copies of 0x15120..0x15148 at +0x48, of the program
+	 * pairs, isp_ctl, 0x15048 and bgobj (+0x5f8..+0x724): not tile
+	 * dependent, left out as before.
+	 */
+	put32(heap, cmd + 0x34, cp ? (u32)blk_b[3] : 0);
+	put32(heap, cmd + 0x3c, cp ? tp.samples : 0);
+	put32(heap, cmd + 0x40, cp ? blk_a[8] : 0);
+	put32(heap, cmd + 0x44, cp ? 4 * rgn : 0);
+	put32(heap, cmd + 0x6b8, cp ? blk_a[9] : 0);
+	put32(heap, cmd + 0x728, cp ? tp.pixel_bytes : 0);
+	put32(heap, cmd + 0x88c, cp && tp.samples > 1 ? 1 : 0);
+
 	p = heap + SHADER;
 	for (i = 0; i < 4; i++) {		/* r0..r3 = the colour (f32), the format's tile store */
 		p[0x400 + 6 * i] = 0x52;
@@ -835,7 +940,7 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
 	 * and starts BG_LOAD. Written only for such frames: the default job
 	 * stays the golden layout.
 	 */
-	if (t->load) {
+	if (t->load && !cp) {
 		const u64 D = data_va(EOT_PAGE);
 
 		p = heap + SHADER;

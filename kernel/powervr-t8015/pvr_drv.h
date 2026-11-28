@@ -15,11 +15,15 @@
  *  - 1.0: Initial interface
  *  - 1.0.1 (x-droid, the Apple A11 alone): render commands take an occlusion
  *    query buffer (104 bytes, PVR_APPLE_RENDER_OCCLUSION)
+ *  - 1.0.2 (x-droid, the Apple A11 alone): render commands take the client's
+ *    own background and end-of-tile programs with the tile parameters
+ *    (several targets of any format, 2 and 4 samples) and a separate stencil
+ *    plane (152 bytes, PVR_APPLE_RENDER_CLIENT_PROGRAMS, _STENCIL_SEPARATE)
  */
 #define PVR_DRIVER_MAJOR 1
 #define PVR_DRIVER_MINOR 0
 #ifdef CONFIG_DRM_POWERVR_APPLE
-#define PVR_DRIVER_PATCHLEVEL 1
+#define PVR_DRIVER_PATCHLEVEL 2
 #else
 #define PVR_DRIVER_PATCHLEVEL 0
 #endif

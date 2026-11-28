@@ -1601,16 +1601,30 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
 
 /* ---- client jobs: renders (K2c-3) and compute jobs ---- */
 
-static_assert(sizeof(struct pvr_apple_render) == 104);
+static_assert(sizeof(struct pvr_apple_render) == 152);
+static_assert(offsetof(struct pvr_apple_render, stencil_va) == 144);
+static_assert(offsetof(struct pvr_apple_render, samples) == 128);
+static_assert(offsetof(struct pvr_apple_render, eot_prog) == 120);
+static_assert(offsetof(struct pvr_apple_render, bg_prog) == 104);
 static_assert(offsetof(struct pvr_apple_render, oclqry_va) == 96);
 static_assert(offsetof(struct pvr_apple_render, scissor_va) == 80);
 static_assert(offsetof(struct pvr_apple_render, depth_va) == 64);
+
+/*
+ * ISP tiles per macrotile the job's tiler areas hold (GFX_TA_BIG_HEAP: 128
+ * KiB each for the TPC, 8 bytes per ISP tile of each of the 16
+ * macrotiles, and the region headers, 5 bytes): 4096 x 4096 in 32x32
+ * tiles, half that in 32x16 tiles.
+ */
+#define PVR_APPLE_RENDER_MAX_MTILE_UTILES	1024
 
 /* Check a render job's command stream; fill the target it describes. */
 static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_apple_render *r,
 				  struct gfx_target *t)
 {
 	const bool twiddled = r->flags & PVR_APPLE_RENDER_TWIDDLED;
+	const bool client = r->flags & PVR_APPLE_RENDER_CLIENT_PROGRAMS;
+	const bool sep = r->flags & PVR_APPLE_RENDER_STENCIL_SEPARATE;
 	const u32 bpp = r->format < GFX_FMT_COUNT ? gfx_fmt_bpp(r->format) : 4;
 	const u64 target_size = twiddled
 		? (u64)bpp * roundup_pow_of_two(r->width) * roundup_pow_of_two(r->height)
@@ -1618,18 +1632,33 @@ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_a
 
 	const u32 depth = PVR_APPLE_RENDER_DEPTH_LOAD | PVR_APPLE_RENDER_DEPTH_STORE;
 	const u32 stencil = PVR_APPLE_RENDER_STENCIL_LOAD | PVR_APPLE_RENDER_STENCIL_STORE;
-	const u64 zs_size = r->flags & stencil
-		? pvr_apple_stencil_offset(r->width, r->height) +
-		  pvr_apple_stencil_size(r->width, r->height)
-		: r->flags & PVR_APPLE_RENDER_DEPTH_16
+	/* every sample in the depth and stencil planes (iOS's msaa4-ds: x 4) */
+	const u64 samples = client ? r->samples : 1;
+	const u64 depth_size = samples * (r->flags & PVR_APPLE_RENDER_DEPTH_16
 		? pvr_apple_depth16_size(r->width, r->height)
-		: pvr_apple_depth_size(r->width, r->height);
+		: pvr_apple_depth_size(r->width, r->height));
+	const u64 stencil_size = samples * pvr_apple_stencil_size(r->width, r->height);
+	const u64 stencil_offset = (samples * pvr_apple_depth_size(r->width, r->height) +
+				    16383) & ~16383ULL;
+	const u64 zs_size = (r->flags & stencil) && !sep ? stencil_offset + stencil_size
+							 : depth_size;
 
 	if (r->magic != PVR_APPLE_RENDER_MAGIC || r->format >= GFX_FMT_COUNT || r->_reserved ||
-	    r->stencil_clear > 0xff ||
+	    r->_reserved2 || r->stencil_clear > 0xff ||
 	    (r->flags & ~(PVR_APPLE_RENDER_LOAD | depth | stencil | PVR_APPLE_RENDER_DEPTH_16 |
 			  PVR_APPLE_RENDER_TWIDDLED | PVR_APPLE_RENDER_SCISSOR |
-			  PVR_APPLE_RENDER_DEPTH_BIAS | PVR_APPLE_RENDER_OCCLUSION)) ||
+			  PVR_APPLE_RENDER_DEPTH_BIAS | PVR_APPLE_RENDER_OCCLUSION |
+			  PVR_APPLE_RENDER_CLIENT_PROGRAMS | PVR_APPLE_RENDER_STENCIL_SEPARATE)) ||
+	    (client && ((r->flags & PVR_APPLE_RENDER_LOAD) ||
+			(r->samples != 1 && r->samples != 2 && r->samples != 4) ||
+			r->pixel_bytes < 8 || r->pixel_bytes > 64 || r->pixel_bytes % 8 ||
+			(r->tile_h != 32 && r->tile_h != 16) ||
+			32 * r->tile_h * r->samples * r->pixel_bytes >
+			PVR_APPLE_RENDER_MAX_TILE_BYTES ||
+			gfx_mtile_tiles(r->width, r->height) * (32 / r->tile_h) >
+			PVR_APPLE_RENDER_MAX_MTILE_UTILES)) ||
+	    (sep && (!(r->flags & stencil) || r->stencil_va % 256 ||
+		     !pvr_find_heap_containing(pvr_dev, r->stencil_va, stencil_size))) ||
 	    ((r->flags & PVR_APPLE_RENDER_SCISSOR) && (r->scissor_va % 16 ||
 	      !pvr_find_heap_containing(pvr_dev, r->scissor_va, PVR_APPLE_RENDER_TABLE_SIZE))) ||
 	    ((r->flags & PVR_APPLE_RENDER_DEPTH_BIAS) && (r->dbias_va % 16 ||
@@ -1666,11 +1695,21 @@ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_a
 	t->depth_load = !!(r->flags & PVR_APPLE_RENDER_DEPTH_LOAD);
 	t->depth_store = !!(r->flags & PVR_APPLE_RENDER_DEPTH_STORE);
 	t->depth16 = !!(r->flags & PVR_APPLE_RENDER_DEPTH_16);
-	t->stencil_va = r->flags & stencil
-		? r->depth_va + pvr_apple_stencil_offset(r->width, r->height) : 0;
+	t->stencil_va = !(r->flags & stencil) ? 0 : sep ? r->stencil_va
+						      : r->depth_va + stencil_offset;
 	t->stencil_clear = r->stencil_clear;
 	t->stencil_load = !!(r->flags & PVR_APPLE_RENDER_STENCIL_LOAD);
 	t->stencil_store = !!(r->flags & PVR_APPLE_RENDER_STENCIL_STORE);
+	t->client_progs = client;
+	if (client) {
+		t->bg_prog[0] = r->bg_prog[0];
+		t->bg_prog[1] = r->bg_prog[1];
+		t->eot_prog[0] = r->eot_prog[0];
+		t->eot_prog[1] = r->eot_prog[1];
+		t->samples = r->samples;
+		t->pixel_bytes = r->pixel_bytes;
+		t->tile_h = r->tile_h;
+	}
 	return 0;
 }
 
@@ -2106,11 +2145,13 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
 			atomic_set(&pvr_file->apple_hung, 1);
 		return err;
 	}
-	/* the 64-byte command (no depth buffer), the 96-byte one (no
-	 * occlusion queries) or the whole one */
+	/* the 64-byte command (no depth buffer), the 80-byte one (no tables),
+	 * the 96-byte one (no occlusion queries), the 104-byte one (no client
+	 * programs or separate stencil) or the whole one */
 	if (job.type != DRM_PVR_JOB_TYPE_GEOMETRY || job.flags ||
 	    job.hwrt.set_handle || job.hwrt.data_index ||
 	    (job.cmd_stream_len != sizeof(r) &&
+	     job.cmd_stream_len != offsetof(struct pvr_apple_render, bg_prog) &&
 	     job.cmd_stream_len != offsetof(struct pvr_apple_render, oclqry_va) &&
 	     job.cmd_stream_len != offsetof(struct pvr_apple_render, scissor_va) &&
 	     job.cmd_stream_len != offsetof(struct pvr_apple_render, depth_va)))

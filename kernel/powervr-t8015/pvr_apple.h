@@ -78,6 +78,14 @@ struct pvr_apple_render {
 	__u64 dbias_va;			/* PVR_APPLE_RENDER_DEPTH_BIAS: the depth-bias table */
 	/* from here on optional too: a 104-byte command */
 	__u64 oclqry_va;		/* PVR_APPLE_RENDER_OCCLUSION: the query results */
+	/* from here on optional too: a 152-byte command */
+	__u64 bg_prog[2];		/* PVR_APPLE_RENDER_CLIENT_PROGRAMS: 0x15368, 0x15370 */
+	__u32 eot_prog[2];		/* PVR_APPLE_RENDER_CLIENT_PROGRAMS: 0x15378, 0x15380 */
+	__u32 samples;			/* PVR_APPLE_RENDER_CLIENT_PROGRAMS: 1, 2 or 4 */
+	__u32 pixel_bytes;		/* PVR_APPLE_RENDER_CLIENT_PROGRAMS: 8..64, by 8 */
+	__u32 tile_h;			/* PVR_APPLE_RENDER_CLIENT_PROGRAMS: 32 or 16 */
+	__u32 _reserved2;		/* 0 */
+	__u64 stencil_va;		/* PVR_APPLE_RENDER_STENCIL_SEPARATE: the stencil plane */
 };
 
 /* tiles start as the target's pixels instead of the clear colour (xrgb8888) */
@@ -112,6 +120,37 @@ struct pvr_apple_render {
  */
 #define PVR_APPLE_RENDER_OCCLUSION	(1 << 9)
 #define PVR_APPLE_RENDER_OCCLUSION_SIZE	65536
+/*
+ * The client's own tile programs (docs/G10-CAPTURES-SET4.md): bg_prog and
+ * eot_prog are the raw values of the background (0x15368/0x15370) and
+ * end-of-tile (0x15378/0x15380) program registers, header word and USC
+ * state program, whose programs clear or load and store every colour
+ * attachment at its tile offset (several targets, any format, a resolve).
+ * format and target_va still name a target the kernel checks (sizes,
+ * heap); its own clear colour, load (PVR_APPLE_RENDER_LOAD is refused)
+ * and PBE data go unused. samples (1, 2, 4), pixel_bytes (the tile pixel:
+ * every attachment at its tile offset, rounded up to 8: 8..64) and tile_h
+ * (32 or 16; the width stays 32) describe the tile buffer, at most 32 KiB
+ * (32 x tile_h x samples x pixel_bytes; iOS halves the tile above that and
+ * for 4 samples); the kernel derives the tile-dependent registers from
+ * them (utile_config 0x10008/0x10148, the tile buffer size 0x11f70, the
+ * per-macrotile counts 0x16038 and ISP_RGN, the TPC stride, the sample
+ * positions 0x10018 and the firmware command's copies). With 32x16 tiles
+ * the region headers and TPC double, so the tiles of a macrotile
+ * (gfx_mtile_tiles()) may be at most 512 (e.g. 4096 x 2048). With
+ * samples > 1 the depth and stencil planes hold every sample: samples
+ * times their single-sample size (the default stencil plane follows the
+ * whole depth plane, at the next 16 KiB).
+ */
+#define PVR_APPLE_RENDER_CLIENT_PROGRAMS	(1 << 10)
+#define PVR_APPLE_RENDER_MAX_TILE_BYTES	32768
+/*
+ * The stencil plane (with a stencil load or store) at stencil_va, any
+ * 256-byte aligned address in a client heap (iOS's separate Stencil8
+ * textures), instead of after the depth plane; depth_va then holds the
+ * depth plane alone.
+ */
+#define PVR_APPLE_RENDER_STENCIL_SEPARATE	(1 << 11)
 /*
  * A depth tile's place: the texture twiddle over the tile grid (Asahi's
  * "twiddled" layout): Morton order, the y bit first, while both sides'

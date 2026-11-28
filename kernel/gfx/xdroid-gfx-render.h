@@ -42,7 +42,33 @@ struct gfx_target {
 	u64 scissor_va;		/* 0, or the client's scissor table */
 	u64 dbias_va;		/* 0, or the client's depth-bias table */
 	u64 oclqry_va;		/* 0, or the client's occlusion query results */
+	/*
+	 * 1: the client's own background and end-of-tile programs (its own
+	 * clear/load and store of every colour attachment, at its tile
+	 * offsets) and tile parameters; the kernel's clear, load and PBE data
+	 * are then unused, and the tile-dependent registers follow samples,
+	 * pixel_bytes and tile_h. 0: the kernel's programs, 1 sample, its own
+	 * 8-byte tile pixel, 32x32 tiles (the other fields below unused).
+	 */
+	u32 client_progs;
+	u32 eot_prog[2];	/* 0x15378, 0x15380 (end of tile: header word, program) */
+	u64 bg_prog[2];		/* 0x15368, 0x15370 (background) */
+	u32 samples;		/* 1, 2 or 4 */
+	u32 pixel_bytes;	/* the tile pixel: 8..64, a multiple of 8 */
+	u32 tile_h;		/* 32, or 16 (tiles of 32x16 pixels) */
 };
+
+/*
+ * Tiles per macrotile (the region headers' and the TPC's unit, iOS's
+ * tiling setup and Asahi's): the tiler works on 32x32 tiles, 4x4
+ * macrotiles of mx x my tiles each, mx = 4 * ceil(tiles / 16) per axis.
+ */
+static inline u32 gfx_mtile_tiles(u32 width, u32 height)
+{
+	u32 tx = (width + 31) / 32, ty = (height + 31) / 32;
+
+	return ((tx + 3) / 4 + 3) / 4 * 4 * (((ty + 3) / 4 + 3) / 4 * 4);
+}
 
 #define GFX_FMT_X2R10G10B10	0	/* B in bits 0-9 (BGR10A2): iBoot's scanout */
 #define GFX_FMT_XRGB8888	1	/* bytes B, G, R, X (BGRA8) */
