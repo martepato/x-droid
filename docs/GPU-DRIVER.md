@@ -1896,6 +1896,24 @@ dEQP-EGL and the multi-client stress (dEQP-GLES3 in the background while
 Settings and the launcher are opened in turn; dumpsys gpu, SurfaceFlinger,
 gfxinfo before and after).
 
+**0063: a false fault under load.** On the build (2026-11-28) the stress
+run (dEQP-GLES3 in the background, app launches, the GPU powering down and
+back up between jobs, 147 firmware boots) logged once: "GPU MMU fault
+after 3525 us", -EFAULT, a restart, then "GPU MMU: no fault (pending
+0x0, status 0x1)". The dEQP client was refused its remaining 156 cases,
+which all pass alone. The pending bit had come up for a few milliseconds
+without a fault record. iOS's fault decoder (`0xfffffff006b92e48`)
+decides on the record's valid bit (GPU + `0x17040` bit 0) alone; it then
+selects the record's context in `0x17030` and reads its root from
+`0x17038`. Status `0x1` is the clean state (`0x80001` with every fault
+seen, GPU.md), so its bit 0 is not a fault. 0063 counts a fault only when
+pending, the record's valid bit and the status's bit 19 are all set, and
+fails the job only if they still are 50 ms later with the stamp missing.
+A wake from the idle power-down is a cold power-up of the core (Fender
+state 0, then 1), as a restart is, and restarts read a clean status
+(`no fault` in the logs), so no stale record survives into the next job.
+A record from before a wait still leaves that job to the timeout.
+
 **dEQP-EGL.** VK-GL-CTS's surfaceless target has no EGL platform, so every
 deqp-egl launch stopped at "EGL is not supported" (`tcuPlatform.cpp:49`),
 and deqp-run.sh logged one Crash per case. `tools/deqp/cts-surfaceless-egl.patch`

@@ -764,30 +764,49 @@ const struct pvr_power_sequence_ops pvr_power_sequence_ops_apple = {
 #define GPU_MMU_FAULT_INFO	0x17040		/* 64-bit: valid, type, unit, context, address */
 
 /*
- * How long a job may go on after the GPU MMU raised a fault before it
- * counts as failed. A faulting unit stops, and so does the pass: K4k's
- * reproducer never completed. The grace only covers a fault raised just
- * before the job's own stamp.
+ * How long a GPU MMU fault must persist, with the job's stamp still
+ * missing, before the job counts as failed. A real fault stays (K4k's
+ * reproducer: pending 1, status 0x80001, info valid until the restart).
+ * Under a long dEQP-GLES3 run the pending bit came up once for a few
+ * milliseconds with no fault record (status 0x1, info not valid at the
+ * restart) and a job that would have completed was failed (2026-11-28).
  */
-#define APPLE_FAULT_GRACE_US	20000
+#define APPLE_FAULT_GRACE_US	50000
+
+/*
+ * A fault the GPU MMU holds now: pending (0x17018 bit 0) with a valid
+ * fault record (0x17040 bit 0, the bit iOS's fault decoder
+ * 0xfffffff006b92e48 tests; it reads nothing else to decide) and the
+ * status's fault bit (0x17028 bit 19: 0x80001 with every fault seen, 0x1
+ * after clean runs, GPU.md). Bit 0 of the status is set in both.
+ */
+static bool pvr_apple_mmu_faulted(struct pvr_apple *apple)
+{
+	struct pvr_device *pvr_dev = apple->pvr_dev;
+
+	return (pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_PENDING) & 1) &&
+	       (pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_INFO) & 1) &&
+	       (pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_STATUS) & BIT(19));
+}
 
 /*
  * Poll a heap word (coherent memory the firmware writes) for a value: a
  * job's completion stamp, or the firmware's init flag. A job ends early,
  * as iOS's restart reasons "firmware assert" and "BIF page fault" do
  * (AGXG10P's GPU restart report), when the firmware crashed (-ETIMEDOUT:
- * it will not complete) or when the GPU MMU raised a fault during the
- * wait and the stamp did not follow within APPLE_FAULT_GRACE_US (-EFAULT).
- * Otherwise a stuck job ran into the full timeout first (5 s, then the
- * restart's), and every other client waited that long. A fault already
- * pending when the wait starts is left to the timeout: only a new one
- * counts. Both checks start after 2 ms, so short jobs never see them.
+ * it will not complete) or when the GPU MMU holds a fault
+ * (pvr_apple_mmu_faulted()) that came up during the wait and is still
+ * there APPLE_FAULT_GRACE_US later with the stamp missing (-EFAULT); a
+ * fault that went away in between is forgotten. Otherwise a stuck job ran
+ * into the full timeout first (5 s, then the restart's), and every other
+ * client waited that long. A fault already there when the wait starts is
+ * left to the timeout: only a new one counts. Both checks start after
+ * 2 ms, so short jobs never see them.
  */
 static int pvr_apple_wait_word(struct pvr_apple *apple, u32 off, u32 val, s64 *us)
 {
 	ktime_t start = ktime_get();
-	bool fault_seen = !apple->booted ||
-			  (pvr_cr_read32(apple->pvr_dev, GPU_MMU_FAULT_PENDING) & 1);
+	bool fault_seen = !apple->booted || pvr_apple_mmu_faulted(apple);
 	s64 fault_at = -1;
 	u32 now;
 
@@ -803,13 +822,17 @@ static int pvr_apple_wait_word(struct pvr_apple *apple, u32 off, u32 val, s64 *u
 				off, now, val);
 			return -ETIMEDOUT;
 		}
-		if (waited >= 2000 && !fault_seen && fault_at < 0 &&
-		    (pvr_cr_read32(apple->pvr_dev, GPU_MMU_FAULT_PENDING) & 1))
+		if (waited >= 2000 && !fault_seen && fault_at < 0 && pvr_apple_mmu_faulted(apple))
 			fault_at = waited;
 		if (fault_at >= 0 && waited - fault_at > APPLE_FAULT_GRACE_US) {
-			dev_err(apple->dev, "heap %#x = %#x, waited for %#x: GPU MMU fault after %lld us\n",
-				off, now, val, fault_at);
-			return -EFAULT;
+			if (!pvr_apple_mmu_faulted(apple)) {
+				dev_dbg(apple->dev, "GPU MMU fault at %lld us went away\n", fault_at);
+				fault_at = -1;
+			} else {
+				dev_err(apple->dev, "heap %#x = %#x, waited for %#x: GPU MMU fault after %lld us\n",
+					off, now, val, fault_at);
+				return -EFAULT;
+			}
 		}
 		/* short jobs answer within microseconds; long ones need no fast polling */
 		if (waited < 2000)
