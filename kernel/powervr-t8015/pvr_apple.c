@@ -47,6 +47,7 @@
 #include <linux/dma-fence.h>
 #include <linux/delay.h>
 #include <linux/devfreq.h>
+#include <linux/devfreq_cooling.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
@@ -170,6 +171,7 @@ struct pvr_apple {
 	 * which a firmware restart comes back in.
 	 */
 	struct devfreq *devfreq;
+	struct thermal_cooling_device *cooling;	/* thermal zones cap devfreq's choice */
 	u32 perf_want;
 	spinlock_t busy_lock;
 	ktime_t busy_since;
@@ -483,6 +485,11 @@ static struct devfreq_simple_ondemand_data pvr_apple_ondemand = {
 	.downdifferential = 10,
 };
 
+static void pvr_apple_cooling_remove(void *cooling)
+{
+	devfreq_cooling_unregister(cooling);
+}
+
 /* Scale the clock once the firmware runs and its first job went through. */
 static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 {
@@ -511,6 +518,23 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 		return;
 	}
 	dev_info(apple->dev, "GPU frequency scaling with the load (apple_perf_state 0)\n");
+
+	/*
+	 * A cooling device for the thermal zones that name the GPU node (the
+	 * D221's battery and SoC zones, docs/POWER.md): its state caps the
+	 * frequency devfreq may pick, through a PM QoS request. Removed before
+	 * devfreq (devm, in reverse order).
+	 */
+	if (!IS_ENABLED(CONFIG_DEVFREQ_THERMAL))
+		return;
+	apple->cooling = of_devfreq_cooling_register(apple->dev->of_node, apple->devfreq);
+	if (IS_ERR(apple->cooling)) {
+		dev_warn(apple->dev, "no GPU cooling device: %pe\n", apple->cooling);
+		apple->cooling = NULL;
+		return;
+	}
+	if (devm_add_action_or_reset(apple->dev, pvr_apple_cooling_remove, apple->cooling))
+		apple->cooling = NULL;
 }
 
 static int pvr_apple_power_init(struct pvr_device *pvr_dev)

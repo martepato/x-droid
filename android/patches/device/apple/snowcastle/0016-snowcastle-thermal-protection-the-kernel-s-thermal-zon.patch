@@ -1,0 +1,148 @@
+From 896d16f39e81dc5e563a064883a80cecf9fd4417 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:18:24 +0100
+Subject: [PATCH] snowcastle: thermal protection: the kernel's thermal zones
+ and a thermal HAL
+
+Nothing throttled the iPhone X (D221) under sustained load: a dEQP run
+heated the battery to 54 C and the phone reset, and system_server found
+no android.hardware.thermal.IThermal/default.
+
+- x-droid.config: the thermal core with device-tree zones, step_wise,
+  cpufreq and devfreq cooling, and its netlink interface. x-droid's
+  kernel patch 0016 adds the D221's zones on the SMC's battery and SoC
+  sensors; powervr-t8015 registers the GPU as a cooling device.
+- Linaro's thermal HAL (hardware/linaro/libpm, through mainline/common's
+  TARGET_THERMAL_HAL := linaro-libpm), fetched as a dependency. It reports
+  the zones named in configs/thermal/thermal.json to the framework and
+  forwards the kernel's trip crossings: Light at 40 C battery, Severe at
+  45 C, Shutdown at 48 C, where the framework powers off (the kernel does
+  at 50 C). All entries are optional, so boards without the zones still
+  start the HAL.
+---
+ configs/kernel/x-droid.config | 18 ++++++++++++++
+ configs/thermal/thermal.json  | 45 +++++++++++++++++++++++++++++++++++
+ device.mk                     |  7 ++++++
+ lineage.dependencies          |  4 ++++
+ 4 files changed, 74 insertions(+)
+ create mode 100644 configs/thermal/thermal.json
+
+diff --git a/configs/kernel/x-droid.config b/configs/kernel/x-droid.config
+index 1173d4e..858ff9b 100644
+--- a/configs/kernel/x-droid.config
++++ b/configs/kernel/x-droid.config
+@@ -27,3 +27,21 @@ CONFIG_DRM_APPLE_H10P=y
+ # A11, whose GPU node is apple,t8015-gpu.
+ CONFIG_DRM_POWERVR=y
+ # CONFIG_DRM_POWERVR_APPLE is not set
++
++# Thermal protection (D221, docs/POWER.md in x-droid): thermal zones on the
++# SMC's battery and SoC sensors (macsmc-hwmon) throttle the CPU clusters
++# (cpufreq) and the GPU (powervr-t8015's devfreq) through step_wise, and
++# power off at 50 C battery. The netlink interface is what the thermal HAL
++# (hardware/linaro/libpm) reads. Without them nothing throttles under
++# sustained load: a dEQP run heated the battery to 54 C and the phone reset.
++CONFIG_THERMAL=y
++CONFIG_THERMAL_NETLINK=y
++CONFIG_THERMAL_STATISTICS=y
++CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS=10000
++CONFIG_THERMAL_OF=y
++CONFIG_THERMAL_DEFAULT_GOV_STEP_WISE=y
++CONFIG_THERMAL_GOV_STEP_WISE=y
++CONFIG_THERMAL_GOV_USER_SPACE=y
++CONFIG_CPU_THERMAL=y
++CONFIG_CPU_FREQ_THERMAL=y
++CONFIG_DEVFREQ_THERMAL=y
+diff --git a/configs/thermal/thermal.json b/configs/thermal/thermal.json
+new file mode 100644
+index 0000000..9b9ef6c
+--- /dev/null
++++ b/configs/thermal/thermal.json
+@@ -0,0 +1,45 @@
++{
++    "Sensors": [
++        {
++            "Name": "battery-thermal",
++            "Type": "BATTERY",
++            "Optional": true,
++            "Throttling": [
++                {
++                    "Type": "Hot",
++                    "Light": 40,
++                    "Severe": 45,
++                    "Shutdown": 48
++                }
++            ]
++        },
++        {
++            "Name": "soc-thermal",
++            "Type": "SOC",
++            "Optional": true,
++            "Throttling": [
++                {
++                    "Type": "Hot",
++                    "Light": 65
++                }
++            ]
++        }
++    ],
++    "CoolingDevices": [
++        {
++            "Name": "cpufreq-cpu0",
++            "Type": "CPU",
++            "Optional": true
++        },
++        {
++            "Name": "cpufreq-cpu4",
++            "Type": "CPU",
++            "Optional": true
++        },
++        {
++            "Name": "devfreq-204000000.gpu",
++            "Type": "GPU",
++            "Optional": true
++        }
++    ]
++}
+diff --git a/device.mk b/device.mk
+index 4183fac..9cb7f2c 100644
+--- a/device.mk
++++ b/device.mk
+@@ -27,6 +27,9 @@ endif
+ 
+ # Inherit from mainline/common
+ TARGET_HEALTH_HAL := default-aidl
++# Linaro's thermal HAL (hardware/linaro/libpm): reports the kernel's
++# thermal zones (configs/thermal/thermal.json) to the framework
++TARGET_THERMAL_HAL := linaro-libpm
+ TARGET_INITIAL_BRINGUP := true
+ ifeq ($(SNOWCASTLE_DISPLAY),drm)
+ TARGET_USES_FRAMEBUFFER_DISPLAY := false
+@@ -205,6 +208,10 @@ PRODUCT_COPY_FILES += \
+ # Shipping API level
+ PRODUCT_SHIPPING_API_LEVEL := 33
+ 
++# Thermal
++PRODUCT_COPY_FILES += \
++    $(DEVICE_PATH)/configs/thermal/thermal.json:$(TARGET_COPY_OUT_VENDOR)/etc/thermal.json
++
+ # Soong namespaces
+ PRODUCT_SOONG_NAMESPACES += \
+     $(DEVICE_PATH) \
+diff --git a/lineage.dependencies b/lineage.dependencies
+index cd40739..d73e798 100644
+--- a/lineage.dependencies
++++ b/lineage.dependencies
+@@ -2,5 +2,9 @@
+   {
+     "repository": "android_device_mainline_generic",
+     "target_path": "device/mainline/generic"
++  },
++  {
++    "repository": "android_hardware_linaro_libpm",
++    "target_path": "hardware/linaro/libpm"
+   }
+ ]
+-- 
+2.54.0 (Apple Git-157)
+

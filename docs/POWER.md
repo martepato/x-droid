@@ -4,6 +4,11 @@
 established (below). Left unplugged for a day with
 the display off, the phone ran warm and lost most of its charge.
 
+**Thermal protection (2026-11-28):** thermal zones on the SMC's battery and
+SoC sensors throttle the CPU clusters and the GPU. Under a sustained dEQP
+load the battery now holds at 39.5 C, where it used to climb to 54 C and the
+phone reset ([below](#thermal-protection-2026-11-28)).
+
 ## Measurements
 
 From the battery (`/sys/class/power_supply/macsmc-battery`), display off
@@ -174,6 +179,117 @@ it. Unplugging for a few seconds ended it then; still to try here.
   read Full.
 - Long GPU test runs start detached on the phone (`setsid nohup`), with
   the display off, so a drop does not lose them.
+
+## Thermal protection (2026-11-28)
+
+**What happened:** during a 16-minute dEQP-GLES3 run (display off, USB
+plugged in at 500 mA) healthd's battery temperature climbed from about 41
+to 54.4 C while the battery gave 1.5-1.7 A. About 12 minutes in, the phone
+reset into iOS. The serial console showed no panic and no oops, and the
+battery was at 74% and 3.87 V, so it was not a brown-out. It looks like a
+hardware or firmware thermal protection. Nothing throttled: the kernel had
+no `CONFIG_THERMAL`, and Android had no thermal HAL (system_server:
+`android.hardware.thermal.IThermal/default` missing from VINTF).
+
+**What iOS does (certain, from Apple's files):**
+- `thermalmonitord` with a per-device policy:
+  `/System/Library/ThermalMonitor/D221AP-Info.plist` in the iOS 16.7.16 root
+  image (`.cache/ios/os.dmg`; `D22AP-Info.plist` is the same file). It runs PI
+  controllers per board "hotspot": `MLBHighHS` targets 48 C, `MLBLowHS` 45,
+  `BandMLB*` 46/43, `ChargerHighHS`/`ChargerLowHS` 43/38, the die 80 C. Each
+  hotspot has a "thermal trap" (iOS's forced cool-down screen) at 58 or
+  53 C (`THERMAL_TRAP_LOAD`). The controllers lower CPU, GPU, backlight,
+  charger, radio and speaker limits through decision tables
+  (`powerZoneParams`: CPU 4420 mW, GPU 5480 mW at most).
+- Its sensors: the battery `TG0B`, the PMU's thermistors `TP1A`, `TP2C`,
+  `TP3R`, `TP4H`, `TQ0Q` ("PMU tdev1-5"), `TP0Z`/`TP0j` (PMU calibration
+  and junction), the PMGR and ACC die sensors (`tempsensor0-6` in the ADT,
+  `Th0a`... `Tc2x`), NAND, the microphones' temperature sensors, and
+  virtual skin sensors computed from these.
+- The device tree (`.cache/ios/adt.bin`): each die sensor
+  (`tempsensor,t8015`, "PMGR SOC Die Temp Sensor0-3", "ACC Temp
+  Sensor0-2") has alarms at 100 and 120 C. The ACC's SOCHOT, the hardware
+  throttle and shutdown, trips at 115 and 125 C (`sochot1`
+  `sochot_temp0/1`).
+- iOS's kernel CLPC (`/arm-io/pmgr/clpc`, a 12 ms thermal interval) and PPM
+  (peak power) are performance controllers. They are not needed for this.
+
+**Sensors Linux reads today:** `macsmc-hwmon` already exposes seven SMC
+keys (Orchard's labels in `t8015-common.dtsi`): `TG0B` battery, `TG0V`
+battery flex, `TP1d` "forehead", `TP2d` rear camera, `TP3d` cellular radio,
+`TP4d` AP SoC, `TP5d` charger. `macsmc-battery`'s `temp` (`B0AT`) is the
+gauge's battery reading and matches TG0B. The `TPxd` keys are presumably
+the PMU thermistors iOS reads as `TPxA`/`C`/`R`/`H` (same numbers, other
+filter suffix; inferred). The die sensors have no Linux driver: Orchard's
+`apple_s8003_thermal` is for the A9's register layout, and the A11's
+(`sensor-offset-*` in the ADT) differs. That is a separate piece of work.
+
+**Measured without protection (2026-11-28, dEQP-GLES3, display off):**
+the battery rose about 1 C a minute. The board sensors sat at 63-68 C (TP4d)
+and up to 74 C (TP5d). Over 30 s after the load stopped, TP4d fell by about
+10 C while the battery kept rising a little. So the SoC board sensor follows
+the load within seconds, and the battery lags by minutes.
+
+**The mechanism** (kernel patch 0016, phase-1 patch 0058, snowcastle 0016):
+- Thermal zones on the SMC sensors (`t8015-x.dtsi`), through macsmc-hwmon's
+  existing thermal registration (`#thermal-sensor-cells`; channel = position
+  in `&smc_hwmon`):
+
+  | Zone | Sensor | Trips | Cooling |
+  | --- | --- | --- | --- |
+  | `battery-thermal` | TG0B | passive 40 C (1 C hysteresis); hot 45 and 48 C; critical 50 C | both CPU clusters, GPU |
+  | `soc-thermal` | TP4d | passive 65 C (2 C hysteresis) | performance cluster, GPU |
+
+- Cooling devices: cpufreq's per cluster (`apple-soc-cpufreq` is
+  `CPUFREQ_IS_COOLING_DEV`; `#cooling-cells` on the CPU nodes;
+  `cpufreq-cpu0` 0-5, `cpufreq-cpu4` 0-6) and the GPU's devfreq
+  (`powervr-t8015` registers `devfreq-204000000.gpu` 0-4, capping the
+  performance state devfreq may pick).
+- Governor `step_wise`: while the temperature is above a trip and rising,
+  each poll (2 s battery, 1 s SoC) moves every bound cooling device one state
+  further. It backs off as the temperature falls, and releases below the
+  trip minus the hysteresis.
+- At 48 C the thermal HAL reports Shutdown and the framework powers off
+  cleanly. At 50 C the kernel does (`orderly_poweroff`, forced after 10 s:
+  `CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS`). Both are below the 54 C
+  of the reset.
+- Android: Linaro's thermal HAL (`hardware/linaro/libpm`, mainline/common's
+  `TARGET_THERMAL_HAL := linaro-libpm`) reads the zones over thermal netlink
+  (`CONFIG_THERMAL_NETLINK`) and forwards trip crossings with the severities
+  in snowcastle's `configs/thermal/thermal.json`: battery Light 40, Severe
+  45, Shutdown 48; SoC Light 65.
+
+Why these values: iOS keeps the board hotspots at 43-48 C; for the
+battery 40 C leaves room for the minutes of lag before the 45 C goal. 65 C
+on TP4d sits at the top of what a heavy load reached unthrottled, so it
+catches GPU-heavy bursts before the battery notices without throttling
+ordinary use. The battery's critical trip stays below the observed reset.
+
+**Measured with protection (2026-11-28):** a test boot with the kernel
+and device tree built on the Mac (`build-kernel-mac.sh`'s toolchain on
+the Android tree; `payload-test.sh --kernel ... --dtb ...`, booted with
+`MODE=android-test`), the build's modules, and phase-1 0058's GPU module
+loaded by hand. The load was dEQP-GLES3 in 2000-case chunks back to back,
+with no cool-down pauses (the run that reset waited between chunks while
+the battery was above 42 C), display off, USB plugged in:
+- over 18 minutes the battery stayed at 39.4-39.5 C, peaking at 39.6 C
+  (start 39.4 C); unprotected, the same load added about 1 C a minute;
+- the battery stopped discharging (current 0 against 1.5-1.7 A);
+- all three cooling devices settled at state 2-3: efficiency cores
+  capped at 672 MHz, performance cores at 1332 MHz, GPU at 480 MHz (49
+  state changes each in 18 minutes);
+- the SoC board sensor stayed at 46-50 C, so `soc-thermal` never engaged;
+- the price is speed: the run reached the chunk in 17 minutes that it
+  reached in 10 unthrottled.
+
+Not yet checked: the thermal HAL (it needs a build-machine build: vendor
+image and the `hardware/linaro/libpm` dependency), the 45/48/50 C trips,
+`soc-thermal` under a GPU-bound load, and the build machine's own kernel
+with these options.
+
+Open: the A11's die sensors (`tempsensor,t8015`) would give a real SoC zone
+like iOS's 80 C die target, and its power model would allow the
+`power_allocator` governor instead of step_wise's equal steps.
 
 ## Plan, by expected gain
 

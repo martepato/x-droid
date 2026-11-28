@@ -4,7 +4,7 @@ Applied in order by `scripts/build/build-lineage.sh` on top of the kernel
 commit pinned in `pins.env` (`ANDROID_LINUX_COMMIT`, OrchardLinux's tree).
 0001-0004 are the patches the snowcastle device tree asks for; they are kept
 here instead of downloaded because the upstream copies track a different
-mainline and do not apply as-is. 0005-0010 and 0013-0015 are ours, for
+mainline and do not apply as-is. 0005-0010 and 0013-0016 are ours, for
 Orchard's 7.3 tree; 0011 and 0012 are Orchard patches newer than our pin
 (Wi-Fi, `docs/WIFI.md`).
 
@@ -25,6 +25,7 @@ Orchard's 7.3 tree; 0011 and 0012 are Orchard patches newer than our pin
 | 0013 Wi-Fi module name and `wifi0` alias | Wi-Fi: `brcm,board-type = "apple,herculesk"` (the ADT's module) so brcmfmac asks for `brcm/brcmfmac4357-pcie.apple,herculesk.*`, and the alias m1n1 needs to pass the MAC address and the unit's calibration | ours, as Orchard's D21 change |
 | 0014 Bluetooth on uart1 | Bluetooth: `serial1` (ADT uart1) in `t8015.dtsi`; for the D221 its pins, RTS/CTS, the `hci_bcm` serdev child at 3 Mbit/s (BT_REG_ON SMC GPIO 9, BT_WAKE AP GPIO 2) and the `bluetooth0` alias m1n1 needs for the device address and calibration. RX/CTS pins are inferred. See `docs/BLUETOOTH.md` | ours |
 | 0015 btbcm: BCM4357B1 default address | Bluetooth: Apple's BCM4357B1 Patchram sets 43:47:B1:00:1F:AC; marked invalid, `hci_bcm` takes the unit's address from the device tree instead | ours |
+| 0016 thermal zones on the SMC's sensors | Thermal protection: nothing throttled, and a dEQP run heated the battery to 54 C until the phone reset. Two zones on macsmc-hwmon's sensors in `t8015-x.dtsi`: `battery-thermal` (TG0B: passive 40 C on both CPU clusters and the GPU, hot 45 and 48 C for the thermal HAL, critical 50 C) and `soc-thermal` (TP4d, the board sensor next to the AP: passive 65 C on the performance cluster and the GPU); `#cooling-cells` on the CPU and GPU nodes. Needs the thermal options in snowcastle's `x-droid.config` (snowcastle 0016) and the GPU's cooling device (phase-1 0058). Values from iOS's thermalmonitord policy and our measurements, see `docs/POWER.md` | ours |
 
 When `ANDROID_LINUX_COMMIT` moves, re-check that all of them still apply
 (OrchardLinux/linux's newer main has 0012 as `837d69f`, and per Orchard

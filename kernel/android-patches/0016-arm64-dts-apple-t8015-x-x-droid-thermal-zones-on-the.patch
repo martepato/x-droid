@@ -1,0 +1,217 @@
+From 370b494d72aca734d5f10cee8cbb59b177cf89af Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:18:14 +0100
+Subject: [PATCH] arm64: dts: apple: t8015-x: x-droid: thermal zones on the
+ SMC's sensors
+
+Nothing throttles the iPhone X under Linux. A dEQP-GLES3 run heated the
+battery from 41 to 54 C in 12 minutes (1.5-1.7 A out of the battery
+with USB plugged in), and the phone reset into iOS with no panic: a
+hardware or firmware protection. On iOS, thermalmonitord throttles; its
+policy for the D22 and D221 (/System/Library/ThermalMonitor/
+D221AP-Info.plist, iOS 16.7.16) steers board "hotspots" towards
+43-48 C and forces a cool-down from 53-58 C, from the SMC's sensors
+(the battery TG0B, the PMU's thermistors) and the die sensors.
+
+The SMC's sensors are already readable (macsmc-hwmon, which registers
+thermal zones for device-tree consumers). Two zones on them:
+
+- battery-thermal (TG0B): passive at 40 C, throttling both CPU clusters
+  and the GPU; "hot" trips at 45 C and 48 C for the thermal HAL (at 48 C
+  Android powers off); critical at 50 C, where the kernel powers off.
+- soc-thermal (TP4d, the board sensor next to the AP): passive at 65 C,
+  throttling the performance cluster and the GPU. It follows a CPU or
+  GPU burst within seconds; the battery lags by minutes.
+
+The CPU nodes and the GPU node become cooling devices (#cooling-cells):
+cpufreq's for each cluster, the GPU's devfreq (powervr-t8015). The
+step_wise governor moves each one state per poll while the temperature
+rises above a trip.
+---
+ arch/arm64/boot/dts/apple/t8015-x.dtsi | 105 +++++++++++++++++++++++++
+ arch/arm64/boot/dts/apple/t8015.dtsi   |   7 ++
+ 2 files changed, 112 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/apple/t8015-x.dtsi b/arch/arm64/boot/dts/apple/t8015-x.dtsi
+index 84d09c4d3..38f4984e1 100644
+--- a/arch/arm64/boot/dts/apple/t8015-x.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015-x.dtsi
+@@ -5,6 +5,8 @@
+  * Copyright (c) 2022, Konrad Dybcio <konradybcio@kernel.org>
+  */
+ 
++#include <dt-bindings/thermal/thermal.h>
++
+ #include "t8015.dtsi"
+ #include "t8015-common.dtsi"
+ 
+@@ -85,3 +87,106 @@ &dsi_bl {
+ 	default-brightness-level = <740>;
+ 	status = "okay";
+ };
++
++/*
++ * x-droid: thermal protection. Nothing else throttles under Linux: on iOS
++ * thermalmonitord does (/System/Library/ThermalMonitor/D22AP-Info.plist and
++ * D221AP-Info.plist, identical: board "hotspot" targets of 43-48 C, forced
++ * cool-down from 53-58 C, the battery TG0B among its sensors). A dEQP run
++ * heated the battery from 41 to 54 C in 12 minutes and the phone reset.
++ *
++ * The SMC's sensors (macsmc-hwmon, channel = position in &smc_hwmon): the
++ * battery zone keeps the battery near 40 C; at 48 C the thermal HAL has
++ * Android power off, at 50 C the kernel does. The SoC zone, on the board
++ * sensor next to the AP, reacts to a CPU or GPU burst minutes before the
++ * battery. Both throttle the CPU clusters (cpufreq) and the GPU (devfreq,
++ * powervr-t8015) through the step_wise governor. See docs/POWER.md.
++ */
++&smc_hwmon {
++	#thermal-sensor-cells = <1>;
++};
++
++/ {
++	thermal-zones {
++		battery-thermal {
++			polling-delay-passive = <2000>;
++			polling-delay = <5000>;
++			thermal-sensors = <&smc_hwmon 0>;	/* TG0B */
++
++			trips {
++				battery_passive: battery-passive {
++					temperature = <40000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++
++				battery-hot {
++					temperature = <45000>;
++					hysteresis = <1000>;
++					type = "hot";
++				};
++
++				/* the thermal HAL's "Shutdown": Android powers off */
++				battery-shutdown {
++					temperature = <48000>;
++					hysteresis = <1000>;
++					type = "hot";
++				};
++
++				battery-critical {
++					temperature = <50000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map-cpu-p {
++					trip = <&battery_passive>;
++					cooling-device = <&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++
++				map-cpu-e {
++					trip = <&battery_passive>;
++					cooling-device = <&cpu_e0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_e1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_e2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_e3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++
++				map-gpu {
++					trip = <&battery_passive>;
++					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		soc-thermal {
++			polling-delay-passive = <1000>;
++			polling-delay = <2000>;
++			thermal-sensors = <&smc_hwmon 5>;	/* TP4d */
++
++			trips {
++				soc_passive: soc-passive {
++					temperature = <65000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++			};
++
++			cooling-maps {
++				map-cpu-p {
++					trip = <&soc_passive>;
++					cooling-device = <&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++
++				map-gpu {
++					trip = <&soc_passive>;
++					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++	};
++};
+diff --git a/arch/arm64/boot/dts/apple/t8015.dtsi b/arch/arm64/boot/dts/apple/t8015.dtsi
+index 31a7615bf..39166684f 100644
+--- a/arch/arm64/boot/dts/apple/t8015.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015.dtsi
+@@ -62,6 +62,7 @@ cpu_e0: cpu@0 {
+ 			cpu-release-addr = <0 0>; /* To be filled by loader */
+ 			performance-domains = <&cpufreq_e>;
+ 			operating-points-v2 = <&mistral_opp>;
++			#cooling-cells = <2>;
+ 			capacity-dmips-mhz = <633>;
+ 			enable-method = "spin-table";
+ 			device_type = "cpu";
+@@ -76,6 +77,7 @@ cpu_e1: cpu@1 {
+ 			cpu-release-addr = <0 0>; /* To be filled by loader */
+ 			performance-domains = <&cpufreq_e>;
+ 			operating-points-v2 = <&mistral_opp>;
++			#cooling-cells = <2>;
+ 			capacity-dmips-mhz = <633>;
+ 			enable-method = "spin-table";
+ 			device_type = "cpu";
+@@ -90,6 +92,7 @@ cpu_e2: cpu@2 {
+ 			cpu-release-addr = <0 0>; /* To be filled by loader */
+ 			performance-domains = <&cpufreq_e>;
+ 			operating-points-v2 = <&mistral_opp>;
++			#cooling-cells = <2>;
+ 			capacity-dmips-mhz = <633>;
+ 			enable-method = "spin-table";
+ 			device_type = "cpu";
+@@ -104,6 +107,7 @@ cpu_e3: cpu@3 {
+ 			cpu-release-addr = <0 0>; /* To be filled by loader */
+ 			performance-domains = <&cpufreq_e>;
+ 			operating-points-v2 = <&mistral_opp>;
++			#cooling-cells = <2>;
+ 			capacity-dmips-mhz = <633>;
+ 			enable-method = "spin-table";
+ 			device_type = "cpu";
+@@ -118,6 +122,7 @@ cpu_p0: cpu@10004 {
+ 			cpu-release-addr = <0 0>; /* To be filled by loader */
+ 			performance-domains = <&cpufreq_p>;
+ 			operating-points-v2 = <&monsoon_opp>;
++			#cooling-cells = <2>;
+ 			capacity-dmips-mhz = <1024>;
+ 			enable-method = "spin-table";
+ 			device_type = "cpu";
+@@ -132,6 +137,7 @@ cpu_p1: cpu@10005 {
+ 			cpu-release-addr = <0 0>; /* To be filled by loader */
+ 			performance-domains = <&cpufreq_p>;
+ 			operating-points-v2 = <&monsoon_opp>;
++			#cooling-cells = <2>;
+ 			capacity-dmips-mhz = <1024>;
+ 			enable-method = "spin-table";
+ 			device_type = "cpu";
+@@ -558,6 +564,7 @@ gpu: gpu@204000000 {
+ 			power-domains = <&ps_gfx>;
+ 			firmware-name = "apple/gfx-t8015.bin";
+ 			operating-points-v2 = <&gpu_opp>;
++			#cooling-cells = <2>;
+ 		};
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+
