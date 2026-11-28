@@ -1782,6 +1782,23 @@ The console log's trace shows the path: `driver_unregister` ->
 The next probe boots the firmware from a fresh window, as a kexec'd kernel
 does after the shutdown hook (0020).
 
+**On the phone (2026-11-28).** A test boot of the build with
+`module_blacklist=powervr_t8015`, then the module as `pvr_rb.ko` (renamed,
+see below) loaded with `apple_enable=1`. SurfaceFlinger, SystemUI and the
+launcher opened the render node, and `gles-test suite` passed. Then three
+cycles of: `stop` (use count 0), `rmmod pvr_rb`, `insmod pvr_rb.ko
+apple_enable=1`, `gles-test suite`, `start`.
+- Every rmmod returned 0 and logged `GFX firmware stopped: Fender state 0
+  0, RTKit shutdown 0`, with no oops or warning.
+- Every reload booted the firmware: init in 212 us, the first job's 3D in
+  about 162 us.
+- The devfreq cooling device came back each time.
+- Every suite was identical to the reference, and Android's UI came back
+  on the GPU after each `start`.
+- `stop` logs short expedited RCU stalls while init kills the zygote's
+  process group. They also appear in cycles where the module stays loaded,
+  and the backtrace is in softirq code, not the driver.
+
 **Building a test module on the Mac for the build machine's kernel.** The
 Mac tree (`android-out-thermal`, clang 23) writes no `Module.symvers`, so
 a module built against it carries no symbol CRCs, and the phone's kernel
