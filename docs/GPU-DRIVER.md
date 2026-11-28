@@ -1886,6 +1886,16 @@ entity's guilty flag, and every job of the context holds a reference
 scheduler then cancels the context's queued jobs (-ECANCELED), and
 `pvr_apple_queue_job()` refuses new ones (-EIO).
 
+**0062.** The rmmod oops on POWER's test boot (2026-11-28, SError in
+`pvr_apple_stop_action()`, Fender + `0x2048` read with the GFX domain off
+after an idle power-down) is fixed there: the devm stop action runs only
+while booted.
+
+**One run for all of it: `tools/deqp/robustness-run.sh`**: the hang test,
+dEQP-EGL and the multi-client stress (dEQP-GLES3 in the background while
+Settings and the launcher are opened in turn; dumpsys gpu, SurfaceFlinger,
+gfxinfo before and after).
+
 **Test client: `tools/deqp/gpu-hang-test.sh`** (runs on the phone, in the
 GL stack's directory). In each round:
 - a bystander runs `gles-test suite` in a loop;
@@ -1923,6 +1933,17 @@ the timeout still fail.
 `com.apple.agx.ctxswitchlatency` telemetry, the firmware's preempt buffers
 at `0x10110/18`, GPU.md). x-droid runs one job at a time, synchronously,
 so a long job delays every other client. Preemption is not implemented.
+On G10 it is the firmware's job, by priority. AGX gives each work queue a
+priority (`AGXWorkQueue::setPriority(eAGXContextPriorityType, ...)`), and
+the firmware keeps an in-flight count per priority (`X+0x69d4` + 2 x
+priority, GPU.md). AGX's `com.apple.agx.ctxswitchlatency` telemetry
+measures the firmware's context switches. The way there:
+1. several jobs in flight instead of one synchronous job (stamps and
+   events per job, the event ring read for completions);
+2. a queue of a higher priority for SurfaceFlinger;
+3. per-render preempt buffers and context-store programs, so the firmware
+   can switch out a long render. Their layout is in iOS's captures (the
+   3D command's preempt fields), not mapped yet.
 
 **For Mesa (not changed here).** Mesa makes one kernel render context per
 device (`xd_device_init()`), and every GL context of the process shares
