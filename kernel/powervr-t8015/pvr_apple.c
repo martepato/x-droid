@@ -369,9 +369,20 @@ static void pvr_apple_stop(struct pvr_apple *apple)
 	writel(readl(apple->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE, apple->fender + FENDER_RUN);
 }
 
+/*
+ * devm: a probe that failed after the boot, or the device going away,
+ * leaves no coprocessor running. Only while booted: every stop
+ * (pvr_apple_fw_stop()) clears booted and the run bit, and after one the
+ * GFX power domain may be off (idle power-down, 0070), where the Fender
+ * read here is an SError. rmmod of a module that had powered the GPU
+ * down panicked here (2026-11-28).
+ */
 static void pvr_apple_stop_action(void *data)
 {
-	pvr_apple_stop(data);
+	struct pvr_apple *apple = data;
+
+	if (apple->booted)
+		pvr_apple_stop(apple);
 }
 
 static int pvr_apple_request_power_state(struct pvr_apple *apple, u32 state)
