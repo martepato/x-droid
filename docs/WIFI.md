@@ -13,6 +13,10 @@ what was missing, and the plan the implementation follows.
 
 PLAN.md guessed "BCM4357 over PCIe, brcmfmac". That is correct.
 
+**Suspend (2026-11-28):** the BCM4357 now acknowledges D3, so s2idle works
+with Wi-Fi loaded and resumes hot (kernel patch 0021). See
+[Suspend: the D3 handshake](#suspend-the-d3-handshake-2026-11-28).
+
 ## Implemented (not yet tested on the phone)
 
 Done on 2026-11-26; compiled on the Mac, never booted.
@@ -252,6 +256,101 @@ brcmfmac reads it on the older chips (next section).
   retest.
 - **[Hoolock](https://github.com/HoolockLinux):** no Wi-Fi on A11.
 
+## Suspend: the D3 handshake (2026-11-28)
+
+**Problem.** brcmfmac's PCIe suspend (`brcmf_pcie_pm_enter_D3`) writes
+`H2D_HOST_D3_INFORM` (0x1) to the mailbox word in shared memory, rings the
+config-space mailbox (`SBMBX`, 0x98) and waits 2 s for `D2H_DEV_D3_ACK`.
+On the phone the ACK never came and every suspend failed with -EIO (also
+on the D21, where iPhOmarchy unloads the driver). The firmware never even
+read the word (it stayed 1); doorbell 0, doorbell 1 and DEVICE_WAKE high
+changed nothing. Firmware 13.10.688.4 reports shared flags `0x70010007`
+(protocol 7), flags2 `0x40102001`, PCIe core rev 23.
+
+**What iOS does** (iOS 16.7.16 kernelcache,
+`com.apple.driver.AppleBCMWLANBusInterfacePCIe`, read statically with
+`tools/re/kc.py`; facts only, no code taken):
+
+- *Device wake mode*, chosen when the IPC is created
+  (`createFirmwarePCIeIPC`): shared flag 0x20000000 means the firmware
+  can do out-of-band device wake (the GPIO), 0x40000000 in-band deep
+  sleep. With in-band available and no `wlan.pcie.oobdw` boot-arg, iOS
+  uses **in-band** and never drives the DEVICE_WAKE GPIO. Our firmware
+  sets both, so iOS runs it in-band.
+- *Host capabilities*: iOS writes a word at **shared + 0x54** (after
+  flags2 at 0x50): the protocol version, 0x400 (host ready, when the
+  firmware has `HOSTRDY_DB1`), 0x1000 | 0x2000 (no out-of-band, in-band
+  device wake), plus optional bits (0x20000 extended trap data, 0x800
+  doorbell-0 timestamps, ...). brcmfmac wrote nothing there.
+- *Mailbox data* is not written to shared memory: iOS queues it as a
+  message of type **0x23** (H2D_MAILBOX_DATA: common header, data at +8)
+  on the **control submit ring** (40-byte items) and rings doorbell 0
+  ("DoorbellMBX"; the value written is a timestamp). The device's
+  mailbox data arrives as type **0x24** (D2H_MAILBOX_DATA: data at +0xc)
+  on the control complete ring, counted per bit: 0x1 D3 ACK, 0x2 deep
+  sleep enter request, 0x4 deep sleep exit, 0x8 host sleep exit ACK
+  (in-band only), 0x10000000 firmware halt.
+- *Deep sleep request* (0x2): in-band, iOS answers DS_ACK (0x2) on the
+  ring only when it does not hold the device awake; while it does
+  (`retainCTS`), it does not answer at all. It never NAKs in-band.
+- *Suspend* (`setPowerStateGatedAMFM`): `retainCTS` (in-band: if the
+  device sleeps, send 0x40 DS_DEVICE_WAKE on the ring and wait for the
+  deep sleep exit, else nothing), then D3_INFORM (0x1) on the ring and
+  doorbell 0, then wait up to 1 s for the D3 ACK ("D3 ack timed out"
+  otherwise), then release.
+- *Resume* (`setPowerStateGated`): D0_INFORM (0x10) queued on the ring,
+  then **doorbell 1** (PCIe core 0x144, "host ready") with a timestamp;
+  the firmware answers 0x8.
+
+**What the firmware does** (RTE image disassembled at its load address
+0x170000; ROM parts unseen): its H2D control dispatcher sends type 0x23 to
+the mailbox handler with the word at +8. Bit 0 (D3_INFORM) is acted on
+only through its in-band deep sleep state machine; with in-band off it is
+just logged, which is what happened under brcmfmac. In-band, a message
+that arrives while the device is in deep sleep and is not a device wake
+request makes it halt on purpose (seen: `TRAP 4 ... dfar 0` right after a
+DS_ACK and an ioctl), and so does a DS_NAK.
+
+**On the phone**, with the host capabilities set to 0x3407 and mailbox
+data on the rings: the firmware asked for deep sleep at once (0x2); left
+unanswered, it stayed awake and Wi-Fi worked. D3_INFORM was acknowledged
+in 3 ms (console: `pciedev_ds_enter_host_sleep_pend`,
+`pciedev_ds_ack_host_sleep`); D0_INFORM plus doorbell 1 brought it back
+with 0x8, and scans worked. DEVICE_WAKE low or high made no difference.
+
+**The fix: kernel patch 0021** (`kernel/android-patches/`), for the
+BCM4357 only (the chip only Apple uses) and only when the firmware
+advertises in-band deep sleep:
+
+- msgbuf sends and parses the mailbox messages (types 0x23/0x24); the
+  device's data reaches the PCIe bus code through a new `rx_mb_data` bus
+  operation; the PCIe code writes the host capabilities (0x3407) and
+  sends its mailbox data on the ring;
+- deep sleep requests are left unanswered: brcmfmac posts to its rings
+  from several contexts (ioctls, the TX work, RX buffer refills in the
+  interrupt thread) with no hook for the device wake an acknowledged deep
+  sleep needs before every message. The
+  chip stays awake while the host is up, as before (with the old code
+  the firmware never asked);
+- resume: D0_INFORM, host ready, then wait for 0x8 before traffic
+  resumes; without it the existing cold restart runs;
+- DEVICE_WAKE stays as the pwrctrl driver leaves it (low, the J172
+  sequence): iOS does not drive it in this mode, so no pwrctrl change.
+
+Tested as a module built from the patched tree on the build-machine
+images (2026-11-28): four s2idle cycles in a row with the 15 s
+`pw-s2wake` timer (three with Wi-Fi on in Android, one with it off),
+`suspend_stats` success each time, no brcmfmac message at all during
+suspend and resume (no firmware reload), the same `wlan0` (ifindex
+unchanged), Android's Wi-Fi still enabled and a scan listing networks
+right after each resume. Reconnection after resume is untested (no saved
+network on the phone). The earlier fallback (suspend without the ACK,
+cold restart on resume) is no longer needed and was not kept.
+
+Not done: runtime deep sleep (acknowledging the requests, with the device
+wake before each message), which is where Wi-Fi's idle power saving would
+come from.
+
 ## Firmware
 
 ### Which files iOS uses
@@ -383,10 +482,10 @@ on the A10 iPhone), and suspend (see risks).
 3. **Chip revision ID** for B1: the Orchard patch matches every revision
    (mask 0xFFFFFFFF), so it does not matter for loading; the first boot
    prints it.
-4. **DEVICE_WAKE:** the NVRAM's `device_wake_opt=1` suggests the BCM4350-style
-   power sequence (hold DEVICE_WAKE high). The D21 works with the J172 one
-   for normal use, but its D3 request is never answered, which may be the
-   same cause. Inferred, not tested.
+4. **DEVICE_WAKE:** answered (2026-11-28): not the cause. The D3 request
+   needs the firmware's in-band deep sleep mode, in which iOS does not
+   drive DEVICE_WAKE (see "Suspend: the D3 handshake"). The J172 sequence
+   (DEVICE_WAKE low) stays.
 5. Whether the phone's iOS 16.1.1 firmware differs from 16.7.16's (only
    matters if the 16.7.16 files misbehave).
 
@@ -415,8 +514,8 @@ is the smaller step.
   the calibration blob.
 - Config: nothing new is required. Optional for the first test:
   `CONFIG_BRCMDBG=y` (then `brcmfmac.debug=0x...`).
-- Later, only if needed: BCM4350-style DEVICE_WAKE for `pci14e4,440a` in
-  `pci-pwrctrl-apple-wifi.c`; host-wake GPIO 16.
+- Later, only if needed: host-wake GPIO 16. (DEVICE_WAKE: not needed, see
+  "Suspend: the D3 handshake".)
 
 ### 2. Firmware recipe
 
@@ -480,9 +579,9 @@ Success looks like:
 - **OTP read resets the SoC:** never enable a 4357 OTP read at ChipCommon
   0x8c0; any other attempt is a risky experiment on a phone that runs tests.
 - **Calibration missing** on our boot path: repeated firmware traps.
-- **Suspend:** the BCM4357 does not answer D3 (D21); Android's suspend may
-  then abort or hang. Expect to unload brcmfmac around suspend, or keep
-  `wakelock`s, until the D3 handshake (DEVICE_WAKE?) is understood.
+- **Suspend:** solved by kernel patch 0021 (in-band deep sleep, mailbox
+  data on the control rings); before it, brcmfmac's D3 request was never
+  answered and every suspend aborted.
 - **AP mode/hotspot** is untested on A11 and broken on the A10 iPhone; it
   froze the A10 system once.
 - **Firmware race** if the files come from the phone instead of the images

@@ -611,11 +611,22 @@ hrtimer calls `pm_system_wakeup()` on time, with no button press.
 The Wi-Fi driver went back in afterwards (`modprobe brcmfmac_wcc`, Wi-Fi
 on, firmware loaded).
 
+4. **With Wi-Fi loaded** (later that evening, brcmfmac built from the
+   tree with kernel patch 0021, swapped in as a module): the firmware
+   acknowledged D3 within 3 ms, s2idle succeeded 4 times out of 4 (three
+   with Wi-Fi on in Android, one off), and every resume was hot (no
+   firmware reload, Android kept Wi-Fi on, scans worked at once).
+
 **What blocks real savings:**
-- **Wi-Fi:** brcmfmac's D3 entry times out on the BCM4357, which aborts
-  every suspend while the driver is bound. Unknown yet: whether the
-  firmware wants another handshake (Apple's driver) or the host its
-  D3hot sequence.
+- **Wi-Fi:** brcmfmac's D3 entry timed out on the BCM4357, which aborted
+  every suspend while the driver was bound. **Fixed the same day by
+  kernel patch 0021:** Apple's firmware acts on D3 only in its in-band
+  deep sleep mode, with mailbox data sent as messages on the control
+  rings, as iOS does (`docs/WIFI.md`, "Suspend: the D3 handshake"). With
+  it, four s2idle cycles in a row succeeded with Wi-Fi loaded (on and off
+  in Android), each resume hot: same `wlan0`, Wi-Fi still on in Android,
+  scans at once. Not measured: the battery was full on the cable
+  (`current_now` 0).
 - **The CPUs:** s2idle saves only 25% (237 against 315 mA) because every
   core still sits in a clock-gated WFI: without the power-down idle state
   and its IORVBAR resume path (plan item 1) the A11 never power-gates a
@@ -625,7 +636,7 @@ on, firmware loaded).
   and the SoC/DRAM performance states nobody lowers (plan item 4).
 - **Android:** `suspend_blocker` (mainline/generic) still holds its
   wakelock, and nothing wakes the phone for alarms (no RTC driver). With
-  Wi-Fi fixed and a wake source for alarms, dropping `suspend_blocker` on
+  Wi-Fi fixed (0021) and a wake source for alarms, dropping `suspend_blocker` on
   D221 would let Android autosuspend; the power button already wakes it
   (macsmc-input) and 0018 delivers the press.
 

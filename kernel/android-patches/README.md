@@ -4,7 +4,7 @@ Applied in order by `scripts/build/build-lineage.sh` on top of the kernel
 commit pinned in `pins.env` (`ANDROID_LINUX_COMMIT`, OrchardLinux's tree).
 0001-0004 are the patches the snowcastle device tree asks for; they are kept
 here instead of downloaded because the upstream copies track a different
-mainline and do not apply as-is. 0005-0010 and 0013-0020 are ours, for
+mainline and do not apply as-is. 0005-0010 and 0013-0021 are ours, for
 Orchard's 7.3 tree; 0011 and 0012 are Orchard patches newer than our pin
 (Wi-Fi, `docs/WIFI.md`).
 
@@ -30,6 +30,7 @@ Orchard's 7.3 tree; 0011 and 0012 are Orchard patches newer than our pin
 | 0018 macsmc-input: the waking power button press | Suspend: the driver dropped the power button press that wakes the system (a desktop would take it for a shutdown request); Android needs it to turn the screen on, or the still-asleep framework suspends again at once. `macsmc_input.report_wake_press` (default on) reports it | ours |
 | 0019 domains kept on over s2idle | Suspend: at system suspend genpd cuts every power domain whose devices count as suspended, which includes devices without PM callbacks. On the A11 that would cut the SMC (power button wake, battery), the PMP, the display pipe (iBoot's state, which the driver cannot rebuild), the serial console, Bluetooth's UART, i2c3 and the USB device controller. They are always on at runtime today; `apple,always-on` keeps them on over s2idle too. The GPU (`ps_gfx`) handles system sleep itself (phase-1 0070) | ours |
 | 0020 a trend step_wise can follow | Thermal: on the build with 0017 the averaged die zone crossed 75 C at once under three busy CPU loops, but step_wise only alternated the clusters between cooling states 1 and 2 while the die climbed to 90 C in 7 s: its trend (this poll against the last) still flipped. `apple_t8015_thermal` now reports the trend itself: the average against the one five polls earlier, falling only on a drop of more than 1 C, rising on any rise or while the die stays more than 3 C above the trip, so step_wise throttles harder until the die is back near its trip. See `docs/POWER.md` | ours |
+| 0021 brcmfmac: in-band deep sleep for the BCM4357 | Suspend: every system suspend failed while Wi-Fi was loaded, because the firmware never acknowledged brcmfmac's D3 request (written to the shared-memory mailbox, which it does not read). Apple's firmware acts on D3_INFORM only with its in-band deep sleep protocol on. As iOS's AppleBCMWLANBusInterfacePCIe does when the firmware advertises it (shared flag 0x40000000): the host capabilities word at shared+0x54 (0x3407: version 7, host ready, no out-of-band and in-band device wake), mailbox data as messages on the control rings (H2D type 0x23, D2H 0x24, new `rx_mb_data` bus op), deep sleep requests left unanswered (the device stays awake), and on resume D0_INFORM, host ready on doorbell 1 and a wait for HOST_SLEEP_EXIT_ACK. D3 ACK in 3 ms; s2idle with Wi-Fi loaded, hot resume, same netdev, Android keeps Wi-Fi on. BCM4357 only. See `docs/WIFI.md` | ours, derived from iOS 16.7.16's AppleBCMWLANBusInterfacePCIe and the firmware |
 
 When `ANDROID_LINUX_COMMIT` moves, re-check that all of them still apply
 (OrchardLinux/linux's newer main has 0012 as `837d69f`, and per Orchard
