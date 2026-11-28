@@ -1424,9 +1424,13 @@ for it, Mesa's check does not).
 - **On the GPU (2026-11-28, kernel 0057, Mesa `0093`-`0110`):** a full
   dEQP-GLES3 run gave 44539 pass, 23 fail, 0 crash, 191 not supported, 11
   quality warnings (against 41570 / 1981 / 162 / 203 / 848 on the first
-  0057 build). The 23 were fixed afterwards and their groups rerun (texture
-  6481 of 6481, the fbo/fragment/blend/multisample groups 6404 with no
-  failure): a final full run is still to be made. The fixes, by cause:
+  0057 build). With the 23 fixed, the final full run (all 44768 cases of
+  Android's must-pass list) gave **44556 pass, 0 fail, 0 crash, 197 not
+  supported, 11 quality warnings, 4 compatibility warnings**. The 6 more
+  not supported are the multisampled 32-bit float targets below. The
+  warnings: acos at mediump (3 of 7785 inputs), line interpolation, fbo
+  completeness alternatives, wide lines with multisampling. The fixes, by
+  cause:
   - **End-of-tile K** follows the tile lane size: 2 for 32-bit components
     (they stored zeros), 1 for 16-bit lanes (RGB10A2UI); fragment_out
     520/520, builtin_functions and read_pixels on integer and float
