@@ -23,10 +23,10 @@ rendered with EXT_multisampled_render_to_texture renders at one sample
 Generated-by: LLM
 ---
  src/gallium/drivers/xdroid/xd_context.c | 10 +++++--
- src/gallium/drivers/xdroid/xd_draw.c    | 16 +++++++---
+ src/gallium/drivers/xdroid/xd_draw.c    | 20 +++++++++----
  src/gallium/drivers/xdroid/xd_screen.c  |  4 ++-
  src/gallium/drivers/xdroid/xd_screen.h  | 40 +++++++++++++++++++++++++
- 4 files changed, 63 insertions(+), 7 deletions(-)
+ 4 files changed, 66 insertions(+), 8 deletions(-)
 
 diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
 index 69557a7..5a5ce44 100644
@@ -58,7 +58,7 @@ index 69557a7..5a5ce44 100644
     struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
     const bool zs = util_format_is_depth_or_stencil(info->dst.format);
 diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
-index 8513d51..d1a82c2 100644
+index 8513d51..dd6b60f 100644
 --- a/src/gallium/drivers/xdroid/xd_draw.c
 +++ b/src/gallium/drivers/xdroid/xd_draw.c
 @@ -825,7 +825,7 @@ xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
@@ -105,6 +105,17 @@ index 8513d51..d1a82c2 100644
        }
     }
     ctx->nr_cbufs = nr;
+@@ -2459,7 +2467,9 @@ xd_draw_flush(struct xd_context *ctx)
+       struct xd_bo *bg_code = NULL;
+       if (ctx->rt_client) {
+          struct xd_rt_target t[XD_MAX_RTS];
+-         const unsigned bpp = util_format_get_blocksize(ctx->target->format);
++         /* (the memory's: a multisampled 16-bit packed buffer holds 8-bit
++          * RGBA, xd_screen.h) */
++         const unsigned bpp = util_format_get_blocksize(xd_storage_format(ctx->target));
+          const uint64_t rt_data = align64(uni_off + align(nuni, 16) + 0x10000, 64);
+ 
+          memset(t, 0, sizeof(t));
 diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
 index 23af95e..4ca3f5a 100644
 --- a/src/gallium/drivers/xdroid/xd_screen.c
