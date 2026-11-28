@@ -41,6 +41,13 @@
  *                                translucent band blended over them
  *   gles-test demo-shot OUT [T [W H]]
  *                                one demo frame (360x780) read back
+ *   gles-test perf [NAME...]     frame times of typical workloads (clears,
+ *                                passes, quads, draw calls, instancing,
+ *                                primitive restart, vertices, fill, uploads,
+ *                                blits, copies, mipmaps, 4x MSAA) on a
+ *                                PERF_SIZE target (1125x2436), for at least
+ *                                PERF_SECONDS (2) each; docs/MESA-G10.md
+ *                                "Performance"
  *   gles-test load-check [FRAMES] loading passes into two alternating
  *                                framebuffers, each frame checked
  *   gles-test show SECONDS [/dev/dri/card1]
@@ -61,6 +68,7 @@
  */
 
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5479,6 +5487,656 @@ static void showcase_draw(struct showcase *s, double t, GLuint target)
    glDisable(GL_SCISSOR_TEST);
 }
 
+/* ---- perf: frame times of typical workloads (docs/MESA-G10.md "Performance") ---- */
+
+/*
+ * Each workload draws into a PW x PH RGBA8 texture (the panel's 1125x2436
+ * by default) with a depth-stencil renderbuffer, one frame after another.
+ * After three warm-up frames and glFinish, frames run until at least
+ * PERF_SECONDS have passed (at least 5 frames), then glFinish: the wall
+ * time per frame (CPU and GPU overlapping as an application's would) and
+ * the thread's CPU time per frame. A hash of the target's pixels after the
+ * last frame shows whether a change altered the image. The draw-call
+ * workloads draw the same 4096 quads several ways (draws, instanced,
+ * restart), so their hashes must agree.
+ */
+typedef void (GL_APIENTRY *perf_divisor_fn)(GLuint, GLuint);
+typedef void (GL_APIENTRY *perf_draw_inst_fn)(GLenum, GLint, GLsizei, GLsizei);
+typedef void (GL_APIENTRY *perf_blit_fn)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint,
+                                         GLbitfield, GLenum);
+typedef void (GL_APIENTRY *perf_rb_ms_fn)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+
+static struct {
+   int w, h;
+   double seconds;
+   GLuint fb, tex, zs;
+   GLuint prog_tex, prog_col, prog_inst;
+   GLint tex_rect, tex_col, col_rect, col_col;
+   GLuint quad_vbo;   /* a unit quad as two triangles: pos.xy, uv */
+   GLuint img;        /* a 256x256 RGBA8 texture, mipmapped */
+   perf_divisor_fn divisor;
+   perf_draw_inst_fn draw_inst;
+   perf_blit_fn blit;
+   perf_rb_ms_fn rb_ms;
+} P;
+
+static double perf_cpu_s(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+   return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static GLuint perf_prog(const char *vs, const char *fs)
+{
+   GLuint p = glCreateProgram();
+   GLint ok;
+   glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   glBindAttribLocation(p, 0, "a_pos");
+   glBindAttribLocation(p, 1, "a_uv");
+   glBindAttribLocation(p, 2, "a_inst");
+   glBindAttribLocation(p, 3, "a_icol");
+   glLinkProgram(p);
+   glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok)
+      die("link (perf)");
+   return p;
+}
+
+/* a texture of w x h RGBA8 with a pattern (mipmapped if asked) */
+static GLuint perf_texture(int w, int h, int mip)
+{
+   unsigned char *px = malloc((size_t)w * h * 4);
+   GLuint t;
+   for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+         unsigned char *p = px + 4 * ((size_t)y * w + x);
+         p[0] = x * 255 / (w - 1);
+         p[1] = y * 255 / (h - 1);
+         p[2] = ((x >> 4) ^ (y >> 4)) & 1 ? 255 : 40;
+         p[3] = 255;
+      }
+   glGenTextures(1, &t);
+   glBindTexture(GL_TEXTURE_2D, t);
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mip ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   if (mip)
+      glGenerateMipmap(GL_TEXTURE_2D);
+   free(px);
+   return t;
+}
+
+/* an RGBA8 texture of w x h as a framebuffer's colour buffer (zs: with a
+ * depth-stencil renderbuffer) */
+static GLuint perf_target(int w, int h, GLuint *tex, GLuint *zs)
+{
+   GLuint fb;
+   glGenTextures(1, tex);
+   glBindTexture(GL_TEXTURE_2D, *tex);
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   glGenFramebuffers(1, &fb);
+   glBindFramebuffer(GL_FRAMEBUFFER, fb);
+   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, *tex, 0);
+   if (zs) {
+      glGenRenderbuffers(1, zs);
+      glBindRenderbuffer(GL_RENDERBUFFER, *zs);
+      glRenderbufferStorage(GL_RENDERBUFFER, 0x88F0 /* DEPTH24_STENCIL8 */, w, h);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, *zs);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, *zs);
+   }
+   if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+      die("perf: incomplete framebuffer");
+   return fb;
+}
+
+static void perf_bind_main(void)
+{
+   glBindFramebuffer(GL_FRAMEBUFFER, P.fb);
+   glViewport(0, 0, P.w, P.h);
+}
+
+/* the unit quad's attributes (0: pos, 1: uv) */
+static void perf_quad_attribs(void)
+{
+   glBindBuffer(GL_ARRAY_BUFFER, P.quad_vbo);
+   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void *)0);
+   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void *)8);
+   glEnableVertexAttribArray(0);
+   glEnableVertexAttribArray(1);
+}
+
+/* a textured quad at pixel rectangle (x, y, w, h) of the bound target
+ * (tw, th its size) */
+static void perf_tex_quad(GLuint tex, float x, float y, float w, float h, int tw, int th,
+                          float a)
+{
+   glUseProgram(P.prog_tex);
+   glActiveTexture(GL_TEXTURE0);
+   glBindTexture(GL_TEXTURE_2D, tex);
+   glUniform4f(P.tex_rect, 2 * x / tw - 1, 2 * y / th - 1, 2 * w / tw, 2 * h / th);
+   glUniform4f(P.tex_col, 1, 1, 1, a);
+   glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+/* the 4096 quads (a 64 x 64 grid of 12-pixel squares, 16 apart, each its
+ * own colour) the draw-call workloads draw */
+#define PERF_NQ 4096
+static void perf_quad_rect(int i, float r[4], float c[4])
+{
+   const int gx = i % 64, gy = i / 64;
+   r[0] = 2 * (8.0f + gx * 16) / P.w - 1;
+   r[1] = 2 * (8.0f + gy * 16 + (i & 7)) / P.h - 1;
+   r[2] = 2 * 12.0f / P.w;
+   r[3] = 2 * 12.0f / P.h;
+   c[0] = (i * 37 % 256) / 255.0f;
+   c[1] = (i * 101 % 256) / 255.0f;
+   c[2] = (i * 211 % 256) / 255.0f;
+   c[3] = 1;
+}
+
+struct perf_case {
+   const char *name;
+   const char *what;
+   void (*setup)(void);
+   void (*frame)(int i);
+   void (*fini)(void);
+};
+
+/* clear: a pass per frame that only clears (the per-pass cost) */
+static void perf_clear_frame(int i)
+{
+   perf_bind_main();
+   glClearColor((i & 1) * 0.5f, 0.2f, 0.3f, 1);
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+   glFlush();
+}
+
+/* quads: 200 textured, blended 128x128 quads, a draw each (2D UI) */
+static void perf_quads_frame(int i)
+{
+   perf_bind_main();
+   glClearColor(0.1f, 0.1f, 0.1f, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glEnable(GL_BLEND);
+   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   perf_quad_attribs();
+   for (int k = 0; k < 200; ++k)
+      perf_tex_quad(P.img, (k * 97 + i * 3) % (P.w - 128), (k * 211) % (P.h - 128), 128, 128, P.w,
+                    P.h, 0.75f);
+   glDisable(GL_BLEND);
+   glFlush();
+}
+
+/* draws: the 4096 quads, a draw and two uniforms each (per-draw CPU cost) */
+static void perf_draws_frame(int i)
+{
+   (void)i;
+   perf_bind_main();
+   glClearColor(0, 0, 0, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glUseProgram(P.prog_col);
+   perf_quad_attribs();
+   for (int k = 0; k < PERF_NQ; ++k) {
+      float r[4], c[4];
+      perf_quad_rect(k, r, c);
+      glUniform4fv(P.col_rect, 1, r);
+      glUniform4fv(P.col_col, 1, c);
+      glDrawArrays(GL_TRIANGLES, 0, 6);
+   }
+   glFlush();
+}
+
+/* instanced: the same quads in one glDrawArraysInstanced (rectangle and
+ * colour per instance) */
+static GLuint perf_inst_vbo;
+static void perf_inst_setup(void)
+{
+   float *d = malloc(PERF_NQ * 8 * sizeof(float));
+   for (int k = 0; k < PERF_NQ; ++k)
+      perf_quad_rect(k, d + 8 * k, d + 8 * k + 4);
+   glGenBuffers(1, &perf_inst_vbo);
+   glBindBuffer(GL_ARRAY_BUFFER, perf_inst_vbo);
+   glBufferData(GL_ARRAY_BUFFER, PERF_NQ * 8 * sizeof(float), d, GL_STATIC_DRAW);
+   free(d);
+}
+static void perf_inst_frame(int i)
+{
+   (void)i;
+   perf_bind_main();
+   glClearColor(0, 0, 0, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glUseProgram(P.prog_inst);
+   perf_quad_attribs();
+   glBindBuffer(GL_ARRAY_BUFFER, perf_inst_vbo);
+   glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 32, (void *)0);
+   glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, 32, (void *)16);
+   glEnableVertexAttribArray(2);
+   glEnableVertexAttribArray(3);
+   P.divisor(2, 1);
+   P.divisor(3, 1);
+   P.draw_inst(GL_TRIANGLES, 0, 6, PERF_NQ);
+   P.divisor(2, 0);
+   P.divisor(3, 0);
+   glDisableVertexAttribArray(2);
+   glDisableVertexAttribArray(3);
+   glFlush();
+}
+static void perf_inst_fini(void)
+{
+   glDeleteBuffers(1, &perf_inst_vbo);
+}
+
+/* restart: the same quads as triangle strips in one glDrawElements with
+ * the fixed restart index (16-bit), position and colour per vertex */
+static GLuint perf_rs_vbo, perf_rs_ibo;
+static void perf_restart_setup(void)
+{
+   float *v = malloc(PERF_NQ * 4 * 8 * sizeof(float));
+   unsigned short *ix = malloc(PERF_NQ * 5 * sizeof(unsigned short));
+   static const float corner[4][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } };
+   for (int k = 0; k < PERF_NQ; ++k) {
+      float r[4], c[4];
+      perf_quad_rect(k, r, c);
+      for (int j = 0; j < 4; ++j) {
+         float *p = v + 8 * (4 * k + j);
+         p[0] = r[0] + corner[j][0] * r[2];
+         p[1] = r[1] + corner[j][1] * r[3];
+         p[2] = p[3] = 0;
+         memcpy(p + 4, c, 16);
+         ix[5 * k + j] = 4 * k + j;
+      }
+      ix[5 * k + 4] = 0xffff;
+   }
+   glGenBuffers(1, &perf_rs_vbo);
+   glBindBuffer(GL_ARRAY_BUFFER, perf_rs_vbo);
+   glBufferData(GL_ARRAY_BUFFER, PERF_NQ * 4 * 8 * sizeof(float), v, GL_STATIC_DRAW);
+   glGenBuffers(1, &perf_rs_ibo);
+   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, perf_rs_ibo);
+   glBufferData(GL_ELEMENT_ARRAY_BUFFER, PERF_NQ * 5 * sizeof(unsigned short), ix, GL_STATIC_DRAW);
+   free(v);
+   free(ix);
+}
+static void perf_restart_frame(int i)
+{
+   (void)i;
+   perf_bind_main();
+   glClearColor(0, 0, 0, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glUseProgram(P.prog_inst);
+   glBindBuffer(GL_ARRAY_BUFFER, perf_rs_vbo);
+   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 32, (void *)0);
+   glEnableVertexAttribArray(0);
+   glDisableVertexAttribArray(1);
+   glVertexAttrib2f(1, 0, 0);
+   glDisableVertexAttribArray(2);
+   glVertexAttrib4f(2, 0, 0, 1, 1); /* rectangle: identity */
+   glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, 32, (void *)16);
+   glEnableVertexAttribArray(3);
+   glEnable(0x8D69 /* PRIMITIVE_RESTART_FIXED_INDEX */);
+   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, perf_rs_ibo);
+   glDrawElements(GL_TRIANGLE_STRIP, PERF_NQ * 5 - 1, GL_UNSIGNED_SHORT, 0);
+   glDisable(0x8D69);
+   glDisableVertexAttribArray(3);
+   glFlush();
+}
+static void perf_restart_fini(void)
+{
+   glDeleteBuffers(1, &perf_rs_vbo);
+   glDeleteBuffers(1, &perf_rs_ibo);
+}
+
+/* verts: 600K small triangles (1.8M vertices) in one draw, depth tested
+ * (vertex throughput, past the 256K-vertex pass budget) */
+#define PERF_VT 600000
+static GLuint perf_vt_vbo;
+static void perf_verts_setup(void)
+{
+   float *v = malloc((size_t)PERF_VT * 3 * 2 * sizeof(float));
+   const int cols = 500;
+   for (int t = 0; t < PERF_VT; ++t) {
+      const float x = -1 + 2.0f * (t % cols) / cols, y = -1 + 2.0f * (t / cols % 1200) / 1200;
+      const float dx = 2.0f / cols, dy = 2.0f / 1200;
+      float *p = v + 6 * t;
+      p[0] = x; p[1] = y;
+      p[2] = x + dx; p[3] = y;
+      p[4] = x; p[5] = y + dy;
+   }
+   glGenBuffers(1, &perf_vt_vbo);
+   glBindBuffer(GL_ARRAY_BUFFER, perf_vt_vbo);
+   glBufferData(GL_ARRAY_BUFFER, (size_t)PERF_VT * 6 * sizeof(float), v, GL_STATIC_DRAW);
+   free(v);
+}
+static void perf_verts_frame(int i)
+{
+   (void)i;
+   perf_bind_main();
+   glClearColor(0, 0, 0, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glUseProgram(P.prog_col);
+   glBindBuffer(GL_ARRAY_BUFFER, perf_vt_vbo);
+   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+   glEnableVertexAttribArray(0);
+   glDisableVertexAttribArray(1);
+   glUniform4f(P.col_rect, 0, 0, 1, 1);
+   glUniform4f(P.col_col, 0.3f, 0.8f, 0.4f, 1);
+   glDrawArrays(GL_TRIANGLES, 0, PERF_VT * 3);
+   glFlush();
+}
+static void perf_verts_fini(void)
+{
+   glDeleteBuffers(1, &perf_vt_vbo);
+}
+
+/* fill: 8 full-screen textured, blended quads (fragment rate) */
+static void perf_fill_frame(int i)
+{
+   (void)i;
+   perf_bind_main();
+   glClearColor(0, 0, 0, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glEnable(GL_BLEND);
+   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   perf_quad_attribs();
+   for (int k = 0; k < 8; ++k)
+      perf_tex_quad(P.img, 0, 0, P.w, P.h, P.w, P.h, 0.5f);
+   glDisable(GL_BLEND);
+   glFlush();
+}
+
+/* upload: a 1024x1024 RGBA8 glTexSubImage2D per frame, then drawn */
+static GLuint perf_up_tex;
+static unsigned char *perf_up_px;
+static void perf_upload_setup(void)
+{
+   perf_up_tex = perf_texture(1024, 1024, 0);
+   perf_up_px = malloc(1024 * 1024 * 4);
+   for (int k = 0; k < 1024 * 1024 * 4; ++k)
+      perf_up_px[k] = (k * 7) >> 3;
+}
+static void perf_upload_frame(int i)
+{
+   perf_up_px[i % (1024 * 1024 * 4)] ^= 0xff;
+   glBindTexture(GL_TEXTURE_2D, perf_up_tex);
+   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1024, 1024, GL_RGBA, GL_UNSIGNED_BYTE, perf_up_px);
+   perf_bind_main();
+   glClearColor(0, 0, 0, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   perf_quad_attribs();
+   perf_tex_quad(perf_up_tex, 0, 0, 1024, 1024, P.w, P.h, 1);
+   glFlush();
+}
+static void perf_upload_fini(void)
+{
+   glDeleteTextures(1, &perf_up_tex);
+   free(perf_up_px);
+}
+
+/* a 1024x1024 render target drawn into each frame (the source of the copy
+ * workloads): 16 textured quads */
+static GLuint perf_src_fb, perf_src_tex, perf_dst_fb, perf_dst_tex;
+static void perf_src_draw(int i)
+{
+   glBindFramebuffer(GL_FRAMEBUFFER, perf_src_fb);
+   glViewport(0, 0, 1024, 1024);
+   glClearColor(0.2f, 0.1f, (i & 3) * 0.25f, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   perf_quad_attribs();
+   for (int k = 0; k < 16; ++k)
+      perf_tex_quad(P.img, (k % 4) * 256, (k / 4) * 256, 200, 200, 1024, 1024, 1);
+}
+static void perf_copy_setup(void)
+{
+   perf_src_fb = perf_target(1024, 1024, &perf_src_tex, NULL);
+   perf_dst_fb = perf_target(1024, 1024, &perf_dst_tex, NULL);
+}
+static void perf_copy_fini(void)
+{
+   glDeleteFramebuffers(1, &perf_src_fb);
+   glDeleteFramebuffers(1, &perf_dst_fb);
+   glDeleteTextures(1, &perf_src_tex);
+   glDeleteTextures(1, &perf_dst_tex);
+}
+/* the copy's result drawn onto the main target */
+static void perf_show(GLuint tex)
+{
+   perf_bind_main();
+   glClearColor(0, 0, 0, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   perf_quad_attribs();
+   perf_tex_quad(tex, 0, 0, 1024, 1024, P.w, P.h, 1);
+   glFlush();
+}
+
+/* blit: glBlitFramebuffer of the 1024x1024 source, scaled by 0.75 with
+ * GL_LINEAR, into the destination */
+static void perf_blit_frame(int i)
+{
+   perf_src_draw(i);
+   glBindFramebuffer(0x8CA8 /* READ */, perf_src_fb);
+   glBindFramebuffer(0x8CA9 /* DRAW */, perf_dst_fb);
+   P.blit(0, 0, 1024, 1024, 0, 0, 768, 768, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+   perf_show(perf_dst_tex);
+}
+
+/* copytex: glCopyTexSubImage2D of the whole source into a texture */
+static void perf_copytex_frame(int i)
+{
+   perf_src_draw(i);
+   glBindTexture(GL_TEXTURE_2D, perf_dst_tex);
+   glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 1024, 1024);
+   perf_show(perf_dst_tex);
+}
+
+/* mipmap: glGenerateMipmap of the rendered source, drawn minified */
+static void perf_mipmap_frame(int i)
+{
+   perf_src_draw(i);
+   glBindTexture(GL_TEXTURE_2D, perf_src_tex);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+   glGenerateMipmap(GL_TEXTURE_2D);
+   perf_bind_main();
+   glClearColor(0, 0, 0, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   perf_quad_attribs();
+   perf_tex_quad(perf_src_tex, 0, 0, 100, 100, P.w, P.h, 1);
+   glFlush();
+   glBindTexture(GL_TEXTURE_2D, perf_src_tex);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+}
+
+/* msaa: a 4-sample colour and depth-stencil target of the main size, two
+ * passes per frame (100 quads, glFlush, 100 quads), then resolved into the
+ * main target by glBlitFramebuffer */
+static GLuint perf_ms_fb, perf_ms_rb[2];
+static void perf_msaa_setup(void)
+{
+   glGenFramebuffers(1, &perf_ms_fb);
+   glGenRenderbuffers(2, perf_ms_rb);
+   glBindRenderbuffer(GL_RENDERBUFFER, perf_ms_rb[0]);
+   P.rb_ms(GL_RENDERBUFFER, 4, 0x8058 /* RGBA8 */, P.w, P.h);
+   glBindRenderbuffer(GL_RENDERBUFFER, perf_ms_rb[1]);
+   P.rb_ms(GL_RENDERBUFFER, 4, 0x88F0 /* DEPTH24_STENCIL8 */, P.w, P.h);
+   glBindFramebuffer(GL_FRAMEBUFFER, perf_ms_fb);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, perf_ms_rb[0]);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, perf_ms_rb[1]);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, perf_ms_rb[1]);
+   if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+      die("perf: incomplete multisampled framebuffer");
+}
+static void perf_msaa_frame(int i)
+{
+   glBindFramebuffer(GL_FRAMEBUFFER, perf_ms_fb);
+   glViewport(0, 0, P.w, P.h);
+   glClearColor(0.1f, 0.1f, 0.1f, 1);
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+   glEnable(GL_BLEND);
+   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   perf_quad_attribs();
+   for (int pass = 0; pass < 2; ++pass) {
+      for (int k = 0; k < 100; ++k)
+         perf_tex_quad(P.img, (k * 97 + pass * 50 + i) % (P.w - 128) + 0.37f,
+                       (k * 211 + pass * 30) % (P.h - 128) + 0.61f, 127.3f, 101.7f, P.w, P.h,
+                       0.75f);
+      glFlush();
+   }
+   glDisable(GL_BLEND);
+   glBindFramebuffer(0x8CA8, perf_ms_fb);
+   glBindFramebuffer(0x8CA9, P.fb);
+   P.blit(0, 0, P.w, P.h, 0, 0, P.w, P.h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+   glFlush();
+}
+static void perf_msaa_fini(void)
+{
+   glDeleteFramebuffers(1, &perf_ms_fb);
+   glDeleteRenderbuffers(2, perf_ms_rb);
+}
+
+/* passes: 20 passes per frame (a few quads, glFlush), each loading the
+ * last one's pixels and depth (applications that read back or switch
+ * targets often) */
+static void perf_passes_frame(int i)
+{
+   perf_bind_main();
+   glClearColor(0, 0, 0, 1);
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   perf_quad_attribs();
+   for (int p = 0; p < 20; ++p) {
+      for (int k = 0; k < 4; ++k)
+         perf_tex_quad(P.img, (p * 50 + k * 13 + i) % (P.w - 128), (p * 113 + k * 7) % (P.h - 128),
+                       128, 128, P.w, P.h, 1);
+      glFlush();
+   }
+}
+
+static const struct perf_case perf_cases[] = {
+   { "clear", "a pass that only clears", NULL, perf_clear_frame, NULL },
+   { "passes", "20 passes of 4 quads, each loading the last", NULL, perf_passes_frame, NULL },
+   { "quads", "200 textured blended 128x128 quads, a draw each", NULL, perf_quads_frame, NULL },
+   { "draws", "4096 small quads, a draw each", NULL, perf_draws_frame, NULL },
+   { "instanced", "the 4096 quads, one instanced draw", perf_inst_setup, perf_inst_frame,
+     perf_inst_fini },
+   { "restart", "the 4096 quads, one strip draw with restart", perf_restart_setup,
+     perf_restart_frame, perf_restart_fini },
+   { "verts", "600K triangles in one draw", perf_verts_setup, perf_verts_frame, perf_verts_fini },
+   { "fill", "8 full-screen textured blended quads", NULL, perf_fill_frame, NULL },
+   { "upload", "1024x1024 RGBA8 glTexSubImage2D, drawn", perf_upload_setup, perf_upload_frame,
+     perf_upload_fini },
+   { "blit", "1024x1024 render, linear blit to 768x768", perf_copy_setup, perf_blit_frame,
+     perf_copy_fini },
+   { "copytex", "1024x1024 render, glCopyTexSubImage2D", perf_copy_setup, perf_copytex_frame,
+     perf_copy_fini },
+   { "mipmap", "1024x1024 render, glGenerateMipmap", perf_copy_setup, perf_mipmap_frame,
+     perf_copy_fini },
+   { "msaa", "4x MSAA, 2 passes of 100 quads, resolve blit", perf_msaa_setup, perf_msaa_frame,
+     perf_msaa_fini },
+};
+
+static uint32_t perf_hash(void)
+{
+   unsigned char *px = malloc((size_t)P.w * P.h * 4);
+   uint32_t h = 2166136261u;
+   perf_bind_main();
+   glReadPixels(0, 0, P.w, P.h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (size_t k = 0; k < (size_t)P.w * P.h * 4; ++k)
+      h = (h ^ px[k]) * 16777619u;
+   free(px);
+   return h;
+}
+
+/*
+ * gles-test perf [NAME...]: every workload, or the named ones.
+ * PERF_SIZE=WxH (default 1125x2436), PERF_SECONDS (default 2).
+ */
+static int perf_suite(int argc, char **argv)
+{
+   const char *size = getenv("PERF_SIZE");
+   P.w = 1125;
+   P.h = 2436;
+   if (size && sscanf(size, "%dx%d", &P.w, &P.h) != 2)
+      die("PERF_SIZE=WxH");
+   P.seconds = getenv("PERF_SECONDS") ? atof(getenv("PERF_SECONDS")) : 2.0;
+   P.divisor = (perf_divisor_fn)eglGetProcAddress("glVertexAttribDivisor");
+   P.draw_inst = (perf_draw_inst_fn)eglGetProcAddress("glDrawArraysInstanced");
+   P.blit = (perf_blit_fn)eglGetProcAddress("glBlitFramebuffer");
+   P.rb_ms = (perf_rb_ms_fn)eglGetProcAddress("glRenderbufferStorageMultisample");
+   if (!P.divisor || !P.draw_inst || !P.blit || !P.rb_ms)
+      die("perf: OpenGL ES 3.0 entry points missing");
+
+   P.fb = perf_target(P.w, P.h, &P.tex, &P.zs);
+   P.prog_tex = perf_prog("attribute vec2 a_pos;\nattribute vec2 a_uv;\nuniform vec4 u_rect;\n"
+                          "varying vec2 v_uv;\n"
+                          "void main() { v_uv = a_uv; gl_Position = vec4(a_pos * u_rect.zw + "
+                          "u_rect.xy, 0.0, 1.0); }\n",
+                          "precision mediump float;\nuniform sampler2D u_tex;\nuniform vec4 u_col;\n"
+                          "varying vec2 v_uv;\n"
+                          "void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_col; }\n");
+   P.tex_rect = glGetUniformLocation(P.prog_tex, "u_rect");
+   P.tex_col = glGetUniformLocation(P.prog_tex, "u_col");
+   P.prog_col = perf_prog("attribute vec2 a_pos;\nuniform vec4 u_rect;\n"
+                          "void main() { gl_Position = vec4(a_pos * u_rect.zw + u_rect.xy, 0.0, "
+                          "1.0); }\n",
+                          "precision mediump float;\nuniform vec4 u_col;\n"
+                          "void main() { gl_FragColor = u_col; }\n");
+   P.col_rect = glGetUniformLocation(P.prog_col, "u_rect");
+   P.col_col = glGetUniformLocation(P.prog_col, "u_col");
+   P.prog_inst = perf_prog("attribute vec2 a_pos;\nattribute vec2 a_uv;\nattribute vec4 a_inst;\n"
+                           "attribute vec4 a_icol;\nvarying vec4 v_col;\n"
+                           "void main() { v_col = a_icol + vec4(a_uv, 0.0, 0.0) * 0.0; gl_Position "
+                           "= vec4(a_pos * a_inst.zw + a_inst.xy, 0.0, 1.0); }\n",
+                           "precision mediump float;\nvarying vec4 v_col;\n"
+                           "void main() { gl_FragColor = v_col; }\n");
+   const float quad[] = { 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1 };
+   glGenBuffers(1, &P.quad_vbo);
+   glBindBuffer(GL_ARRAY_BUFFER, P.quad_vbo);
+   glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+   P.img = perf_texture(256, 256, 1);
+   glUseProgram(P.prog_tex);
+   glUniform1i(glGetUniformLocation(P.prog_tex, "u_tex"), 0);
+
+   printf("perf: %dx%d target, at least %.1f s per workload\n", P.w, P.h, P.seconds);
+   int status = 0;
+   for (unsigned c = 0; c < sizeof(perf_cases) / sizeof(perf_cases[0]); ++c) {
+      const struct perf_case *pc = &perf_cases[c];
+      int want = argc == 0;
+      for (int a = 0; a < argc; ++a)
+         want |= !strcmp(argv[a], pc->name);
+      if (!want)
+         continue;
+      if (pc->setup)
+         pc->setup();
+      for (int k = 0; k < 3; ++k)
+         pc->frame(k);
+      glFinish();
+      int frames = 0;
+      const double t0 = now_s(), c0 = perf_cpu_s();
+      double t1;
+      do {
+         pc->frame(3 + frames++);
+         t1 = now_s();
+      } while (t1 - t0 < P.seconds || frames < 5);
+      glFinish();
+      t1 = now_s();
+      const double c1 = perf_cpu_s();
+      const GLenum err = glGetError();
+      const uint32_t h = perf_hash();
+      printf("perf %-9s %8.2f ms/frame  cpu %8.2f ms/frame  %4d frames  hash %08x%s  (%s)\n",
+             pc->name, (t1 - t0) * 1e3 / frames, (c1 - c0) * 1e3 / frames, frames, h,
+             err ? "  GL ERROR" : "", pc->what);
+      status |= err != 0;
+      if (pc->fini)
+         pc->fini();
+   }
+   return status;
+}
+
 /* one showcase frame into an offscreen RGBA8 buffer, read back in screen
  * order (row 0 at the top) */
 static int showcase_shot(const char *out, double t, unsigned w, unsigned h)
@@ -5729,15 +6387,16 @@ int main(int argc, char **argv)
    int mswedge = argc > 1 && !strcmp(argv[1], "mswedge");
    int msspos = argc > 1 && !strcmp(argv[1], "msspos");
    int cubing = argc > 3 && !strcmp(argv[1], "cube");
+   int perfing = argc > 1 && !strcmp(argv[1], "perf");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
    if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling && !priming &&
                     !scissoring && !offsetting && !uniforming && !scshot &&
-                    !builtining && !pointing && !limiting && !cubing && !querying && !rtformatting && !msaazs && !msrtt && !msstencil && !mswedge && !msspos &&
+                    !builtining && !pointing && !limiting && !cubing && !querying && !rtformatting && !msaazs && !msrtt && !msstencil && !mswedge && !msspos && !perfing &&
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
-                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins | points | queries | cube SIZE nearest|linear|trilinear [OPTS] [map] | showcase SECONDS [card] | showcase-shot OUT [T W H]\n");
+                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins | points | queries | cube SIZE nearest|linear|trilinear [OPTS] [map] | showcase SECONDS [card] | showcase-shot OUT [T W H] | perf [NAME...]\n");
       return 1;
    }
 
@@ -5818,6 +6477,8 @@ int main(int argc, char **argv)
       return mswedge_check();
    if (msspos)
       return msspos_check();
+   if (perfing)
+      return perf_suite(argc - 2, argv + 2);
    if (cubing)
       return cube_check(atoi(argv[2]), argv[3], argc > 4 && strstr(argv[4], "highp") != NULL,
                         argc > 4 && strstr(argv[4], "computed") != NULL,
