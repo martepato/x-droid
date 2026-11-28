@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:50:45 +0100
+Subject: [PATCH 87/92] xdroid: texture base and max levels, textureSize in GL,
+ 2D array gradients
+
+- Base and max level: a 2D texture's image state starts at the view's
+  base level (its address and size) with the levels up to its max level;
+  layered textures keep the whole chain (the hardware finds the layers
+  from it) and get the levels clamped in the sampler word's min/max lod,
+  shifted by the base level (the hardware's lod from level 0 equals GL's
+  base + lod). texture.mipmap: 21 of 24 base_level/max_level (3 cube
+  cases with linear minification left).
+- textureSize in OpenGL shaders read a push offset the GL path never
+  filled: the uniform layout now has a block of 16 bytes per unit the
+  shader asks about (width, height, depth or layers, levels at the base
+  level), filled per draw. Fragment texturesize 19 of 19.
+- textureGrad on 2D arrays: Apple's gradient2d on a texture2d_array is
+  the array sample with the same x and y gradients; no longer refused.
+  Fragment texturegrad/texturegradoffset 35 of 36.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_draw.c    | 16 +++--
+ src/gallium/drivers/xdroid/xd_gl.c      | 79 +++++++++++++++++++++++++
+ src/gallium/drivers/xdroid/xd_gl.h      |  4 ++
+ src/gallium/drivers/xdroid/xd_texture.c | 50 +++++++++++++++-
+ src/gallium/drivers/xdroid/xd_texture.h |  2 +
+ src/xdroid/compiler/xd_isel.c           |  4 +-
+ 6 files changed, 147 insertions(+), 8 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 417fd80..607234a 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -605,7 +605,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+                    BITFIELD64_BIT(FRAG_RESULT_DEPTH));
+    sh->ntex = ntex;
+    sh->gl_fs = gl_fs;
+-   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1, -1, -1 };
++   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1, -1, -1, -1, 0 };
+    if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, &sh->code, &sh->size, &sh->chunks)) {
+       ralloc_free(gl_fs);
+       FREE(sh);
+@@ -739,8 +739,6 @@ xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
+                 util_format_name(tex->format), util_format_name(templ->format), templ->target);
+       return NULL;
+    }
+-   if (templ->u.tex.first_level)
+-      mesa_logw("xdroid: views from level %u: level 0 used", templ->u.tex.first_level);
+    v = CALLOC_STRUCT(xd_sampler_view);
+    if (!v)
+       return NULL;
+@@ -1386,6 +1384,14 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+        * triangle as PPP_CTRL's cull mode 1 sees it, the one GL calls back
+        * with counter-clockwise fronts (xd_create_rasterizer_state);
+        * points and lines are front */
++      /* textureSize: the views' sizes from their base levels */
++      for (unsigned t = 0; t < ctx->fs->ul.ntexq && ctx->fs->ul.texq >= 0; ++t) {
++         uint32_t sz[4] = { 0 };
++         if (t < XD_MAX_TEXTURES && ctx->fs_views[t])
++            xd_view_size((struct xd_sampler_view *)ctx->fs_views[t], sz);
++         memcpy(d.fcb.data + ctx->fs->ul.texq + 16 * t, sz, 16);
++         d.fcb.size = MAX2(d.fcb.size, (unsigned)ctx->fs->ul.texq + 16 * (t + 1));
++      }
+       if (ctx->fs->ul.face >= 0) {
+          const uint32_t w = prims[info->mode].obj ? XD_FACE_ALWAYS
+                                                   : ctx->front_ccw ? XD_FACE_SWAP : 0;
+@@ -1426,7 +1432,9 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+             xd_zs_materialize(xd_resource(tex));
+          pipe_resource_reference(&d.tex[t], tex);
+          xd_image_state((struct xd_sampler_view *)ctx->fs_views[t], d.tex_state[t]);
+-         d.sampler[t] = ctx->fs_samplers[t] ? ctx->fs_samplers[t] : XD_SAMPLER_NEAREST_CLAMP;
++         d.sampler[t] = xd_sampler_levels((struct xd_sampler_view *)ctx->fs_views[t],
++                                          ctx->fs_samplers[t] ? ctx->fs_samplers[t]
++                                                              : XD_SAMPLER_NEAREST_CLAMP);
+       }
+       /* instances: a draw each until the draw command's instance count is
+        * known (docs/MESA-G10.md "OpenGL ES 3.0"), with gl_InstanceID and the
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index 1e3fc7f..1c8af78 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -98,6 +98,75 @@ scan_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+  * come from a copy in memory, its address pushed first (mem_ptr), the
+  * uniforms after it. The same for every variant of a shader.
+  */
++/* the texture unit a texture instruction reads */
++static int
++tex_unit(const nir_tex_instr *tex)
++{
++   int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++   if (ti >= 0) {
++      nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(tex->src[ti].src));
++      return var ? (int)var->data.binding : -1;
++   }
++   return (int)tex->texture_index;
++}
++
++/* the texture units whose size the shader asks for: 1 + the highest */
++static unsigned
++tex_query_units(nir_shader *nir)
++{
++   unsigned n = 0;
++   nir_foreach_function_impl(impl, nir)
++      nir_foreach_block(block, impl)
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_tex)
++               continue;
++            nir_tex_instr *tex = nir_instr_as_tex(instr);
++            if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels) {
++               int u = tex_unit(tex);
++               if (u >= 0)
++                  n = MAX2(n, (unsigned)u + 1);
++            }
++         }
++   return n;
++}
++
++/* textureSize and textureQueryLevels: from the block the draw fills
++ * (xd_uniform_layout's texq: the view's sizes at its base level) */
++static bool
++lower_tex_query(nir_builder *b, nir_instr *instr, void *data)
++{
++   const struct xd_uniform_layout *l = data;
++
++   if (instr->type != nir_instr_type_tex || l->texq < 0)
++      return false;
++   nir_tex_instr *tex = nir_instr_as_tex(instr);
++   if (tex->op != nir_texop_txs && tex->op != nir_texop_query_levels)
++      return false;
++   int u = tex_unit(tex);
++   if (u < 0 || (unsigned)u >= l->ntexq)
++      return false;
++   const unsigned base = l->texq + 16 * u;
++   b->cursor = nir_before_instr(instr);
++   nir_def *res;
++   if (tex->op == nir_texop_query_levels) {
++      res = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = base + 12, .range = 4);
++   } else {
++      int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
++      nir_def *lod = li >= 0 ? tex->src[li].src.ssa : nir_imm_int(b, 0);
++      nir_def *c[4];
++      const unsigned n = tex->def.num_components;
++      for (unsigned i = 0; i < n; ++i) {
++         c[i] = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = base + 4 * i,
++                                       .range = 4);
++         if (!(tex->is_array && i == n - 1))   /* layers do not shrink */
++            c[i] = nir_umax(b, nir_ushr(b, c[i], lod), nir_imm_int(b, 1));
++      }
++      res = nir_vec(b, c, n);
++   }
++   nir_def_replace(&tex->def, res);
++   return true;
++}
++
+ struct xd_uniform_layout
+ xd_gl_uniform_layout(nir_shader *nir)
+ {
+@@ -116,6 +185,14 @@ xd_gl_uniform_layout(nir_shader *nir)
+    } else {
+       ul.l.xfb = -1;
+    }
++   /* texture sizes (textureSize), 16 bytes per unit */
++   ul.l.ntexq = tex_query_units(nir);
++   if (ul.l.ntexq) {
++      ul.l.texq = ul.l.base;
++      ul.l.base += 16 * ul.l.ntexq;
++   } else {
++      ul.l.texq = -1;
++   }
+    /* gl_InstanceID: a word (one draw per instance, xd_draw.c) */
+    if (ul.l.inst) {
+       ul.l.inst = ul.l.base;
+@@ -970,6 +1047,8 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
+                (void *)vl);
+    }
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniform, nir_metadata_control_flow, &ul);
++   NIR_PASS(_, nir, nir_shader_instructions_pass, lower_tex_query, nir_metadata_control_flow,
++            &ul.l);
+    /* transform feedback: before outputs are dropped and z moves */
+    if (nir->info.stage == MESA_SHADER_VERTEX && vl && vl->xfb)
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_xfb, nir_metadata_control_flow, &ul.l);
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+index c2e800b..0c721d7 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.h
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -75,6 +75,10 @@ struct xd_uniform_layout {
+    int inst;        /* push offset of gl_InstanceID (u32, set per draw), or -1 */
+    int xfb;         /* push offset of the transform feedback block, or -1: a shader
+                      * that captures outputs (XD_XFB_*) */
++   int texq;        /* push offset of the texture sizes, or -1: per texture unit t at
++                     * texq + 16 t, the view's width, height, depth or layers, levels
++                     * from its base level (textureSize) */
++   unsigned ntexq;  /* ... how many units */
+ };
+ 
+ /*
+diff --git a/src/gallium/drivers/xdroid/xd_texture.c b/src/gallium/drivers/xdroid/xd_texture.c
+index d10d21b..e519ae3 100644
+--- a/src/gallium/drivers/xdroid/xd_texture.c
++++ b/src/gallium/drivers/xdroid/xd_texture.c
+@@ -340,8 +340,18 @@ xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
+    /* the depth plane: 2D depth textures (layered ones are twiddled) */
+    const bool zs = xd_format_depth(res->base.format) && !res->twiddled;
+    const struct xd_tex_format *f = zs ? xd_tex_format_zs(res) : xd_tex_format(v->base.format);
+-   const uint64_t levels = res->twiddled ? res->base.last_level + 1 : 1;
+-   const uint64_t width = res->base.width0, height = res->base.height0;
++   /* 2D textures from the view's base level (GL's TEXTURE_BASE_LEVEL) to
++    * its last (MAX_LEVEL): that level's address and size, the levels after
++    * it (a level's place follows from the sizes before it). Layered ones
++    * keep the whole chain (the hardware finds the layers from it): their
++    * levels are clamped in the sampler word instead (xd_sampler_levels) */
++   const bool layered_tex = res->base.target != PIPE_TEXTURE_2D;
++   const unsigned bl = res->twiddled && !layered_tex
++                          ? MIN2(v->base.u.tex.first_level, res->base.last_level) : 0;
++   const unsigned ll = layered_tex ? res->base.last_level
++                                   : MAX2(MIN2(v->base.u.tex.last_level, res->base.last_level), bl);
++   const uint64_t levels = res->twiddled ? ll - bl + 1 : 1;
++   const uint64_t width = u_minify(res->base.width0, bl), height = u_minify(res->base.height0, bl);
+ 
+    const bool cube = res->base.target == PIPE_TEXTURE_CUBE;
+    const bool layered = cube || res->base.target == PIPE_TEXTURE_2D_ARRAY ||
+@@ -355,7 +365,7 @@ xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
+           (uint64_t)v->swizzle[0] << 15 | (uint64_t)v->swizzle[1] << 18 |
+           (uint64_t)v->swizzle[2] << 21 | (uint64_t)v->swizzle[3] << 24 | (width - 1) << 27 |
+           (height - 1) << 41 | (levels - 1) << 59 | (uint64_t)(levels > 1) << 63;
+-   w[1] = (res->bo->va >> 2) & 0x3ffffffffcull;
++   w[1] = ((res->bo->va + (bl ? res->level_offset[bl] : 0)) >> 2) & 0x3ffffffffcull;
+    /* sRGB decode (ImageStateEncoderGen3<G10>): bits 44-45 = 1 for RGBA8 and
+     * BGRA8, 3 for R8 and RG8 (whose last channel is a colour too) */
+    if (f->gamma)
+@@ -373,6 +383,40 @@ xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
+    }
+ }
+ 
++/* A layered view's levels (its image state has the whole chain): GL's
++ * lod clamp, relative to the base level, made absolute and limited to the
++ * view's levels in the sampler word's min/max lod (bits 0-9, 10-19, in
++ * 64ths). Only with a mip filter (without, the hardware samples level 0). */
++uint64_t
++xd_sampler_levels(const struct xd_sampler_view *v, uint64_t w)
++{
++   const struct xd_resource *res = xd_resource(v->base.texture);
++   const unsigned b = MIN2(v->base.u.tex.first_level, res->base.last_level);
++   const unsigned l = MAX2(MIN2(v->base.u.tex.last_level, res->base.last_level), b);
++
++   if (res->base.target == PIPE_TEXTURE_2D || !res->twiddled || !(w & (3ull << 27)) ||
++       (b == 0 && l == res->base.last_level))
++      return w;
++   const uint64_t lo = MIN2((w & 0x3ff) + 64 * b, 64 * l), hi = MIN2((w >> 10 & 0x3ff) + 64 * b, 64 * l);
++   return (w & ~0xfffffull) | lo | MAX2(hi, lo) << 10;
++}
++
++/* textureSize's block for the view (xd_uniform_layout's texq): width,
++ * height, depth or layers at the base level, the levels from it */
++void
++xd_view_size(const struct xd_sampler_view *v, uint32_t out[4])
++{
++   const struct xd_resource *res = xd_resource(v->base.texture);
++   const unsigned bl = res->twiddled ? MIN2(v->base.u.tex.first_level, res->base.last_level) : 0;
++   const unsigned ll = MAX2(MIN2(v->base.u.tex.last_level, res->base.last_level), bl);
++
++   out[0] = u_minify(res->base.width0, bl);
++   out[1] = u_minify(res->base.height0, bl);
++   out[2] = res->base.target == PIPE_TEXTURE_3D ? u_minify(res->base.depth0, bl)
++                                                : res->base.array_size;
++   out[3] = ll - bl + 1;
++}
++
+ static uint64_t
+ lod(float f)
+ {
+diff --git a/src/gallium/drivers/xdroid/xd_texture.h b/src/gallium/drivers/xdroid/xd_texture.h
+index 7579dc0..d25fdbc 100644
+--- a/src/gallium/drivers/xdroid/xd_texture.h
++++ b/src/gallium/drivers/xdroid/xd_texture.h
+@@ -126,6 +126,8 @@ struct xd_sampler_view {
+ 
+ /* the image state (24 bytes) of a view */
+ void xd_image_state(const struct xd_sampler_view *v, uint64_t w[3]);
++void xd_view_size(const struct xd_sampler_view *v, uint32_t out[4]);
++uint64_t xd_sampler_levels(const struct xd_sampler_view *v, uint64_t w);
+ 
+ /* the sampler word */
+ uint64_t xd_sampler_word(const struct pipe_sampler_state *ss);
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index db89172..6ae9a6f 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -1960,7 +1960,9 @@ select_tex(struct isel *c, nir_tex_instr *tex)
+    unsigned ngrad = 0;
+    if (dxi >= 0 || dyi >= 0) {
+       ngrad = 2 * nir_src_num_components(tex->src[dxi].src);
+-      if (dxi < 0 || dyi < 0 || dim == 0 || tex->is_array || ngrad != 2 * nc) {
++      /* 2D arrays alike: Apple's gradient2d on a texture2d_array is the
++       * array sample (a1) with the same x and y gradients */
++      if (dxi < 0 || dyi < 0 || dim == 0 || ngrad != 2 * nc) {
+          fail(c, user, "texture gradients");
+          return;
+       }
+-- 
+2.54.0 (Apple Git-157)
+

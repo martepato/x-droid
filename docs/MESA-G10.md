@@ -1401,9 +1401,29 @@ for it, Mesa's check does not).
   compiler has no bitfield extract yet), sign-extended for the signed
   formats: **2_10_10_10 54 of 54** (was 13). The 2974-case regression set
   now fails **3** (vertex-shader samplers in structs).
-- Left for ES 3.0: 32-bit integer and float render targets and several
-  targets at once (the wider tile pixel: kernel), vertex-shader textures,
-  multisampled framebuffers.
+- `0086`-`0092` (2026-11-28), for every remaining failing or not-supported
+  group. On the phone (before the iOS round): **round/roundEven** 48 of 48
+  operator cases (exact |x| + 2^23 - 2^23), **wide lines** up to 16 pixels
+  (ISPA's width; clipping.line and the wide rasterization cases run),
+  **flat-shaded triangle strips** as lists (u_primconvert; draw, instanced,
+  flatshading 970 of 970), **texture base/max levels** (21 of 24 mipmap
+  cases; layered textures clamp in the sampler), **textureSize** in GL
+  shaders (a per-draw size block; fragment 19 of 19), **2D-array
+  gradients** (35 of 36). Not yet on the GPU (the phone was in iOS for
+  capture sets 4 and 5, `docs/G10-CAPTURES-SET4.md`, and for the first
+  kernel reads): the compiler's **per-attachment tile stores and reads**
+  (`docs/G10-TILE-STORES.md`; 54 cases compared with Apple's compiler),
+  **vertex-shader textures** (iOS's vertex state program loads, VDM counts),
+  **anisotropic filtering**, a **disk shader cache** (program binaries),
+  and with kernel patch 0057 (patch level 2) **client tile programs**:
+  8 colour targets of every ES 3.0 format, 2 and 4 samples (resolved;
+  each sample's own values are not kept between passes), separate stencil.
+  `XD_DEBUG=noclient` keeps today's path, `allclient` forces the new one;
+  `XD_EOT_K`, `XD_EOT_RESOLVE_K` and `XD_DEBUG=eot-r0` try the end-of-tile
+  store's open fields.
+- Left for ES 3.0 after that: checking the above on the GPU; the vertex
+  attributes beyond 16 (transform_feedback.array_element: legitimately not
+  supported at ES 3.0's minimum).
 - Hardware facts for the rest, from Apple's Metal driver: `docs/G10-GLES3-FACTS.md`.
 
 Testing before ES 3.0 is complete: `MESA_GLES_VERSION_OVERRIDE=3.0` and
