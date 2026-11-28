@@ -65,6 +65,16 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
 - Face ID: out of scope (lives in the SEP).
 
 ### Phase 6: persistence and upstreaming
+- **Pending (2026-11-28): persistent userdata.** `/data` is a tmpfs
+  (`androidboot.mount_userdata=tmpfs`, about 1.3 GB of RAM): apps,
+  settings and downloads are lost at every reboot, and Android reports its
+  storage full after a few large files (dEQP and Skia output alone filled
+  it). Open: whether to repartition at all (shrinking the APFS container
+  may break booting stock iOS, which the boot chain still needs), or keep
+  iOS intact and give Android a writable image file in the APFS volume
+  (like `system.img` in `/private/preboot/android`), written from Linux,
+  e.g. through the apfs module's write support or a loop-mounted
+  filesystem image. Evaluation under way; findings go here.
 - Real partitions (shrink the APFS container), then upstream device tree and
   driver work to Hoolock / LineageOS where it fits.
 
