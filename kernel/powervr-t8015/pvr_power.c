@@ -442,6 +442,17 @@ pvr_power_device_idle(struct device *dev)
 	struct drm_device *drm_dev = platform_get_drvdata(plat_dev);
 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
 
+	/*
+	 * Apple's firmware has no Imagination power state (fw_dev.fwif_sysdata
+	 * stays NULL): pvr_apple.c holds a runtime PM reference while it needs
+	 * the GPU, so with none left the device is idle. This is reached at
+	 * unbind, when devm's pm_runtime_disable_action() turns autosuspend off
+	 * after pvr_apple_fw_fini() dropped that reference: reading the NULL
+	 * sysdata here made rmmod oops.
+	 */
+	if (pvr_device_is_apple(pvr_dev))
+		return 0;
+
 	return pvr_power_is_idle(pvr_dev) ? 0 : -EBUSY;
 }
 

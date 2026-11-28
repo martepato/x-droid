@@ -1585,6 +1585,16 @@ static struct platform_driver pvr_driver = {
 		.name = PVR_PLATFORM_DRIVER_NAME,
 		.pm = &pvr_pm_ops,
 		.of_match_table = dt_match,
+#if IS_ENABLED(CONFIG_DRM_POWERVR_APPLE)
+		/*
+		 * Apple: no unbind through sysfs. Unbinding under open clients
+		 * frees the Apple state (devm) that their contexts and VMs still
+		 * reach when they close. rmmod waits for the last client (every
+		 * open file, mapping and exported buffer holds the module), then
+		 * unbinds and stops the firmware (pvr_apple_fw_fini()).
+		 */
+		.suppress_bind_attrs = true,
+#endif
 	},
 };
 module_platform_driver(pvr_driver);

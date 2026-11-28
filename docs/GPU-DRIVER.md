@@ -1746,6 +1746,60 @@ and rendering with sampling alone, so st/mesa took any sampled format for
 a render target, Skia's R8 among them. Now a render-target bind needs a
 format the render job stores. R8 and A8 map to format 7, RG8 to format 3.
 
+### K4m: unloading and reloading the module (2026-11-28)
+
+**The oops.** After Android's `stop` left the module unused, `rmmod
+powervr_t8015` oopsed (NULL pointer at `0x8`, `pvr_power_device_idle+0x24`).
+The console log's trace shows the path: `driver_unregister` ->
+`device_unbind_cleanup` -> `devres_release_all` ->
+`pm_runtime_disable_action` -> `__pm_runtime_use_autosuspend` ->
+`update_autosuspend` -> `rpm_idle` -> the driver's idle callback.
+- `pvr_apple_fw_fini()` had just dropped the runtime PM reference the
+  Apple code takes at init, so the usage count was 0.
+- devm's `pm_runtime_disable_action()` turns autosuspend off before it
+  disables runtime PM, and that calls `rpm_idle()`.
+- powervr's idle callback asks Imagination's firmware for its power state
+  (`fw_dev.fwif_sysdata->pow_state`), and that pointer is NULL on the A11.
+
+**Patch 0060:**
+- The idle callback reports an Apple GPU idle without asking a firmware.
+  pvr_apple.c holds a reference while it needs the GPU, so a count of 0
+  means idle.
+- The firmware is stopped the same way on every path
+  (`pvr_apple_fw_stop()`): Fender state 0 first, then RTKit shut down (or
+  re-initialized by hand when the firmware does not answer), then the run
+  bit cleared. The Fender must reach state 0 before the GFX domain goes
+  off: the lab saw a domain cut with the core on wedge the Fender until the
+  next reboot (GPU.md, lab session 6). Removal stops the firmware under
+  `job_lock` and logs `GFX firmware stopped: Fender state 0 0, RTKit
+  shutdown 0`.
+- The Apple variant offers no sysfs `unbind`/`bind`. Unbinding under open
+  clients would free the Apple state (devm: RTKit, window, heap, the
+  scheduler) that their contexts and VMs reach when they close. rmmod
+  cannot get there: every open file, mapping and exported dma-buf holds a
+  module reference.
+
+The next probe boots the firmware from a fresh window, as a kexec'd kernel
+does after the shutdown hook (0020).
+
+**Building a test module on the Mac for the build machine's kernel.** The
+Mac tree (`android-out-thermal`, clang 23) writes no `Module.symvers`, so
+a module built against it carries no symbol CRCs, and the phone's kernel
+(clang 18, stock `kernel/module/version.c`) refuses it. Its own CRCs differ
+anyway: 206 of the 302 symbols powervr-t8015 imports differ. The config
+differs only in toolchain symbols (`CONFIG_ARM64_LSUI`, `CC_HAS_*`,
+`WARN_CONTEXT_ANALYSIS`, BTF and pahole). The one layout difference that
+matters, `struct module`'s BTF fields, is patched into that tree's
+`include/linux/module.h`. Checked on 2026-11-28 against the phone's
+`/sys/kernel/btf/vmlinux`: all 751 kernel structs and unions that the
+module's DWARF describes have the same size and member offsets. So a test
+module takes the phone module's CRCs: `KBUILD_EXTRA_SYMBOLS=` a symvers
+file written from the `__versions` section of
+`/vendor_dlkm/lib/modules/powervr-t8015.ko` (`tools/kmod-abi/`). Then the
+module's `__versions` equal the phone's (302 of 302), and so does its
+`.gnu.linkonce.this_module` (size `0x500`, `init`/`exit` at
+`0x130`/`0x4a0`).
+
 ## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A

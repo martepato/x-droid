@@ -1434,6 +1434,37 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
 }
 
 /*
+ * Stop the firmware and power the GPU core down, the one way every path
+ * does it (a restart, shutdown and kexec, driver removal):
+ *  - Fender power state 0 first. A hung firmware still acknowledges it, and
+ *    the Fender must be in state 0 before the GFX domain can go off: cut
+ *    with the core on, it wedged until the next reboot (GPU.md, lab
+ *    session 6);
+ *  - RTKit shut down. A hung firmware may not answer: then RTKit is reset
+ *    by hand (apple_rtkit_shutdown() re-initializes it only when the
+ *    firmware acknowledged), as x-droid's gfx-kf restart does;
+ *  - the run bit cleared.
+ * After it, booted is clear: no GPU register access (an SError once the
+ * core is off). Called under job_lock, or with nothing else running.
+ */
+static void pvr_apple_fw_stop(struct pvr_apple *apple, int *perr, int *serr)
+{
+	int p, s = -EIO;
+
+	apple->booted = false;
+	p = pvr_apple_request_power_state(apple, 0);
+	if (apple_rtkit_is_running(apple->rtk) && !apple_rtkit_is_crashed(apple->rtk))
+		s = apple_rtkit_shutdown(apple->rtk);
+	if (s)
+		apple_rtkit_reinit(apple->rtk);
+	pvr_apple_stop(apple);
+	if (perr)
+		*perr = p;
+	if (serr)
+		*serr = s;
+}
+
+/*
  * After a job that did not complete: restart the GPU firmware as a kexec
  * does, without one. Stop it as pvr_apple_shutdown() does (Fender power
  * state 0, RTKit shut down, which also re-initializes RTKit; the run bit
@@ -1461,7 +1492,7 @@ static int pvr_apple_restart(struct pvr_apple *apple)
 	dev_warn(apple->dev, "restarting the GFX firmware\n");
 	apple->base_job = false;
 	if (apple->booted) {
-		int perr, serr = -EIO;
+		int perr, serr;
 
 		/* the MMU's fault record (GPU.md: pending, status, info), while the GPU is powered */
 		dev_warn(apple->dev, "GPU MMU fault: pending %#x, status %#x, info %#010x%08x\n",
@@ -1469,19 +1500,7 @@ static int pvr_apple_restart(struct pvr_apple *apple)
 			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_STATUS),
 			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_INFO + 4),
 			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_INFO));
-		apple->booted = false;
-		perr = pvr_apple_request_power_state(apple, 0);
-		/*
-		 * A hung firmware may not answer RTKit's shutdown: then RTKit is
-		 * reset by hand (apple_rtkit_shutdown() re-initializes it only
-		 * when the firmware acknowledged), as x-droid's gfx-kf restart
-		 * does.
-		 */
-		if (apple_rtkit_is_running(apple->rtk) && !apple_rtkit_is_crashed(apple->rtk))
-			serr = apple_rtkit_shutdown(apple->rtk);
-		if (serr)
-			apple_rtkit_reinit(apple->rtk);
-		pvr_apple_stop(apple);
+		pvr_apple_fw_stop(apple, &perr, &serr);
 		dev_warn(apple->dev, "GFX firmware stopped: Fender state 0 %d, RTKit shutdown %d\n",
 			 perr, serr);
 	}
@@ -1586,19 +1605,25 @@ void pvr_apple_shutdown(struct pvr_device *pvr_dev)
 	}
 	mutex_lock(&apple->job_lock);
 	apple->wedged = true;
-	if (apple->booted) {
-		apple->booted = false;
-		pvr_apple_request_power_state(apple, 0);
-		apple_rtkit_shutdown(apple->rtk);
-		pvr_apple_stop(apple);
-	}
+	if (apple->booted)
+		pvr_apple_fw_stop(apple, NULL, NULL);
 	mutex_unlock(&apple->job_lock);
 	dev_info(apple->dev, "GFX firmware stopped for shutdown\n");
 }
 
+/*
+ * The driver goes away (rmmod; sysfs unbind is not offered, see pvr_drv.c):
+ * no client is left, since every open file, mapping and exported buffer
+ * holds the module. The firmware is stopped as for a kexec, so the next
+ * probe (the module loaded again) boots it from a clean image, and the
+ * runtime PM reference taken at init is dropped. The devm resources (RTKit,
+ * window, heap, devfreq) go after this, in the device's unbind cleanup.
+ */
 void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
 {
 	struct pvr_apple *apple = pvr_dev->apple;
+	int perr = 0, serr = 0;
+	bool was_booted;
 
 	if (apple->cube) {
 		kthread_stop(apple->cube);
@@ -1609,15 +1634,19 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
 		drm_sched_fini(&apple->sched);
 		apple->sched_ready = false;
 	}
+	mutex_lock(&apple->job_lock);
+	apple->wedged = true;		/* nothing reaches the firmware any more */
+	apple->base_job = false;
+	was_booted = apple->booted;
+	if (was_booted)
+		pvr_apple_fw_stop(apple, &perr, &serr);
+	mutex_unlock(&apple->job_lock);
+	if (was_booted)
+		dev_info(apple->dev, "GFX firmware stopped: Fender state 0 %d, RTKit shutdown %d\n",
+			 perr, serr);
 	if (apple->initialized) {
 		pm_runtime_put_noidle(apple->dev);
 		apple->initialized = false;
-	}
-	if (apple->booted) {
-		pvr_apple_request_power_state(apple, 0);
-		apple_rtkit_shutdown(apple->rtk);
-		pvr_apple_stop(apple);
-		apple->booted = false;
 	}
 	/* the GPU is stopped: its mappings can go */
 	pvr_apple_unmap_runs(apple);
