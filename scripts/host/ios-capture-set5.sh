@@ -7,7 +7,7 @@
 # - mrtu4 (4x RGBA32Uint, 64 bytes per pixel), mrtf2 (2x RGBA32Float), mrt8
 #   (8x RGBA8): wider tile pixels and eight targets (tile size, tiler and
 #   3D registers against set 4's mrt/mrt4).
-# - msaa4-d (4 samples with a 4-sample Depth32Float), msaa4-ds (with
+# - msaa2 (2 samples, against set 4's msaa4), msaa4-d (4 samples with a 4-sample Depth32Float), msaa4-ds (with
 #   Depth32Float_Stencil8): multisampled depth and stencil (fbo.msaa).
 # - zs-sep: Depth32Float with a separate Stencil8 texture (GL's separate
 #   depth and stencil renderbuffers).
@@ -29,6 +29,7 @@ run() {
 run mrtu4 64 64 --mrtu4 --all
 run mrtf2 64 64 --mrtf2 --all
 run mrt8 64 64 --mrt8 --all
+run msaa2 64 64 --msaa 2 --all
 run msaa4-d 64 64 --msaa 4 --depth d32 --all
 run msaa4-ds 64 64 --msaa 4 --depth d32s8 --all
 run zs-sep 64 64 --draw --depth d32 --stencil-sep --all
