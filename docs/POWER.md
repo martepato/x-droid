@@ -566,6 +566,58 @@ the timers keep running in the s2idle loop, so the system resumes by
 itself after N seconds, with no button press. The serial console stays
 (uart0 kept on, `no_console_suspend` on the command line).
 
+## s2idle on the phone (2026-11-28)
+
+The build-machine images with kernel patches 0017-0019, ROBUSTNESS's GPU
+module (0060-0063 with 0070/0071), display off. Suspend was entered by
+writing `mem` to `/sys/power/state` from a detached script (with no
+`wakeup_count` written, Android's wakelocks do not stop that write), and
+the test module `pw-s2wake` woke the phone after a fixed time: without a
+cpuidle driver the timers keep running in the s2idle loop, so its
+hrtimer calls `pm_system_wakeup()` on time, with no button press.
+
+1. **First attempt: aborted.** brcmfmac's PCIe suspend timed out entering
+   D3 (`brcmf_pcie_pm_enter_D3: Timeout on response for entering D3
+   substate`, -5), so the PM core resumed everything after 2.6 s:
+   `suspend_stats` fail 1, `last_failed_dev` `0000:01:00.0`, step
+   `suspend`. The phone carried on; nothing else complained.
+2. **With the Wi-Fi driver removed** (`svc wifi disable`, `rmmod
+   brcmfmac_wcc brcmfmac`): **suspended and resumed.** 15 s in s2idle,
+   the timer fired once, `suspend_stats` success 1. On the way NVMe shut
+   its controller down (`NVMe shutdown start`, `saveCtx` 45 ms) and booted
+   ANS again on resume (`RTKit: Initializing`, "boot mode normal"), dwc2
+   suspended and resumed the gadget and re-enumerated (adb gone for about
+   15 s, back by itself), the GPU stayed powered down through it and its
+   next job woke it in 11.7 ms (`gles-test suite` identical). After
+   `keyevent 224` the lock screen drew normally; SurfaceFlinger, the
+   display pipe and the backlight came back as before.
+3. **A 60 s s2idle, measured** through the battery's charge counter
+   (`charge_counter`, which falls by the current in mA each second:
+   18907 in 60 s awake, display off, GPU powered down, = 315 mA, matching
+   `current_now`): 14236 in 60.2 s suspended = **237 mA**, against 315 mA
+   awake and idle. The phone resumed again (success 2).
+
+The Wi-Fi driver went back in afterwards (`modprobe brcmfmac_wcc`, Wi-Fi
+on, firmware loaded).
+
+**What blocks real savings:**
+- **Wi-Fi:** brcmfmac's D3 entry times out on the BCM4357, which aborts
+  every suspend while the driver is bound. Unknown yet: whether the
+  firmware wants another handshake (Apple's driver) or the host its
+  D3hot sequence.
+- **The CPUs:** s2idle saves only 25% (237 against 315 mA) because every
+  core still sits in a clock-gated WFI: without the power-down idle state
+  and its IORVBAR resume path (plan item 1) the A11 never power-gates a
+  core or a cluster, asleep or not. An iPhone asleep draws a few tens of
+  mA, in suspend-to-RAM.
+- **What stays on in s2idle** by 0019 (the display pipe, PMP, SMC, USB)
+  and the SoC/DRAM performance states nobody lowers (plan item 4).
+- **Android:** `suspend_blocker` (mainline/generic) still holds its
+  wakelock, and nothing wakes the phone for alarms (no RTC driver). With
+  Wi-Fi fixed and a wake source for alarms, dropping `suspend_blocker` on
+  D221 would let Android autosuspend; the power button already wakes it
+  (macsmc-input) and 0018 delivers the press.
+
 ## Plan, by expected gain
 
 1. **CPU idle**, in steps that each stand alone:
@@ -603,6 +655,7 @@ itself after N seconds, with no button press. The serial console stays
 2. **The GPU off when idle**: Fender state 0 after a short idle, back up
    before the next job (Orchard's notes: the A10 firmware still answers in
    state 0). A driver change, like devfreq (phase-1 patch 0054).
-3. **System suspend**: once the drivers survive it and a wake source works
-   (the power button), drop `suspend_blocker` on D221.
+3. **System suspend**: s2idle works on the phone with the Wi-Fi driver
+   removed (237 against 315 mA, above). Next: brcmfmac's D3 entry, an
+   alarm wake source (the SMC's RTC), then drop `suspend_blocker` on D221.
 4. **The memory and SoC performance state**: from iOS's PMGR driver.
