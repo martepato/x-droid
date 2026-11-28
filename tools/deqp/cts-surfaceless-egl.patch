@@ -9,13 +9,13 @@
  #include "eglwEnums.hpp"
  #include "eglwLibrary.hpp"
  #include "gluPlatform.hpp"
-@@ -183,11 +185,63 @@
+@@ -183,7 +185,64 @@
      de::DynamicLibrary *m_library;
  };
  
 -class Platform : public tcu::Platform, public glu::Platform
 +// x-droid: an EGL platform for the EGL module (dEQP-EGL): the surfaceless
-+// display (EGL_MESA_platform_surfaceless), pbuffers only, no native windows
++// display (EGL_MESA_platform_surfaceless, EGL_PLATFORM_SURFACELESS_MESA), pbuffers only, no native windows
 +// or pixmaps. Without it every dEQP-EGL case stopped at "EGL is not
 +// supported" (tcu::Platform::getEGLPlatform()).
 +#ifndef EGL_PLATFORM_SURFACELESS_MESA
@@ -23,13 +23,22 @@
 +#endif
 +
 +class SurfacelessDisplay : public eglu::NativeDisplay
- {
- public:
-+    static const Capability CAPABILITIES = CAPABILITY_GET_DISPLAY_PLATFORM_EXT;
++{
++public:
++    // eglGetPlatformDisplay() (EGL 1.5) first, as egluUtil's getDisplay()
++    // prefers it and requires it or the legacy call; eglGetDisplay(
++    // EGL_DEFAULT_DISPLAY) also gives the surfaceless display, Mesa's native
++    // platform when it is built without window systems
++    static const Capability CAPABILITIES = Capability(
++        CAPABILITY_GET_DISPLAY_LEGACY | CAPABILITY_GET_DISPLAY_PLATFORM | CAPABILITY_GET_DISPLAY_PLATFORM_EXT);
 +
 +    SurfacelessDisplay(void)
 +        : eglu::NativeDisplay(CAPABILITIES, EGL_PLATFORM_SURFACELESS_MESA, "EGL_MESA_platform_surfaceless")
 +    {
++    }
++    eglw::EGLNativeDisplayType getLegacyNative(void)
++    {
++        return EGL_DEFAULT_DISPLAY;
 +    }
 +    void *getPlatformNative(void)
 +    {
@@ -63,18 +72,21 @@
 +};
 +
 +class Platform : public tcu::Platform, public glu::Platform, public eglu::Platform
-+{
-+public:
+ {
+ public:
      Platform(void);
-     const glu::Platform &getGLPlatform(void) const
-+    {
-+        return *this;
-+    }
-+    const eglu::Platform &getEGLPlatform(void) const
+@@ -191,6 +250,10 @@
      {
          return *this;
      }
-@@ -251,6 +305,7 @@
++    const eglu::Platform &getEGLPlatform(void) const
++    {
++        return *this;
++    }
+     const vk::Platform &getVulkanPlatform(void) const
+     {
+         return m_vkPlatform;
+@@ -251,6 +314,7 @@
  Platform::Platform(void)
  {
      m_contextFactoryRegistry.registerFactory(new ContextFactory());

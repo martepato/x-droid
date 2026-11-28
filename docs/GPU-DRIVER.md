@@ -1921,7 +1921,15 @@ gives the target an `eglu::Platform`: one native display, the surfaceless
 one (`EGL_MESA_platform_surfaceless` through `eglGetPlatformDisplayEXT`),
 with pbuffers and no native windows or pixmaps (those cases report
 NotSupported). deqp-run.sh now stops at once when dEQP fails before any
-case runs ("FATAL ERROR"). Built and packaged; not yet run on the phone.
+case runs ("FATAL ERROR"). The first run on the phone gave 1 Pass, 155
+NotSupported (window cases) and 3633 InternalError. egluUtil's
+`getDisplay()` requires the legacy or the EGL 1.5 platform capability
+(`supportsLegacyGetDisplay || maySupportPlatformGetDisplay`, line 249),
+and the display offered only the EXT one. It now offers all three:
+`eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA)` first, and
+`eglGetDisplay(EGL_DEFAULT_DISPLAY)` as the legacy path, which is Mesa's
+native platform in a build without window systems. Not yet run on the
+phone.
 
 **Test client: `tools/deqp/gpu-hang-test.sh`** (runs on the phone, in the
 GL stack's directory). In each round:
