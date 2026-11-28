@@ -1,0 +1,43 @@
+From afddecdb86fb0fad5b162ace749c71fe1b34d373 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 10:46:52 +0100
+Subject: [PATCH] snowcastle: OpenGL ES 3.0 on the A11's GPU (D221)
+
+x-droid's Mesa driver now offers OpenGL ES 3.0 by itself (dEQP-GLES3's
+44768 must-pass cases without a version override: no failure).
+ro.opengles.version 196608 tells apps so; it was 131072 (2.0).
+---
+ device.mk | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/device.mk b/device.mk
+index 9cb7f2c..a329489 100644
+--- a/device.mk
++++ b/device.mk
+@@ -13,7 +13,7 @@ SNOWCASTLE_USE_GENERIC_INIT ?= false
+ # atomic modesetting and page flips (x-droid's A11 display driver).
+ SNOWCASTLE_DISPLAY ?= framebuffer
+ # angle: ANGLE's GLES on SwiftShader, for every device. xdroid: Mesa's
+-# GLES 2 on x-droid's GPU driver for the A11 (D221 only): it needs the GPU
++# GLES 3.0 on x-droid's GPU driver for the A11 (D221 only): it needs the GPU
+ # driver (powervr-t8015) loaded and SNOWCASTLE_DISPLAY=drm, whose buffers
+ # the GPU renders into. Vulkan stays SwiftShader's either way.
+ SNOWCASTLE_GPU ?= angle
+@@ -50,12 +50,12 @@ $(call inherit-product, device/mainline/common/mainline_common.mk)
+ # APEX
+ OVERRIDE_PRODUCT_COMPRESSED_APEX := false
+ 
+-# GPU (x-droid's driver for the A11): GLES 2.0, and SurfaceFlinger's
++# GPU (x-droid's driver for the A11): GLES 3.0, and SurfaceFlinger's
+ # RenderEngine and HWUI on GL. With SwiftShader's Vulkan installed they
+ # would pick Vulkan, which runs on the CPU.
+ ifeq ($(SNOWCASTLE_GPU),xdroid)
+ PRODUCT_VENDOR_PROPERTIES += \
+-    ro.opengles.version=131072 \
++    ro.opengles.version=196608 \
+     debug.renderengine.backend=skiaglthreaded \
+     debug.hwui.renderer=skiagl
+ endif
+-- 
+2.54.0 (Apple Git-157)
+

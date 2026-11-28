@@ -1154,8 +1154,9 @@ the implementation, or where our precision differs:
 - `XD_DEBUG=trace` prints each clear, draw and pass;
 - `XD_DUMP_PASSES=DIR` writes each pass's colour target;
 - `XD_RA_DEBUG=1` prints what is live where register allocation fails;
-- `MESA_GLSL=dump` prints the GLSL of each shader (the shader cache is
-  off, so `MESA_SHADER_DUMP_PATH` does nothing in this build).
+- `MESA_GLSL=dump` prints the GLSL of each shader (since `0111` the
+  phone build has the shader cache: a shader from the cache prints no
+  GLSL IR; `MESA_SHADER_CACHE_DISABLE=true` for a full dump).
 
 **Regressions after the Skia work:**
 - every gles-test suite passes (the new cases are listed in each patch);
@@ -1455,17 +1456,53 @@ for it, Mesa's check does not).
   - **Multisampled blending, sample coverage and alpha to coverage:**
     each sample read, blended and stored with its own mask.
   - No multisampled 32-bit float targets (no K resolves them).
-- **Not supported, legitimately:** 8 samples (the hardware has 2 and 4),
-  separate depth and stencil buffers (gallium has one depth-stencil
-  attachment), the default framebuffer's multisampling (dEQP's config has
-  none), transform_feedback.array_element (beyond ES 3.0's minimum of 16
-  attributes), multiview. **program_binary** needs Mesa's shader cache,
-  which this test build lacks (it needs zlib); the Android build has it.
+- **Not supported, legitimately:** 8 samples (the hardware has 2 and 4,
+  as Metal's A11), separate depth and stencil buffers (gallium has one
+  depth-stencil attachment), transform_feedback.array_element (more than
+  16 vertex attributes: Mesa's limit for every driver), multiview, 32-bit
+  float multisampling (no K resolves it), EXT_debug_marker (not in Mesa).
+  dEQP skips its fbo.blit cases in a multisampled config by design.
 - Hardware facts for the rest, from Apple's Metal driver: `docs/G10-GLES3-FACTS.md`.
 
-Testing before ES 3.0 is complete: `MESA_GLES_VERSION_OVERRIDE=3.0` and
-`MESA_GLSL_VERSION_OVERRIDE` make an ES 3 context anyway, so dEQP-GLES3's
-groups for each feature can run as it lands.
+**OpenGL ES 3.0 without the override (2026-11-28, Mesa `0111`-`0114`,
+kernel `0059` pending):** the driver now reports "OpenGL ES 3.0" and
+"GLSL ES 3.00" by itself (`0111`: GLSL feature levels 130/300 and
+fragment-shader texture LOD were the last items of Mesa's list); every
+run before used `MESA_GLES_VERSION_OVERRIDE=3.0`, which Android's apps do
+not set (snowcastle 0017: `ro.opengles.version` 196608). The phone build
+has the shader cache now (zlib from dEQP's copy, `build-mesa-phone.sh`).
+Everything without the override, on the build-machine kernel (0057):
+
+| suite | pass | fail | crash | not supported | warnings |
+| --- | --- | --- | --- | --- | --- |
+| dEQP-GLES3 (44768) | 44569 | 0 | 0 | 183 | 11 quality, 5 compatibility |
+| dEQP-GLES2 (17165) | 17051 | 0 | 0 | 110 | 4 quality |
+| multisample cases in a 4x config (16 + 16) | 32 | 0 | 0 | 0 | |
+| gles-test (13 suites) | all | | | | |
+
+- program_binary 22/22 with the shader cache; GLES2's six cube-map
+  failures are gone (an ES 3 context filters across faces, as they
+  expect); EXT_clip_control (`0112`: z left in the hardware's 0..w, part
+  of the vertex variant key) 8/8; EXT_multisampled_render_to_texture
+  (`0112`: a pass takes the surface's samples) 1/1, and gles-test `msrtt`:
+  an edge drawn into such a texture equals a resolved 4-sample
+  renderbuffer's.
+- **Skia's GMs** (945 GPU images, one round, no crash or hang) against
+  softpipe found two driver bugs:
+  - anisomips: CPU mipmaps read the base level while a submitted render
+    still wrote it (30-38% wrong, different each run). `0113` waits:
+    identical to softpipe.
+  - With multisampling available Skia draws small paths through a 4x R8
+    atlas (stencil, then cover). Atlases of one-pixel round caps came out
+    empty (zero_length_paths_dbl_aa: red cells, "missing geometry").
+    gles-test `mswedge` reproduces it: four wedges of a circle of radius
+    0.55 around a pixel centre leave the pixel clear at 4 samples, set at
+    1; `msspos` measures the sample positions as GL's standard ones. The
+    tiler's `0x10138` was 0, where iOS's 4-sample tiler command has the
+    positions (`eaa26e26`): kernel `0059`, to be checked on the GPU with
+    the next build (a Mac-built module is refused by the build's kernel).
+  - The other GMs that differ from softpipe (16) are Skia's MSAA paths:
+    with MSRTT hidden they equal the last ES 2 run pixel for pixel.
 
 ## Stages, each checked on the phone
 

@@ -176,15 +176,38 @@ fi
 log "Mesa's GL stack (EGL surfaceless, GLES2, the xdroid gallium driver; shared)"
 export PATH="/opt/homebrew/opt/bison/bin:$PATH"
 G=.cache/mesa-lineage/build-gl
+# zlib for the shader cache (program binaries: dEQP-GLES3's program_binary
+# cases): dEQP's copy when it is there, else Mesa's zlib.wrap downloads it
+Z=.cache/mesa-lineage/src/subprojects/zlib-1.3.1
+if [ ! -f "$Z/meson.build" ] && [ -f .cache/deqp/src/external/zlib/src/zlib.h ]; then
+  mkdir -p "$Z"
+  cp .cache/deqp/src/external/zlib/src/*.[ch] "$Z/"
+  cat > "$Z/meson.build" <<'ZEOF'
+# zlib from dEQP's copy (x-droid: the musl test build's shader cache)
+project('zlib', 'c')
+zlib = static_library('z',
+  'adler32.c', 'compress.c', 'crc32.c', 'deflate.c', 'gzclose.c', 'gzlib.c',
+  'gzread.c', 'gzwrite.c', 'infback.c', 'inffast.c', 'inflate.c', 'inftrees.c',
+  'trees.c', 'uncompr.c', 'zutil.c',
+  c_args : ['-DHAVE_UNISTD_H', '-DHAVE_STDARG_H', '-w'], pic : true)
+zlib_dep = declare_dependency(link_with : zlib, include_directories : include_directories('.'))
+meson.override_dependency('zlib', zlib_dep)
+ZEOF
+fi
 if [ ! -f "$G/build.ninja" ]; then
   meson setup "$G" .cache/mesa-lineage/src --cross-file "$S/aarch64-musl-dyn.cross" \
     -Dbuildtype=debugoptimized -Dgallium-drivers=xdroid -Dvulkan-drivers= -Dplatforms= \
     -Degl=enabled -Dgles2=enabled -Dgles1=disabled -Dopengl=true -Dglx=disabled -Dgbm=disabled \
-    -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dzlib=disabled -Dzstd=disabled \
-    -Dexpat=disabled -Dxmlconfig=disabled -Dshader-cache=disabled -Dallow-fallback-for=libdrm \
+    -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dzlib=enabled -Dzstd=disabled \
+    -Dexpat=disabled -Dxmlconfig=disabled -Dshader-cache=enabled -Dallow-fallback-for=libdrm \
     -Dlibdrm:intel=disabled -Dlibdrm:radeon=disabled -Dlibdrm:amdgpu=disabled \
     -Dlibdrm:nouveau=disabled -Dlibdrm:vmwgfx=disabled -Dlibdrm:tests=false \
     -Dlibdrm:man-pages=disabled -Dlibdrm:valgrind=disabled -Dlibdrm:cairo-tests=disabled >/dev/null
+elif python3 -c 'import json, sys
+sys.exit(not any(o["name"] == "shader-cache" and o["value"] == "disabled"
+                 for o in json.load(open(sys.argv[1]))))' "$G/meson-info/intro-buildoptions.json" 2>/dev/null; then
+  # a build directory from before the shader cache
+  meson configure "$G" -Dzlib=enabled -Dshader-cache=enabled >/dev/null
 fi
 ninja -C "$G" >/dev/null
 "$S/cc-aarch64-musl-dyn" -O2 -g -Wall -I.cache/mesa-lineage/src/include -o "$G/gles-test" \

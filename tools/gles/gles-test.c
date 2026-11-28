@@ -2697,6 +2697,332 @@ static int msaa_zs_layout(void)
    return 0;
 }
 
+/*
+ * msrtt: EXT_multisampled_render_to_texture against a multisampled
+ * renderbuffer. One triangle (white on black) into a 64x64 RGBA8 texture
+ * attached with glFramebufferTexture2DMultisampleEXT at 4 samples, and into
+ * a 4-sample renderbuffer resolved by glBlitFramebuffer: both images must be
+ * the same, and pixels along the edge must be partly covered (neither 0 nor
+ * 255), which a single-sampled draw never gives.
+ */
+static int msrtt_check(void)
+{
+   typedef void (*fbt_ms_fn)(GLenum, GLenum, GLenum, GLuint, GLint, GLsizei);
+   typedef void (*rb_ms_fn)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+   typedef void (*blit_fn)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield,
+                           GLenum);
+   fbt_ms_fn fbt_ms = (fbt_ms_fn)eglGetProcAddress("glFramebufferTexture2DMultisampleEXT");
+   rb_ms_fn rb_ms = (rb_ms_fn)eglGetProcAddress("glRenderbufferStorageMultisample");
+   blit_fn blit = (blit_fn)eglGetProcAddress("glBlitFramebuffer");
+   const int S = 64;
+   static unsigned char a[64 * 64 * 4], b[64 * 64 * 4];
+   if (!fbt_ms || !rb_ms || !blit) {
+      printf("msrtt: entry points missing\n");
+      return 1;
+   }
+   GLuint p = uni_prog("attribute vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n",
+                       "precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }\n");
+   const float tri[] = { -0.9f, -0.8f, 0.85f, -0.3f, -0.2f, 0.9f };
+   GLuint fb[3], tex[2], rb;
+   glGenFramebuffers(3, fb);
+   glGenTextures(2, tex);
+   glGenRenderbuffers(1, &rb);
+   for (int i = 0; i < 2; ++i) {
+      glBindTexture(GL_TEXTURE_2D, tex[i]);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   }
+   /* fb[0]: the texture rendered at 4 samples */
+   glBindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+   fbt_ms(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0, 4);
+   GLint got = 0;
+   glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                         0x8D6C /* TEXTURE_SAMPLES_EXT */, &got);
+   printf("msrtt: status %#x, samples %d\n", glCheckFramebufferStatus(GL_FRAMEBUFFER), got);
+   /* fb[1]: a 4-sample renderbuffer, resolved into fb[2]'s texture */
+   glBindRenderbuffer(GL_RENDERBUFFER, rb);
+   rb_ms(GL_RENDERBUFFER, 4, 0x8058 /* RGBA8 */, S, S);
+   glBindFramebuffer(GL_FRAMEBUFFER, fb[1]);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+   glBindFramebuffer(GL_FRAMEBUFFER, fb[2]);
+   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0);
+   glUseProgram(p);
+   glViewport(0, 0, S, S);
+   glEnableVertexAttribArray(0);
+   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, tri);
+   for (int i = 0; i < 2; ++i) {
+      glBindFramebuffer(GL_FRAMEBUFFER, fb[i]);
+      glClearColor(0, 0, 0, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   glBindFramebuffer(0x8CA8 /* READ */, fb[1]);
+   glBindFramebuffer(0x8CA9 /* DRAW */, fb[2]);
+   blit(0, 0, S, S, 0, 0, S, S, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+   glBindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+   glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, a);
+   glBindFramebuffer(GL_FRAMEBUFFER, fb[2]);
+   glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, b);
+   int diff = 0, partial = 0, lit = 0, worst = 0;
+   for (int i = 0; i < S * S; ++i) {
+      const int d = abs(a[4 * i] - b[4 * i]);
+      diff += d > 1;
+      worst = d > worst ? d : worst;
+      partial += a[4 * i] > 0 && a[4 * i] < 255;
+      lit += a[4 * i] == 255;
+   }
+   const int ok = diff == 0 && partial > 0 && lit > 0 && glGetError() == GL_NO_ERROR;
+   printf("msrtt: against a resolved 4-sample renderbuffer %-8s (%d pixels differ, worst %d; "
+          "%d lit, %d partly covered)\n", ok ? "same" : "WRONG", diff, worst, lit, partial);
+   return !ok;
+}
+
+/*
+ * msstencil: stencil-then-cover (Skia's atlas path renderer draws its
+ * masks so) at 4 samples against 1. A hexagram's two triangles invert the
+ * stencil (even-odd: the six points set, the middle clear), then a quad
+ * covers where the stencil is set. Colour RGBA8 or R8, stencil
+ * STENCIL_INDEX8 or DEPTH24_STENCIL8, resolved by glBlitFramebuffer; a
+ * pixel that is on in one and off in the other (difference over 200)
+ * is wrong, edges may differ by coverage.
+ */
+static int msstencil_check(void)
+{
+   typedef void (*rb_ms_fn)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+   typedef void (*blit_fn)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield,
+                           GLenum);
+   rb_ms_fn rb_ms = (rb_ms_fn)eglGetProcAddress("glRenderbufferStorageMultisample");
+   blit_fn blit = (blit_fn)eglGetProcAddress("glBlitFramebuffer");
+   const int S = 64;
+   static unsigned char img[2][64 * 64 * 4];
+   const GLenum colors[] = { 0x8058 /* RGBA8 */, 0x8229 /* R8 */ };
+   const GLenum stencils[] = { 0x8D48 /* STENCIL_INDEX8 */, 0x88F0 /* DEPTH24_STENCIL8 */ };
+   const char *cname[] = { "RGBA8", "R8" }, *sname[] = { "S8", "D24S8" };
+   int fails = 0;
+   GLuint p = uni_prog("attribute vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n",
+                       "precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }\n");
+   const float hex[] = { 0.0f, 0.9f, -0.8f, -0.5f, 0.8f, -0.5f,
+                         0.0f, -0.9f, 0.8f, 0.5f, -0.8f, 0.5f };
+   const float quad[] = { -1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1 };
+   glUseProgram(p);
+   glViewport(0, 0, S, S);
+   glEnableVertexAttribArray(0);
+   for (int ci = 0; ci < 2; ++ci)
+   for (int si = 0; si < 2; ++si) {
+      for (int k = 0; k < 2; ++k) {
+         const int samples = k ? 4 : 0;
+         GLuint fb[2], rb[2], tex;
+         glGenFramebuffers(2, fb);
+         glGenRenderbuffers(2, rb);
+         glGenTextures(1, &tex);
+         glBindRenderbuffer(GL_RENDERBUFFER, rb[0]);
+         rb_ms(GL_RENDERBUFFER, samples, colors[ci], S, S);
+         glBindRenderbuffer(GL_RENDERBUFFER, rb[1]);
+         rb_ms(GL_RENDERBUFFER, samples, stencils[si], S, S);
+         glBindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[0]);
+         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+         if (si)
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+         const GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+         glClearColor(0, 0, 0, 0);
+         glClearStencil(0);
+         glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+         glEnable(GL_STENCIL_TEST);
+         glStencilFunc(GL_ALWAYS, 0, 0xff);
+         glStencilOp(GL_KEEP, GL_KEEP, GL_INVERT);
+         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, hex);
+         glDrawArrays(GL_TRIANGLES, 0, 6);
+         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         glStencilFunc(GL_NOTEQUAL, 0, 0xff);
+         glStencilOp(GL_KEEP, GL_KEEP, GL_ZERO);
+         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+         glDrawArrays(GL_TRIANGLES, 0, 6);
+         glDisable(GL_STENCIL_TEST);
+         /* resolve (or copy) into an RGBA8 texture and read that */
+         glBindTexture(GL_TEXTURE_2D, tex);
+         glTexImage2D(GL_TEXTURE_2D, 0, ci ? 0x8229 : GL_RGBA, S, S, 0, ci ? 0x1903 : GL_RGBA,
+                      GL_UNSIGNED_BYTE, NULL);
+         glBindFramebuffer(GL_FRAMEBUFFER, fb[1]);
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+         glBindFramebuffer(0x8CA8, fb[0]);
+         glBindFramebuffer(0x8CA9, fb[1]);
+         blit(0, 0, S, S, 0, 0, S, S, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+         glBindFramebuffer(GL_FRAMEBUFFER, fb[1]);
+         glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, img[k]);
+         if (st != GL_FRAMEBUFFER_COMPLETE)
+            printf("msstencil: %s %s %d samples: status %#x\n", cname[ci], sname[si], samples, st);
+         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         glDeleteFramebuffers(2, fb);
+         glDeleteRenderbuffers(2, rb);
+         glDeleteTextures(1, &tex);
+      }
+      int wrong = 0, on = 0, partial = 0;
+      for (int i = 0; i < S * S; ++i) {
+         wrong += abs(img[0][4 * i] - img[1][4 * i]) > 200;
+         on += img[0][4 * i] == 255;
+         partial += img[1][4 * i] > 0 && img[1][4 * i] < 255;
+      }
+      const int ok = !wrong && on > 0 && partial > 0;
+      fails += !ok;
+      printf("msstencil: %-5s %-5s 4 samples against 1 %-6s (%d pixels wrong, %d on, %d partly "
+             "covered; GL error %#x)\n", cname[ci], sname[si], ok ? "same" : "WRONG", wrong, on,
+             partial, glGetError());
+   }
+   return fails != 0;
+}
+
+/*
+ * mswedge: Skia's atlas mask of a round cap 1.1 pixels wide (zero-length
+ * paths GM): four wedges from the pixel centre (1.5, 1.5) of a 64x16 R8
+ * target to a circle of radius 0.55 (the wedges' shared corner is the
+ * pixel centre itself), stencilled with wrapping increments (front) and
+ * decrements (back), then the circle's bounding box covered where the
+ * stencil is not 0. At 4 samples each sample lies in one wedge: the pixel
+ * must come out set. Prints the pixel at 1 and 4 samples.
+ */
+static int mswedge_check(void)
+{
+   typedef void (*rb_ms_fn)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+   typedef void (*blit_fn)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield,
+                           GLenum);
+   rb_ms_fn rb_ms = (rb_ms_fn)eglGetProcAddress("glRenderbufferStorageMultisample");
+   blit_fn blit = (blit_fn)eglGetProcAddress("glBlitFramebuffer");
+   const int AW = 64, AH = 16;
+   static unsigned char px[64 * 16 * 4];
+   int ret = 0;
+   GLuint p = uni_prog("attribute vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos / vec2(32.0, 8.0) - 1.0, 0.0, 1.0); }\n",
+                       "precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }\n");
+   const float c = getenv("MSW_C") ? atof(getenv("MSW_C")) : 1.5f;
+   const float r = getenv("MSW_R") ? atof(getenv("MSW_R")) : 0.55f;
+   const int mode = getenv("MSW_MODE") ? atoi(getenv("MSW_MODE")) : 0; /* 1 invert, 2 colour */
+   /* fan point, p0, p2 of each quarter (as Skia's resolve level 0 wedges) */
+   const float wedges[] = { c, c, c + r, c, c, c + r,   c, c, c, c + r, c - r, c,
+                            c, c, c - r, c, c, c - r,   c, c, c, c - r, c + r, c };
+   const float cover[] = { c - r, c - r, c + r, c - r, c - r, c + r,
+                           c + r, c - r, c + r, c + r, c - r, c + r };
+   glUseProgram(p);
+   glEnableVertexAttribArray(0);
+   for (int k = 0; k < 2; ++k) {
+      const int samples = k ? 4 : 0;
+      GLuint fb[2], rb[2], tex;
+      glGenFramebuffers(2, fb);
+      glGenRenderbuffers(2, rb);
+      glGenTextures(1, &tex);
+      glBindRenderbuffer(GL_RENDERBUFFER, rb[0]);
+      rb_ms(GL_RENDERBUFFER, samples, 0x8229 /* R8 */, AW, AH);
+      glBindRenderbuffer(GL_RENDERBUFFER, rb[1]);
+      rb_ms(GL_RENDERBUFFER, samples, 0x88F0 /* DEPTH24_STENCIL8 */, AW, AH);
+      glBindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[0]);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+      glViewport(0, 0, AW, AH);
+      glClearColor(0, 0, 0, 0);
+      glClearStencil(0);
+      glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+      if (mode == 2) {
+         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, wedges);
+         glDrawArrays(GL_TRIANGLES, 0, 12);
+      } else {
+         glEnable(GL_STENCIL_TEST);
+         glStencilFunc(GL_ALWAYS, 0, 0xff);
+         if (mode == 1) {
+            glStencilOp(GL_KEEP, GL_KEEP, GL_INVERT);
+         } else {
+            glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, 0x8507 /* INCR_WRAP */);
+            glStencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, 0x8508 /* DECR_WRAP */);
+         }
+         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, wedges);
+         glDrawArrays(GL_TRIANGLES, 0, 12);
+         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         glStencilFunc(GL_NOTEQUAL, 0, 0xff);
+         glStencilOp(GL_KEEP, GL_KEEP, GL_ZERO);
+         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, cover);
+         glDrawArrays(GL_TRIANGLES, 0, 6);
+         glDisable(GL_STENCIL_TEST);
+      }
+      glBindTexture(GL_TEXTURE_2D, tex);
+      glTexImage2D(GL_TEXTURE_2D, 0, 0x8229, AW, AH, 0, 0x1903, GL_UNSIGNED_BYTE, NULL);
+      glBindFramebuffer(GL_FRAMEBUFFER, fb[1]);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+      glBindFramebuffer(0x8CA8, fb[0]);
+      glBindFramebuffer(0x8CA9, fb[1]);
+      blit(0, 0, AW, AH, 0, 0, AW, AH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+      glBindFramebuffer(GL_FRAMEBUFFER, fb[1]);
+      glReadPixels(0, 0, AW, AH, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      int lit = 0;
+      for (int i = 0; i < AW * AH; ++i)
+         lit += px[4 * i] != 0;
+      printf("mswedge: %d samples: pixel (1,1) %3u, %d pixels set (GL error %#x)\n", samples,
+             px[4 * (AW + 1)], lit, glGetError());
+      if (samples && !px[4 * (AW + 1)])
+         ret = 1;
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      glDeleteFramebuffers(2, fb);
+      glDeleteRenderbuffers(2, rb);
+      glDeleteTextures(1, &tex);
+   }
+   return ret;
+}
+
+/*
+ * msspos: where the 4 samples of a pixel are. A rectangle from the left
+ * edge to x = 1 + t/16 (then from the bottom to y = 1 + t/16) drawn into a
+ * 4-sample RGBA8 renderbuffer, resolved; pixel (1,1)'s value counts the
+ * samples left of (below) the edge. The steps give the samples' x and y in
+ * 16ths of a pixel (GL's standard positions: 2, 6, 10, 14).
+ */
+static int msspos_check(void)
+{
+   typedef void (*rb_ms_fn)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+   typedef void (*blit_fn)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield,
+                           GLenum);
+   rb_ms_fn rb_ms = (rb_ms_fn)eglGetProcAddress("glRenderbufferStorageMultisample");
+   blit_fn blit = (blit_fn)eglGetProcAddress("glBlitFramebuffer");
+   const int S = 16;
+   unsigned char px[16 * 16 * 4];
+   GLuint p = uni_prog("attribute vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos / 8.0 - 1.0, 0.0, 1.0); }\n",
+                       "precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }\n");
+   GLuint fb[2], rb, tex;
+   glGenFramebuffers(2, fb);
+   glGenRenderbuffers(1, &rb);
+   glGenTextures(1, &tex);
+   glBindRenderbuffer(GL_RENDERBUFFER, rb);
+   rb_ms(GL_RENDERBUFFER, 4, 0x8058, S, S);
+   glBindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+   glBindTexture(GL_TEXTURE_2D, tex);
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glBindFramebuffer(GL_FRAMEBUFFER, fb[1]);
+   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+   glUseProgram(p);
+   glViewport(0, 0, S, S);
+   glEnableVertexAttribArray(0);
+   for (int axis = 0; axis < 2; ++axis) {
+      printf("msspos: %s:", axis ? "y" : "x");
+      for (int t = 0; t <= 16; ++t) {
+         const float e = 1.0f + t / 16.0f;
+         const float q[] = { 0, 0, axis ? 16 : e, 0, 0, axis ? e : 16,
+                             axis ? 16 : e, 0, axis ? 16 : e, axis ? e : 16, 0, axis ? e : 16 };
+         glBindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+         glClearColor(0, 0, 0, 0);
+         glClear(GL_COLOR_BUFFER_BIT);
+         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, q);
+         glDrawArrays(GL_TRIANGLES, 0, 6);
+         glBindFramebuffer(0x8CA8, fb[0]);
+         glBindFramebuffer(0x8CA9, fb[1]);
+         blit(0, 0, S, S, 0, 0, S, S, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+         glBindFramebuffer(GL_FRAMEBUFFER, fb[1]);
+         glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, px);
+         printf(" %d", (px[4 * (S + 1)] * 4 + 127) / 255);
+      }
+      printf("\n");
+   }
+   return 0;
+}
+
 static int rtformat_suite(void)
 {
    tex_storage_fn storage = (tex_storage_fn)eglGetProcAddress("glTexStorage2D");
@@ -5398,12 +5724,16 @@ int main(int argc, char **argv)
    int querying = argc > 1 && !strcmp(argv[1], "queries");
    int rtformatting = argc > 1 && !strcmp(argv[1], "rtformats");
    int msaazs = argc > 1 && !strcmp(argv[1], "msaazs");
+   int msrtt = argc > 1 && !strcmp(argv[1], "msrtt");
+   int msstencil = argc > 1 && !strcmp(argv[1], "msstencil");
+   int mswedge = argc > 1 && !strcmp(argv[1], "mswedge");
+   int msspos = argc > 1 && !strcmp(argv[1], "msspos");
    int cubing = argc > 3 && !strcmp(argv[1], "cube");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
    if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling && !priming &&
                     !scissoring && !offsetting && !uniforming && !scshot &&
-                    !builtining && !pointing && !limiting && !cubing && !querying && !rtformatting && !msaazs &&
+                    !builtining && !pointing && !limiting && !cubing && !querying && !rtformatting && !msaazs && !msrtt && !msstencil && !mswedge && !msspos &&
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
@@ -5480,6 +5810,14 @@ int main(int argc, char **argv)
       return rtformat_suite();
    if (msaazs)
       return msaa_zs_layout();
+   if (msrtt)
+      return msrtt_check();
+   if (msstencil)
+      return msstencil_check();
+   if (mswedge)
+      return mswedge_check();
+   if (msspos)
+      return msspos_check();
    if (cubing)
       return cube_check(atoi(argv[2]), argv[3], argc > 4 && strstr(argv[4], "highp") != NULL,
                         argc > 4 && strstr(argv[4], "computed") != NULL,

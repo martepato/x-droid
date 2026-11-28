@@ -9,7 +9,8 @@
 # process (status Crash). After a render job failed, the kernel refuses that
 # process every later job (a client that hung the GPU): the run then stops
 # at the case that hung, marks it GpuHang and restarts after it. Results go
-# to OUTDIR/results.txt as "case status" lines.
+# to OUTDIR/results.txt as "case status" lines. DEQP_CONFIG names another
+# EGL config (rgba8888d24s8ms4: 4x multisampled default framebuffer).
 set -u
 LIST=$1; OUT=${2:-/tmp/deqp-out}
 mkdir -p "$OUT"; : > "$OUT/results.txt"
@@ -31,7 +32,7 @@ while [ -s "$OUT/remaining.txt" ]; do
   rm -f "$OUT/log.qpa"
   # stderr through a watcher: the first failed render job ends the process
   $LOADER $DEQP --deqp-caselist-file="$OUT/remaining.txt" --deqp-log-filename="$OUT/log.qpa" \
-    --deqp-surface-type=pbuffer --deqp-gl-config-name=rgba8888d24s8ms0 \
+    --deqp-surface-type=pbuffer --deqp-gl-config-name=${DEQP_CONFIG:-rgba8888d24s8ms0} \
     --deqp-surface-width=256 --deqp-surface-height=256 --deqp-visibility=hidden \
     --deqp-log-images=disable --deqp-log-shader-sources=disable --deqp-log-flush=enable \
     > "$OUT/stdout.txt" 2> "$OUT/stderr.txt" &

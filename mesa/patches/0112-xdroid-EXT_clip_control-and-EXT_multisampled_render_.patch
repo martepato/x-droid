@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 10:44:53 +0100
+Subject: [PATCH 112/114] xdroid: EXT_clip_control and
+ EXT_multisampled_render_to_texture
+
+Clip control (clip_halfz): GL_ZERO_TO_ONE depth is the hardware's own
+clip volume, so the vertex shader's z remap (clip_minus_one) and the
+viewport's doubled depth scale are left out; the rasterizer's
+clip_halfz is part of the vertex variant key. st/mesa handles the
+origin. dEQP-GLES2 clip_control 8/8.
+
+Multisampled render to texture (surface_sample_count): a pass takes the
+surfaces' sample counts as well as the textures'. A pass keeps only the
+resolved image between passes, which is the extension's rule. A
+single-sampled depth texture rendered multisampled (version 2) runs the
+pass at its own count. dEQP-GLES2 multisampled_render_to_texture 1/1;
+gles-test msrtt: an edge drawn into such a texture equals a resolved
+4-sample renderbuffer's, with partly covered pixels.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.h |  2 ++
+ src/gallium/drivers/xdroid/xd_draw.c    | 31 +++++++++++++++++++++----
+ src/gallium/drivers/xdroid/xd_gl.c      |  5 ++--
+ src/gallium/drivers/xdroid/xd_gl.h      |  2 ++
+ src/gallium/drivers/xdroid/xd_screen.c  |  6 +++++
+ 5 files changed, 40 insertions(+), 6 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index 1db5543..8cec4fd 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -53,6 +53,7 @@ struct xd_context {
+    bool flat_last;                  /* flat varyings from the last vertex (GL's convention) */
+    bool scissor_enable;             /* the rasterizer's scissor test */
+    bool front_ccw;                  /* GL's front faces wind counter-clockwise (st's view) */
++   bool clip_halfz;                 /* EXT_clip_control's zero-to-one depth */
+    bool sprite_upper_left;          /* gl_PointCoord's origin at the top (st's view) */
+    uint8_t line_width;              /* ISPA's line width (xd_draw.c) */
+    struct primconvert_context *primconvert; /* strips with flat varyings as lists */
+@@ -88,6 +89,7 @@ struct xd_context {
+    struct {
+       struct pipe_resource *tex;
+       unsigned level, layer;
++      unsigned samples;             /* the surface's (multisampled render to texture) */
+       enum pipe_format format;
+    } cbuf[XD_MAX_RTS];
+    unsigned nr_cbufs;
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 5c75677..ebecd3f 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -743,6 +743,7 @@ xd_create_rasterizer_state(struct pipe_context *pctx, const struct pipe_rasteriz
+    *cull |= rs->front_ccw ? 1 << 10 : 0;
+    *cull |= rs->sprite_coord_mode == PIPE_SPRITE_COORD_UPPER_LEFT ? 1 << 11 : 0;
+    *cull |= rs->rasterizer_discard ? 1 << 12 : 0;
++   *cull |= rs->clip_halfz ? 1 << 13 : 0;
+    r->offset_tri = rs->offset_tri && (rs->offset_units != 0.0f || rs->offset_scale != 0.0f);
+    /* lines: their width in ISPA bits 8-15 (iOS's 0x0f: one pixel), up to
+     * 16 pixels */
+@@ -765,6 +766,7 @@ xd_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
+    xd_context(pctx)->front_ccw = v >> 10 & 1;
+    xd_context(pctx)->sprite_upper_left = v >> 11 & 1;
+    xd_context(pctx)->rast_discard = v >> 12 & 1;
++   xd_context(pctx)->clip_halfz = v >> 13 & 1;
+    xd_context(pctx)->offset_tri = r && r->offset_tri;
+    xd_context(pctx)->line_width = r ? r->line_width : 0x0f;
+    if (r)
+@@ -961,6 +963,7 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
+       changed = (b ? fb->cbufs[i].texture : NULL) != ctx->cbuf[i].tex ||
+                 (b && (fb->cbufs[i].level != ctx->cbuf[i].level ||
+                        fb->cbufs[i].first_layer != ctx->cbuf[i].layer ||
++                       fb->cbufs[i].nr_samples != ctx->cbuf[i].samples ||
+                        fb->cbufs[i].format != ctx->cbuf[i].format));
+    }
+    if (changed)
+@@ -973,15 +976,31 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
+       pipe_resource_reference(&ctx->cbuf[i].tex, b ? fb->cbufs[i].texture : NULL);
+       ctx->cbuf[i].level = b ? fb->cbufs[i].level : 0;
+       ctx->cbuf[i].layer = b ? fb->cbufs[i].first_layer : 0;
++      ctx->cbuf[i].samples = b ? fb->cbufs[i].nr_samples : 0;
+       ctx->cbuf[i].format = b ? fb->cbufs[i].format : PIPE_FORMAT_NONE;
+       fmt[i] = ctx->cbuf[i].format;
+       if (b) {
+          nbound++;
+          last = i + 1;
+-         samples = MAX2(samples, fb->cbufs[i].texture->nr_samples);
++         /* EXT_multisampled_render_to_texture: the surface's samples on a
++          * single-sampled texture; a pass keeps only the resolved image
++          * anyway, which is that extension's rule */
++         samples = MAX2(samples, MAX2(fb->cbufs[i].texture->nr_samples, fb->cbufs[i].nr_samples));
+       }
+    }
+    ctx->nr_cbufs = nr;
++   /* a depth-stencil texture rendered multisampled (the extension's second
++    * version) has one sample stored per pixel: such passes run at that
++    * count (correct, without antialiasing) */
++   if (fb->zsbuf.texture && fb->zsbuf.nr_samples > MAX2(fb->zsbuf.texture->nr_samples, 1) &&
++       samples > MAX2(fb->zsbuf.texture->nr_samples, 1)) {
++      static bool once;
++      if (!once)
++         mesa_logw("xdroid: multisampled rendering into a single-sampled depth texture runs "
++                   "at %u sample(s)", MAX2(fb->zsbuf.texture->nr_samples, 1));
++      once = true;
++      samples = MAX2(fb->zsbuf.texture->nr_samples, 1);
++   }
+ 
+    /* the client's tile programs: the layout, with fewer samples if the
+     * tile buffer would not fit (the kernel's 32 KiB) */
+@@ -1387,6 +1406,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+       vl.index_size = info->index_size;
+       vl.points = info->mode == MESA_PRIM_POINTS;
+       vl.xfb = xfb_vpp != 0;
++      vl.halfz = ctx->clip_halfz;
+       for (unsigned i = 0; i < ctx->fs->nvarys && i < XD_GL_MAX_VARYINGS; ++i) {
+          vl.vary_kind[i] = ctx->fs->vary_kind[i];
+          vl.fs_locs |= 1ull << (ctx->fs->vary_loc[i] & 63);
+@@ -1647,11 +1667,14 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+          .ispa = { ispas[0], ispas[1] }, .ispb = { ispbs[0], ispbs[1] }, .ispctl = ispctl,
+          /* the viewport's z; for an OpenGL vertex shader, which moves z
+           * from GL's -w..w to the hardware's 0..w (xd_gl.c), offset - scale
+-          * and twice the scale */
++          * and twice the scale; under clip_halfz z stays and so does the
++          * viewport */
+          .depth = { ctx->has_viewport ? ctx->viewport.translate[2] -
+-                                           (ctx->vs->gl_nir ? ctx->viewport.scale[2] : 0.0f)
++                                           (ctx->vs->gl_nir && !ctx->clip_halfz
++                                               ? ctx->viewport.scale[2] : 0.0f)
+                                       : 0.0f,
+-                    ctx->has_viewport ? ctx->viewport.scale[2] * (ctx->vs->gl_nir ? 2.0f : 1.0f)
++                    ctx->has_viewport ? ctx->viewport.scale[2] *
++                                           (ctx->vs->gl_nir && !ctx->clip_halfz ? 2.0f : 1.0f)
+                                       : 1.0f },
+          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
+          .count = draws[i].count, .flat_last = ctx->flat_last,
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index 364a7b9..78b2091 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -585,7 +585,8 @@ drop_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+  * GL's clip volume has z from -w to w, the hardware's (as Vulkan's) from 0
+  * to w: the vertex shader's position z becomes (z + w) / 2, the draw's
+  * viewport z scale doubles and its offset loses the old scale (xd_draw.c),
+- * the same depths. GLES has no glClipControl (no clip_halfz cap).
++ * the same depths. Under EXT_clip_control's GL_ZERO_TO_ONE (the
++ * rasterizer's clip_halfz) z is left alone and the viewport kept.
+  */
+ static bool
+ clip_minus_one(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+@@ -1292,7 +1293,7 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
+             exec_node_remove(&var->node);
+       }
+    }
+-   if (nir->info.stage == MESA_SHADER_VERTEX)
++   if (nir->info.stage == MESA_SHADER_VERTEX && !(vl && vl->halfz))
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass, clip_minus_one, nir_metadata_control_flow,
+                NULL);
+    /* a point draw: the size after the varyings (as Mesa's PowerVR driver
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+index cb4f709..a897fbe 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.h
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -33,6 +33,8 @@ struct xd_vertex_layout {
+    uint64_t fs_locs;              /* the fragment shader's varyings (bit = location -
+                                    * VARYING_SLOT_VAR0): the vertex shader's others are
+                                    * dropped */
++   bool halfz;                    /* glClipControl's zero-to-one depth: z already in the
++                                   * hardware's 0..w, not moved (xd_gl.c clip_minus_one) */
+    bool xfb;                      /* transform feedback: the outputs it captures stored
+                                    * to its buffers (the push block at ul.xfb) */
+ };
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 7899eb8..23af95e 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -484,6 +484,12 @@ xd_init_caps(struct xd_screen *screen)
+    caps->max_texel_offset = 7;
+    /* depth comparisons in the sample (GL_TEXTURE_COMPARE_MODE) */
+    caps->texture_shadow_map = true;
++   /* EXT_clip_control: zero-to-one depth is the hardware's own clip volume
++    * (xd_gl.c clip_minus_one is left out); st/mesa flips for the origin */
++   caps->clip_halfz = true;
++   /* EXT_multisampled_render_to_texture: surfaces with more samples than
++    * their texture (xd_draw.c: the pass's samples, resolved at the end) */
++   caps->surface_sample_count = true;
+    /* textureLod and textureGrad in fragment shaders (xd_isel.c: the
+     * sample's explicit level and gradients); ES 3.0 needs them */
+    caps->fragment_shader_texture_lod = true;
+-- 
+2.54.0 (Apple Git-157)
+
