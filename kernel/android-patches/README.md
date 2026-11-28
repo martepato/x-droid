@@ -4,7 +4,7 @@ Applied in order by `scripts/build/build-lineage.sh` on top of the kernel
 commit pinned in `pins.env` (`ANDROID_LINUX_COMMIT`, OrchardLinux's tree).
 0001-0004 are the patches the snowcastle device tree asks for; they are kept
 here instead of downloaded because the upstream copies track a different
-mainline and do not apply as-is. 0005-0010 and 0013-0019 are ours, for
+mainline and do not apply as-is. 0005-0010 and 0013-0020 are ours, for
 Orchard's 7.3 tree; 0011 and 0012 are Orchard patches newer than our pin
 (Wi-Fi, `docs/WIFI.md`).
 
@@ -29,6 +29,7 @@ Orchard's 7.3 tree; 0011 and 0012 are Orchard patches newer than our pin
 | 0017 the A11's die temperature sensors | Thermal: a real SoC zone. `drivers/thermal/apple_t8015_thermal.c` reads the seven die sensors of the Apple device tree (`tempsensor,t8015`: four in the PMGR at `0x2320bc000`, three in the CPU complex at `0x208eb0000`) as iOS's AppleT8015TempSensor does: the low 16 bits of each `readBK` register, in 1/64 C, the sensors running as iBoot left them. hwmon channels and thermal sensors 0-6, sensor 7 the hottest. The `die-thermal` zone (`t8015-x.dtsi`) on sensor 7, averaged over four polls (the hottest reading jumps 3-11 C between polls, which made step_wise flip between states 1 and 2 on the phone): passive at 75 C (iOS thermalmonitord holds 80 with a PI controller) on both CPU clusters and the GPU, polled every 250 ms (100 ms while throttling): six busy CPU loops took the die from 48 to 115-125 C (the hardware SOCHOT level) in 15 s, which the battery and board zones see minutes later. No critical trip (the hardware alarms and SOCHOT are the backstop). Needs `CONFIG_APPLE_T8015_THERMAL` (snowcastle 0018). See `docs/POWER.md` | ours |
 | 0018 macsmc-input: the waking power button press | Suspend: the driver dropped the power button press that wakes the system (a desktop would take it for a shutdown request); Android needs it to turn the screen on, or the still-asleep framework suspends again at once. `macsmc_input.report_wake_press` (default on) reports it | ours |
 | 0019 domains kept on over s2idle | Suspend: at system suspend genpd cuts every power domain whose devices count as suspended, which includes devices without PM callbacks. On the A11 that would cut the SMC (power button wake, battery), the PMP, the display pipe (iBoot's state, which the driver cannot rebuild), the serial console, Bluetooth's UART, i2c3 and the USB device controller. They are always on at runtime today; `apple,always-on` keeps them on over s2idle too. The GPU (`ps_gfx`) handles system sleep itself (phase-1 0070) | ours |
+| 0020 a trend step_wise can follow | Thermal: on the build with 0017 the averaged die zone crossed 75 C at once under three busy CPU loops, but step_wise only alternated the clusters between cooling states 1 and 2 while the die climbed to 90 C in 7 s: its trend (this poll against the last) still flipped. `apple_t8015_thermal` now reports the trend itself: the average against the one five polls earlier, falling only on a drop of more than 1 C, rising on any rise or while the die stays more than 3 C above the trip, so step_wise throttles harder until the die is back near its trip. See `docs/POWER.md` | ours |
 
 When `ANDROID_LINUX_COMMIT` moves, re-check that all of them still apply
 (OrchardLinux/linux's newer main has 0012 as `837d69f`, and per Orchard

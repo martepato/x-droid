@@ -457,6 +457,32 @@ zone an exponential average over four polls (a jump of more than 20 C
 passes at once) and throttles from 75 C. That version is built, not yet
 booted.
 
+**The averaged zone on the build (2026-11-28, kernel patches 0017-0019,
+ROBUSTNESS's GPU module, display off, battery 39.3 C):** `die-thermal` binds
+both clusters and the GPU and the HAL lists it (Light 80, Severe 95).
+Three busy CPU loops, sampled every 100 ms, stopped at a 90 C raw reading:
+
+| t | hottest (raw) | zone (averaged) | E-cores | P-cores |
+| --- | --- | --- | --- | --- |
+| 0 s | 54.1 | 53.9 | state 1, 1272 MHz | state 1, 2064 MHz |
+| 0.5 s | 79.2 | 75.6 | 1, 1272 | 1, 2064 |
+| 2 s | 83.3 | 82.3 | 1, 972 | 2, 1812 |
+| 4 s | 86.5 | 85.5 | 1, 972 | 2, 1812 |
+| 6 s | 88.5 | 88.1 | 1, 972 | 1, 1812 |
+| 6.9 s | 90.7 | | stopped | |
+
+Three seconds after the stop: 61-62 C. (State 1 at the start came from the
+battery zone: the battery sat at 39.2 C, inside its 40 C trip's 1 C
+hysteresis after ROBUSTNESS's runs.) The average works (zone and raw agree
+within 1-4 C, no spikes), and the zone engages at 75 C within half a
+second, but it does not hold the die there: step_wise kept switching each
+cluster between states 1 and 2 every poll while the die rose by about
+2 C a second. Its trend (this poll against the last) still flips on the
+averaged readings. Kernel patch 0020 has the driver report the trend
+itself (the average against the one half a second earlier; falling only
+on a 1 C drop, rising on any rise or while the die is more than 3 C over
+the trip), so step_wise keeps stepping up. Built, not yet booted.
+
 The unthrottled run shows that the ACC sensors do update (the identical
 idle reads were a quiet die),
 the die follows the CPUs within a second, and unthrottled it reaches the
