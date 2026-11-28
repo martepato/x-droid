@@ -1,0 +1,348 @@
+# Persistent userdata for Android, with iOS kept
+
+Status (2026-11-28): evaluation only. Nothing on the phone has changed.
+Recommendation and plan at the end.
+
+## The problem
+
+With the APFS scheme (`docs/ANDROID-BUILD.md`), Android's images are files
+in iOS's preboot volume, loop-mounted read-only through `apfs.ko`, and `/data`,
+`/cache` and `/metadata` are tmpfs (`androidboot.mount_userdata=tmpfs`).
+Everything Android writes is lost at reboot. That RAM is also missing
+elsewhere. The phone, read over adb on 2026-11-28:
+
+| | |
+| --- | --- |
+| `/data` (tmpfs) | 1.3 GB, 1.0 GB used, 248 MB free (82 %) |
+| RAM | 2.8 GB total, 300 MB available, with tmpfs `/data` holding about 1 GB of it |
+| NVMe | `nvme0n1` 64 GB, 4 KiB logical blocks, one partition `nvme0n1p1` (the APFS container) from 4 KiB block 6 to the end; namespaces `nvme0n2`-`n8` of 4 KiB to 16 MiB (firmware's own: syscfg and the like) |
+| APFS container | 60 GB, 17 GB used, 43 GB free (statfs of the preboot mount, container-wide) |
+| Preboot volume | APFS volume 5, mounted read-only by `generic_init`; `android/` holds `system.img` (1.8 GB), `vendor.img`, `vendor_dlkm.img`, `firmware/` |
+| Kernel | 7.3-rc1 with **16 KiB pages**; ext4 (with `EXT4_FS_SECURITY`), f2fs (without `F2FS_FS_SECURITY`), `QUOTA`/`QFMT_V2`, device-mapper (`BLK_DEV_DM`, linear built in, `DM_CRYPT`, `DM_VERITY`), loop |
+| Android | `ro.crypto.state=unsupported` (no FBE), SELinux permissive; `dmctl`, `losetup`, `mke2fs`, `e2fsck`, `make_f2fs` on the system image |
+
+Android's needs for `/data`: ext4 or f2fs with SELinux labels in xattrs
+(ext4 here, because f2fs is built without `F2FS_FS_SECURITY`), quota for
+installd's storage statistics (ext4 `quota`, project quota), discard
+optional. Encryption (FBE, metadata encryption) can stay off as it is
+today; this userdebug build already runs without it. No casefolding
+(`CONFIG_UNICODE` is off; storage goes through FUSE as now). `/metadata`
+can stay tmpfs at first: it holds checkpoint and staged-APEX state that
+may be lost.
+
+## What the existing code does
+
+- **snowcastle** offers two schemes: `apfs` (images in APFS, userdata in
+  RAM, "the existing APFS support on Linux is not capable of writing yet")
+  and `normal` (GPT partitions named `system`, `vendor`, `metadata`,
+  `userdata`, after shrinking the APFS container with HoolockLinux's
+  tools). `fstab.normal` mounts `userdata` as ext4 or f2fs with `quota`,
+  no encryption flags.
+- **generic_init** (`device/mainline/generic`, `mount_handler.cpp`) knows
+  four `androidboot.mount_userdata` modes: `std_parts` (GPT names), `imgs`
+  (`userdata.img`, `metadata.img`, `cache.img` in the android directory,
+  loop-mounted), `bind_mount_dir` and `tmpfs`. **`imgs` does not work on
+  APFS as written:** `ParseApfsBlockDevice()` always sets `rw = false`, so
+  the userdata image would get a read-only loop device and a read-only
+  `/data`; and userdata images are tried with the *system* filesystem list
+  (ext4, erofs, squashfs), so an f2fs image would not mount at all. A
+  writable APFS mount would also need the `readwrite` mount option, which
+  nothing passes.
+- **linux-apfs-rw** (`APFS_COMMIT` in `pins.env`, 2026-11-10, "Actually
+  sync to disk on transaction commit") has write support behind the
+  `readwrite` mount option. Its README: experimental, "a real risk of data
+  corruption", and "this may corrupt your container, especially if your
+  kernel doesn't use 4 KiB pages". Ours uses 16 KiB pages; the module
+  warns "your system's page size (16384) is untested for writes". The
+  fixes of the last weeks (lost syncs, leaked buffers, xattr and tail
+  bugs) show the write path is still being debugged. File writes are
+  copy-on-write: every overwritten block gets a newly allocated block, the
+  file's extent records are rewritten and the old block freed
+  (`apfs_write_begin`, `apfs_dstream_get_new_block`). `bmap` is left out
+  on purpose ("to avoid issues with CoW on swapfiles"), but `fiemap` works
+  (block by block through `apfs_get_block`), read-only included. A
+  read-only container never writes, not even the block-0 superblock copy
+  at unmount (`apfs_make_super_copy` returns early).
+- **Project Sandcastle** (Corellium, A10, Android 10) kept a `nand` file
+  (a partitioned disk image) in an extra APFS volume that its setup
+  created, searched volumes 15 down to 2 for it, loop-mounted it
+  read-only, and kept `/data`, `/cache` and `/metadata` in tmpfs
+  (`sandcastle-aosp.diff`, `fstab.ranchu.arm`). It never had persistent
+  userdata either. Its extra volume coexisted with iOS.
+- **Asahi Linux** on Apple Silicon never writes APFS. macOS's own tools
+  shrink the container (an operation Apple supports there) and Linux gets
+  plain GPT partitions.
+- **HoolockLinux** documents internal storage for **A11 only**:
+  `resize_apfs disk0s1 <bytes>` (Apple's own container resize, run on
+  jailbroken iOS, which freezes the file system while it runs; on iOS 16
+  it cannot run from a ramdisk on A10/A11, because SEP firmware and
+  "gigalocker" initialization are needed), then `gdisk /dev/disk0`:
+  delete the APFS partition, recreate it at the same start (block 6) with
+  a smaller end and type `AF0A`, add Linux partitions, write. Their docs
+  do not say whether iOS still boots afterwards, or what an iOS update or
+  restore does to the extra partitions.
+- **iOS dual-boot guides** (checkm8 era) add whole iOS installs as extra
+  volumes in the same container (`newfs_apfs -A -v SystemB /dev/disk0s1`),
+  and palera1n's rootful mode creates a "fakefs" volume the same way.
+  iOS tolerates extra volumes in its container; that much is well tested.
+
+## Options
+
+### 1. A writable image file in APFS, written through `apfs.ko`
+
+`userdata.img` (ext4) in an APFS volume, loop-mounted read-write, with
+the volume mounted `readwrite`.
+
+- **Feasibility:** small code change (generic_init: `readwrite` option,
+  `rw = true`, the filesystem list). Works in principle.
+- **Risk to iOS booting: high.** Every 4 KiB write to `/data` becomes an
+  APFS transaction: block allocation in the container's space manager,
+  extent B-tree updates, object map and checkpoint writes. These
+  structures belong to the **container**, shared by every volume
+  including iOS's System, Data and Preboot, so a separate volume does not
+  contain a bug. One bad transaction can leave iOS unbootable, and the
+  only repair is a DFU restore, which also takes the phone off iOS 16.1.1
+  (no longer signed) onto the newest iOS 16.7.x. On top of that: 16 KiB
+  pages are untested for writes, and if the image lives in preboot, it is
+  the volume iBoot boots iOS from (`ANDROID-BUILD.md` already ruled out
+  writing the images this way for that reason).
+- **Data loss risk: high.** Crash consistency depends on the module's
+  transaction code (its "actually sync" fix is two weeks old), and every
+  DFU entry from Android is a forced reset.
+- **Performance:** random writes fragment the file into single-block
+  extents (copy-on-write, no in-place path), so the catalog grows without
+  bound.
+- **Verdict: no.**
+
+### 1b. A pre-allocated image file whose blocks Linux writes directly (recommended)
+
+iOS creates a fully allocated file once (for example 16 GiB). Linux never
+writes APFS: at each boot, `generic_init` mounts the volume **read-only**
+(as it does today), asks the apfs module for the file's physical extents
+(`FS_IOC_FIEMAP`), checks them, and builds a device-mapper `linear`
+device over exactly those ranges of `nvme0n1p1`. `/data` is an ordinary
+ext4 file system on `/dev/block/mapper/userdata`. Writes change the
+contents of blocks that the file already owns. APFS metadata never
+changes: the file's size, extents and timestamps stay the same, and APFS
+has no checksums on file data, so iOS and `fsck_apfs` see nothing to
+complain about.
+
+Android itself does the same thing: `libfiemap` (Dynamic System Updates,
+Virtual A/B) maps image files on `/data` through dm-linear from their
+fiemap extents. Android's `uncrypt` block map works the same way. The
+difference is that libfiemap pins the file through the host file system,
+which we cannot do in APFS from Linux. Here the guarantee is that nobody
+else writes the file, plus a check at every boot.
+
+Why it is safe for the container: APFS moves a file's blocks only when
+the file is written, truncated, deleted or cloned-and-written. iOS has
+no online defragmentation, and snapshots and space reclamation leave
+allocated blocks alone. iOS and Linux never run at the same time.
+Whatever iOS did to the file while it ran, Linux sees at its next boot,
+because it reads the extents fresh from the read-only mount. If the file
+is gone, changed size or moved, the checks fail, nothing is mapped, and
+Android falls back to tmpfs. The one way to corrupt APFS would be Linux
+writing to blocks the file no longer owns, and the per-boot check is
+there to stop that. Blocks shared with a snapshot or clone are harmless:
+the other copy's contents change, but APFS's metadata does not.
+
+Checks before mapping (all must pass, otherwise tmpfs and a loud log
+line):
+
+1. The file exists, is a regular file, is not compressed, and its size
+   is a multiple of 4 KiB.
+2. Fiemap covers the whole size with no holes; no extent is flagged
+   `UNKNOWN`, `DELALLOC`, `ENCODED`, `UNWRITTEN` or `NOT_ALIGNED`; every
+   extent lies inside `nvme0n1p1`; extents do not overlap.
+3. The mapped device carries the expected ext4 superblock (magic, and a
+   UUID matching `userdata.uuid` next to the image), read before
+   anything is mounted.
+4. Optional hardening: the extent list from the last boot is kept inside
+   the ext4 file system and compared, so any change is caught even when
+   the superblock happens to match.
+
+`formattable` must never be set on this entry: if a mapping were wrong,
+an automatic format would wipe whatever the blocks really hold.
+
+- **Which volume.** The Data volume is out: its metadata is encrypted
+  with keys Linux does not have, so Linux cannot read its catalog to
+  check the extents, and an unchecked mapping is exactly the risk above.
+  The System volume is sealed and read-only. Preboot works today (Linux
+  reads it, plaintext), but it is the volume iBoot boots from, and
+  **its `android` folder has vanished twice** (by 2026-11-22 and again by
+  2026-11-25, `docs/TOUCH.md`) for reasons nobody has found. With the
+  per-boot checks that would cost Android's data, not iOS's container,
+  but userdata should not live where iOS or the jailbreak tidies up.
+  Best: **a new APFS volume** created once from jailbroken iOS
+  (`newfs_apfs -A -v Android /dev/disk0s1`, no `-E`), as Sandcastle and
+  the dual-boot guides did. iOS does not mount it at boot and never
+  touches the file. It shares the container's free space (43 GB), and
+  `apfs_deletefs` on iOS removes it cleanly. It must turn out
+  unencrypted, meaning Linux can list it and read a file that iOS wrote
+  into it byte for byte; otherwise this volume is out too and preboot
+  is the fallback.
+- **Risk to iOS booting: low.** iOS sees one extra volume (well tested)
+  and one large file whose contents change. Linux's only APFS access is
+  the read-only mount it already does at every boot. What remains is a
+  bug in our own extent check, which the staged tests below are meant to
+  catch before any real data goes in.
+- **Data loss risk (Android's data): moderate, bounded.** ext4's journal
+  covers forced resets (every DFU entry from Android is one; `adb reboot`
+  first, as now, flushes cleanly). Android's data is lost if iOS deletes
+  or rewrites the file; the check then refuses and Android starts on
+  tmpfs instead of on wrong blocks. Back up `/data` with
+  `adb exec-out dd if=/dev/block/mapper/userdata` when it matters.
+- **Effort:** a `generic_init` patch (about 200 lines of C++: fiemap,
+  checks, a `DmTable` of `DmTargetLinear` through libdm, which generic_init
+  already links for loop devices) as a new mode such as
+  `mount_userdata=apfs_extents` with tmpfs as the fallback; a `/data`
+  entry with `latemount,check,quota` (ext4) in `fstab.apfs` on
+  `/dev/block/mapper/userdata`, or a first-stage entry from generic_init;
+  the snowcastle command line; a host script that sets the volume up over
+  `ios-ssh.sh`. One to two days, plus phone tests.
+- **Performance:** native NVMe speed (dm-linear is a table lookup). It
+  frees the RAM that tmpfs `/data` holds now (about 1 GB at the moment).
+
+### 2. A new APFS volume, used directly
+
+As a file system for `/data` through `apfs.ko`, this has every problem of
+option 1 (container-wide write path, 16 KiB pages), and Android would also
+lack SELinux xattr labels and quota on APFS. As a home for the image of
+option 1b, it is the recommended place (above). iOS 16 tolerates extra
+volumes. Whether a new volume comes out encrypted on iOS 16 has to be
+checked (step 2 of the plan).
+
+### 3. Repartitioning: shrink the container, add GPT partitions
+
+- **Feasibility:** documented for A11 by HoolockLinux (`resize_apfs` with
+  Apple's own resize, then `gdisk`). snowcastle's `normal` scheme and
+  generic_init's `std_parts` mode then work unchanged (partitions named
+  `userdata`, `metadata`). It is the cleanest end state: no dependency on
+  iOS leaving a file alone, and no generic_init patch.
+- **Risk to iOS booting: moderate to high, and partly unknown.** The
+  container shrink is Apple's code (safer than Linux writing APFS), but
+  it needs free space without snapshots in the way, and it freezes iOS
+  while it runs. The GPT rewrite is manual: one wrong start sector or
+  type code and iOS no longer boots. Nobody has documented whether iBoot
+  on A11 and iOS 16 are fine with extra partitions after the container,
+  and what an OTA update, "Erase All Content and Settings" or a restore
+  does to them (a restore repartitions the whole disk). Any mistake means
+  a DFU restore, which moves the phone off 16.1.1 for good, and the GPU
+  firmware and other recipes are pinned to iOS builds. The jailbreak
+  would then also have to be redone (an erased phone qualifies).
+- **Data loss risk:** iOS's container if the GPT goes wrong. Shrinking
+  needs a full backup first (`adb exec-out dd if=/dev/block/nvme0n1` to
+  the Mac: 64 GB, read-only).
+- **Effort:** building and signing `resize_apfs` and `gdisk` for iOS with
+  their entitlements, the snowcastle `normal` scheme (ext4 `system` and
+  `vendor` in partitions, or keep the images in APFS and use only
+  userdata partitions, which needs `mount_system=imgs` together with
+  `mount_userdata=std_parts`), and testing iOS boot afterwards.
+- **Verdict:** worth doing later (`PLAN.md` phase 6 already lists it),
+  once 1b has run for a while, if at all. It is not the first step.
+
+### 4. Other ideas
+
+- **NVMe namespaces:** Apple's NVMe controller (ANS2) has fixed
+  firmware-defined namespaces (`nvme0n2`-`n8`: syscfg and other small
+  areas, 4 KiB to 16 MiB) and no namespace management. Not usable.
+- **Storage on the Mac over USB** (network block device over the USB
+  network gadget, or the like): the phone is the USB device, so the
+  kernel would need NBD and a server on the Mac, `/data` would disappear
+  whenever the cable does (Android crashes), and it is not persistent
+  without the Mac. Not practical. The Mac is needed at boot anyway, but
+  not while Android runs.
+- **A bigger tmpfs:** no RAM to spare (300 MB available with 2.8 GB
+  total).
+- **Persisting selected directories through the Mac** (`adb pull` of
+  settings and app data before reboot, `adb push` after boot): a stopgap
+  at best. Apps and settings come back only after a restart of the
+  framework, and anything not pulled is lost after a forced reset.
+- **Swap to zram:** already there (`fstab.zram`); it does not make
+  anything persistent.
+
+## Recommendation
+
+**Option 1b in a new APFS volume:** iOS creates a dedicated unencrypted
+APFS volume `Android` with one pre-allocated `userdata.img`. Linux maps
+the file's extents read-only from APFS's point of view, through
+dm-linear, after checking them at every boot, and mounts ext4 `/data` on
+top. Linux never writes APFS. tmpfs stays as the automatic fallback.
+`/metadata` stays tmpfs at first (a second small `metadata.img` the same
+way later). Repartitioning stays a possible later step, after a full-disk
+backup.
+
+## Plan
+
+Every step on the phone is read-only until step 5, and step 5 writes
+only inside the test file. iOS-side commands run over
+`scripts/host/ios-ssh.sh` with the phone jailbroken (`palera1n -l`).
+
+1. **Read-only survey on iOS** (no changes):
+   - `mount; ls -l /dev/disk0s1s*` lists the container's volumes and
+     mounts.
+   - `df -h /private/preboot; du -sh /private/preboot/*` gives the
+     container's free space and preboot's real usage.
+   - `/sbin/fsck_apfs -n -l /dev/disk0s1` is a read-only check of the
+     live container: the baseline, to compare with later. Check its
+     flags against the usage text on the phone first.
+   - `ls /sbin/newfs_apfs /System/Library/Filesystems/apfs.fs/` shows
+     which APFS tools iOS ships (`newfs_apfs`, `apfs_deletefs`).
+   - The same on Android (already done on 2026-11-28, see the table at
+     the top): `cat /proc/partitions`, `df -h`, `dmesg | grep -i apfs`
+     right after boot, to see which volumes the module calls encrypted.
+2. **Create the volume** on iOS (the first change, and an undoable one):
+   `newfs_apfs -A -v Android /dev/disk0s1`. Note the new `disk0s1sN`, then
+   `mkdir /tmp/a && mount_apfs /dev/disk0s1sN /tmp/a`. Run `fsck_apfs -n -l`
+   again; the container should be as clean as before. Undo:
+   `apfs_deletefs disk0s1sN`.
+3. **Test file with a known pattern, 256 MiB.** On the Mac, make a file
+   whose every 4 KiB block starts with a magic number and its own block
+   index. Copy it in with `ios-ssh.sh 'cat > /tmp/a/userdata-test.img' <
+   pattern.img`, compare `shasum`, `umount /tmp/a`. Boot Android.
+4. **Read-only verification on Android** (no writes):
+   - `dmesg | grep -i apfs` must show the new volume without "volume is
+     encrypted".
+   - Mount the new volume read-only by hand
+     (`mount -t apfs -o ro,vol=N /dev/block/nvme0n1p1 /mnt/x`), compare
+     the file's checksum with the Mac's, and read its extents (a small
+     static fiemap tool pushed to `/data/local/tmp`).
+   - Build a **read-only** dm-linear device from those extents
+     (`dmctl create userdata-test -ro linear <start> <sectors>
+     /dev/block/nvme0n1p1 <physical sector> ...`, one target per extent,
+     in 512-byte sectors) and check that every
+     block carries its own index. This proves the extent mapping without
+     writing anything.
+5. **Write test, inside the test file only:** recreate the dm device
+   read-write, write a second pattern through it, `sync`, `adb reboot`,
+   jailbreak into iOS, copy the file back to the Mac
+   (`ios-ssh.sh 'cat /path/userdata-test.img' > back.img`) and compare
+   with the second pattern. Then `fsck_apfs -n -l /dev/disk0s1` must be
+   as clean as the baseline, and iOS must boot normally (Settings,
+   storage). Repeat once with a forced reset in the middle of writing.
+6. **The real file:** delete the test file, then create
+   `userdata.img` (16 GiB) with `dd if=/dev/zero bs=1m count=16384` on
+   iOS (fully allocated; confirm from Linux that fiemap shows no holes),
+   and add `userdata.uuid`.
+7. **generic_init and snowcastle patches:** add the
+   `mount_userdata=apfs_extents` mode with the checks above and the tmpfs
+   fallback, plus the `/data` fstab entry with `quota` and no
+   `formattable`. Format once by hand from adb
+   (`mke2fs -t ext4 -U <uuid> -O quota -E quotatype=usrquota:grpquota:prjquota`
+   on the dm device) after the superblock check has been exercised on
+   the test file. While doing this, also fix `imgs` mode's APFS
+   `rw`/filesystem-list bugs, or document them.
+8. **After the first boots with persistent data:** `fsck_apfs -n -l` on
+   iOS after each of the first few Android sessions; `e2fsck -n` on the
+   mapped device from Android; a backup of `/data` to the Mac before
+   larger changes.
+
+What can still go wrong, and what catches it:
+
+| Risk | Caught by |
+| --- | --- |
+| Our fiemap or table code maps wrong blocks | Steps 4 and 5 (pattern checks in both directions) before real data; at boot, the superblock UUID check and the optional extent-list comparison |
+| iOS or the jailbreak deletes or rewrites the file (preboot lost its `android` folder twice) | Per-boot checks, then tmpfs fallback; the dedicated volume makes it unlikely |
+| A new iOS volume comes out encrypted | Step 4: then use preboot as the volume, with the same checks |
+| Forced resets lose recent writes | ext4 journal; `adb reboot` before DFU, as now |
+| Someone mounts the APFS volume read-write from Linux | Never pass `readwrite`; generic_init and the scripts mount APFS only with `ro` |

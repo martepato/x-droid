@@ -69,12 +69,15 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
   (`androidboot.mount_userdata=tmpfs`, about 1.3 GB of RAM): apps,
   settings and downloads are lost at every reboot, and Android reports its
   storage full after a few large files (dEQP and Skia output alone filled
-  it). Open: whether to repartition at all (shrinking the APFS container
-  may break booting stock iOS, which the boot chain still needs), or keep
-  iOS intact and give Android a writable image file in the APFS volume
-  (like `system.img` in `/private/preboot/android`), written from Linux,
-  e.g. through the apfs module's write support or a loop-mounted
-  filesystem image. Evaluation under way; findings go here.
+  it). Evaluated in [STORAGE.md](STORAGE.md) (2026-11-28): not through
+  the apfs module's write support (experimental, untested with 16 KiB
+  pages, and its bugs would hit the whole container iOS boots from), and
+  not by repartitioning first (unknown iOS behaviour, and a mistake
+  means a restore off 16.1.1). Recommended: a pre-allocated
+  `userdata.img` in a new APFS volume created from iOS, whose extents
+  Linux maps through dm-linear after checking them at every boot. Linux
+  never writes APFS, and tmpfs stays the fallback. Next: the staged
+  read-only and pattern tests in STORAGE.md, then a `generic_init` patch.
 - Real partitions (shrink the APFS container), then upstream device tree and
   driver work to Hoolock / LineageOS where it fits.
 
