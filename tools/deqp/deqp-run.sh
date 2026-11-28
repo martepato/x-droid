@@ -9,11 +9,12 @@
 # process (status Crash). After a render job failed, the kernel refuses that
 # process every later job (a client that hung the GPU): the run then stops
 # at the case that hung, marks it GpuHang and restarts after it. Results go
-# to OUTDIR/results.txt as "case status" lines. DEQP_CONFIG names another
+# to OUTDIR/results.txt as "case status" lines, every round's log to
+# OUTDIR/all.qpa. DEQP_CONFIG names another
 # EGL config (rgba8888d24s8ms4: 4x multisampled default framebuffer).
 set -u
 LIST=$1; OUT=${2:-/tmp/deqp-out}
-mkdir -p "$OUT"; : > "$OUT/results.txt"
+mkdir -p "$OUT"; : > "$OUT/results.txt"; : > "$OUT/all.qpa"
 cp "$LIST" "$OUT/remaining.txt"
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-/tmp/gl}
 # under Android (scripts/host/gl-android.sh) musl's loader runs the program:
@@ -66,6 +67,8 @@ while [ -s "$OUT/remaining.txt" ]; do
     head -1 "$OUT/remaining.txt" | awk -v hung=$hung '{ print $1, (hung ? "GpuHang" : "Crash") }' > "$OUT/round.txt"
   fi
   cat "$OUT/round.txt" >> "$OUT/results.txt"
+  # every round's log: log.qpa holds only the last one
+  cat "$OUT/log.qpa" >> "$OUT/all.qpa" 2>/dev/null
   awk 'NR == FNR { done[$1] = 1; next } !($1 in done)' "$OUT/round.txt" "$OUT/remaining.txt" > "$OUT/rem.new"
   mv "$OUT/rem.new" "$OUT/remaining.txt"
   echo "round $round: $(wc -l < "$OUT/round.txt") cases, $(wc -l < "$OUT/remaining.txt") left"

@@ -1928,8 +1928,20 @@ NotSupported (window cases) and 3633 InternalError. egluUtil's
 and the display offered only the EXT one. It now offers all three:
 `eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA)` first, and
 `eglGetDisplay(EGL_DEFAULT_DISPLAY)` as the legacy path, which is Mesa's
-native platform in a build without window systems. Not yet run on the
-phone.
+native platform in a build without window systems. Second run on the
+phone (2026-11-28): 1808 Pass, 1951 NotSupported (window-system cases:
+buffer_age, partial_update, pixmap, window), 21 Fail, 9 ResourceError.
+- `wide_color.pbuffer_{8888,888}_colorspace_srgb`: Mesa's surfaceless
+  and device platforms dropped every sRGB config for pbuffers (their visual
+  list is linear only), so an `EGL_GL_COLORSPACE_SRGB_KHR` pbuffer quietly
+  got the linear config. Mesa `0116` matches a config by its linear format,
+  as the Android and Wayland platforms do. Android's own EGL platform does
+  not use this path.
+- `create_context.*` (10), `surfaceless_context.*` (9 ResourceError),
+  `render.*.rgb565_pbuffer` (8), `negative_api.create_pixmap_surface`:
+  deqp-run.sh kept only the last round's log, so the cause is not in it.
+  It now keeps every round's in `all.qpa`; `tools/deqp/egl-failing.txt`
+  lists the 30 cases for a rerun. Not fixed yet.
 
 **Test client: `tools/deqp/gpu-hang-test.sh`** (runs on the phone, in the
 GL stack's directory). In each round:
