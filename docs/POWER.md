@@ -632,7 +632,11 @@ on, firmware loaded).
   idle (in-band, as iOS): measured with `force-discharge`, screen off,
   not associated, 285 mA with 0021 against 284 mA with 0022 (three
   alternating 60 s pairs), so no visible gain in that state; associated
-  is untested.
+  is untested. Kernel patches 0023/0024 (wake on WLAN): Wi-Fi stays
+  associated over s2idle and a packet addressed to the phone wakes it;
+  suspended current 221-222 mA associated against 224-227 mA without
+  (which disconnects). 0023 keeps the PCIe power domain on over suspend
+  only while Wi-Fi is armed for wake.
 - **The CPUs:** s2idle saves only 25% (237 against 315 mA) because every
   core still sits in a clock-gated WFI: without the power-down idle state
   and its IORVBAR resume path (plan item 1) the A11 never power-gates a

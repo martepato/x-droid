@@ -15,9 +15,11 @@ PLAN.md guessed "BCM4357 over PCIe, brcmfmac". That is correct.
 
 **Suspend (2026-11-28):** the BCM4357 now acknowledges D3, so s2idle works
 with Wi-Fi loaded and resumes hot (kernel patch 0021), and it deep-sleeps
-while idle (0022). See
-[Suspend: the D3 handshake](#suspend-the-d3-handshake-2026-11-28) and
-[Runtime deep sleep](#runtime-deep-sleep-2026-11-28-kernel-patch-0022).
+while idle (0022). With 0023/0024 it stays associated over s2idle and
+wakes the phone for packets addressed to it (wake on WLAN). See
+[Suspend: the D3 handshake](#suspend-the-d3-handshake-2026-11-28),
+[Runtime deep sleep](#runtime-deep-sleep-2026-11-28-kernel-patch-0022) and
+[Wake on WLAN](#wake-on-wlan-2026-11-29-kernel-patches-0023-0024).
 
 ## Implemented (not yet tested on the phone)
 
@@ -130,7 +132,7 @@ All in `.cache/ios/adt.bin`; the device tree we build already uses most of it.
 | PERST# | `pci-bridge3` `function-perst`: AP GPIO 0xa7 (167) | `port03` `reset-gpios = <&pinctrl_ap 167 GPIO_ACTIVE_LOW>` |
 | CLKREQ# | `pci-bridge3` `function-clkreq`: AP GPIO 0xa3 (163) | `wifi_clkreq` pinmux 163 |
 | DEVICE_WAKE | `pci-bridge3` `function-device_wake`: AP GPIO 0x28 (40), flags 0x101 | `device-wake-gpios = <&pinctrl_ap 40 GPIO_ACTIVE_HIGH>` |
-| HOST_WAKE | `uart4/wlan` `interrupts` on the AP GPIO controller, pin 0x10 (16) | not described (not needed for a first test: brcmfmac on PCIe uses MSI) |
+| HOST_WAKE? | `uart4/wlan` `interrupts` on the AP GPIO controller, pin 0x10 (16), flags 0x03000002 | not described. Not a host wake: iOS uses it for time sync (see "Wake on WLAN") |
 | Reference clock | from the SoC: `apcie` clock gates, `perst-to-refclk-delay-us = 60`, `t-refclk-to-perst = 100` | `clocks = <&ps_pcie_aux>, <&ps_pcie_ref>` |
 | IOMMU | `dart-apcie3`, `compatible = "dart,t8015"`, instance `TRADDART`, 1 stream, `vm-size 0x3ffff000`; `pci-bridge3` has `function-dart_force_active` on it | `dart_apcie3`, `compatible = "apple,t8015-dart", "apple,s5l8960x-dart"` |
 | MAC address | `/chosen` `mac-address-wifi0` and `uart4/wlan` `local-mac-address`, both from SysCfg `WMac` | nothing yet (see below) |
@@ -412,8 +414,97 @@ respond with DS Exit - hit doorbell").
   `brcmf_cfg80211_suspend` takes every connected interface down on
   purpose (`brcmf_link_down`). Android does not auto-join while the screen
   is off; with the screen on it reconnected in 4 s and ping worked.
-  Staying associated across suspend needs WoWLAN (cfg80211 wowlan
-  triggers, the firmware's wowl feature and a wake interrupt).
+  Staying associated across suspend needs WoWLAN: see the next section.
+
+## Wake on WLAN (2026-11-29, kernel patches 0023, 0024)
+
+**What iOS does** (iOS 16.7.16 `AppleBCMWLANCore` and
+`AppleBCMWLANBusInterfacePCIe`, static reading; facts only):
+
+- It never uses the firmware's `wowl` iovar, and our firmware has none
+  (`brcmf_feat_attach`: WOWL feature 0, even with `wowl_supported` set).
+  Its "WoW associated" sleep (`configureWoWEntry`,
+  `configureAssociatedSleepEntryParams`, `configurePktFilters`) keeps the
+  chip associated in power save and programs: power save mode,
+  `lq_max_bcn_thresh`, `nolinkup` (link-up filtering), extended DTIM and
+  PM period/percent, keepalives (`mkeep_alive`, TCP keepalive offload),
+  ARP and ND offload (`arpoe`, `arp_ol`, `arp_hostip`, `ndoe`,
+  `nd_hostip`), packet filters (`pkt_filter_add`/`enable`/`mode`/
+  `ports`: unicast IPv4 and IPv6, magic packet, EAPOL, ICMP) and an event
+  mask for associated sleep. Packets that pass wake the host; the wake
+  reason comes back as a "wake packet" bit in the RX completion header and
+  `bus:wakeup_data`.
+- The `uart4/wlan` node's interrupt (AP GPIO 16) is the time sync engine's
+  ("Timestamp interrupt supported", "BCMWLAN TimeSyncEngine FW Failed
+  Toggling GPIO Line"), not a host wake. The PCIe kext's `wakeupHost` is a
+  debug path that makes the firmware trap to force a wake. On the phone
+  the line sat at 0 and never moved, in D0 or in D3, pings included. The
+  PCIe kexts have no PME or WAKE# handling for this port (`L2_WAKE` is
+  only an LTSSM state name).
+
+**Why the first attempts failed:**
+
+- Without triggers, cfg80211 itself disconnects every interface at
+  suspend (`wiphy_suspend`: no `wowlan_config` means `cfg80211_leave_all`).
+- With the device in D3 nothing can wake the host: the PCIe power domain
+  `ps_pcie` is powered off in every s2idle (its genpd idle-state usage went
+  from 0 to 1 over one plain suspend), the device in D3hot cannot signal,
+  and the GPIO above is not a wake line.
+- With the device left in D0 but the domain still going off, the phone
+  reset without a panic during s2idle (2026-11-28, 23:5x): a running
+  device below a powered-off root complex. With the domain kept on, the
+  same suspend was clean.
+- `enable_irq_wake()` fails on the Wi-Fi MSI ("cannot wake the system on
+  interrupt": the PCI-MSI irqchip has no wake support), so the interrupt
+  is not kept enabled by the usual route.
+- With every interrupt waking the system, the phone woke 0.2-0.6 s into
+  each suspend: in-band deep sleep requests and broadcast traffic.
+- (A test module's static `wiphy->wowlan` was `kfree()`d by
+  `brcmf_free_wiphy()` at unload: the panic of 2026-11-28 20:5x. The
+  patch allocates it.)
+
+**Patch 0023** (`pmdomain: apple`): `apple,active-wakeup` sets genpd's
+`GENPD_FLAG_ACTIVE_WAKEUP` on a PMGR domain; `ps_pcie` gets it in
+`t8015-pmgr.dtsi`. The domain then stays on over suspend when a device
+below it is armed for wakeup (genpd's wakeup path), and goes off as before
+otherwise. Kernel image change (built-in driver and DT).
+
+**Patch 0024** (brcmfmac), WoWLAN "any" for firmware without `wowl`,
+modelled on iOS:
+
+- advertised for the in-band deep sleep BCM4357 and **enabled by default**
+  (`wiphy->wowlan_config` = any; `iw phy <phy> wowlan disable` turns it
+  off): Android sets no triggers (its wpa_supplicant template comes from
+  the APEX and has no `wowlan_triggers`), so no Android change is needed;
+- suspend: PM_MAX, brcmfmac's keepalive, a packet filter that forwards only
+  unicast frames (ARP and ND offload answer the rest), all undone on resume;
+- the device stays in D0 (`pci_save_state()`), marked as a wakeup device
+  (keeps `ps_pcie` on, 0023). Its interrupt is requested with
+  `IRQF_NO_SUSPEND`; while the system sleeps the interrupt thread answers
+  deep sleep handshakes itself and calls `pm_wakeup_dev_event()` for
+  anything else, which stays on the rings for resume;
+- with WoWLAN disabled the D3 path (0021/0022) is unchanged; the
+  always-enabled handler returns at once while the device is in D3.
+
+**On the phone** (the build's kernel with `no_console_suspend`, modules
+swapped; the running kernel lacks 0023, so the test module set the genpd
+flag itself; associated, 5 GHz):
+
+- 3 of 3 suspends woken by a ping from the Mac about 15 s in: first reply
+  after 0.13-0.37 s, link up, ping answered right after; idle suspends ran
+  the full 60 s timer when no unicast traffic came (other runs were woken
+  by unicast IPv6 or ARP from the network, or by an ioctl issued during
+  suspend);
+- suspended current (force-discharge, `charge_counter` over the suspend):
+  221 and 222 mA with wake on WLAN (associated, 120 s each, no wake)
+  against 227 and 224 mA without (disconnected at suspend, D3): **no
+  cost** to staying associated;
+- with WoWLAN disabled: plain D3 suspend and hot resume as before;
+- no reset in 25 suspends on that boot; the one warning (an unbalanced
+  `disable_irq_wake`) came from an intermediate test module, not the patch.
+
+Not done: iOS's finer filters (magic packet, ports, ICMP), its event mask
+and extended DTIM; the wake reason is not reported to cfg80211.
 
 ## Firmware
 
