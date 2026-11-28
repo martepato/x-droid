@@ -1,6 +1,6 @@
 #!/bin/bash
-# Build dEQP-GLES2 (Khronos VK-GL-CTS, the conformance tests Android's CTS
-# runs) for the phone: aarch64 musl, the surfaceless EGL target, against the
+# Build dEQP-GLES2, -GLES3 and -EGL (Khronos VK-GL-CTS, the conformance tests
+# Android's CTS runs) for the phone: aarch64 musl, the surfaceless EGL target, against the
 # phone build of Mesa's GL stack (scripts/host/build-mesa-phone.sh gl).
 #
 #   scripts/host/build-deqp-phone.sh
@@ -119,8 +119,8 @@ if [ ! -f "$D/build/build.ninja" ]; then
     -DGLES3_INCLUDE_PATH="$REPO/.cache/mesa-lineage/src/include" \
     -DPython3_EXECUTABLE="$REPO/$D/venv/bin/python" >/dev/null
 fi
-log "build deqp-gles2, deqp-gles3"
-/opt/homebrew/bin/ninja -C "$D/build" deqp-gles2 deqp-gles3 | tail -1
+log "build deqp-gles2, deqp-gles3, deqp-egl"
+/opt/homebrew/bin/ninja -C "$D/build" deqp-gles2 deqp-gles3 deqp-egl | tail -1
 
 log "package"
 P=$D/pkg
@@ -133,6 +133,10 @@ cp "$D/src/external/openglcts/data/gl_cts/data/mustpass/gles/aosp_mustpass/main/
 "$LLVM/llvm-strip" -o "$P/deqp-gles3" "$D/build/modules/gles3/deqp-gles3"
 cp -R "$D/build/modules/gles3/gles3" "$P/"
 cp "$D/src/external/openglcts/data/gl_cts/data/mustpass/gles/aosp_mustpass/main/gles3-main.txt" "$P/"
+# EGL (docs/GPU-DRIVER.md "dEQP-EGL"): its cases make their own displays,
+# configs, surfaces and contexts; no data directory
+"$LLVM/llvm-strip" -o "$P/deqp-egl" "$D/build/modules/egl/deqp-egl"
+cp "$D/src/external/openglcts/data/gl_cts/data/mustpass/egl/aosp_mustpass/main/egl-main.txt" "$P/"
 cp tools/deqp/deqp-run.sh "$P/"
 "$S/cc-aarch64-musl-dyn" -O1 -g -shared -o "$P/crashtrace.so" tools/deqp/crashtrace.c
 tar czf "$D/deqp.tar.gz" -C "$P" .

@@ -3,7 +3,7 @@
 #
 #   sh deqp-run.sh LIST [OUTDIR]       (in the directory with deqp-gles2/3)
 #
-# deqp-gles2 (deqp-gles3 for a list of dEQP-GLES3 cases) runs the
+# deqp-gles2 (deqp-gles3, deqp-egl for a list of dEQP-GLES3, -EGL cases) runs the
 # remaining cases; its log (TestResults.qpa) gives each
 # finished case's status. A case that began but did not finish crashed the
 # process (status Crash). After a render job failed, the kernel refuses that
@@ -22,6 +22,7 @@ LOADER=${LOADER:-}
 # the suite the list's cases belong to
 DEQP=./deqp-gles2
 grep -q '^dEQP-GLES3\.' "$LIST" && DEQP=./deqp-gles3
+grep -q '^dEQP-EGL\.' "$LIST" && DEQP=./deqp-egl
 # deqp opens libEGL.so and libGLESv2.so by these names
 for l in libEGL.so.1 libGLESv2.so.2; do
   [ -e "${l%.*}" ] || ln -s "$l" "${l%.*}"
