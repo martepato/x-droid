@@ -254,16 +254,16 @@ MODULE_PARM_DESC(apple_perf_state,
 /*
  * Idle power-off: milliseconds without a GPU job before the firmware is
  * stopped and the GFX power domain released; 0 keeps the GPU on. A wake
- * boots the firmware again (tens of ms, apple_wake_us), so the delay is
- * long against a frame. iOS powers the GPU core off after 40 ms idle with
- * the firmware left running (the Fender's own idle timer, which the kext
- * programs through ConfigRAM; not known for the A11 yet, docs/POWER.md).
+ * boots the firmware again (12 ms on the phone, apple_wake_us), so the
+ * delay is long against a frame. iOS powers the GPU core off after 40 ms
+ * idle with the firmware left running: the firmware does it, configured
+ * by the kext (gpu-fender-idle-off-delay-ms), presumably through the init
+ * data; those fields are not known yet (docs/POWER.md).
  */
-/* off until checked on the phone; 1000 is the intended default */
-static unsigned int pvr_apple_idle_off_ms;
+static unsigned int pvr_apple_idle_off_ms = 1000;
 module_param_named(apple_idle_off_ms, pvr_apple_idle_off_ms, uint, 0644);
 MODULE_PARM_DESC(apple_idle_off_ms,
-		 "Apple A11: power the GPU down after this many milliseconds without a job (0, the default for now: never; 1000 intended)");
+		 "Apple A11: power the GPU down after this many milliseconds without a job (default 1000, 0 = never)");
 
 /* what the idle power-off did, for measurements */
 static unsigned int pvr_apple_sleeps, pvr_apple_wakes, pvr_apple_wake_us;
@@ -1712,13 +1712,14 @@ static bool pvr_apple_recover(struct pvr_apple *apple)
 /* ---- idle power-off ---- */
 
 /*
- * What iOS does (docs/POWER.md): AGXG10P powers the GPU core off after
- * gpu-fender-idle-off-delay-ms (40 by default) and lets the Fender wake it
- * on the next kick, with the firmware left running; the GFX coprocessor
- * itself is shut down only for system sleep (its ADT node: shutdown-sleep).
- * The Fender's idle timer and wake sequence (ConfigRAM) are not known for
- * the A11, and a core powered off under the running firmware would lose
- * the state its power-up path set (GPU.md). So the host does the whole of
+ * What iOS does (docs/POWER.md): the GPU core goes off after
+ * gpu-fender-idle-off-delay-ms (40 by default) and wakes on the next kick,
+ * with the firmware left running. The firmware does that itself (the
+ * kext's Fender timer and ConfigRAM methods are stubs on the A11); the
+ * GFX coprocessor itself is shut down only for system sleep (its ADT node:
+ * shutdown-sleep). How the kext configures the firmware's idle-off is not
+ * known yet, and a core powered off by the host under the running firmware
+ * would lose the state its power-up path set (GPU.md). So the host does the whole of
  * it, the way iOS sleeps: after apple_idle_off_ms without a job the
  * firmware is stopped exactly as for a restart (Fender state 0 first, RTKit
  * to sleep, the run bit cleared: pvr_apple_fw_stop()), its mailbox is

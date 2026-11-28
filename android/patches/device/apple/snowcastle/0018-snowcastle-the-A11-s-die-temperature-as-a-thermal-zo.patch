@@ -6,7 +6,8 @@ Subject: [PATCH] snowcastle: the A11's die temperature as a thermal zone
 
 The kernel's die-thermal zone (x-droid kernel patch 0017) reads the
 hottest of the A11's seven die sensors and throttles both CPU clusters and
-the GPU from 80 C, the die target of iOS's thermalmonitord. This enables
+the GPU from 75 C, just under the die target of iOS's thermalmonitord
+(80 C). This enables
 its driver and names the zone to the thermal HAL: Light at 80 C, Severe at
 95 C (the CPU complex's hardware throttle, SOCHOT, takes over at
 115 C). Optional, like the other zones.

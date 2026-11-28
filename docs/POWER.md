@@ -350,8 +350,30 @@ host does the whole of it, the way iOS sleeps:
   and the device runtime-suspended. Without that, genpd cuts `ps_gfx` at
   suspend under the running firmware;
 - `apple_sleeps`, `apple_wakes`, `apple_wake_us` (read-only parameters)
-  count what it did. `apple_idle_off_ms` is 0 (off) in the committed
-  driver until it is checked on the phone; 1000 is the intended default.
+  count what it did. `apple_idle_off_ms` defaults to 1000 (phase-1 0071).
+
+**On the phone (2026-11-28, test boot: the Mac-built kernel with Android
+patches 0017-0019, the module with 0070 loaded by hand, display off,
+`charge_behaviour` = `force-discharge` so the battery carries the phone on
+the cable):**
+- after one second without a job the GPU is runtime-suspended and the
+  GFX domain reads `off-0` in `pm_genpd_summary`;
+- the next job (`gles-test suite`) boots the firmware again in 11.6-12.1
+  ms (`apple_wake_us`) and passes, identical to the reference; five
+  power-downs and four wakes in the session, no error;
+- battery current, three pairs of 60 s averages:
+
+  | Round | GPU on, idle | GPU powered down |
+  | --- | --- | --- |
+  | 1 | 306 mA | 260 mA |
+  | 2 | 303 mA | 277 mA |
+  | 3 | 291 mA | 257 mA |
+
+  About 35 mA less (300 against 265 mA at 4.16 V: 0.15 W, a tenth of the
+  idle draw). Two earlier 30 s pairs: 314/248 and 287/276 mA.
+- With the firmware's own 40 ms core power-off (iOS's way, once its
+  init-data fields are found) the saving would come during use too; the
+  host's power-off costs a 12 ms boot after each idle second.
 
 ## The A11's die sensors (2026-11-28)
 
@@ -404,7 +426,25 @@ in C:
 | 20 s | 115.0 | 71.8 | 104.3 | 112.4 | 123.5 |
 | 8 s after | 69.2 | 66.9 | 70.9 | 68.6 | 68.4 |
 
-So the ACC sensors do update (the identical idle reads were a quiet die),
+**The die zone on the phone (2026-11-28, the test boot with 0017):**
+`die-thermal` binds both CPU clusters and the GPU's devfreq. A burst of six
+busy loops with the trip at 80 C: the zone stepped the clusters to states
+1-2 (efficiency cores 972-1272 MHz, performance cores 1812-2064 MHz) and
+held 78-89 C for 5 s, then one reading of 96.5 C ended the test (the stop
+was at 90 C; the reading jumped 11 C in 250 ms). With the trip lowered to
+72 C and four loops: 76-89 C over 4.5 s, still climbing, stopped at 89.7.
+Three seconds after either load the die was at 62-67 C.
+
+The readings of the hottest sensor jump by 3-11 C from one 250 ms read
+to the next under load, so step_wise's trend flips at every poll and it
+alternates between states 1 and 2 instead of stepping on: it slows the
+climb but does not stop it. Kernel patch 0017 therefore now gives the
+zone an exponential average over four polls (a jump of more than 20 C
+passes at once) and throttles from 75 C. That version is built, not yet
+booted.
+
+The unthrottled run shows that the ACC sensors do update (the identical
+idle reads were a quiet die),
 the die follows the CPUs within a second, and unthrottled it reaches the
 CPU complex's SOCHOT level (115/125 C) in 10-15 s, where something
 (presumably SOCHOT) held it. The battery and board zones never notice a
