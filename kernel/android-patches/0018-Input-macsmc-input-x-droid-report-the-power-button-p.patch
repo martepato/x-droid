@@ -1,4 +1,4 @@
-From 31dbbac82b1b41134bc49fd261f198d8d6aade66 Mon Sep 17 00:00:00 2001
+From 1c09fbe9c35b9f2f9aa4dc2282f2d1738619e25e Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 14:32:07 +0100
 Subject: [PATCH 18/19] Input: macsmc-input: x-droid: report the power button

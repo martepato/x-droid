@@ -296,6 +296,172 @@ Open: the A11's die sensors (`tempsensor,t8015`) would give a real SoC zone
 like iOS's 80 C die target, and its power model would allow the
 `power_allocator` governor instead of step_wise's equal steps.
 
+## GPU idle power (2026-11-28)
+
+**What iOS does (certain, from the pinned iOS 16.7.16 kernelcache,
+`com.apple.AGXG10P`):**
+- AGXAccelerator reads `gpu-idle-off-delay-ms` (default 0),
+  `gpu-fender-idle-off-delay-ms` (default 40) and
+  `gpu-fw-early-wake-timeout-ms` (default 5) at start-up
+  (`0xfffffff006b7fb70`...`fc48`); the D221 ADT's `sgx` node sets none of
+  them, so the defaults apply. The GPU core goes off 40 ms after it went
+  idle and the firmware wakes it on the next kick.
+- The Fender does it in hardware: AGXFender (`agxk_fender_common.cpp`,
+  `site.AGXArmFenderKingfisher`) programs a timer
+  (`writeTimerSleepControl`, `readTimerPowerInterruptStatus`) and a
+  ConfigRAM sequence the Fender replays at power-up
+  (`writeConfigRAMCommand32/64`), and reads back `isPoweredOffWaitingForKicks`,
+  `isPoweredOffWaitingOnHost`, `didGPUWakeUp`. On the A10 (Orchard's
+  FENDER.md) these methods are panic stubs; on the A11 they are real. Their
+  register offsets and the ConfigRAM command format are not derived yet.
+- The GFX coprocessor itself is shut down only for system sleep: its ADT
+  node `iop-gfx-nub` has `shutdown-sleep` and `power-managed`, and
+  AGXFirmwareKextRTBuddy changes RTKit's power state to Sleep
+  (`"Power state change to Sleep did not complete!"`).
+
+**Why not the same way here:** a host-requested Fender state 0 under the
+running firmware powers the core off without the firmware knowing. Its
+power-up path (which reloads the MMU roots and runs the init sequences)
+only runs from its own power state machine (GPU.md, K2c-1: 2 s of idle
+never re-ran it). The Fender's own idle timer and ConfigRAM would be the
+real thing, but they are not known for the A11.
+
+**What the driver does (phase-1 0070, `kernel/powervr-t8015`):** the
+host does the whole of it, the way iOS sleeps:
+- after `powervr_t8015.apple_idle_off_ms` without a job the firmware stops
+  exactly as for a restart (`pvr_apple_fw_stop()`: Fender state 0, RTKit
+  to Sleep, run bit cleared), its mailbox stops
+  (`apple_rtkit_mbox_stop()`), and the runtime PM reference is dropped. With
+  the GPU and its mailbox runtime-suspended, genpd turns the GFX domain
+  (`ps_gfx`, PMGR `0x232080338`: coprocessor, Fender, GPU) off;
+- the next render or compute job takes the reference again, which turns
+  the domain on, and boots the firmware from a clean image with fresh
+  init data and the base job (`pvr_apple_wake()`), as 0047's restart does.
+  Client state lives in the clients' VMs and buffers, not in the firmware;
+- if Fender state 0 is not acknowledged the domain stays on: cut with the
+  core on, the Fender wedged until a reboot (GPU.md, lab session 6);
+- system sleep: the scheduler is held, the firmware stopped the same way,
+  and the device runtime-suspended. Without that, genpd cuts `ps_gfx` at
+  suspend under the running firmware;
+- `apple_sleeps`, `apple_wakes`, `apple_wake_us` (read-only parameters)
+  count what it did. `apple_idle_off_ms` is 0 (off) in the committed
+  driver until it is checked on the phone; 1000 is the intended default.
+
+## The A11's die sensors (2026-11-28)
+
+**From Apple's files (certain):** the ADT has seven `tempsensor,t8015`
+nodes. tempsensor0-3 ("PMGR SOC Die Temp Sensor0-3") share the PMGR block
+at `0x2320bc000` with a stride of `0x200`; tempsensor4-6 ("ACC Temp
+Sensor0-2") share the CPU complex's block at `0x208eb0000`. Each node
+names its registers (`sensor-offset-CTL0-set/clr`, `CTL1`, `CTL2`,
+`status`, `readSum`, `readCnt`, `alarm0-3`, `readBK`, `readBK1`), alarms at
+100 and 120 C (`alarm0-temp`, `alarm1-temp`), `invokes-sochot`, and
+`sensor-AvgMax`. iOS's AppleT8015TempSensor (a subclass of
+AppleT700XTempSensor in `com.apple.driver.AppleEmbeddedTempSensor`) reads
+the temperature as `readl(base + readBK) & 0xffff` and scales it by 1/64
+(`0xfffffff0058be6d4`: `* 100 * 2^-6` for its hundredths of a degree); in
+AvgMax mode `readSum / readCnt` is the average and `readBK1 >> 16` the
+maximum, both in the same unit. No calibration on the host: the hardware
+converts.
+
+| Sensor | `readBK` |
+| --- | --- |
+| PMGR 0-3 | `0x2320bc000` + `0x4000` + `0x200 * n` |
+| ACC 0-2 | `0x208eb0000` + `0x4000` + `0x10 * n` |
+
+**On the phone (a throwaway module reading them once, display off, idle):**
+PMGR 46.5-50.8 C, ACC 47.9-49.2 C, while the SMC's TP4d (the board next to
+the AP) read 40 C. CTL0 reads 1 (running), CTL1 `0xea60`, status
+`0x13f00`/`0xf00`; `readSum`/`readCnt` are 0 (AvgMax not enabled by
+iBoot), so only `readBK` is used. Two ACC reads 2 s apart were identical
+to the bit, PMGR ones moved by 1-4 C; whether the ACC sensors update as
+often is to be seen under load.
+
+**Kernel patch 0017:** `apple_t8015_thermal` (hwmon `t8015_die`, thermal
+sensors 0-6 and 7 = the hottest) and the `die-thermal` zone on sensor 7:
+passive at 80 C (iOS thermalmonitord's die target) on both CPU clusters and
+the GPU, polled every 250 ms and every 100 ms while it throttles. No
+critical trip: the sensors' alarms (100, 120 C) and SOCHOT (115 C) are the
+hardware's backstop, and a burst must not power the phone off. Snowcastle
+0018 enables it and gives the HAL Light 80, Severe 95.
+
+**Measured with the driver as a test module (2026-11-28, no die zone
+yet):** idle 45.4-49.6 C. Six busy CPU loops (one per core) for 20 s,
+in C:
+
+| t | PMGR 0 | PMGR 3 | ACC 0 | ACC 1 | ACC 2 |
+| --- | --- | --- | --- | --- | --- |
+| 0 s | 48.6 | 45.8 | 50.2 | 48.0 | 48.5 |
+| 2 s | 96.7 | 54.4 | 85.0 | 94.9 | 104.5 |
+| 10 s | 112.2 | 65.1 | 98.1 | 108.5 | 121.8 |
+| 15 s | 115.7 | 68.9 | 102.3 | 112.5 | 125.4 |
+| 20 s | 115.0 | 71.8 | 104.3 | 112.4 | 123.5 |
+| 8 s after | 69.2 | 66.9 | 70.9 | 68.6 | 68.4 |
+
+So the ACC sensors do update (the identical idle reads were a quiet die),
+the die follows the CPUs within a second, and unthrottled it reaches the
+CPU complex's SOCHOT level (115/125 C) in 10-15 s, where something
+(presumably SOCHOT) held it. The battery and board zones never notice a
+burst like that. Too hot for a test: from now on test loads stop at a
+90 C die reading.
+
+## System suspend: what it takes (2026-11-28)
+
+**Why Android never tries:** mainline/generic sets
+`TARGET_SUPPORTS_SUSPEND := false`, which installs mainline/common's
+`suspend_blocker` service (it holds a wakelock for ever). On the phone
+`dumpsys power` also showed audioserver's `AudioMix` partial wakelock held
+for over 12 minutes with the screen off, which would block autosuspend as
+well.
+
+**What the kernel offers:** `/sys/power/state` = `freeze mem`,
+`mem_sleep` = `[s2idle]` only. There is no PSCI and no platform suspend,
+so "mem" is suspend-to-idle: user space frozen, devices suspended, every
+CPU in the idle loop. Without a cpuidle driver (`CONFIG_CPU_IDLE` off) that
+loop is a plain WFI with the timers still running, so s2idle saves no more
+CPU power than today's idle; it saves the wake-ups of user space and
+whatever the device drivers turn off.
+
+**What iOS does instead (certain, ApplePMGR/AppleT8015PMGR strings and the
+ADT):** suspend-to-RAM. ApplePMGR knows `SLP_S2R`, `SLP_DDR` and `AWAKE`
+PMGR events, "Preparing SEP for sleep", "Starting S2R timer", per-domain
+sleep depths (`_setPwrGateSleepDepth`), and the AP wake sources of the
+ADT's `pmgr` `ap-wake-sources`: AOP GPIO IRQ4 and IRQ6, AOP CPU wakeup and
+outbox, NUB wakeup, NUB GPIO IRQ2, the AP watchdog, `NUB.APWakeupTime` (an
+always-on wake timer), NUB SPMI, SMC CPU wakeup and outbox. In S2R the AP
+loses power and comes back through iBoot's warm-boot path, which Linux
+cannot use (Asahi does not either; M1 Linux uses s2idle with its CPU deep
+WFI). So for us the real saving needs the CPU power-down idle state of the
+plan below (its resume path through IORVBAR), used by s2idle as well.
+
+**What breaks at suspend today (from the code):**
+- genpd turns off, at suspend, every power domain whose devices count as
+  suspended, and a device without PM callbacks or runtime PM counts as
+  suspended. That would cut the SMC (`smc_cpu`: power button, battery),
+  the PMP, the display pipe (its state is iBoot's; `h10p` cannot rebuild
+  it), the serial console, Bluetooth's UART, `i2c3` and the USB device
+  controller, none of which come back. Kernel patch 0019 marks these
+  domains always-on (they are on all the time anyway). NVMe (`ans2`,
+  already always-on) shuts its controller down and resets it on resume,
+  the same path a kexec takes, which works on the phone.
+- The GPU: with its firmware running, genpd would cut `ps_gfx` under it
+  (the wedged-Fender case); phase-1 0070 stops it first.
+- The power button wakes s2idle through `macsmc-input`
+  (`pm_wakeup_dev_event`; the SMC mailbox interrupt is `IRQF_NO_SUSPEND`,
+  `ps_gpio` always-on "for button and PMU wake IRQs over s2idle"), but the
+  driver dropped the press itself, which Android needs to turn the screen
+  on: kernel patch 0018.
+- Touch (`apple_z2`) and NVMe have suspend/resume; Wi-Fi (brcmfmac PCIe)
+  and USB (dwc2) have theirs, untested here. USB drops during suspend.
+- No RTC driver, so Android's alarms cannot wake the phone.
+
+**A test that cannot lose the phone:** a test module (`pw-s2wake`, not
+committed: `/Volumes/xdroid-kbuild/pw-s2wake`) arms an hrtimer when a
+suspend starts and calls `pm_system_wakeup()` from it. Without cpuidle
+the timers keep running in the s2idle loop, so the system resumes by
+itself after N seconds, with no button press. The serial console stays
+(uart0 kept on, `no_console_suspend` on the command line).
+
 ## Plan, by expected gain
 
 1. **CPU idle**, in steps that each stand alone:

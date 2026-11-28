@@ -1,4 +1,4 @@
-From 2c011b4bf8f140ebe79dec5b852681cf74d3dc91 Mon Sep 17 00:00:00 2001
+From 33fd8ef904b278b86ee6de3f5a40ef669e3a22f1 Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 14:32:07 +0100
 Subject: [PATCH 19/19] arm64: dts: apple: t8015: x-droid: keep the domains

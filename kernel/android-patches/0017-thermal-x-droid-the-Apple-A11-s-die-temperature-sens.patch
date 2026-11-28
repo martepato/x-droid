@@ -1,4 +1,4 @@
-From c0cb32aa2cc559ca5743c75593bb276cbbea5f9a Mon Sep 17 00:00:00 2001
+From 42b41726cdf00ba247ec50abad8ac65c9de3d990 Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 14:32:07 +0100
 Subject: [PATCH 17/19] thermal: x-droid: the Apple A11's die temperature
@@ -9,46 +9,54 @@ The A11 has seven die sensors (ADT "tempsensor,t8015"): four in the PMGR
 AppleT8015TempSensor reads each one's readBK register (ADT
 sensor-offset-readBK: PMGR sensor n at +0x4000 + 0x200 n, CPU complex
 sensor n at +0x4000 + 0x10 n), whose low 16 bits are the temperature in
-1/64 C; the sensors run as iBoot left them (CTL0 bit 0 set). On the phone
-(idle, display off) they read 46.5-50.8 C against the SMC's 40 C on the
-board next to the AP.
+1/64 C; the sensors run as iBoot left them (CTL0 bit 0 set).
 
 apple_t8015_thermal exposes them as hwmon channels and thermal sensors 0-6,
-and sensor 7, the hottest of them. The die-thermal zone in t8015-x.dtsi
-uses sensor 7: passive at 80 C, iOS thermalmonitord's die target
-(D221AP-Info.plist), on both CPU clusters and the GPU, polled every 250 ms;
-critical at 105 C, below the sensors' own 100/120 C alarms' second step and
-the CPU complex's SOCHOT throttle (115 C).
+and sensor 7, the hottest of them. On the phone, idle with the display
+off, they read 45-50 C against the SMC's 40 C on the board next to the
+AP; six busy CPU loops took them to 115-125 C within 15 s, the level of
+the CPU complex's hardware throttle (SOCHOT, 115/125 C). Nothing in Linux
+reacted: the battery and board zones follow minutes later.
+
+The die-thermal zone in t8015-x.dtsi uses sensor 7: passive at 80 C,
+iOS thermalmonitord's die target (D221AP-Info.plist), on both CPU
+clusters and the GPU, polled every 250 ms and every 100 ms while it
+throttles. No critical trip: the sensors' alarms and SOCHOT are the
+hardware's backstop, and a burst must not power the phone off.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- arch/arm64/boot/dts/apple/t8015-x.dtsi |  48 +++++++
+ arch/arm64/boot/dts/apple/t8015-x.dtsi |  46 +++++++
  arch/arm64/boot/dts/apple/t8015.dtsi   |  13 ++
  drivers/thermal/Kconfig                |  13 ++
  drivers/thermal/Makefile               |   1 +
  drivers/thermal/apple_t8015_thermal.c  | 184 +++++++++++++++++++++++++
- 5 files changed, 259 insertions(+)
+ 5 files changed, 257 insertions(+)
  create mode 100644 drivers/thermal/apple_t8015_thermal.c
 
 diff --git a/arch/arm64/boot/dts/apple/t8015-x.dtsi b/arch/arm64/boot/dts/apple/t8015-x.dtsi
-index 38f4984e1..b3a0d0304 100644
+index 38f4984e1..a0bd62a63 100644
 --- a/arch/arm64/boot/dts/apple/t8015-x.dtsi
 +++ b/arch/arm64/boot/dts/apple/t8015-x.dtsi
-@@ -188,5 +188,53 @@ map-gpu {
+@@ -188,5 +188,51 @@ map-gpu {
  				};
  			};
  		};
 +
 +		/*
 +		 * The die: the hottest of the A11's seven die sensors. iOS's
-+		 * thermalmonitord holds it at 80 C (D221AP-Info.plist); the
-+		 * sensors' own alarms are at 100 and 120 C, the CPU complex's
-+		 * hardware throttle (SOCHOT) at 115 C. Polled fast: the die
-+		 * follows a burst within milliseconds.
++		 * thermalmonitord holds it at 80 C (D221AP-Info.plist). It moves
++		 * fast: six busy CPU loops took it from 48 to 115-125 C in 15 s
++		 * (measured), where the CPU complex's own throttle (SOCHOT,
++		 * 115/125 C) took over; the board and battery zones see that
++		 * minutes later. So it is polled every 250 ms, every 100 ms while
++		 * throttling. No critical trip: the sensors' alarms (100, 120 C)
++		 * and SOCHOT are the hardware's backstop, and a short burst must
++		 * not power the phone off.
 +		 */
 +		die-thermal {
-+			polling-delay-passive = <250>;
-+			polling-delay = <1000>;
++			polling-delay-passive = <100>;
++			polling-delay = <250>;
 +			thermal-sensors = <&die_temp 7>;
 +
 +			trips {
@@ -56,12 +64,6 @@ index 38f4984e1..b3a0d0304 100644
 +					temperature = <80000>;
 +					hysteresis = <3000>;
 +					type = "passive";
-+				};
-+
-+				die-critical {
-+					temperature = <105000>;
-+					hysteresis = <0>;
-+					type = "critical";
 +				};
 +			};
 +
