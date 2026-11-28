@@ -398,7 +398,22 @@ respond with DS Exit - hit doorbell").
   no difference above the noise. Not associated, the radio is off between
   Android's scans (`mpc`) and the chip draws little either way; the
   saving is expected while associated (PCIe and backplane idle between
-  beacons), which is untested: there is no saved network on the phone.
+  beacons).
+- **Associated** (5 GHz 802.11ac, -47 dBm, link 585 Mbps; same method,
+  the screen woken for the reconnect after each module swap, then off):
+  0021 282/282/281/279 mA, 0022 278/257/266/259 mA, so **281 against
+  265 mA: deep sleep saves about 16 mA** (6 % of the idle phone) while
+  connected. In each 0022 window the chip slept about 95 s of the 90-100 s
+  and entered deep sleep about 220-260 times (between beacons).
+- Traffic with deep sleep on: ping to the router 20/20, 3.4 ms average
+  (8.7 ms at most); a 50 MB download in 1.09 s (46 MB/s). No wake failure.
+- Suspend while connected: 3 of 3 with a hot resume, but the link is down
+  afterwards: without WoWLAN configured (Android sets none), brcmfmac's
+  `brcmf_cfg80211_suspend` takes every connected interface down on
+  purpose (`brcmf_link_down`). Android does not auto-join while the screen
+  is off; with the screen on it reconnected in 4 s and ping worked.
+  Staying associated across suspend needs WoWLAN (cfg80211 wowlan
+  triggers, the firmware's wowl feature and a wake interrupt).
 
 ## Firmware
 
