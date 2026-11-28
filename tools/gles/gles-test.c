@@ -2632,6 +2632,157 @@ typedef void (GL_APIENTRY *query_result_fn)(GLuint, GLenum, GLuint *);
  * the other's), two queries in one pass (separate slots), the conservative
  * kind, and a query begun again (the old answer gone).
  */
+/* ---- rtformats: render targets of ES 3.0's formats, drawn and cleared ---- */
+
+typedef void (GL_APIENTRY *tex_storage_fn)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+typedef void (GL_APIENTRY *clear_bufferfv_fn)(GLenum, GLint, const GLfloat *);
+typedef void (GL_APIENTRY *clear_bufferuiv_fn)(GLenum, GLint, const GLuint *);
+typedef void (GL_APIENTRY *clear_bufferiv_fn)(GLenum, GLint, const GLint *);
+
+/*
+ * Each format as a framebuffer's only colour buffer: a quad of a constant
+ * (floats 1.5, -2.5, 3.25, 100000; integers 1, 2, 3, 4 / -1, 2, -3, 4)
+ * read back, then a glClearBuffer of another constant read back. Prints
+ * what came back; the values say whether the draw, the clear or the
+ * readback goes wrong.
+ */
+/*
+ * msaazs: known depth patterns in a 64x64 4-sample depth buffer, for the
+ * driver's XD_DUMP_ZS (the per-sample layout): pass 1 clears to 1.0 and
+ * writes 0.5 where x < 16; pass 2 writes 0.25 where y < 8 (glFinish
+ * between); pass 3 a triangle over the lower right corner at 0.75
+ * (partly covered pixels along its edge).
+ */
+static int msaa_zs_layout(void)
+{
+   GLuint fb, rb[2];
+   const int S = 64;
+   typedef void (*rb_ms_fn)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+   rb_ms_fn rb_ms = (rb_ms_fn)eglGetProcAddress("glRenderbufferStorageMultisample");
+   glGenFramebuffers(1, &fb);
+   glGenRenderbuffers(2, rb);
+   glBindRenderbuffer(GL_RENDERBUFFER, rb[0]);
+   rb_ms(GL_RENDERBUFFER, 4, 0x8058 /* RGBA8 */, S, S);
+   glBindRenderbuffer(GL_RENDERBUFFER, rb[1]);
+   rb_ms(GL_RENDERBUFFER, 4, 0x8CAC /* DEPTH_COMPONENT32F */, S, S);
+   glBindFramebuffer(GL_FRAMEBUFFER, fb);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[0]);
+   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+   printf("msaazs: status %#x\n", glCheckFramebufferStatus(GL_FRAMEBUFFER));
+   GLuint p = uni_prog("attribute vec3 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 1.0); }\n",
+                       "precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }\n");
+   glUseProgram(p);
+   glViewport(0, 0, S, S);
+   glEnable(GL_DEPTH_TEST);
+   glDepthFunc(GL_ALWAYS);
+   glClearDepthf(1.0f);
+   glClearColor(0, 0, 0, 1);
+   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   /* window depth = z * 0.5 + 0.5 */
+   const float left[] = { -1, -1, 0, -0.5f, -1, 0, -1, 1, 0, -0.5f, -1, 0, -0.5f, 1, 0, -1, 1, 0 };
+   const float bottom[] = { -1, -1, -0.5f, 1, -1, -0.5f, -1, -0.75f, -0.5f,
+                            1, -1, -0.5f, 1, -0.75f, -0.5f, -1, -0.75f, -0.5f };
+   const float tri[] = { 1, -1, 0.5f, 1, 0.3f, 0.5f, -0.1f, -1, 0.5f };
+   glEnableVertexAttribArray(0);
+   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, left);
+   glDrawArrays(GL_TRIANGLES, 0, 6);
+   glFinish();
+   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, bottom);
+   glDrawArrays(GL_TRIANGLES, 0, 6);
+   glFinish();
+   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, tri);
+   glDrawArrays(GL_TRIANGLES, 0, 3);
+   glFinish();
+   printf("msaazs: GL error %#x\n", glGetError());
+   return 0;
+}
+
+static int rtformat_suite(void)
+{
+   tex_storage_fn storage = (tex_storage_fn)eglGetProcAddress("glTexStorage2D");
+   clear_bufferfv_fn cfv = (clear_bufferfv_fn)eglGetProcAddress("glClearBufferfv");
+   clear_bufferuiv_fn cuiv = (clear_bufferuiv_fn)eglGetProcAddress("glClearBufferuiv");
+   clear_bufferiv_fn civ = (clear_bufferiv_fn)eglGetProcAddress("glClearBufferiv");
+   static const struct { const char *name; GLenum ifmt, fmt, type; int kind, comps; } f[] = {
+      { "r32f", 0x822E, 0x1903, GL_FLOAT, 0, 1 },        { "rg32f", 0x8230, 0x8227, GL_FLOAT, 0, 2 },
+      { "rgba32f", 0x8814, GL_RGBA, GL_FLOAT, 0, 4 },    { "rgba16f", 0x881A, GL_RGBA, GL_FLOAT, 0, 4 },
+      { "r32ui", 0x8236, 0x8D94, GL_UNSIGNED_INT, 1, 1 }, { "rg32ui", 0x823C, 0x8228, GL_UNSIGNED_INT, 1, 2 },
+      { "rgba32ui", 0x8D70, 0x8D99, GL_UNSIGNED_INT, 1, 4 }, { "rgba32i", 0x8D82, 0x8D99, GL_INT, 2, 4 },
+      { "rgba16ui", 0x8D76, 0x8D99, GL_UNSIGNED_INT, 1, 4 }, { "rgba8", GL_RGBA8_OES, GL_RGBA, GL_UNSIGNED_BYTE, 3, 4 },
+   };
+   if (!storage || !cfv || !cuiv || !civ) {
+      printf("rtformats: no ES 3.0 entry points\n");
+      return 1;
+   }
+   glGenBuffers(1, &prim_vbo);
+   for (unsigned i = 0; i < sizeof(f) / sizeof(f[0]); ++i) {
+      GLuint tex, fbo;
+      glGenTextures(1, &tex);
+      glBindTexture(GL_TEXTURE_2D, tex);
+      storage(GL_TEXTURE_2D, 1, f[i].ifmt, 16, 16);
+      glGenFramebuffers(1, &fbo);
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+      GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+      glViewport(0, 0, 16, 16);
+      static const char *vs = "#version 300 es\nin vec2 a_pos;\nin vec4 a_col;\n"
+                              "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+      const char *fs = f[i].kind == 1 ? "#version 300 es\nout highp uvec4 o;\nvoid main() { o = uvec4(1u, 2u, 3u, 4u); }\n"
+                     : f[i].kind == 2 ? "#version 300 es\nout highp ivec4 o;\nvoid main() { o = ivec4(-1, 2, -3, 4); }\n"
+                     : f[i].kind == 3 ? "#version 300 es\nout highp vec4 o;\nvoid main() { o = vec4(0.25, 0.5, 0.75, 1.0); }\n"
+                                      : "#version 300 es\nout highp vec4 o;\nvoid main() { o = vec4(1.5, -2.5, 3.25, 100000.0); }\n";
+      /* first an upload read back without drawing: the layout and the
+       * readback alone (rows of 16 pixels, 16 bytes each at most) */
+      {
+         static uint32_t up[16 * 16 * 4];
+         for (unsigned k = 0; k < 16 * 16 * 4; ++k)
+            up[k] = f[i].kind == 0 && f[i].type == GL_FLOAT ? 0x40400000u + k : 0x10 + k;
+         if (f[i].ifmt != 0x881A) {   /* not rgba16f (half floats to upload) */
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 16, 16, f[i].fmt, f[i].type, up);
+            uint32_t rb[4] = { 0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef };
+            glReadPixels(1, 0, 1, 1, f[i].kind == 3 ? GL_RGBA : f[i].kind ? 0x8D99 : GL_RGBA,
+                         f[i].kind == 3 ? GL_UNSIGNED_BYTE : f[i].type, rb);
+            printf("rtformats: %-9s upload  %08x %08x %08x %08x (pixel 1 uploaded as %08x...; GL error %#x)\n",
+                   f[i].name, rb[0], rb[1], rb[2], rb[3], up[f[i].kind == 3 ? 1 : f[i].comps],
+                   glGetError());
+         }
+      }
+      uni_prog(vs, fs);
+      const float quad[6][6] = { { 0, 0, 0, 0, 0, 1 }, { W, 0, 0, 0, 0, 1 }, { 0, H, 0, 0, 0, 1 },
+                                 { W, 0, 0, 0, 0, 1 }, { W, H, 0, 0, 0, 1 }, { 0, H, 0, 0, 0, 1 } };
+      prim_draw(GL_TRIANGLES, &quad[0][0], 6);
+      uint32_t px[4] = { 0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef };
+      GLenum rfmt = f[i].kind == 3 ? GL_RGBA : f[i].kind ? 0x8D99 : GL_RGBA;   /* RGBA, RGBA_INTEGER */
+      GLenum rtype = f[i].kind == 3 ? GL_UNSIGNED_BYTE : f[i].type;
+      glReadPixels(8, 8, 1, 1, rfmt, rtype, px);
+      GLenum e1 = glGetError();
+      printf("rtformats: %-9s status %#x draw  %08x %08x %08x %08x (GL error %#x)\n", f[i].name, st,
+             px[0], px[1], px[2], px[3], e1);
+      if (f[i].kind == 0) {
+         static const float c[4] = { -7.5f, 0.125f, 65504.0f, 2.0f };
+         cfv(0x1800 /* GL_COLOR */, 0, c);
+      } else if (f[i].kind == 1) {
+         static const GLuint c[4] = { 9, 10, 11, 12 };
+         cuiv(0x1800 /* GL_COLOR */, 0, c);
+      } else if (f[i].kind == 2) {
+         static const GLint c[4] = { -9, 10, -11, 12 };
+         civ(0x1800 /* GL_COLOR */, 0, c);
+      } else {
+         static const float c[4] = { 1.0f, 0.0f, 0.5f, 1.0f };
+         cfv(0x1800 /* GL_COLOR */, 0, c);
+      }
+      memset(px, 0xef, sizeof(px));
+      glReadPixels(8, 8, 1, 1, rfmt, rtype, px);
+      GLenum e2 = glGetError();
+      printf("rtformats: %-9s clear %08x %08x %08x %08x (GL error %#x)\n", f[i].name,
+             px[0], px[1], px[2], px[3], e2);
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      glDeleteFramebuffers(1, &fbo);
+      glDeleteTextures(1, &tex);
+   }
+   return 0;
+}
+
 static int query_suite(void)
 {
    gen_queries_fn gen = (gen_queries_fn)eglGetProcAddress("glGenQueries");
@@ -5245,12 +5396,14 @@ int main(int argc, char **argv)
    int pointing = argc > 1 && !strcmp(argv[1], "points");
    int limiting = argc > 1 && !strcmp(argv[1], "limits");
    int querying = argc > 1 && !strcmp(argv[1], "queries");
+   int rtformatting = argc > 1 && !strcmp(argv[1], "rtformats");
+   int msaazs = argc > 1 && !strcmp(argv[1], "msaazs");
    int cubing = argc > 3 && !strcmp(argv[1], "cube");
    const char *out = !showing && argc > (tri ? 3 : 2) ? argv[tri ? 3 : 2] : NULL;
 
    if (argc < 2 || (!tri && !showing && !suiting && !shot && !lcheck && !texing && !tiling && !priming &&
                     !scissoring && !offsetting && !uniforming && !scshot &&
-                    !builtining && !pointing && !limiting && !cubing && !querying &&
+                    !builtining && !pointing && !limiting && !cubing && !querying && !rtformatting && !msaazs &&
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
@@ -5323,6 +5476,10 @@ int main(int argc, char **argv)
       return limits_check(dpy);
    if (querying)
       return query_suite();
+   if (rtformatting)
+      return rtformat_suite();
+   if (msaazs)
+      return msaa_zs_layout();
    if (cubing)
       return cube_check(atoi(argv[2]), argv[3], argc > 4 && strstr(argv[4], "highp") != NULL,
                         argc > 4 && strstr(argv[4], "computed") != NULL,
