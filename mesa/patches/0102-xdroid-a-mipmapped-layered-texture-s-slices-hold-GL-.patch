@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 03:32:30 +0100
+Subject: [PATCH 102/110] xdroid: a mipmapped layered texture's slices hold
+ GL's full chain
+
+The sampler finds a slice of a mipmapped cube, array or 3D texture as if
+it held every level of GL's full chain (floor(log2(largest side)) + 1,
+the depth counted for 3D), however many glTexStorage3D allocated; a
+single-level texture's slices hold that level only. texstorage3d's
+32x64x3 (4 of 7 levels), 32x64x16 and 32x16x64 now pass.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_texture.c | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_texture.c b/src/gallium/drivers/xdroid/xd_texture.c
+index 3002bfa..e0f28d2 100644
+--- a/src/gallium/drivers/xdroid/xd_texture.c
++++ b/src/gallium/drivers/xdroid/xd_texture.c
+@@ -318,7 +318,21 @@ xd_tex_layout(struct xd_resource *res)
+       res->level_offset[l] = off;
+       off += ALIGN_POT((uint64_t)bpp * xd_tex_level_pw(res, l) * xd_tex_level_ph(res, l), 128);
+    }
+-   res->layer_stride = ALIGN_POT(off, off >= 16384 ? 16384 : 128);
++   /* a mipmapped texture's layer stride as if the chain went down to 1x1,
++    * as the sampler reads it (texstorage3d with fewer levels than the full
++    * chain); one level: that level only (XD_LAYER_PARTIAL=1: the levels
++    * allocated only) */
++   uint64_t full = off;
++   /* (a 3D texture's chain counts its depth too) */
++   /* GL's full chain: floor(log2(the largest side)) + 1 levels (of the
++    * real size, not the padded one) */
++   const unsigned top = util_logbase2(MAX3(res->base.width0, res->base.height0,
++                                           res->base.target == PIPE_TEXTURE_3D ? res->base.depth0 : 1));
++   if (res->base.last_level && !getenv("XD_LAYER_PARTIAL"))
++      for (unsigned l = res->base.last_level + 1; l <= top; ++l)
++         full += ALIGN_POT((uint64_t)bpp * xd_tex_level_pw(res, l) * xd_tex_level_ph(res, l), 128);
++   res->layer_stride = ALIGN_POT(full, full >= 16384 ? 16384 : 128);
++   off = full;
+    return xd_tex_layers(res) > 1 ? res->layer_stride * xd_tex_layers(res) : off;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

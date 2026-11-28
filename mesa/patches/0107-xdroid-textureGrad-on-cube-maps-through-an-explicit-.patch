@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 04:07:57 +0100
+Subject: [PATCH 107/110] xdroid: textureGrad on cube maps through an explicit
+ level
+
+NIR's lower_txd_cube_map computes the level from the 3D gradients and
+samples with it, at shader creation (before the uniform layout reserves
+the texture size its query reads). The hardware's own cube gradients,
+in Apple's order, ignored the x gradients of the dEQP cases on the +Z
+face: texturegrad samplercube/isamplercube now 8 of 8.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_draw.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 03cf22c..ce654c0 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -568,6 +568,10 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+    }
+    /* OpenGL (st/mesa): lowered IO, packed uniforms (xd_gl.c) */
+    if (nir->info.io_lowered) {
++      /* textureGrad on a cube map: NIR computes the level from the 3D
++       * gradients (an explicit-LOD sample), before the uniform layout
++       * reserves the size its query reads */
++      NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_txd_cube_map = true });
+       if (nir->info.stage == MESA_SHADER_VERTEX) {
+          struct xd_vertex_layout all4;
+          nir_shader *probe;
+-- 
+2.54.0 (Apple Git-157)
+

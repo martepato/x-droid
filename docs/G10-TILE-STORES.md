@@ -285,7 +285,11 @@ the first varying read's long-form byte from `10` to `14`; open why.)
   02`, `09 4a 00 01 00 00 f2 02`), after a `59 10 00 00 00 00 12 0f`
   (open: likely reads the coverage mask into r2l). Likely b3 bit 0 = "the
   sample mask is in the 16-bit register b7" (b7 = r1l, r2l, r1h, r2h, which
-  the loop computes). Not needed until GL MSAA with blending.
+  the loop computes). Mesa (`0109`/`0110`) does without the coverage
+  read: multisampled blending reads, blends and stores each sample with
+  its immediate mask (`79 .. fa 01`, `09 .. f2 01`, ...); the store keeps
+  to the covered samples (multisample.fbo_4_samples' common edges under
+  additive blending pass, 2026-11-28).
 - **`[[sample_mask]]` output, alpha-to-coverage**: not in the store; they
   use the discard form `48 01, c1 fe RR 23, 58 01` with the mask register.
 - **Depth output with several attachments**: `48 01, 41 fe RR 23, 08 00`,

@@ -102,7 +102,14 @@ index 0-15** (certain from the code: every 17-way binary search on `r6 & 63`
 emits I = 0..15). The format decides R in `{0x39, 0x3a, 0x31, 0x32}` and K
 in `{0x01, 0x11, 0x21, 0x41, 0x51, 0x61, 0x71, 0x81, 0xa1, 0xc1, 0xd1}`
 (byte 3; the facts doc's `K << 4 | 1`) through a search on a value derived
-from the state word. Which K a given format/sample count gets is **open**:
+from the state word. **Measured on the phone (2026-11-28, `gles-test
+rtformats`, Mesa `0094`/`0095`):** K follows the tile's lane size: **K 2**
+for 32-bit components (R32/RG32/RGBA32 float, uint, sint: K 4 stored
+zeros), **K 1** for 16-bit lanes (RGB10A2UI's four uint16 pack correctly
+only with K 1; RGBA16 takes 4 too), **K 4** for the rest. A 32-bit float
+resolve (slot 8 + i) gave no correct result under any K 0-15 (fbo.msaa
+r32f/rg32f/rgba32f), so the driver offers no multisampled 32-bit float
+targets. Which K Apple's uber derives from the state word stays open:
 `tools/re/g10emu.py` stops at the uber's 6th instruction (`ae 1a ca cc 07
 80 10 00`, an integer op it does not know); with that op added, running the
 uber on each capture's block (`emu_eot.py` in the scratchpad) would list
@@ -370,6 +377,10 @@ nothing else.
    clears as integers), clear colours per attachment from the render
    command.
 9. Depth/stencil with MSAA: same ZLS words, planes S times larger
+   (measured 2026-11-28, `gles-test msaazs` with `XD_DUMP_ZS`: each
+   pixel's samples one after another, index = the single-sample place * S
+   + sample; the stencil plane after every sample's depth at the next
+   16 KiB)
    (per-sample storage); separate stencil: just the stencil address
    (256-byte aligned is fine).
 10. New render-command fields: attachment count, per-attachment format,

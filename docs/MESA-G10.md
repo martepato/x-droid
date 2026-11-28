@@ -1421,9 +1421,42 @@ for it, Mesa's check does not).
   `XD_DEBUG=noclient` keeps today's path, `allclient` forces the new one;
   `XD_EOT_K`, `XD_EOT_RESOLVE_K` and `XD_DEBUG=eot-r0` try the end-of-tile
   store's open fields.
-- Left for ES 3.0 after that: checking the above on the GPU; the vertex
-  attributes beyond 16 (transform_feedback.array_element: legitimately not
-  supported at ES 3.0's minimum).
+- **On the GPU (2026-11-28, kernel 0057, Mesa `0093`-`0110`):** a full
+  dEQP-GLES3 run gave 44539 pass, 23 fail, 0 crash, 191 not supported, 11
+  quality warnings (against 41570 / 1981 / 162 / 203 / 848 on the first
+  0057 build). The 23 were fixed afterwards and their groups rerun (texture
+  6481 of 6481, the fbo/fragment/blend/multisample groups 6404 with no
+  failure): a final full run is still to be made. The fixes, by cause:
+  - **End-of-tile K** follows the tile lane size: 2 for 32-bit components
+    (they stored zeros), 1 for 16-bit lanes (RGB10A2UI); fragment_out
+    520/520, builtin_functions and read_pixels on integer and float
+    targets with it.
+  - **Blits** on the CPU as GL defines them (pixel centres, linear filter,
+    st/mesa's scissor, swizzles, depth and stencil); **depth-stencil CPU
+    access** through the buffer's page table (wide shapes read the wrong
+    pages); multisampled depth (samples one after another per pixel) and
+    stencil after all samples' depth.
+  - Helper invocations kept with derivatives; outputs past the attachments
+    dropped; packing builtins lowered; gl_VertexID the vertex's index;
+    texel offsets -8..7; shadow compare state; 8 KiB of uniforms;
+    GL_TEXTURE_IMMUTABLE_LEVELS in ES 3.0 (a core Mesa fix).
+  - **Layered textures:** a mipmapped slice holds GL's full chain;
+    a view of part of the levels samples its own copy of them.
+  - Cube **textureGrad** through an explicit level (NIR's
+    lower_txd_cube_map).
+  - **Framebuffer fetch** (EXT_shader_framebuffer_fetch,
+    KHR_blend_equation_advanced through st/mesa's lowering): such draws
+    are translucent. Integer targets with a colour mask of 0 drop their
+    store; colour buffers past the 64-byte tile pixel clear on the CPU.
+  - **Multisampled blending, sample coverage and alpha to coverage:**
+    each sample read, blended and stored with its own mask.
+  - No multisampled 32-bit float targets (no K resolves them).
+- **Not supported, legitimately:** 8 samples (the hardware has 2 and 4),
+  separate depth and stencil buffers (gallium has one depth-stencil
+  attachment), the default framebuffer's multisampling (dEQP's config has
+  none), transform_feedback.array_element (beyond ES 3.0's minimum of 16
+  attributes), multiview. **program_binary** needs Mesa's shader cache,
+  which this test build lacks (it needs zlib); the Android build has it.
 - Hardware facts for the rest, from Apple's Metal driver: `docs/G10-GLES3-FACTS.md`.
 
 Testing before ES 3.0 is complete: `MESA_GLES_VERSION_OVERRIDE=3.0` and
