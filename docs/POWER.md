@@ -616,6 +616,9 @@ on, firmware loaded).
    acknowledged D3 within 3 ms, s2idle succeeded 4 times out of 4 (three
    with Wi-Fi on in Android, one off), and every resume was hot (no
    firmware reload, Android kept Wi-Fi on, scans worked at once).
+5. **With runtime deep sleep** (0022 as a module): three more cycles,
+   each starting with the Wi-Fi chip in deep sleep; suspend woke it
+   (about 2 ms), D3 was acknowledged, resume hot.
 
 **What blocks real savings:**
 - **Wi-Fi:** brcmfmac's D3 entry timed out on the BCM4357, which aborted
@@ -625,8 +628,11 @@ on, firmware loaded).
   rings, as iOS does (`docs/WIFI.md`, "Suspend: the D3 handshake"). With
   it, four s2idle cycles in a row succeeded with Wi-Fi loaded (on and off
   in Android), each resume hot: same `wlan0`, Wi-Fi still on in Android,
-  scans at once. Not measured: the battery was full on the cable
-  (`current_now` 0).
+  scans at once. Kernel patch 0022 then lets the chip deep-sleep while
+  idle (in-band, as iOS): measured with `force-discharge`, screen off,
+  not associated, 285 mA with 0021 against 284 mA with 0022 (three
+  alternating 60 s pairs), so no visible gain in that state; associated
+  is untested.
 - **The CPUs:** s2idle saves only 25% (237 against 315 mA) because every
   core still sits in a clock-gated WFI: without the power-down idle state
   and its IORVBAR resume path (plan item 1) the A11 never power-gates a

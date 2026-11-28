@@ -14,8 +14,10 @@ what was missing, and the plan the implementation follows.
 PLAN.md guessed "BCM4357 over PCIe, brcmfmac". That is correct.
 
 **Suspend (2026-11-28):** the BCM4357 now acknowledges D3, so s2idle works
-with Wi-Fi loaded and resumes hot (kernel patch 0021). See
-[Suspend: the D3 handshake](#suspend-the-d3-handshake-2026-11-28).
+with Wi-Fi loaded and resumes hot (kernel patch 0021), and it deep-sleeps
+while idle (0022). See
+[Suspend: the D3 handshake](#suspend-the-d3-handshake-2026-11-28) and
+[Runtime deep sleep](#runtime-deep-sleep-2026-11-28-kernel-patch-0022).
 
 ## Implemented (not yet tested on the phone)
 
@@ -326,10 +328,8 @@ advertises in-band deep sleep:
   device's data reaches the PCIe bus code through a new `rx_mb_data` bus
   operation; the PCIe code writes the host capabilities (0x3407) and
   sends its mailbox data on the ring;
-- deep sleep requests are left unanswered: brcmfmac posts to its rings
-  from several contexts (ioctls, the TX work, RX buffer refills in the
-  interrupt thread) with no hook for the device wake an acknowledged deep
-  sleep needs before every message. The
+- deep sleep requests are left unanswered (0022 answers them, see the
+  next section): the device stays awake while the host is up. The
   chip stays awake while the host is up, as before (with the old code
   the firmware never asked);
 - resume: D0_INFORM, host ready, then wait for 0x8 before traffic
@@ -347,9 +347,58 @@ right after each resume. Reconnection after resume is untested (no saved
 network on the phone). The earlier fallback (suspend without the ACK,
 cold restart on resume) is no longer needed and was not kept.
 
-Not done: runtime deep sleep (acknowledging the requests, with the device
-wake before each message), which is where Wi-Fi's idle power saving would
-come from.
+## Runtime deep sleep (2026-11-28, kernel patch 0022)
+
+**What iOS does in addition** (same kext): on a deep sleep exit note
+(0x4) it marks the device awake and sends **DS_ACTIVE (0x20)** on the
+control ring. Without that confirmation our firmware never asked for deep
+sleep again after its first host-initiated wake (seen on the phone). It
+answers a request (0x2) at once when nothing holds the device awake
+(`retainCTS` count 0), and otherwise when the last holder lets go; before
+any message to a sleeping device it sends DS_DEVICE_WAKE (0x40) and waits
+for the exit (1 s, then it rings the doorbell again: "FW Failed to
+respond with DS Exit - hit doorbell").
+
+**Kernel patch 0022**, on top of 0021:
+
+- every ring post in msgbuf is bracketed by two new bus operations,
+  `hold_awake` and `release_awake`; the PCIe side counts the holders.
+  Holding a sleeping device sends 0x40 and waits for the exit. That is
+  done in process context only: ioctls (held until their response), the
+  TX work, flow ring creation and deletion, and suspend;
+- the interrupt thread never waits (the exit arrives through it): its
+  buffer posts succeed only while the device is awake, are skipped
+  otherwise and made at the end of the pass, after a device-initiated
+  exit. The pass holds an awake device, so a request answered in it
+  cannot strand the posts that follow;
+- the acknowledgement and the wake request go out under one spinlock, so
+  they keep their order on the control ring; ringing a doorbell while the
+  device sleeps warns once;
+- no exit within 500 ms: one more doorbell, then -EIO to the caller;
+- suspend wakes a sleeping device before D3_INFORM; resume starts awake;
+- `/sys/bus/pci/devices/0000:01:00.0/deep_sleep`: state, holders,
+  entries, exits, host wakes, wake latency, time asleep.
+
+**On the phone** (module built from the tree, screen off, not associated):
+
+- after loading, the firmware asked to sleep within seconds and stayed
+  asleep: over each 60 s idle window `asleep_ms` grew by the full 62 s,
+  with no exit;
+- a host wake (0x40 to 0x4) takes 1.1-1.9 ms on average, 3.1 ms at most;
+- three scans: 30 device-initiated exits and 8 host wakes, the scans
+  listed networks each time; the firmware went back to sleep after each;
+- three s2idle cycles, each started with the device asleep: suspend woke
+  it, D3 was acknowledged, resume was hot (same `wlan0`, Wi-Fi on in
+  Android, scans right after);
+- no firmware trap, no warning, no wake failure in about 20 minutes and
+  four loads of the module;
+- battery current with `charge_behaviour` = `force-discharge`, 60 s
+  averages after 30 s of settling, alternating 0021 (deep sleep never
+  entered) and 0022: 284/292, 288/282, 283/278 mA, so 285 against 284 mA,
+  no difference above the noise. Not associated, the radio is off between
+  Android's scans (`mpc`) and the chip draws little either way; the
+  saving is expected while associated (PCIe and backplane idle between
+  beacons), which is untested: there is no saved network on the phone.
 
 ## Firmware
 
