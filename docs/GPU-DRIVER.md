@@ -1817,7 +1817,122 @@ module's `__versions` equal the phone's (302 of 302), and so does its
 `.gnu.linkonce.this_module` (size `0x500`, `init`/`exit` at
 `0x130`/`0x4a0`).
 
-## The development loop: kexec instead of DFU (2026-11-22)
+### K4n: how iOS recovers, and faster hang detection (2026-11-28)
+
+**What iOS 16.7.16 does on the A11** (kernelcache, `AGXG10P` and
+`IOGPUFamily`; strings and disassembly only):
+- **The firmware does not start the recovery on this GPU.**
+  `AGXFirmware::processFirmwareInitiatedRecovery()` and
+  `processFirmwareTACommandsRecovery()` are base-class stubs that assert
+  (`0xfffffff006b756c4`, `...6f8`). The A11's firmware class,
+  `AGXArmFirmwareKingfisherV4` (vtable `0xfffffff006fd0ef0`), keeps them
+  at slots `0x140`/`0x148`.
+- **The host detects the hang.**
+  `IOGPUScheduler::progressTimerCheckInterrupt()` (`0xfffffff006b3f380`)
+  compares the oldest running command's start time plus an interval (a
+  scheduler field at `+0xe0`, set by the vendor kext; its value was not
+  found) with the time now. When the interval has passed, the restart
+  reason becomes 2.
+- **The restart reasons**, as AGX's restart report names them: unknown
+  lockup, timestamp timeout (locked or unlocked), firmware-detected
+  lockup, firmware assert, CDM kill timeout, progress timeout, blocked by
+  an IOFence. The report also names the guilty data master (TA, 3D, CL)
+  with its stamp index, a "USC exception for DM", and a decoded "BIF page
+  fault": requestor, sideband, level, read or write, PM protect, address.
+- **The firmware is paused, not rebooted.** The function that panics with
+  "Failed to stop GFX FW for GPU recovery" (`0xfffffff006b83a68`) sends
+  the firmware a message whose type byte is `0x85` (bits 48-55, the field
+  where the firmware's completion message has `0x42`), with a sequence
+  number in the low 44 bits. It then waits in 1 ms steps for an
+  acknowledgement counter to reach sequence + 1.
+  `AGXArmFirmware::resumeFirmwareAfterRecovery()` (`0xfffffff006b88248`)
+  first checks that the firmware is stopped ("Firmware wasn't stopped for
+  recovery"). It then writes 0 to word `+0x20` and 1 to word `+0x30` of a
+  shared page.
+- **The guilty process is killed**, unless it has the
+  `com.apple.private.graphics-restart-no-kill` entitlement
+  (`IOGPUFamily`). The other command queues carry on, and the restart
+  counts in "GPU Restart Count". The boot argument `panic_on_gpu_hang=1`
+  turns a hang into a panic.
+
+So the outcome x-droid has had since K4k is iOS's outcome: the guilty
+client fails and the others carry on. iOS gets there with a pause and
+resume, x-droid with a firmware restart (about 1.1 s, most of it RTKit
+timing out on the hung firmware). The in-place pause (message `0x85`, the
+acknowledgement counter, the shared page) and what iOS does to the GPU
+between pause and resume are not mapped yet.
+
+**Patch 0061: hangs found sooner, reported as iOS reports them.**
+- A job's wait ends early when the GPU MMU raises a fault during the wait
+  (GPU + `0x17018` bit 0, read from 2 ms on). The job fails if its stamp
+  does not follow within 20 ms: -EFAULT instead of waiting out the 5 s
+  timeout. A fault already pending when the wait starts is left to the
+  timeout. Before this, a client that faulted froze every other client
+  (SurfaceFlinger included) for 5 s plus the restart.
+- A firmware crash (RTKit's crash handler ran) also ends the wait at once.
+- The restart decodes the fault record with iOS's decoder fields: type
+  (page invalid, AF fault, read-only, PM protected, PM out of range...),
+  requesting unit, MMU context and address.
+- -EFAULT counts as a hang for the client's guilt, as -ETIMEDOUT does.
+
+**The guilty context was never refused** (0053 has not worked since it
+landed). 0053 set the guilty flag through `sched_job->entity` in
+`run_job`. But drm_sched clears that pointer when it takes the job off the
+entity's queue (`drm_sched_entity_pop_job()`), so in `run_job` it is
+always NULL, and a context that hung the GPU kept its later jobs. 0061
+gives each context a reference-counted guilt flag. It serves as the
+entity's guilty flag, and every job of the context holds a reference
+(the context may be gone before its last job ends). `run_job` sets it, the
+scheduler then cancels the context's queued jobs (-ECANCELED), and
+`pvr_apple_queue_job()` refuses new ones (-EIO).
+
+**Test client: `tools/deqp/gpu-hang-test.sh`** (runs on the phone, in the
+GL stack's directory). In each round:
+- a bystander runs `gles-test suite` in a loop;
+- the guilty client runs `XD_DEBUG_HANG=1 gles-test suite`, which faults
+  on its first depth pass;
+- afterwards a fresh client must pass, and SurfaceFlinger must keep its
+  pid.
+
+**On the phone (2026-11-28, the build's kernel, the module `pvr_rb.ko` =
+0060 + 0061's fault and crash detection, before the guilt fix):**
+- Each fault was detected 2.0-2.1 ms into the wait. Every restart went
+  through: 146 of 146, each about 1.1 s (RTKit's shutdown times out on the
+  hung firmware, -62), init about 260 us. The decoded record reads `page
+  invalid, unit 0x2e, context 0, address 0x2fffff5000` (and unit `0x3e`,
+  other depth and stencil pages).
+- The bystander passed 31 suites out of 31 during the round. The fresh
+  client passed. SurfaceFlinger kept its pid, and `gles-test suite` passed
+  after 206 restarts in all.
+- But the guilty client was never refused (the bug above). It ran on for
+  168 s and caused a restart with every depth pass. The guilt fix is built
+  (its module matches the phone's 302 CRCs) but is not yet checked on the
+  phone. Expected: one restart per guilty client, then -EIO.
+
+**Not tested: a hang that is not a fault** (an endless shader loop). The
+restart powers the core down (Fender state 0) under a busy USC, which has
+not been tried. If state 0 is not reached, the GPU stays wedged until a
+reboot, with the phone otherwise up.
+
+**Timeouts.** The completion timeout is 5 s (0048, `apple_job_timeout_ms`,
+at least 1 s); the 1 s figure in K4k's text predates it. iOS's interval
+for its progress timer was not found in the kernelcache. Jobs longer than
+the timeout still fail.
+
+**Preemption.** iOS has preemption (IOGPU's "Preempted" status, AGX's
+`com.apple.agx.ctxswitchlatency` telemetry, the firmware's preempt buffers
+at `0x10110/18`, GPU.md). x-droid runs one job at a time, synchronously,
+so a long job delays every other client. Preemption is not implemented.
+
+**For Mesa (not changed here).** Mesa makes one kernel render context per
+device (`xd_device_init()`), and every GL context of the process shares
+it. So after a hang the whole process is refused, as iOS kills the whole
+process. For EGL/GL robustness:
+- report `GL_GUILTY_CONTEXT_RESET` from `get_device_reset_status` once a
+  job's fence carries -EFAULT, -ETIMEDOUT or -ECANCELED, or a submission
+  returns -EIO;
+- create a fresh kernel context for contexts made after that.
+: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A
 running Linux can boot the next kernel itself:

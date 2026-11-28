@@ -1,0 +1,341 @@
+From 5630d4ee3725d7d3f45663c260712574e7186cc7 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:10:08 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: hangs found sooner,
+ guilty contexts refused
+
+A client whose render faulted in the GPU MMU stopped every other client
+for the whole job timeout (5 s) before the firmware restart. A job's
+wait now ends when the MMU raises a fault during it (GPU+0x17018 bit 0,
+read from 2 ms on) and the stamp does not follow within 20 ms
+(-EFAULT), or when the firmware crashed. A fault pending before the wait
+is left to the timeout. The restart logs the fault record decoded with
+the fields of iOS's GPU fault decoder (type, unit, context, address), as
+its restart report does.
+
+A context whose job hung was meant to be refused (0053) through
+sched_job->entity->guilty in run_job, but drm_sched clears the job's
+entity pointer when it takes the job off the queue, so the flag was
+never set and the guilty client went on hanging the GPU, one restart per
+job. Each context now has a reference-counted guilt flag, the entity's
+guilty flag, held by its jobs; a hung job (-ETIMEDOUT or -EFAULT) sets
+it, the scheduler cancels the context's queued jobs and new ones get
+-EIO.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 163 ++++++++++++++++++++----
+ 1 file changed, 140 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index d03c68080..e5a969668 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -60,6 +60,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
++#include <linux/refcount.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/soc/apple/rtkit.h>
+@@ -746,10 +747,37 @@ const struct pvr_power_sequence_ops pvr_power_sequence_ops_apple = {
+ 	.power_off = pvr_apple_power_off,
+ };
+ 
+-/* Poll a heap word (coherent memory the firmware writes) for a value. */
++/* GPU MMU fault registers (GPU.md; the firmware programs the roots with fw 0x19abe) */
++#define GPU_MMU_FAULT_PENDING	0x17018
++#define GPU_MMU_FAULT_STATUS	0x17028
++#define GPU_MMU_FAULT_INFO	0x17040		/* 64-bit: valid, type, unit, context, address */
++
++/*
++ * How long a job may go on after the GPU MMU raised a fault before it
++ * counts as failed. A faulting unit stops, and so does the pass: K4k's
++ * reproducer never completed. The grace only covers a fault raised just
++ * before the job's own stamp.
++ */
++#define APPLE_FAULT_GRACE_US	20000
++
++/*
++ * Poll a heap word (coherent memory the firmware writes) for a value: a
++ * job's completion stamp, or the firmware's init flag. A job ends early,
++ * as iOS's restart reasons "firmware assert" and "BIF page fault" do
++ * (AGXG10P's GPU restart report), when the firmware crashed (-ETIMEDOUT:
++ * it will not complete) or when the GPU MMU raised a fault during the
++ * wait and the stamp did not follow within APPLE_FAULT_GRACE_US (-EFAULT).
++ * Otherwise a stuck job ran into the full timeout first (5 s, then the
++ * restart's), and every other client waited that long. A fault already
++ * pending when the wait starts is left to the timeout: only a new one
++ * counts. Both checks start after 2 ms, so short jobs never see them.
++ */
+ static int pvr_apple_wait_word(struct pvr_apple *apple, u32 off, u32 val, s64 *us)
+ {
+ 	ktime_t start = ktime_get();
++	bool fault_seen = !apple->booted ||
++			  (pvr_cr_read32(apple->pvr_dev, GPU_MMU_FAULT_PENDING) & 1);
++	s64 fault_at = -1;
+ 	u32 now;
+ 
+ 	while ((now = READ_ONCE(*(u32 *)(apple->heap + off))) != val) {
+@@ -759,6 +787,19 @@ static int pvr_apple_wait_word(struct pvr_apple *apple, u32 off, u32 val, s64 *u
+ 			dev_err(apple->dev, "heap %#x = %#x, waited for %#x\n", off, now, val);
+ 			return -ETIMEDOUT;
+ 		}
++		if (waited >= 2000 && apple_rtkit_is_crashed(apple->rtk)) {
++			dev_err(apple->dev, "heap %#x = %#x, waited for %#x: the firmware crashed\n",
++				off, now, val);
++			return -ETIMEDOUT;
++		}
++		if (waited >= 2000 && !fault_seen && fault_at < 0 &&
++		    (pvr_cr_read32(apple->pvr_dev, GPU_MMU_FAULT_PENDING) & 1))
++			fault_at = waited;
++		if (fault_at >= 0 && waited - fault_at > APPLE_FAULT_GRACE_US) {
++			dev_err(apple->dev, "heap %#x = %#x, waited for %#x: GPU MMU fault after %lld us\n",
++				off, now, val, fault_at);
++			return -EFAULT;
++		}
+ 		/* short jobs answer within microseconds; long ones need no fast polling */
+ 		if (waited < 2000)
+ 			usleep_range(20, 50);
+@@ -935,9 +976,6 @@ static int pvr_apple_cube_thread(void *data)
+ }
+ 
+ /* GPU MMU registers the firmware programs the roots with (fw 0x19abe) */
+-#define GPU_MMU_FAULT_PENDING	0x17018
+-#define GPU_MMU_FAULT_STATUS	0x17028
+-#define GPU_MMU_FAULT_INFO	0x17040		/* 64-bit: valid, type, unit, context, address */
+ #define GPU_MMU_CTX		0x17030		/* context number */
+ #define GPU_MMU_ROOT		0x17038		/* that context's root >> 12 */
+ /* and invalidates the TLB with (fw 0x16288): 0x7ff, then bit 0 of the status */
+@@ -1499,6 +1537,36 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
+ 	return 0;
+ }
+ 
++/*
++ * The GPU MMU's fault record, decoded as iOS's restart report does
++ * (AGXG10P's fault decoder 0xfffffff006b92e48, GPU.md "The tiler is
++ * reliable"): info bit 0 valid, bits 1-3 the type, 8-15 the requesting
++ * unit (0x01 PM, 0x03 CDM, 0x04 IPP, then per cluster), 16-20 the MMU
++ * context, the address from bit 24 (low 6 bits clear).
++ */
++static void pvr_apple_log_fault(struct pvr_apple *apple)
++{
++	static const char *const types[] = {
++		"page invalid", "AF fault", "read-only", "PM protected", "PM read out of range",
++		"PM write out of range", "PM client access out of range",
++		"PM context mapping not loaded",
++	};
++	struct pvr_device *pvr_dev = apple->pvr_dev;
++	u32 pending = pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_PENDING);
++	u32 status = pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_STATUS);
++	u64 info = (u64)pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_INFO + 4) << 32 |
++		   pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_INFO);
++
++	if (!(info & 1)) {
++		dev_warn(apple->dev, "GPU MMU: no fault (pending %#x, status %#x)\n", pending, status);
++		return;
++	}
++	dev_warn(apple->dev,
++		 "GPU MMU fault: %s, unit %#llx, context %llu, address %#llx (pending %#x, status %#x, info %#llx)\n",
++		 types[(info >> 1) & 7], (info >> 8) & 0xff, (info >> 16) & 0x1f,
++		 (info >> 24) & ~0x3fULL, pending, status, info);
++}
++
+ /*
+  * Stop the firmware and power the GPU core down, the one way every path
+  * does it (a restart, shutdown and kexec, driver removal):
+@@ -1560,12 +1628,8 @@ static int pvr_apple_restart(struct pvr_apple *apple)
+ 	if (apple->booted) {
+ 		int perr, serr;
+ 
+-		/* the MMU's fault record (GPU.md: pending, status, info), while the GPU is powered */
+-		dev_warn(apple->dev, "GPU MMU fault: pending %#x, status %#x, info %#010x%08x\n",
+-			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_PENDING),
+-			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_STATUS),
+-			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_INFO + 4),
+-			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_INFO));
++		/* the MMU's fault record, while the GPU is powered */
++		pvr_apple_log_fault(apple);
+ 		pvr_apple_fw_stop(apple, &perr, &serr);
+ 		dev_warn(apple->dev, "GFX firmware stopped: Fender state 0 %d, RTKit shutdown %d\n",
+ 			 perr, serr);
+@@ -2241,12 +2305,47 @@ static int pvr_apple_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_
+ 	return err;
+ }
+ 
++/*
++ * A job that stopped the GPU (no completion: -ETIMEDOUT, or a GPU MMU
++ * fault: -EFAULT): its client is guilty and the firmware was restarted.
++ */
++static bool pvr_apple_job_hung(int err)
++{
++	return err == -ETIMEDOUT || err == -EFAULT;
++}
++
+ /* ---- the scheduler for client contexts (K2c-4) ---- */
+ 
++/*
++ * A context's guilt: set when one of its jobs hung the GPU. Its entity's
++ * guilty flag (the scheduler then cancels the context's queued jobs, and
++ * pvr_apple_queue_job() refuses new ones), shared with the context's jobs
++ * by reference: drm_sched clears a job's entity pointer when it takes the
++ * job off the entity's queue, before run_job, so the job cannot reach the
++ * flag through it, and the context may be gone by the time the job ends.
++ */
++struct pvr_apple_guilt {
++	refcount_t ref;
++	atomic_t hung;
++};
++
++static void pvr_apple_guilt_put(struct pvr_apple_guilt *g)
++{
++	if (g && refcount_dec_and_test(&g->ref))
++		kfree(g);
++}
++
++/* A context's entity on the Apple scheduler, with its guilt. */
++struct pvr_apple_entity {
++	struct drm_sched_entity base;
++	struct pvr_apple_guilt *guilt;
++};
++
+ struct pvr_apple_job {
+ 	struct drm_sched_job base;
+ 	struct pvr_apple *apple;
+ 	struct pvr_vm_context *vm_ctx;		/* referenced: the context may go first */
++	struct pvr_apple_guilt *guilt;		/* referenced: its context's */
+ 	bool compute;				/* a compute job: stream_va only */
+ 	struct gfx_target t;
+ 	u32 rgba[4];
+@@ -2294,8 +2393,8 @@ static struct dma_fence *pvr_apple_run_job(struct drm_sched_job *sched_job)
+ 		err = pvr_apple_render(apple, job->vm_ctx, &job->t, job->rgba, job->stream_va,
+ 				       job->target_va);
+ 	/* a job that hung the GPU: the context's later jobs are cancelled (its entity's guilty flag) */
+-	if (err == -ETIMEDOUT && sched_job->entity && sched_job->entity->guilty)
+-		atomic_set(sched_job->entity->guilty, 1);
++	if (pvr_apple_job_hung(err) && job->guilt)
++		atomic_set(&job->guilt->hung, 1);
+ 	if (err)
+ 		dma_fence_set_error(fence, err);
+ 	dma_fence_signal(fence);
+@@ -2314,6 +2413,7 @@ static void pvr_apple_free_job(struct drm_sched_job *sched_job)
+ 
+ 	drm_sched_job_cleanup(sched_job);
+ 	pvr_vm_context_put(job->vm_ctx);
++	pvr_apple_guilt_put(job->guilt);
+ 	kfree(job);
+ }
+ 
+@@ -2350,30 +2450,41 @@ int pvr_apple_context_init(struct pvr_context *ctx)
+ {
+ 	struct pvr_apple *apple = ctx->pvr_dev->apple;
+ 	struct drm_gpu_scheduler *sched = &apple->sched;
+-	struct drm_sched_entity *entity;
++	struct pvr_apple_entity *e;
+ 	int err;
+ 
+ 	if (!apple->sched_ready)
+ 		return -ENODEV;
+-	entity = kzalloc(sizeof(*entity), GFP_KERNEL);
+-	if (!entity)
++	e = kzalloc(sizeof(*e), GFP_KERNEL);
++	if (e)
++		e->guilt = kzalloc(sizeof(*e->guilt), GFP_KERNEL);
++	if (!e || !e->guilt) {
++		kfree(e);
+ 		return -ENOMEM;
+-	err = drm_sched_entity_init(entity, DRM_SCHED_PRIORITY_NORMAL, &sched, 1, &ctx->faulty);
++	}
++	refcount_set(&e->guilt->ref, 1);
++	err = drm_sched_entity_init(&e->base, DRM_SCHED_PRIORITY_NORMAL, &sched, 1,
++				    &e->guilt->hung);
+ 	if (err) {
+-		kfree(entity);
++		kfree(e->guilt);
++		kfree(e);
+ 		return err;
+ 	}
+-	ctx->apple_entity = entity;
++	ctx->apple_entity = &e->base;
+ 	return 0;
+ }
+ 
+ /* The context goes away: its queued jobs run (or are dropped on timeout) first. */
+ void pvr_apple_context_fini(struct pvr_context *ctx)
+ {
++	struct pvr_apple_entity *e;
++
+ 	if (!ctx->apple_entity)
+ 		return;
+-	drm_sched_entity_destroy(ctx->apple_entity);
+-	kfree(ctx->apple_entity);
++	e = container_of(ctx->apple_entity, struct pvr_apple_entity, base);
++	drm_sched_entity_destroy(&e->base);
++	pvr_apple_guilt_put(e->guilt);
++	kfree(e);
+ 	ctx->apple_entity = NULL;
+ }
+ 
+@@ -2387,6 +2498,7 @@ static int pvr_apple_queue_job(struct pvr_device *pvr_dev, struct pvr_file *pvr_
+ 			       const struct gfx_target *t, const struct pvr_apple_compute *c)
+ {
+ 	struct drm_pvr_sync_op *sync_ops = NULL;
++	struct pvr_apple_guilt *guilt;
+ 	struct pvr_apple_job *job;
+ 	struct pvr_context *ctx;
+ 	struct xarray signal_array;
+@@ -2406,7 +2518,8 @@ static int pvr_apple_queue_job(struct pvr_device *pvr_dev, struct pvr_file *pvr_
+ 	 * synchronous path does (apple_hung): its later jobs would be dropped
+ 	 * silently, and the client would never learn its renders fail.
+ 	 */
+-	if (atomic_read(&ctx->faulty)) {
++	guilt = container_of(ctx->apple_entity, struct pvr_apple_entity, base)->guilt;
++	if (atomic_read(&guilt->hung)) {
+ 		err = -EIO;
+ 		goto out_put_ctx;
+ 	}
+@@ -2423,6 +2536,8 @@ static int pvr_apple_queue_job(struct pvr_device *pvr_dev, struct pvr_file *pvr_
+ 	}
+ 	job->apple = pvr_dev->apple;
+ 	job->vm_ctx = pvr_vm_context_get(ctx->vm_ctx);
++	refcount_inc(&guilt->ref);
++	job->guilt = guilt;
+ 	if (c) {
+ 		job->compute = true;
+ 		job->stream_va = c->stream_va;
+@@ -2437,6 +2552,7 @@ static int pvr_apple_queue_job(struct pvr_device *pvr_dev, struct pvr_file *pvr_
+ 				 from_pvr_file(pvr_file)->client_id);
+ 	if (err) {
+ 		pvr_vm_context_put(job->vm_ctx);
++		pvr_apple_guilt_put(job->guilt);
+ 		kfree(job);
+ 		goto out_free_ops;
+ 	}
+@@ -2455,6 +2571,7 @@ static int pvr_apple_queue_job(struct pvr_device *pvr_dev, struct pvr_file *pvr_
+ 	if (err) {
+ 		drm_sched_job_cleanup(&job->base);
+ 		pvr_vm_context_put(job->vm_ctx);
++		pvr_apple_guilt_put(job->guilt);
+ 		kfree(job);
+ 	} else {
+ 		/* from here on the job's finished fence is visible */
+@@ -2537,7 +2654,7 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+ 			return -EINVAL;
+ 		err = pvr_apple_compute(apple, vm_ctx, c.stream_va);
+ 		pvr_vm_context_put(vm_ctx);
+-		if (err == -ETIMEDOUT)
++		if (pvr_apple_job_hung(err))
+ 			atomic_set(&pvr_file->apple_hung, 1);
+ 		return err;
+ 	}
+@@ -2575,7 +2692,7 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+ 		return -EINVAL;
+ 	err = pvr_apple_render(apple, vm_ctx, &t, r.clear_rgba, r.stream_va, r.target_va);
+ 	pvr_vm_context_put(vm_ctx);
+-	if (err == -ETIMEDOUT)
++	if (pvr_apple_job_hung(err))
+ 		atomic_set(&pvr_file->apple_hung, 1);
+ 	return err;
+ }
+-- 
+2.54.0 (Apple Git-157)
+
