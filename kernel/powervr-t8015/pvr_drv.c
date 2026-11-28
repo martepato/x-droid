@@ -1553,6 +1553,8 @@ MODULE_DEVICE_TABLE(of, dt_match);
 
 static const struct dev_pm_ops pvr_pm_ops = {
 	RUNTIME_PM_OPS(pvr_power_device_suspend, pvr_power_device_resume, pvr_power_device_idle)
+	/* x-droid: the A11's (pvr_power.c); a no-op for other GPUs */
+	SYSTEM_SLEEP_PM_OPS(pvr_power_device_system_suspend, pvr_power_device_system_resume)
 };
 
 /* Apple: the GPU firmware must be stopped before a kexec'd kernel boots it again. */

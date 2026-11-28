@@ -64,6 +64,7 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 
 #include <asm/arch_timer.h>
 
@@ -177,6 +178,18 @@ struct pvr_apple {
 	ktime_t busy_since;
 	u64 busy_ns;
 	ktime_t stat_since;
+	/*
+	 * Powered down while idle (apple_idle_off_ms, docs/POWER.md): after
+	 * that long without a job the firmware is stopped as for a restart
+	 * and the runtime PM reference is dropped, so the GFX power domain
+	 * goes off; the next job boots it again (pvr_apple_wake()). Under
+	 * job_lock. rpm_dropped: the reference taken at init is not held.
+	 */
+	struct delayed_work idle_work;
+	unsigned long last_job;	/* jiffies at the end of the last job */
+	bool asleep;
+	bool rpm_dropped;
+	bool sys_suspended;	/* system sleep: no wake until resume */
 };
 
 static bool pvr_apple_enable;
@@ -207,6 +220,8 @@ static unsigned int pvr_apple_perf_state;
 static struct pvr_apple *pvr_apple_the_gpu;	/* one GPU, for the parameter */
 static DEFINE_MUTEX(pvr_apple_perf_lock);
 static int pvr_apple_set_perf_state(struct pvr_apple *apple, u32 state);
+static void pvr_apple_idle_fn(struct work_struct *work);
+static void pvr_apple_idle_arm(struct pvr_apple *apple);
 
 static int pvr_apple_perf_state_set(const char *val, const struct kernel_param *kp)
 {
@@ -234,6 +249,29 @@ static const struct kernel_param_ops pvr_apple_perf_state_ops = {
 module_param_cb(apple_perf_state, &pvr_apple_perf_state_ops, &pvr_apple_perf_state, 0644);
 MODULE_PARM_DESC(apple_perf_state,
 		 "Apple A11: GPU performance state: 0 (default) scales it with the load, 1 (slowest) up to the highest in the GPU's table (from m1n1) fixes it");
+
+/*
+ * Idle power-off: milliseconds without a GPU job before the firmware is
+ * stopped and the GFX power domain released; 0 keeps the GPU on. A wake
+ * boots the firmware again (tens of ms, apple_wake_us), so the delay is
+ * long against a frame. iOS powers the GPU core off after 40 ms idle with
+ * the firmware left running (the Fender's own idle timer, which the kext
+ * programs through ConfigRAM; not known for the A11 yet, docs/POWER.md).
+ */
+/* off until checked on the phone; 1000 is the intended default */
+static unsigned int pvr_apple_idle_off_ms;
+module_param_named(apple_idle_off_ms, pvr_apple_idle_off_ms, uint, 0644);
+MODULE_PARM_DESC(apple_idle_off_ms,
+		 "Apple A11: power the GPU down after this many milliseconds without a job (0, the default for now: never; 1000 intended)");
+
+/* what the idle power-off did, for measurements */
+static unsigned int pvr_apple_sleeps, pvr_apple_wakes, pvr_apple_wake_us;
+module_param_named(apple_sleeps, pvr_apple_sleeps, uint, 0444);
+MODULE_PARM_DESC(apple_sleeps, "Apple A11: times the GPU was powered down while idle");
+module_param_named(apple_wakes, pvr_apple_wakes, uint, 0444);
+MODULE_PARM_DESC(apple_wakes, "Apple A11: times the GPU firmware was booted again for a job");
+module_param_named(apple_wake_us, pvr_apple_wake_us, uint, 0444);
+MODULE_PARM_DESC(apple_wake_us, "Apple A11: microseconds the last wake took (domain, firmware boot, init, first job)");
 
 static bool pvr_apple_heap_tables;
 module_param_named(apple_heap_tables, pvr_apple_heap_tables, bool, 0400);
@@ -566,6 +604,7 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 		return err;
 	spin_lock_init(&apple->fence_lock);
 	spin_lock_init(&apple->busy_lock);
+	INIT_DELAYED_WORK(&apple->idle_work, pvr_apple_idle_fn);
 
 	/* Mapped without claiming it: the mailbox claims its part (+0x8000). */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "iop");
@@ -661,7 +700,11 @@ static int pvr_apple_power_on(struct pvr_device *pvr_dev)
 	if (err)
 		goto err_shutdown;
 
-	dev_info(apple->dev, "GFX firmware running, Fender power state %u\n", state);
+	/* every wake from idle boots it too: logged once */
+	if (apple->initialized)
+		dev_dbg(apple->dev, "GFX firmware running, Fender power state %u\n", state);
+	else
+		dev_info(apple->dev, "GFX firmware running, Fender power state %u\n", state);
 	apple->perf_state = state;
 	apple->booted = true;
 	return 0;
@@ -673,20 +716,33 @@ err_stop:
 	return err;
 }
 
+/*
+ * Runtime resume: before init (probe) the firmware boots here. Once it was
+ * initialized, the GFX domain is simply on again: the firmware boots with
+ * its init data on the next job (pvr_apple_wake()), which takes this
+ * resume first.
+ */
+static int pvr_apple_power_on_op(struct pvr_device *pvr_dev)
+{
+	if (pvr_dev->apple->initialized)
+		return 0;
+	return pvr_apple_power_on(pvr_dev);
+}
+
 static int pvr_apple_power_off(struct pvr_device *pvr_dev)
 {
 	/*
-	 * Powering the firmware down and re-initializing it is not implemented:
-	 * the GPU stays on while the firmware is initialized (it holds a runtime
-	 * PM reference), and this is only reached before that or after
-	 * pvr_apple_fw_fini().
+	 * Runtime suspend: the firmware is already stopped. The runtime PM
+	 * reference is dropped only after pvr_apple_fw_stop() (idle power-off,
+	 * system sleep, pvr_apple_fw_fini()), and the domain goes off after
+	 * this returns.
 	 */
 	return 0;
 }
 
 const struct pvr_power_sequence_ops pvr_power_sequence_ops_apple = {
 	.init = pvr_apple_power_init,
-	.power_on = pvr_apple_power_on,
+	.power_on = pvr_apple_power_on_op,
 	.power_off = pvr_apple_power_off,
 };
 
@@ -1284,8 +1340,13 @@ static int pvr_apple_map_job(struct pvr_apple *apple)
 	}
 	for (i = 0; i < apple->nruns; i++)
 		pages += apple->runs[i].size / GFX_GPU_PAGE;
-	dev_info(apple->dev, "self-test: %u GPU mappings (%llu pages) through powervr's page tables\n",
-		 apple->nruns, pages);
+	/* every wake from idle maps them again: logged once */
+	if (apple->initialized)
+		dev_dbg(apple->dev, "self-test: %u GPU mappings (%llu pages) through powervr's page tables\n",
+			apple->nruns, pages);
+	else
+		dev_info(apple->dev, "self-test: %u GPU mappings (%llu pages) through powervr's page tables\n",
+			 apple->nruns, pages);
 	return 0;
 }
 
@@ -1408,7 +1469,7 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
 	else
 		dev_info(apple->dev, "GFX firmware initialized (%lld us)\n", init_us);
 
-	/* Powering the firmware down and back up is not implemented: keep it on. */
+	/* in use: the GPU stays powered until the idle power-off drops this */
 	pm_runtime_get_noresume(apple->dev);
 	apple->initialized = true;
 
@@ -1427,8 +1488,13 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
 		else
 			dev_info(apple->dev, "first job: a clear of its own %ux%u target, tiler %lld us, 3D %lld us\n",
 				 t.width, t.height, ta_us, d3_us);
-		if (!err)
+		if (!err) {
 			pvr_apple_devfreq_start(apple);
+			/* no client may come: power down after the idle time from here */
+			mutex_lock(&apple->job_lock);
+			pvr_apple_idle_arm(apple);
+			mutex_unlock(&apple->job_lock);
+		}
 	}
 	return 0;
 }
@@ -1579,6 +1645,274 @@ static bool pvr_apple_recover(struct pvr_apple *apple)
 	return !r.err;
 }
 
+/* ---- idle power-off ---- */
+
+/*
+ * What iOS does (docs/POWER.md): AGXG10P powers the GPU core off after
+ * gpu-fender-idle-off-delay-ms (40 by default) and lets the Fender wake it
+ * on the next kick, with the firmware left running; the GFX coprocessor
+ * itself is shut down only for system sleep (its ADT node: shutdown-sleep).
+ * The Fender's idle timer and wake sequence (ConfigRAM) are not known for
+ * the A11, and a core powered off under the running firmware would lose
+ * the state its power-up path set (GPU.md). So the host does the whole of
+ * it, the way iOS sleeps: after apple_idle_off_ms without a job the
+ * firmware is stopped exactly as for a restart (Fender state 0 first, RTKit
+ * to sleep, the run bit cleared: pvr_apple_fw_stop()), its mailbox is
+ * stopped and the runtime PM reference dropped, so the GFX domain (PMGR
+ * ps_gfx: the coprocessor, the Fender, the GPU) goes off. The next job
+ * takes the reference again and boots the firmware from a clean image with
+ * fresh init data and the base job, as a restart does: client state lives
+ * in the clients' VMs and buffers, never in the firmware.
+ */
+
+/* Under job_lock, at the end of every job: power down after the idle time. */
+static void pvr_apple_idle_arm(struct pvr_apple *apple)
+{
+	unsigned int ms = READ_ONCE(pvr_apple_idle_off_ms);
+
+	apple->last_job = jiffies;
+	if (ms)
+		mod_delayed_work(system_wq, &apple->idle_work, msecs_to_jiffies(ms));
+}
+
+/*
+ * Stop the firmware for a power-down while idle or for system sleep. Under
+ * job_lock. Return: 1 when stopped and the GFX domain may go off (the
+ * caller drops the runtime PM reference, outside job_lock), 0 when there
+ * was nothing to stop, -EBUSY when the domain must stay on.
+ */
+static int pvr_apple_sleep(struct pvr_apple *apple)
+{
+	ktime_t start = ktime_get();
+	int perr, serr;
+
+	if (apple->asleep || !apple->booted || !apple->initialized || apple->wedged || apple->cube)
+		return 0;
+	pvr_apple_fw_stop(apple, &perr, &serr);
+	apple->asleep = true;
+	apple->base_job = false;
+	pvr_apple_sleeps++;
+	/*
+	 * Cut with the Fender not in state 0, the GFX domain wedged it until
+	 * the next reboot (GPU.md, lab session 6): then the domain stays on
+	 * and the next job restarts the firmware under it.
+	 */
+	if (perr) {
+		dev_warn(apple->dev, "GPU powered down, but Fender state 0 not reached (%d): GFX domain kept on\n",
+			 perr);
+		return -EBUSY;
+	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+	/* a started mailbox keeps the domain on (it lives in ps_gfx) */
+	apple_rtkit_mbox_stop(apple->rtk);
+#endif
+	dev_dbg(apple->dev, "GPU powered down (RTKit %d, %lld us)\n", serr,
+		ktime_us_delta(ktime_get(), start));
+	return 1;
+}
+
+static void pvr_apple_idle_fn(struct work_struct *work)
+{
+	struct pvr_apple *apple = container_of(to_delayed_work(work), struct pvr_apple, idle_work);
+	unsigned int ms = READ_ONCE(pvr_apple_idle_off_ms);
+	bool put = false;
+
+	if (!ms)
+		return;
+	mutex_lock(&apple->job_lock);
+	/* a job since the work was queued re-armed it */
+	if (!time_before(jiffies, apple->last_job + msecs_to_jiffies(ms)) &&
+	    !apple->sys_suspended && pvr_apple_sleep(apple) > 0 && !apple->rpm_dropped) {
+		apple->rpm_dropped = true;
+		put = true;
+	}
+	mutex_unlock(&apple->job_lock);
+	if (put)
+		pm_runtime_put_autosuspend(apple->dev);
+}
+
+/*
+ * Boot the stopped firmware from a clean image with fresh init data and
+ * the base job, as pvr_apple_restart() does after its stop.
+ */
+static int pvr_apple_boot_fresh(struct pvr_apple *apple)
+{
+	const u32 clear_rgba[4] = { gfx_f32_ratio(6, 10), gfx_f32_ratio(2, 10),
+				    gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
+	struct pvr_device *pvr_dev = apple->pvr_dev;
+	struct gfx_target t = {};
+	size_t fb_size = 0;
+	s64 init_us, ta_us, d3_us;
+	dma_addr_t root;
+	u64 msg;
+	int err;
+
+	if (!apple->fw_image)
+		return -ENODEV;
+	/* the mailbox was stopped with the firmware: RTKit starts it again */
+	err = apple_rtkit_reinit(apple->rtk);
+	if (err)
+		return err;
+	pvr_apple_unmap_runs(apple);
+	memset(apple->win, 0, GFX_WIN_INIT);
+	memcpy(apple->win, apple->fw_image, apple->fw_size);
+	apple->win_next = ALIGN(APPLE_FW_RUNTIME, SZ_16K);
+	err = pvr_apple_power_on(pvr_dev);
+	if (err)
+		return err;
+
+	memset(apple->win + GFX_WIN_INIT, 0, GFX_WIN_SIZE - GFX_WIN_INIT);
+	memset(apple->heap, 0, APPLE_HEAP_SIZE);
+	apple->events = 0;
+	msg = gfx_layout_init(apple->win, apple->heap, apple->win_dma, apple->heap_dma);
+	root = pvr_vm_get_page_table_root_addr(pvr_dev->kernel_vm_ctx);
+	gfx_layout_set_gpu_root(apple->heap, root);
+	mutex_lock(&apple->vm_lock);
+	apple->vm_root = root;
+	mutex_unlock(&apple->vm_lock);
+	err = pvr_apple_base_target(apple, &t, &fb_size);
+	if (err)
+		return err;
+	gfx_job_clear(apple->heap, apple->heap_dma, &t, clear_rgba);
+	err = pvr_apple_map_job(apple);
+	if (err)
+		return err;
+	gfx_compute_init(apple->heap, GFX_COMPUTE_BASE, GFX_RING2_ENT);
+	apple->next_compute = 0;
+	wmb();
+
+	err = apple_rtkit_send_message(apple->rtk, EP_AGX_INIT, msg, NULL, false);
+	if (!err)
+		err = pvr_apple_wait_word(apple, HEAP_T_INIT_DONE, 1, &init_us);
+	if (!err)
+		err = pvr_apple_run_base_job(apple, &ta_us, &d3_us);
+	return err;
+}
+
+struct pvr_apple_wake_work {
+	struct work_struct work;
+	struct pvr_apple *apple;
+	int err;
+};
+
+static void pvr_apple_wake_fn(struct work_struct *work)
+{
+	struct pvr_apple_wake_work *w = container_of(work, struct pvr_apple_wake_work, work);
+
+	w->err = pvr_apple_boot_fresh(w->apple);
+}
+
+/*
+ * Power the GPU up again for a job. Under job_lock. The boot runs from a
+ * worker, as pvr_apple_recover()'s restart does: RTKit's boot wait is
+ * interruptible, and a synchronous job runs in its client's ioctl. On
+ * failure the GPU is wedged, as after a failed restart.
+ */
+static int pvr_apple_wake(struct pvr_apple *apple)
+{
+	struct pvr_apple_wake_work w = { .apple = apple };
+	ktime_t start = ktime_get();
+	int err = 0;
+
+	/* system sleep stops the scheduler, and user space is frozen */
+	if (WARN_ON(apple->sys_suspended)) {
+		apple->wedged = true;
+		return -EBUSY;
+	}
+	if (apple->rpm_dropped) {
+		err = pm_runtime_resume_and_get(apple->dev);
+		if (err) {
+			dev_err(apple->dev, "GPU power domain not on again: %d; no more jobs\n", err);
+			apple->wedged = true;
+			return err;
+		}
+		apple->rpm_dropped = false;
+	}
+	INIT_WORK_ONSTACK(&w.work, pvr_apple_wake_fn);
+	queue_work(system_dfl_wq, &w.work);
+	flush_work(&w.work);
+	destroy_work_on_stack(&w.work);
+	apple->asleep = false;
+	if (w.err) {
+		dev_err(apple->dev, "GFX firmware did not boot again after idle: %d; no more jobs\n",
+			w.err);
+		apple->wedged = true;
+		return w.err;
+	}
+	pvr_apple_wakes++;
+	pvr_apple_wake_us = ktime_us_delta(ktime_get(), start);
+	dev_dbg(apple->dev, "GPU powered up for a job (%u us)\n", pvr_apple_wake_us);
+	return 0;
+}
+
+/* Under job_lock, before a job touches the GPU: wake it if it sleeps (wedged on failure). */
+static void pvr_apple_job_begin(struct pvr_apple *apple)
+{
+	if (apple->asleep && !apple->wedged)
+		pvr_apple_wake(apple);
+}
+
+/**
+ * pvr_apple_suspend() - System sleep: no jobs, the GPU powered down
+ * @pvr_dev: Target device.
+ *
+ * User space is frozen, but the scheduler's queued jobs would still run:
+ * its submission stops until pvr_apple_resume(). The firmware stops as
+ * for the idle power-off and the runtime PM reference is dropped, so the
+ * caller's pm_runtime_force_suspend() turns the GFX domain off; the next
+ * job after resume boots the firmware.
+ *
+ * Return: 0, or -%EBUSY (sleep refused) while a firmware that could not
+ * be stopped still runs or the Fender is not in state 0.
+ */
+int pvr_apple_suspend(struct pvr_device *pvr_dev)
+{
+	struct pvr_apple *apple = pvr_dev->apple;
+	bool put = false;
+	int err = 0;
+
+	if (!apple || !apple->initialized)
+		return 0;
+	if (apple->sched_ready)
+		drm_sched_wqueue_stop(&apple->sched);
+	cancel_delayed_work_sync(&apple->idle_work);
+	mutex_lock(&apple->job_lock);
+	apple->sys_suspended = true;
+	if (pvr_apple_sleep(apple) < 0 || apple->booted) {
+		apple->sys_suspended = false;
+		err = -EBUSY;
+	} else if (!apple->rpm_dropped) {
+		apple->rpm_dropped = true;
+		put = true;
+	}
+	mutex_unlock(&apple->job_lock);
+	if (put)
+		pm_runtime_put_noidle(apple->dev);
+	if (err) {
+		dev_warn(apple->dev, "GPU firmware still running: system sleep refused\n");
+		if (apple->sched_ready)
+			drm_sched_wqueue_start(&apple->sched);
+	}
+	return err;
+}
+
+/**
+ * pvr_apple_resume() - System resume: jobs again, the GPU still off
+ * @pvr_dev: Target device.
+ */
+void pvr_apple_resume(struct pvr_device *pvr_dev)
+{
+	struct pvr_apple *apple = pvr_dev->apple;
+
+	if (!apple || !apple->initialized)
+		return;
+	mutex_lock(&apple->job_lock);
+	apple->sys_suspended = false;
+	mutex_unlock(&apple->job_lock);
+	if (apple->sched_ready)
+		drm_sched_wqueue_start(&apple->sched);
+}
+
 /**
  * pvr_apple_shutdown() - Stop the GPU firmware for a reboot or kexec
  * @pvr_dev: Target device.
@@ -1603,6 +1937,7 @@ void pvr_apple_shutdown(struct pvr_device *pvr_dev)
 		kthread_stop(apple->cube);
 		apple->cube = NULL;
 	}
+	cancel_delayed_work_sync(&apple->idle_work);
 	mutex_lock(&apple->job_lock);
 	apple->wedged = true;
 	if (apple->booted)
@@ -1634,6 +1969,7 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
 		drm_sched_fini(&apple->sched);
 		apple->sched_ready = false;
 	}
+	cancel_delayed_work_sync(&apple->idle_work);
 	mutex_lock(&apple->job_lock);
 	apple->wedged = true;		/* nothing reaches the firmware any more */
 	apple->base_job = false;
@@ -1645,7 +1981,10 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
 		dev_info(apple->dev, "GFX firmware stopped: Fender state 0 %d, RTKit shutdown %d\n",
 			 perr, serr);
 	if (apple->initialized) {
-		pm_runtime_put_noidle(apple->dev);
+		/* powered down while idle, the reference is already dropped */
+		if (!apple->rpm_dropped)
+			pm_runtime_put_noidle(apple->dev);
+		apple->rpm_dropped = false;
 		apple->initialized = false;
 	}
 	/* the GPU is stopped: its mappings can go */
@@ -1784,6 +2123,7 @@ static int pvr_apple_render(struct pvr_apple *apple, struct pvr_vm_context *vm_c
 	int err;
 
 	mutex_lock(&apple->job_lock);
+	pvr_apple_job_begin(apple);	/* powered down while idle: up again, or wedged */
 	if (apple->wedged)
 		err = -EIO;
 	else if (!apple->base_job)
@@ -1808,6 +2148,7 @@ static int pvr_apple_render(struct pvr_apple *apple, struct pvr_vm_context *vm_c
 				t->width, t->height, k, ta_us, d3_us);
 		}
 	}
+	pvr_apple_idle_arm(apple);
 	mutex_unlock(&apple->job_lock);
 	return err;
 }
@@ -1866,6 +2207,7 @@ static int pvr_apple_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_
 	int err;
 
 	mutex_lock(&apple->job_lock);
+	pvr_apple_job_begin(apple);	/* powered down while idle: up again, or wedged */
 	if (apple->wedged)
 		err = -EIO;
 	else if (apple->cube)
@@ -1894,6 +2236,7 @@ static int pvr_apple_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_
 			dev_dbg(apple->dev, "client compute job (run %u): %lld us\n", k, us);
 		}
 	}
+	pvr_apple_idle_arm(apple);
 	mutex_unlock(&apple->job_lock);
 	return err;
 }

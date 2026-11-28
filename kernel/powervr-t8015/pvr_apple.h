@@ -235,6 +235,8 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
 int pvr_apple_context_init(struct pvr_context *ctx);
 void pvr_apple_context_fini(struct pvr_context *ctx);
 void pvr_apple_shutdown(struct pvr_device *pvr_dev);
+int pvr_apple_suspend(struct pvr_device *pvr_dev);
+void pvr_apple_resume(struct pvr_device *pvr_dev);
 int pvr_apple_fw_init(struct pvr_device *pvr_dev);
 void pvr_apple_fw_fini(struct pvr_device *pvr_dev);
 void pvr_apple_device_info_init(struct pvr_device *pvr_dev);
@@ -251,6 +253,8 @@ static inline int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_f
 static inline int pvr_apple_context_init(struct pvr_context *ctx) { return -ENODEV; }
 static inline void pvr_apple_context_fini(struct pvr_context *ctx) {}
 static inline void pvr_apple_shutdown(struct pvr_device *pvr_dev) {}
+static inline int pvr_apple_suspend(struct pvr_device *pvr_dev) { return 0; }
+static inline void pvr_apple_resume(struct pvr_device *pvr_dev) {}
 static inline int pvr_apple_fw_init(struct pvr_device *pvr_dev) { return -ENODEV; }
 static inline void pvr_apple_fw_fini(struct pvr_device *pvr_dev) {}
 static inline void pvr_apple_device_info_init(struct pvr_device *pvr_dev) {}

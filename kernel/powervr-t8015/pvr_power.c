@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright (c) 2023 Imagination Technologies Ltd. */
 
+#include "pvr_apple.h"
 #include "pvr_device.h"
 #include "pvr_fw.h"
 #include "pvr_fw_startstop.h"
@@ -454,6 +455,52 @@ pvr_power_device_idle(struct device *dev)
 		return 0;
 
 	return pvr_power_is_idle(pvr_dev) ? 0 : -EBUSY;
+}
+
+/*
+ * System sleep, Apple A11 (x-droid, docs/POWER.md): powervr has none
+ * upstream, and other GPUs keep that. The A11's firmware is stopped as for
+ * the idle power-off (pvr_apple_suspend(): the scheduler held, the runtime
+ * PM reference dropped), then the device is runtime-suspended so the GFX
+ * power domain goes off with the system. After resume the GPU stays off
+ * until the next job boots the firmware.
+ */
+int
+pvr_power_device_system_suspend(struct device *dev)
+{
+	struct drm_device *drm_dev = dev_get_drvdata(dev);
+	struct pvr_device *pvr_dev;
+	int err;
+
+	if (!drm_dev)
+		return 0;
+	pvr_dev = to_pvr_device(drm_dev);
+	if (!pvr_device_is_apple(pvr_dev))
+		return 0;
+	err = pvr_apple_suspend(pvr_dev);
+	if (err)
+		return err;
+	err = pm_runtime_force_suspend(dev);
+	if (err)
+		pvr_apple_resume(pvr_dev);
+	return err;
+}
+
+int
+pvr_power_device_system_resume(struct device *dev)
+{
+	struct drm_device *drm_dev = dev_get_drvdata(dev);
+	struct pvr_device *pvr_dev;
+	int err;
+
+	if (!drm_dev)
+		return 0;
+	pvr_dev = to_pvr_device(drm_dev);
+	if (!pvr_device_is_apple(pvr_dev))
+		return 0;
+	err = pm_runtime_force_resume(dev);
+	pvr_apple_resume(pvr_dev);
+	return err;
 }
 
 static int
