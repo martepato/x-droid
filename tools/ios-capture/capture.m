@@ -13,7 +13,9 @@
 //           [--cube nearest|linear|trilinear] [--face 0-5]
 //           [--depth d32|d16|d32s8] [--depth-load] [--depth-dontcare] [--depth-clear Z]
 //           [--depth-pattern SCALE] [--stencil-half] [--stencil-test]
-//           [--fragdepth Z] [--vis] [--vstex] [--mrt | --mrt4] [--msaa N]
+//           [--fragdepth Z] [--vis] [--vstex] [--mrt | --mrt4 | --mrtu4 | --mrtf2 | --mrt8]
+//           [--msaa N] [--stencil-sep] [--instanced] [--restart] [--aniso N]
+//           [--texfmt astc4|etc2|eac]
 //
 // --depth attaches a depth texture (private storage): cleared to Z
 // (default 0.5) or loaded (--depth-load), stored or not (--depth-dontcare);
@@ -50,8 +52,20 @@
 // R32Float, written by one fragment function ([[color(0..3)]]); --mrt4:
 // four RGBA8Unorm. Each attachment's centre pixel is printed.
 //
+// --mrtu4: four RGBA32Uint (64 bytes per pixel); --mrtf2: two RGBA32Float;
+// --mrt8: eight RGBA8Unorm.
+//
 // --msaa N: the target drawn as an N-sample texture, resolved into the
-// single-sample one (storeAction MultisampleResolve).
+// single-sample one (storeAction MultisampleResolve); with --depth the
+// depth texture is N-sample too.
+//
+// --stencil-sep (with --depth d32): a separate Stencil8 texture, the
+// triangle drawn with stencil replace (reference 0xa5).
+// --instanced: five instances from base instance 2, each moved by its
+// instance id. --restart: an indexed triangle strip with a restart index
+// (16-bit 0xffff) in the middle.
+// --aniso N (with --tex): the sampler's maxAnisotropy. --texfmt (with
+// --tex): the 4x4 texture as one ASTC 4x4 / ETC2 RGB8 / EAC R11 block.
 //
 // --cube draws dEQP's cube-map quad (one face, GL's face order, 64x64 RGBA8
 // with every level, each face and level a solid colour) with nearest or
@@ -91,6 +105,20 @@ static const char *kShader =
     "            float4 c3 [[color(3)]]; };\n"
     "fragment M4 fmrt4(V in [[stage_in]]) { M4 o; o.c0 = float4(1, 0, 0, 1); o.c1 = float4(0, 1, 0, 1);\n"
     "  o.c2 = float4(0, 0, 1, 1); o.c3 = float4(1, 1, 0, 1); return o; }\n"
+    "struct MU { uint4 c0 [[color(0)]]; uint4 c1 [[color(1)]]; uint4 c2 [[color(2)]]; uint4 c3 [[color(3)]]; };\n"
+    "fragment MU fmrtu4(V in [[stage_in]]) { MU o; o.c0 = uint4(1, 2, 3, 4); o.c1 = uint4(5, 6, 7, 8);\n"
+    "  o.c2 = uint4(9, 10, 11, 12); o.c3 = uint4(13, 14, 15, 16); return o; }\n"
+    "struct MF { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; };\n"
+    "fragment MF fmrtf2(V in [[stage_in]]) { MF o; o.c0 = float4(0.5, 1.5, 2.5, 3.5); o.c1 = float4(-1, -2, -3, -4); return o; }\n"
+    "struct M8 { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float4 c2 [[color(2)]]; float4 c3 [[color(3)]];\n"
+    "            float4 c4 [[color(4)]]; float4 c5 [[color(5)]]; float4 c6 [[color(6)]]; float4 c7 [[color(7)]]; };\n"
+    "fragment M8 fmrt8(V in [[stage_in]]) { M8 o; o.c0 = float4(1, 0, 0, 1); o.c1 = float4(0, 1, 0, 1);\n"
+    "  o.c2 = float4(0, 0, 1, 1); o.c3 = float4(1, 1, 0, 1); o.c4 = float4(1, 0, 1, 1); o.c5 = float4(0, 1, 1, 1);\n"
+    "  o.c6 = float4(1, 1, 1, 1); o.c7 = float4(0.5, 0.5, 0.5, 1); return o; }\n"
+    // --instanced: each instance moved right by 0.1 per instance id
+    "vertex V vinst(uint vid [[vertex_id]], uint iid [[instance_id]]) {\n"
+    "  float2 p[3] = { float2(-0.5, -0.5), float2(0.5, -0.5), float2(0.0, 0.5) };\n"
+    "  V o; o.pos = float4(p[vid] * 0.3 + float2(0.1 * float(iid) - 0.6, 0.0), 0.25, 1.0); return o; }\n"
     // --fragdepth: the colour and a depth from buffer 0
     "struct DO { half4 c [[color(0)]]; float d [[depth(any)]]; };\n"
     "fragment DO fdep(V in [[stage_in]], constant float &z [[buffer(0)]]) {\n"
@@ -194,6 +222,9 @@ int main(int argc, char **argv) {
         int fint = 0;       // --fmt: 1 uint, 2 sint target
         int mrt = 0;        // --mrt 1 (mixed), --mrt4 2
         NSUInteger msaa = 0;   // --msaa N
+        BOOL ssep = NO, inst = NO, restart = NO;   // --stencil-sep, --instanced, --restart
+        NSUInteger aniso = 0;  // --aniso N
+        const char *texfmt = NULL;   // --texfmt
         MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;   // --fmt NAME: the render target's format
         NSUInteger bpp = 4;
         int pos = 0;
@@ -261,6 +292,22 @@ int main(int argc, char **argv) {
                 mrt = 1, draw = YES;
             else if (!strcmp(argv[i], "--mrt4"))
                 mrt = 2, draw = YES;
+            else if (!strcmp(argv[i], "--mrtu4"))
+                mrt = 3, draw = YES;
+            else if (!strcmp(argv[i], "--mrtf2"))
+                mrt = 4, draw = YES;
+            else if (!strcmp(argv[i], "--mrt8"))
+                mrt = 5, draw = YES;
+            else if (!strcmp(argv[i], "--stencil-sep"))
+                ssep = draw = YES;
+            else if (!strcmp(argv[i], "--instanced"))
+                inst = draw = YES;
+            else if (!strcmp(argv[i], "--restart"))
+                restart = draw = YES;
+            else if (!strcmp(argv[i], "--aniso") && i + 1 < argc)
+                aniso = (NSUInteger)atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--texfmt") && i + 1 < argc)
+                texfmt = argv[++i];
             else if (!strcmp(argv[i], "--msaa") && i + 1 < argc) {
                 msaa = (NSUInteger)atoi(argv[++i]);
                 draw = YES;
@@ -328,19 +375,24 @@ int main(int argc, char **argv) {
         td.storageMode = MTLStorageModeShared;
         id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
         // --mrt: attachments 1-3 (attachment 0 is tex, RGBA8Unorm for --mrt)
-        static const MTLPixelFormat mrtf[2][4] = {
-            { MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA32Uint, MTLPixelFormatRGBA16Float,
-              MTLPixelFormatR32Float },
-            { MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Unorm,
-              MTLPixelFormatRGBA8Unorm } };
-        static const NSUInteger mrtb[2][4] = { { 4, 16, 8, 4 }, { 4, 4, 4, 4 } };
-        id<MTLTexture> mtex[4] = { nil, nil, nil, nil };
+#define RGBA8 MTLPixelFormatRGBA8Unorm
+        static const MTLPixelFormat mrtf[5][8] = {
+            { RGBA8, MTLPixelFormatRGBA32Uint, MTLPixelFormatRGBA16Float, MTLPixelFormatR32Float },
+            { RGBA8, RGBA8, RGBA8, RGBA8 },
+            { MTLPixelFormatRGBA32Uint, MTLPixelFormatRGBA32Uint, MTLPixelFormatRGBA32Uint,
+              MTLPixelFormatRGBA32Uint },
+            { MTLPixelFormatRGBA32Float, MTLPixelFormatRGBA32Float },
+            { RGBA8, RGBA8, RGBA8, RGBA8, RGBA8, RGBA8, RGBA8, RGBA8 } };
+        static const NSUInteger mrtb[5][8] = { { 4, 16, 8, 4 }, { 4, 4, 4, 4 }, { 16, 16, 16, 16 },
+                                               { 16, 16 }, { 4, 4, 4, 4, 4, 4, 4, 4 } };
+        static const int mrtn[5] = { 4, 4, 4, 2, 8 };
+        id<MTLTexture> mtex[8] = { nil };
         if (mrt) {
             fmt = mrtf[mrt - 1][0];
             td.pixelFormat = fmt;
             tex = [dev newTextureWithDescriptor:td];
             mtex[0] = tex;
-            for (int k = 1; k < 4; k++) {
+            for (int k = 1; k < mrtn[mrt - 1]; k++) {
                 MTLTextureDescriptor *t2 = [MTLTextureDescriptor
                     texture2DDescriptorWithPixelFormat:mrtf[mrt - 1][k] width:w height:h mipmapped:NO];
                 t2.usage = MTLTextureUsageRenderTarget;
@@ -348,6 +400,8 @@ int main(int argc, char **argv) {
                 mtex[k] = [dev newTextureWithDescriptor:t2];
             }
         }
+        if (mrt)
+            bpp = mrtb[mrt - 1][0];
         id<MTLTexture> mstex = nil;   // --msaa: the multisample target
         if (msaa) {
             MTLTextureDescriptor *md = [MTLTextureDescriptor
@@ -375,16 +429,21 @@ int main(int argc, char **argv) {
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
             pd.vertexFunction = [lib newFunctionWithName:cube ? @"vcube" : dscale ? @"vfull" : shalf ? @"vhalf"
                                                          : vary ? @"vcol" : vstex ? @"vstex" : vtex ? @"vtex"
+                                                         : inst ? @"vinst"
                                                          : vbuf ? @"vbuf" : @"vmain"];
             pd.fragmentFunction = [lib newFunctionWithName:cube ? @"fcube" : dscale ? @"fpat" : vary ? @"fcol"
                                                            : vstex ? @"fcol" : vtex ? @"ftex"
                                                            : fragz >= 0 ? @"fdep"
                                                            : mrt == 1 ? @"fmrt" : mrt == 2 ? @"fmrt4"
+                                                           : mrt == 3 ? @"fmrtu4" : mrt == 4 ? @"fmrtf2"
+                                                           : mrt == 5 ? @"fmrt8"
                                                            : fint == 1 ? @"fmainu" : fint == 2 ? @"fmaini"
                                                            : @"fmain"];
             pd.colorAttachments[0].pixelFormat = fmt;
-            for (int k = 1; mrt && k < 4; k++)
+            for (int k = 1; mrt && k < mrtn[mrt - 1]; k++)
                 pd.colorAttachments[k].pixelFormat = mrtf[mrt - 1][k];
+            if (ssep)
+                pd.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
             if (msaa)
                 pd.rasterSampleCount = msaa;
             if (dfmt != MTLPixelFormatInvalid) {
@@ -406,7 +465,7 @@ int main(int argc, char **argv) {
         rp.colorAttachments[0].loadAction = load ? MTLLoadActionLoad : MTLLoadActionClear;
         rp.colorAttachments[0].storeAction = dontcare ? MTLStoreActionDontCare : MTLStoreActionStore;
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
-        for (int k = 1; mrt && k < 4; k++) {
+        for (int k = 1; mrt && k < mrtn[mrt - 1]; k++) {
             rp.colorAttachments[k].texture = mtex[k];
             rp.colorAttachments[k].loadAction = MTLLoadActionClear;
             rp.colorAttachments[k].storeAction = MTLStoreActionStore;
@@ -423,6 +482,10 @@ int main(int argc, char **argv) {
                 texture2DDescriptorWithPixelFormat:dfmt width:w height:h mipmapped:NO];
             dd.usage = MTLTextureUsageRenderTarget;
             dd.storageMode = MTLStorageModePrivate;
+            if (msaa) {
+                dd.textureType = MTLTextureType2DMultisample;
+                dd.sampleCount = msaa;
+            }
             dtex = [dev newTextureWithDescriptor:dd];
             printf("depth texture: format %lu, gpuResourceID 0x%llx\n", (unsigned long)dfmt,
                    (unsigned long long)dtex.gpuResourceID._impl);
@@ -436,6 +499,20 @@ int main(int argc, char **argv) {
                 rp.stencilAttachment.storeAction = ddontcare ? MTLStoreActionDontCare : MTLStoreActionStore;
                 rp.stencilAttachment.clearStencil = 0x5a;
             }
+        }
+        id<MTLTexture> stex = nil;
+        if (ssep) {   // a separate Stencil8 texture
+            MTLTextureDescriptor *sdd = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:MTLPixelFormatStencil8 width:w height:h mipmapped:NO];
+            sdd.usage = MTLTextureUsageRenderTarget;
+            sdd.storageMode = MTLStorageModePrivate;
+            stex = [dev newTextureWithDescriptor:sdd];
+            rp.stencilAttachment.texture = stex;
+            rp.stencilAttachment.loadAction = MTLLoadActionClear;
+            rp.stencilAttachment.storeAction = MTLStoreActionStore;
+            rp.stencilAttachment.clearStencil = 0x5a;
+            printf("separate stencil texture: gpuResourceID 0x%llx\n",
+                   (unsigned long long)stex.gpuResourceID._impl);
         }
         id<MTLBuffer> visbuf = nil;
         if (vis) {
@@ -452,6 +529,13 @@ int main(int argc, char **argv) {
                 dsd.depthCompareFunction = dscale || shalf ? MTLCompareFunctionAlways
                                                            : MTLCompareFunctionLess;
                 dsd.depthWriteEnabled = YES;
+                if (ssep) {
+                    MTLStencilDescriptor *st = [MTLStencilDescriptor new];
+                    st.stencilCompareFunction = MTLCompareFunctionAlways;
+                    st.depthStencilPassOperation = MTLStencilOperationReplace;
+                    dsd.frontFaceStencil = st;
+                    dsd.backFaceStencil = st;
+                }
                 if (shalf || stest) {
                     MTLStencilDescriptor *st = [MTLStencilDescriptor new];
                     st.stencilCompareFunction = shalf ? MTLCompareFunctionAlways
@@ -466,8 +550,8 @@ int main(int argc, char **argv) {
                     dsd.backFaceStencil = st;
                 }
                 [enc setDepthStencilState:[dev newDepthStencilStateWithDescriptor:dsd]];
-                if (shalf || stest)
-                    [enc setStencilReferenceValue:shalf ? 0xa5 : 0x5a];
+                if (shalf || stest || ssep)
+                    [enc setStencilReferenceValue:shalf || ssep ? 0xa5 : 0x5a];
             }
             if (fragz >= 0)
                 [enc setFragmentBytes:&fragz length:sizeof fragz atIndex:0];
@@ -519,7 +603,11 @@ int main(int argc, char **argv) {
                 printf("vertex buffer: gpuAddress 0x%llx\n", (unsigned long long)vb.gpuAddress);
                 [enc setVertexBuffer:vb offset:0 atIndex:0];
                 MTLTextureDescriptor *t4 = [MTLTextureDescriptor
-                    texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
+                    texture2DDescriptorWithPixelFormat:!texfmt ? MTLPixelFormatRGBA8Unorm
+                                                       : !strcmp(texfmt, "astc4") ? MTLPixelFormatASTC_4x4_LDR
+                                                       : !strcmp(texfmt, "etc2") ? MTLPixelFormatETC2_RGB8
+                                                       : MTLPixelFormatEAC_R11Unorm
+                                                width:4 height:4 mipmapped:NO];
                 id<MTLTexture> tx = [dev newTextureWithDescriptor:t4];
                 uint8_t texels[64];
                 for (int y = 0; y < 4; y++)
@@ -527,9 +615,18 @@ int main(int argc, char **argv) {
                         uint8_t *p = texels + 4 * (4 * y + x);
                         p[0] = 0x10 * (x + 1); p[1] = 0x20 * (y + 1); p[2] = 0x5a; p[3] = 0xff;
                     }
-                [tx replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:texels bytesPerRow:16];
+                if (texfmt)   // one compressed block (16 bytes ASTC, 8 ETC2/EAC) of the texels' bytes
+                    [tx replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:texels
+                          bytesPerRow:!strcmp(texfmt, "astc4") ? 16 : 8];
+                else
+                    [tx replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:texels bytesPerRow:16];
                 printf("texture: gpuResourceID 0x%llx\n", (unsigned long long)tx.gpuResourceID._impl);
                 MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];   // nearest, clamp to edge
+                if (aniso) {   // anisotropic: linear filters with mipmaps, as Metal needs
+                    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+                    sd.mipFilter = MTLSamplerMipFilterLinear;
+                    sd.maxAnisotropy = aniso;
+                }
                 id<MTLSamplerState> ss = [dev newSamplerStateWithDescriptor:sd];
                 if (vstex) {
                     [enc setVertexTexture:tx atIndex:0];
@@ -587,7 +684,17 @@ int main(int argc, char **argv) {
                 [enc setFragmentTexture:ct atIndex:0];
                 [enc setFragmentSamplerState:[dev newSamplerStateWithDescriptor:sd] atIndex:0];
             }
-            if (!vis)
+            if (restart) {   // strip 0 1 2, restart, 2 1 0
+                static const uint16_t ix[7] = { 0, 1, 2, 0xffff, 2, 1, 0 };
+                id<MTLBuffer> ib = [dev newBufferWithBytes:ix length:sizeof ix
+                                                   options:MTLResourceStorageModeShared];
+                printf("index buffer: gpuAddress 0x%llx\n", (unsigned long long)ib.gpuAddress);
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip indexCount:7
+                                 indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:0];
+            } else if (inst) {
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3
+                      instanceCount:5 baseInstance:2];
+            } else if (!vis)
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0
                         vertexCount:cube || shalf ? 6 : 3];
         }
@@ -645,7 +752,7 @@ int main(int argc, char **argv) {
             [tex getBytes:c bytesPerRow:w * bpp fromRegion:MTLRegionMake2D(w / 2, h / 2, 1, 1)
                 mipmapLevel:0];
             printf("pixel[centre] = %08x %08x\n", c[0], c[1]);
-            for (int k = 1; mrt && k < 4; k++) {
+            for (int k = 1; mrt && k < mrtn[mrt - 1]; k++) {
                 uint32_t m[4] = {0};
                 [mtex[k] getBytes:m bytesPerRow:w * mrtb[mrt - 1][k]
                        fromRegion:MTLRegionMake2D(w / 2, h / 2, 1, 1) mipmapLevel:0];
