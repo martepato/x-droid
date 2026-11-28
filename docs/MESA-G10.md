@@ -1465,7 +1465,7 @@ for it, Mesa's check does not).
 - Hardware facts for the rest, from Apple's Metal driver: `docs/G10-GLES3-FACTS.md`.
 
 **OpenGL ES 3.0 without the override (2026-11-28, Mesa `0111`-`0114`,
-kernel `0059` pending):** the driver now reports "OpenGL ES 3.0" and
+kernel `0059`):** the driver now reports "OpenGL ES 3.0" and
 "GLSL ES 3.00" by itself (`0111`: GLSL feature levels 130/300 and
 fragment-shader texture LOD were the last items of Mesa's list); every
 run before used `MESA_GLES_VERSION_OVERRIDE=3.0`, which Android's apps do
@@ -1499,10 +1499,29 @@ Everything without the override, on the build-machine kernel (0057):
     0.55 around a pixel centre leave the pixel clear at 4 samples, set at
     1; `msspos` measures the sample positions as GL's standard ones. The
     tiler's `0x10138` was 0, where iOS's 4-sample tiler command has the
-    positions (`eaa26e26`): kernel `0059`, to be checked on the GPU with
-    the next build (a Mac-built module is refused by the build's kernel).
+    positions (`eaa26e26`): kernel `0059` passes them.
   - The other GMs that differ from softpipe (16) are Skia's MSAA paths:
     with MSRTT hidden they equal the last ES 2 run pixel for pixel.
+
+**The build with all of it (2026-11-28, evening: Mesa `0111`-`0114`,
+kernel `0059`, snowcastle `0016`-`0017`):** `ro.opengles.version` 196608
+and SurfaceFlinger's "OpenGL ES 3.0 Mesa 25.3.3" on the A11. The same
+suites, the build's kernel and images:
+
+| suite | pass | fail | crash | not supported | warnings |
+| --- | --- | --- | --- | --- | --- |
+| dEQP-GLES3 (44768) | 44570 | 0 | 0 | 183 | 11 quality, 4 compatibility |
+| dEQP-GLES2 (17165) | 17051 | 0 | 0 | 110 | 4 quality |
+| multisample cases in a 4x config (16 + 16) | 32 | 0 | 0 | 0 | |
+| gles-test (15 suites, `mswedge` set at 4 samples) | all | | | | |
+
+Skia: 945 GPU images in one round. Against the run before the build only
+four GMs changed, all closer to the CPU's image: anisomips (0.00% bad,
+was 30.9%), zero_length_paths_dbl_aa (no red cells; 0.02%, was 3.39%),
+strokedlines and strokedlines_drawPoints (0.33%, was 0.40%). What still
+differs from softpipe is Skia's GPU path and its MSAA paths (above).
+The whole run needed no cooling pause: the thermal zones held the battery
+at 40 C.
 
 ## Stages, each checked on the phone
 

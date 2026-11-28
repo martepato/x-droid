@@ -282,10 +282,15 @@ the battery was above 42 C), display off, USB plugged in:
 - the price is speed: the run reached the chunk in 17 minutes that it
   reached in 10 unthrottled.
 
-Not yet checked: the thermal HAL (it needs a build-machine build: vendor
-image and the `hardware/linaro/libpm` dependency), the 45/48/50 C trips,
-`soc-thermal` under a GPU-bound load, and the build machine's own kernel
-with these options.
+**The build (2026-11-28, evening):** the build machine's kernel has the
+three zones (`macsmc-battery`, `battery-thermal`, `soc-thermal`) and the
+thermal HAL runs (`vendor.hal_thermal`). Under dEQP-GLES2, dEQP-GLES3 and
+Skia's GMs back to back (about 30 minutes) the cooling devices sat at
+state 2 and the battery at 40 C (the SoC sensor up to 50 C); the test
+script's 42 C pause never triggered (before: 53 pauses in one run).
+
+Not yet checked: the 45/48/50 C trips and `soc-thermal` under a
+GPU-bound load.
 
 Open: the A11's die sensors (`tempsensor,t8015`) would give a real SoC zone
 like iOS's 80 C die target, and its power model would allow the
