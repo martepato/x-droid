@@ -1523,6 +1523,17 @@ differs from softpipe is Skia's GPU path and its MSAA paths (above).
 The whole run needed no cooling pause: the thermal zones held the battery
 at 40 C.
 
+### The build with Mesa 0115/0116 and kernel 0060-0063/0070/0071 (2026-11-28, night)
+
+On the build's own images and GPU module, without the override:
+dEQP-GLES2 17051 and dEQP-GLES3 44570 pass, 0 fail; the 4x multisample
+cases 32/32; every gles-test suite; Skia 945 GPU images, 936 identical to
+the previous build's and none changed by more than 0.1%; dEQP-EGL 1829
+pass, 1951 not supported (window-system features this pbuffer setup
+cannot test), and the 9 known failures of `tools/deqp/egl-known-failures.txt`
+(eight multisampled RGB565 pbuffers, an open driver bug; the surfaceless
+platform's pixmap error). No false GPU fault (0063) in the whole run.
+
 ## Performance (2026-11-28)
 
 **The benchmark:** `gles-test perf [NAME...]` (`tools/gles/gles-test.c`)

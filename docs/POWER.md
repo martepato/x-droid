@@ -491,6 +491,17 @@ CPU complex's SOCHOT level (115/125 C) in 10-15 s, where something
 burst like that. Too hot for a test: from now on test loads stop at a
 90 C die reading.
 
+### The die zone on the build, with 0020 (2026-11-28, evening)
+
+The build-machine kernel with Android 0017-0020 and three busy CPU loops
+for 20 s (stop limits: a 90 C raw die reading, a 47 C battery): the
+averaged `die-thermal` zone held 72-77 C, the hottest raw sensor peaked
+at 83 C, and step_wise moved the clusters between states 2 and 4 (the
+E-cores down to 453 MHz, the P-cores to 853 MHz) instead of flipping
+between 1 and 2. Three seconds after the load the die read 61 C. Before
+0020 the die climbed 2 C a second to 90.7 C in 7 s. The battery stayed at
+39.4 C.
+
 ## power_allocator: not yet (2026-11-28)
 
 The `power_allocator` governor splits a power budget between cooling
