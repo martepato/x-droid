@@ -457,3 +457,16 @@ four RGBA32Uint targets (offsets from the tan(15)/W word):
 | `+0x38` | `0x88` | other | `0x88` | `0x10018` replaced for MSAA (a sample-position word, likely) |
 
 The entries are kept in `.cache/ios-kscan2/` (git-ignored: kernel memory).
+
+### The tiler (TA) command, plain against 4 samples (2026-11-28)
+
+Searched with PPP_SCREEN of the 72x40 render (`00270047`, `kscan2 ... 00270047`):
+a ring of tiler commands `0x5c0` apart in another kernel-tag-132 entry
+(`0x48000` bytes). The screen word is followed by TE_SCREEN `00001002` and
+`0010100c` twice (the macrotile words), the same for both renders: **the
+tiler keeps counting in 32x32 tiles** (as patch 0057 assumes). The
+4-sample command's own block has **`0x10148` = `00006002`, the same as the
+3D side's `0x10008`** (patch 0057's choice, Asahi's rule), followed by the
+sample positions `eaa26e26`. A tiler word goes from `0x800` to `0x1000`,
+which fits the doubled TE_TPC stride for 32x16 tiles (likely). Two words
+whose meaning is open change too (`1` to `3`, `0xe` to `0xb`).

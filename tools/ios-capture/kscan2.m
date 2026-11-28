@@ -13,8 +13,10 @@
 // 3. Search each for the two floats side by side; save each hit's entry
 //    (up to 64 KiB around the hit) to OUTDIR.
 //
-//   kscan2 OUTDIR [W H [MAXMB [MODE]]]   MODE: plain (default), msaa4 (a
-//   4-sample target resolved), mrtu4 (four RGBA32Uint targets): clears only
+//   kscan2 OUTDIR [W H [MAXMB [MODE [WORDS]]]]   MODE: plain (default), msaa4
+//   (a 4-sample target resolved), mrtu4 (four RGBA32Uint targets): clears
+//   only. WORDS: the pattern instead, 32-bit words in hex, comma-separated
+//   (e.g. 00270047: PPP_SCREEN of a 72x40 render, for the tiler command)
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <mach/mach.h>
@@ -39,10 +41,19 @@ int main(int argc, char **argv) {
         mkdir(dir, 0755);
         setvbuf(stdout, NULL, _IONBF, 0);
         const float fx = (float)(0.267949 / (double)w), fy = (float)(0.267949 / (double)h);
-        uint8_t pat[8];
+        uint8_t pat[32];
+        unsigned patlen = 8;
         memcpy(pat, &fx, 4);
         memcpy(pat + 4, &fy, 4);
-        printf("pattern %08x %08x\n", *(uint32_t *)pat, *(uint32_t *)(pat + 4));
+        if (argc > 6) {   /* words given */
+            patlen = 0;
+            for (char *t = strtok(argv[6], ","); t && patlen < sizeof pat; t = strtok(NULL, ",")) {
+                uint32_t v = (uint32_t)strtoul(t, NULL, 16);
+                memcpy(pat + patlen, &v, 4);
+                patlen += 4;
+            }
+        }
+        printf("pattern of %u bytes, first word %08x\n", patlen, *(uint32_t *)pat);
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) { printf("no Metal device\n"); return 1; }
@@ -132,8 +143,8 @@ int main(int argc, char **argv) {
                     scanned += size;
                     const uint8_t *p = (const uint8_t *)(uintptr_t)buf;
                     int saved = 0;
-                    for (uint64_t i = 0; i + 8 <= size; i += 4) {
-                        if (memcmp(p + i, pat, 8))
+                    for (uint64_t i = 0; i + patlen <= size; i += 4) {
+                        if (memcmp(p + i, pat, patlen))
                             continue;
                         if (!saved) {   /* the whole entry, once */
                             snprintf(path, sizeof path, "%s/entry-%016llx.bin", dir,
