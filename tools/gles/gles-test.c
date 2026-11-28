@@ -6016,10 +6016,35 @@ static void perf_passes_frame(int i)
    }
 }
 
+/* zsdiscard: quads, then glInvalidateFramebuffer of depth and stencil (as
+ * applications, and EGL's swap for a window's ancillary buffers, do): the
+ * pass need not store them, nor the next load them */
+typedef void (GL_APIENTRY *perf_invalidate_fn)(GLenum, GLsizei, const GLenum *);
+static void perf_zsdiscard_frame(int i)
+{
+   static perf_invalidate_fn inv;
+   const GLenum att[] = { 0x821A /* DEPTH_STENCIL_ATTACHMENT */ };
+   if (!inv)
+      inv = (perf_invalidate_fn)eglGetProcAddress("glInvalidateFramebuffer");
+   perf_bind_main();
+   glClearColor(0.1f, 0.1f, 0.1f, 1);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glEnable(GL_DEPTH_TEST);
+   perf_quad_attribs();
+   for (int k = 0; k < 50; ++k)
+      perf_tex_quad(P.img, (k * 97 + i * 3) % (P.w - 128), (k * 211) % (P.h - 128), 128, 128, P.w,
+                    P.h, 1);
+   glDisable(GL_DEPTH_TEST);
+   inv(GL_FRAMEBUFFER, 1, att);
+   glFlush();
+}
+
 static const struct perf_case perf_cases[] = {
    { "clear", "a pass that only clears", NULL, perf_clear_frame, NULL },
    { "passes", "20 passes of 4 quads, each loading the last", NULL, perf_passes_frame, NULL },
    { "quads", "200 textured blended 128x128 quads, a draw each", NULL, perf_quads_frame, NULL },
+   { "zsdiscard", "50 depth-tested quads, depth-stencil invalidated", NULL, perf_zsdiscard_frame,
+     NULL },
    { "draws", "4096 small quads, a draw each", NULL, perf_draws_frame, NULL },
    { "instanced", "the 4096 quads, one instanced draw", perf_inst_setup, perf_inst_frame,
      perf_inst_fini },

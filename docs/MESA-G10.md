@@ -1523,6 +1523,154 @@ differs from softpipe is Skia's GPU path and its MSAA paths (above).
 The whole run needed no cooling pause: the thermal zones held the battery
 at 40 C.
 
+## Performance (2026-11-28)
+
+**The benchmark:** `gles-test perf [NAME...]` (`tools/gles/gles-test.c`)
+draws typical workloads into a 1125x2436 RGBA8 texture (the panel's size,
+`PERF_SIZE=WxH` for another) with a Z24S8 renderbuffer, frame after frame:
+three warm-up frames and glFinish, then frames for at least `PERF_SECONDS`
+(2), then glFinish. It prints the wall time per frame (CPU and GPU
+overlapping, as in an application), the thread's CPU time per frame and a
+hash of the image. `draws`, `instanced` and `restart` draw the same 4096
+quads three ways, so their hashes must agree. Run under Android:
+
+```
+scripts/host/gl-android.sh .cache/mesa-lineage/build-gl/gles-test perf
+```
+
+CPU profiles: `simpleperf record -e cpu-clock --call-graph fp` (the kernel
+has no hardware counters) with the unstripped `libgallium` pushed.
+
+**Before and after** (ms per frame, wall / CPU; phone at its default
+devfreq governor; before: Mesa `0114`, after: `0115`):
+
+| workload | what | before | after |
+| --- | --- | --- | --- |
+| clear | a pass that only clears | 1.73 / 0.89 | 1.68 / 0.19 |
+| passes | 20 passes of 4 quads, each loading the last's colour and depth | 78.7 / 20.3 | 78.0 / 3.6 |
+| quads | 200 textured blended 128x128 quads, a draw each | 3.31 / 1.49 | 3.06 / 1.5 |
+| zsdiscard | 50 depth-tested quads, then glInvalidateFramebuffer(depth, stencil) | 3.06 / 0.83 | 1.14 / 0.49 |
+| draws | 4096 small quads, a draw and two uniforms each | 13.9 / 13.7 | 9.1 / 5.3 |
+| instanced | the 4096 quads, one glDrawArraysInstanced | 11.1 / 10.9 | 3.0 / 0.3 |
+| restart | the 4096 quads, one strip glDrawElements with the fixed restart index | 11.6 / 11.5 | 3.0 / 0.2 |
+| verts | 600K triangles in one draw | 5.62 / 1.04 | 5.77 / 0.21 |
+| fill | 8 full-screen textured blended quads | 5.54 / 1.04 | 5.50 / 0.39 |
+| upload | 1024x1024 RGBA8 glTexSubImage2D, drawn | 8.09 / 5.27 | 4.99 / 2.13 |
+| blit | 1024x1024 render, glBlitFramebuffer to 768x768, linear | 35.2 / 30.3 | 5.18 / 0.84 |
+| copytex | 1024x1024 render, glCopyTexSubImage2D | 39.1 / 34.2 | 4.81 / 0.92 |
+| mipmap | 1024x1024 render, glGenerateMipmap | 27.8 / 23.0 | 9.44 / 2.05 |
+| msaa | 4x MSAA target, 2 passes of 100 quads, resolve blit | 64.6 / 48.1 | 14.8 / 3.8 |
+
+(The "after" CPU times are lower partly because the CPU now waits for
+the GPU, at most 16 renders ahead, instead of queueing every frame; the
+wall times are the GPU's in both cases where the GPU is the bottleneck.)
+
+What the profiles showed and what `0115` changed:
+
+- **A pass's own buffers** (stream and USC memory) were created, mapped,
+  faulted in and zeroed by the kernel for every pass, and freed after it:
+  45% of the CPU time of `draws` (`xd_bo_create` 32%, `xd_bo_free` 12%).
+  Buffers now come from a cache of idle ones (sizes in buckets of a
+  quarter power of two, up to 96 MiB kept for 2 s, not zeroed when
+  reused). A draw's stream block holds only what its state programs load
+  (it was a fixed 0xa00 bytes: 10 MiB for 4096 draws); its push constants
+  and texture states wait in a per-pass array instead of a 2.5 KiB record
+  copied twice. `getenv("XD_DEBUG")` on every draw took 12%: the switches
+  are read once.
+- **Queued renders:** the CPU ran a hundred and more passes ahead of the
+  GPU, and every query of the render timeline (and the kernel adding a
+  point to it) walks the chain of unsignalled points: 76% of the CPU time
+  of `passes` in `drm_syncobj_query_ioctl`. At most 16 renders are queued
+  now (`XD_MAX_QUEUED`).
+- **Instancing** is the draw command's: iOS's index list word 2/3
+  (instances - 1, `docs/G10-GLES3-FACTS.md` section 5), the hardware's
+  instance index in r6 (`docs/G10-ISA.md`), which the compiler now reads
+  (`load_instance_id`). The shader adds the draw's first instance (pushed:
+  an instanced draw past the pass budget goes in parts of whole
+  instances) and per-instance attributes read row start + id / divisor.
+  While capturing (transform feedback) a draw per instance stays.
+  `XD_DEBUG=noinst`: a draw per instance as before.
+- **Primitive restart** in line and triangle strips with 16- and 32-bit
+  indices is the hardware's: a hardware index list (`INDEX_LIST0` with
+  the address and index size: `0x7e400000 | topology << 8 | size << 17`,
+  B16 1, B32 2; iOS's `0x7e42....` words are B16's) after `VDM_STATE0`
+  with the cut index (`0x50004000 | 0x20`, the index), as iOS writes it
+  before every indexed draw. Restart in other primitives (Metal restarts
+  only strips) and with 8-bit indices is still split on the CPU. Other
+  indexed draws keep the vertex shader reading its index: with index
+  lists the hardware also reuses shaded vertices, but pixels exactly on
+  the edge two triangles share then belong to the other triangle
+  (dEQP texture.mipmap.*.projected: 25 pixels on a quad's diagonal where
+  the level changes, the only difference in 6761 cases). `XD_DEBUG=hwidx`
+  takes index lists for every 16/32-bit indexed draw, `nohwidx` for none.
+- **Blits on the GPU** (`xd_draw_blit`): a textured rectangle into the
+  destination level, the source level sampled at GL's pixel centres
+  (nearest or linear, edges clamped, flips by the coordinates), st/mesa's
+  scissor, the context's state swapped for the draw and put back. Colour
+  blits of 128x128 and more (glBlitFramebuffer, glCopyTexSubImage,
+  multisample resolves, which sample the target's resolved image), and
+  glGenerateMipmap of power-of-two 2D textures whose base level a render
+  still writes (`util_gen_mipmap`, a linear 2:1 blit per level, no wait for
+  the render). The CPU path copies same-format 1:1 blits row by row
+  (it unpacked every pixel to floats); mipmaps of 8-bit unorm formats on
+  the CPU are one pass over the twiddled levels (a 2x2 block is four
+  consecutive texels when the level's padded size halves into the next).
+  `XD_DEBUG=cpublit`: no GPU blits.
+- **Uploads:** glTexSubImage twiddles straight into the texture
+  (`texture_subdata`; it went through a linear staging image), each texel
+  as one load and store of its size (a `memcpy` of a run-time size was a
+  call per texel).
+- **glInvalidateFramebuffer** of depth and stencil (and EGL's swap for a
+  window's ancillary buffers): the pass does not store them and the next
+  does not load them (13.7 MB a frame at the panel's size in Z24S8).
+
+**Conformance with `0115`** (Android, ROBUSTNESS's test module `pvr_rb`
+as the GPU driver, no version override): the groups the changes touch
+(instanced, primitive_restart, draw, vertex_arrays, fbo.blit,
+fbo.invalidate, texture.mipmap, texture.specification,
+transform_feedback, fbo.color/depth/render, rasterization.primitives,
+fragment_ops.depth, 6761 dEQP-GLES3 cases and 1347 dEQP-GLES2): 0 fail;
+fbo.msaa, fbo.blit and multisample (775) and the 4x-config multisample
+cases: 0 fail; gles-test's suites the same as with `0114` except
+`tex`'s glGenerateMipmap level (1/255 off, within its tolerance: the
+integer average rounds where the float one carried an error) and an
+uninitialized texture `rtformats` reads after a refused upload (reused
+memory). The full no-override set (`allnative.sh`'s suites, the same
+test module):
+
+| suite | pass | fail | crash | not supported | warnings |
+| --- | --- | --- | --- | --- | --- |
+| dEQP-GLES3 (44768) | 44570 | 0 | 0 | 183 | 11 quality, 4 compatibility |
+| dEQP-GLES2 (17165) | 17051 | 0 | 0 | 110 | 4 quality |
+| gles-test (14 suites) | all | | | | |
+
+The same numbers as the build's run with `0114`. Skia: 945 GPU images in
+one round, no crash or hang; against the last good run's images 936 are
+identical pixel for pixel and 9 differ by at most 2/255 (mipmapped and
+perspective images: the mipmaps' rounding) or 18/255
+(savelayer_with_backdrop), each as close to or closer to the CPU's image
+than before (`tools/skia/dm-compare.py`: 945 same). The default-framebuffer
+multisample cases in the 4x config were not supported in this boot with
+`0114` either (16 + 16; dEQP finds no 4-sample EGL config under the test
+module), so they are not compared; the fbo-based multisample, fbo.msaa
+and fbo.blit cases (775) all pass.
+
+**Not done:**
+
+- Multisampled targets still keep only their resolved image between
+  passes. iOS stores the samples with end-of-tile state word bit 18 into a
+  dimension-4 descriptor (`docs/G10-CAPTURES-SET4.md` 5.2), but how its
+  background program loads the samples back is not captured.
+- Partial renders: a pass still ends after 256K vertices' worth of
+  vertex output words (`XD_PASS_WORDS`).
+- The GPU side of a pass: `passes` is bound by the GPU's load and store of
+  the full-screen colour and depth (3.9 ms per pass), `draws` by about
+  2.3 us of GPU time per draw (each draw loads its own state programs and
+  constants; consecutive draws with the same state could share them).
+- The kernel runs one render at a time, tiler then 3D, and waits for each
+  (`pvr_apple_render`): a pass's tiling does not overlap the last one's
+  3D work.
+
 ## Stages, each checked on the phone
 
 1. **Compiler, offline:** compute shaders through `xd_compile`, compared
