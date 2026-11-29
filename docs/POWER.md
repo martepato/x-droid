@@ -922,12 +922,62 @@ hardly less than awake and idle with the state on (216 mA): the remaining
 ~210 mA is outside the CPUs (the display pipe and DSI link kept on, the
 SoC and DRAM performance states).
 
+**Tuning: exit latency 90 us, target residency 500 us (measured).**
+A test kernel (`Image-cpuidle3.gz`: 0026 plus two test-only parameters,
+`pwrdn_residency_us` and `pwrdn_latency_us`, that set the state's values
+at run time; not committed) and a small static tool (`wakelat`: a timer
+wake-up loop pinned to a core, and periodic wake-ups on a set of cores).
+- **Exit latency: 75-83 us.** Traced with `power:cpu_idle` and
+  `ipi:ipi_raise` (trace clock `mono`) over 20 s of display-off idle: from
+  the wake-up IPI being raised to the core's idle exit, PWRDN took p10 75,
+  p50 77, max 83 us on the E-cores (355 wake-ups) and 71-79 us on the
+  P-cores (54), against 8 us from WFI. About one PWRDN wake-up in twenty
+  took 30-40 us: the core was woken before the hardware gated it. Cores
+  gate quickly: even idle stretches under 200 us mostly took the long
+  path (7 of 9). From user space (`wakelat lat`, 20 ms timer, CPU1 and
+  CPU4) the lateness distributions with and without PWRDN are the same
+  apart from rare 130-150 us outliers, because the governor seldom
+  picked PWRDN for that load (8-17 of 300 wake-ups).
+- **Energy break-even: idle stretches of about 0.2-0.3 ms.** Periodic
+  wake-ups (period T, a short loop each) on CPUs 1-5, PWRDN on against
+  off, residency set to 100 us so the governor takes PWRDN whenever it
+  can, 90 s of `charge_counter` per window, display off:
+
+| Period T | PWRDN on | PWRDN off | Saved |
+| --- | --- | --- | --- |
+| 0.2 ms | 302, 299 mA | 297, 301 mA | none (break-even) |
+| 0.3 ms | 291, 279 mA | 319, 290 mA | 11-28 mA |
+| 0.5 ms | 281, 274 mA | 299, 306 mA | 19-32 mA |
+| 1 ms | 231, 256 mA | 275, 291 mA | 35-44 mA |
+| 2 ms | 222, 220 mA | 286, 279 mA | 59-64 mA |
+| 3 ms | 221, 214 mA | 283, 263 mA | 49-62 mA |
+| 6 ms (residency 5 ms) | 208 mA | 275, 271 mA | 63-67 mA |
+| 10 ms (residency 5 ms) | 220, 213 mA | 281, 262 mA | 49-61 mA |
+
+  With the old 5 ms residency the governor never took PWRDN at T = 3 ms
+  (the control rows there matched within about 10 mA: the noise).
+- **Real use: neutral.** Residency 5000 against 500 us, alternating:
+  display off and idle, 217/217 against 222/221 mA (300 s windows; the
+  same 19-23 power-downs a second, sleeps there are long); display on
+  with the soak's app cycle, 368/366/367 against 365/373/368 mA (240 s
+  windows; 360 against 480 power-downs a second). Under that load 78% of
+  power-downs with the 5 ms residency ended before 5 ms ("above"), and
+  45% of those with 500 us before 500 us: the menu governor mispredicts
+  UI idle a lot, which costs nothing measurable because the break-even
+  is so short.
+
+So 0026 now sets `exit_latency` 90 us (the measured maximum plus the
+broadcast's own few microseconds) and `target_residency` 500 us (about
+twice the break-even, six times the exit latency): no cost in idle or UI
+use, and periodic loads of 0.5-5 ms (audio, games, sensors) get the
+saving the 5 ms value threw away. CPU latency QoS requests under 90 us
+keep a core in WFI.
+
 **For the build (not done yet):** `CONFIG_CPU_IDLE` and
 `CONFIG_ARM_APPLE_CPUIDLE` in snowcastle's config, `x-droid.cpuidle=1`
 in the boot variables, and state1 enabled at boot on all six cores
 (today `CPUIDLE_FLAG_OFF` keeps it off; enabling CPU0's with them gives
-the broadcast a host). Open: the exit latency (`exit_latency` 100 us and
-`target_residency` 5 ms are guesses).
+the broadcast a host). The state's values are measured (above).
 
 ## The panel off with the screen: what iOS does (2026-11-29)
 
@@ -1016,8 +1066,8 @@ before it.
    measure as in 1. Exit latency from `state1/time` and the governor's
    behaviour; tune `target_residency`. **Done 2026-11-29 after a fix
    to 0026 (lost IPIs): stable, 282 -> 216 mA. The hour of use with the
-   display on passed too (about a million power-downs); the tuning is
-   open.**
+   display on passed too (about a million power-downs), and so did
+   s2idle; exit latency 90 us and residency 500 us measured.**
 5. **Panel off** (once the cold start is derived, above): DPMS off/on
    cycles with the console open; expected: the panel comes back with the
    same picture, and a lower floor with the screen off.

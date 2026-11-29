@@ -1,4 +1,4 @@
-From 1935a414a4e11db56dbb18a2c5dde9bacb5eb8bb Mon Sep 17 00:00:00 2001
+From 0ec18bc322b34c1935c7fc479184e64a25b57a53 Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:41:31 +0100
 Subject: [PATCH] cpuidle: apple: x-droid: core power-down on the A11, through
@@ -31,18 +31,20 @@ would stop rtc-xdroid-wake's alarm). AIC re-quiets the per-core FIQ
 sources after a CPU PM exit on the A11 (fast-IPI pending, PMC, uncore
 PMC), as at CPU bring-up, leaving the timers' state alone.
 
-Compiled, not booted. The open questions for the first boot (whether
-the hardware gates the core with the reset value of the field, how long
-the restart takes) are in docs/POWER.md.
+Booted on the phone (docs/POWER.md): every secondary core gates with the
+reset value of the field and comes back; an hour with the display on and
+s2idle ran without a hang. exit_latency 90 us and target_residency 500
+us are measured: 75-83 us from the wake-up IPI to the idle exit, and an
+energy break-even at idle stretches of about 0.2-0.3 ms.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- drivers/cpuidle/cpuidle-apple.c | 193 +++++++++++++++++++++++++++++++-
+ drivers/cpuidle/cpuidle-apple.c | 199 +++++++++++++++++++++++++++++++-
  drivers/irqchip/irq-apple-aic.c |  40 +++++++
- 2 files changed, 232 insertions(+), 1 deletion(-)
+ 2 files changed, 238 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/cpuidle/cpuidle-apple.c b/drivers/cpuidle/cpuidle-apple.c
-index f782bf2f0..17c3c82d0 100644
+index f782bf2f0..a468174a7 100644
 --- a/drivers/cpuidle/cpuidle-apple.c
 +++ b/drivers/cpuidle/cpuidle-apple.c
 @@ -11,12 +11,19 @@
@@ -65,7 +67,7 @@ index f782bf2f0..17c3c82d0 100644
  
  static __cpuidle int apple_cpuidle_wfi(struct cpuidle_device *dev,
  				       struct cpuidle_driver *drv, int index)
-@@ -48,6 +55,188 @@ static struct cpuidle_driver apple_cpuidle_driver = {
+@@ -48,6 +55,194 @@ static struct cpuidle_driver apple_cpuidle_driver = {
  	.state_count = 2,
  };
  
@@ -200,9 +202,15 @@ index f782bf2f0..17c3c82d0 100644
 +		},
 +		{
 +			.enter = t8015_enter_pwrdn,
-+			/* a restart through m1n1 and cpu_resume: tens of microseconds, measured later */
-+			.exit_latency = 100,
-+			.target_residency = 5000,
++			/*
++			 * Measured on the phone (docs/POWER.md): 75-83 us from the
++			 * wake-up IPI to the idle exit through m1n1 and cpu_resume,
++			 * against 8 us from WFI; the power-down saves energy from
++			 * idle stretches of about 0.2-0.3 ms on, with periodic
++			 * wake-ups on five cores.
++			 */
++			.exit_latency = 90,
++			.target_residency = 500,
 +			.flags = CPUIDLE_FLAG_TIMER_STOP | CPUIDLE_FLAG_RCU_IDLE | CPUIDLE_FLAG_OFF,
 +			.name = "PWRDN",
 +			.desc = "power-down via m1n1 reset",
@@ -254,7 +262,7 @@ index f782bf2f0..17c3c82d0 100644
  /* WFI is what these SoCs idle in anyway, so this asks nothing new of them. */
  static const char *const apple_cpuidle_socs[] __initconst = {
  	"apple,s5l8960x",
-@@ -58,12 +247,14 @@ static const char *const apple_cpuidle_socs[] __initconst = {
+@@ -58,12 +253,14 @@ static const char *const apple_cpuidle_socs[] __initconst = {
  	"apple,s8001",
  	"apple,t8010",
  	"apple,t8011",
