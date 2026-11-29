@@ -364,8 +364,23 @@ iOS has checked the write test.
 | `scripts/host/userdata-image.py` | `make`: `.cache/userdata/userdata.img` (16 GiB, sparse on the Mac) with Android's own `mke2fs` and `mke2fs.conf` from platform-tools, `-I 512 -O quota,project,metadata_csum,64bit`, a random UUID into `userdata.uuid`, `e2fsck -n` afterwards; `stream`: its non-zero blocks (about 130 KB at 1 GiB) for `xd-ios-file patch`; `sha256` of the whole image. Tested on the Mac: zero file + stream gives the same hash as the image |
 | `scripts/host/userdata-ios.sh` | `survey`, `fsck [FLAGS]` (`fsck_apfs -n`), `create-volume --yes` (refuses without `apfs_deletefs` to undo it, unless `XD_NO_UNDO=1`), `stage1`, `verify`, `delete-volume --yes`. Finds the volume by the device name recorded at creation and confirms the marker file `android-data/XD-VOLUME` (mounted read-only first) before writing |
 | `scripts/host/userdata-android.sh` | `selftest` (FIEMAP and a read-only dm-linear device on the existing `vendor.img` in preboot, compared with the file by SHA-256), `readonly` (stage 4), `write` (stage 5), `reset-test`, `cleanup`. Takes the phone lock unless `XD_LOCK_HELD=1` |
-| `android/patches/device/mainline/generic/0002` | `androidboot.mount_userdata=apfs_extents` in `generic_init` (`userdata_extents.cpp`): the volume scan, the checks, dm-linear device `xd-userdata` (node `/dev/block/xd-userdata` made by generic_init itself, since first-stage ueventd may be finished), the ext4 UUID check, a read-only `noload` trial mount, then `/data` as ext4 with `check,quota` in the first stage; `/cache` and `/metadata` stay tmpfs. Any failure: tmpfs, and the reason in `/dev/xd-userdata-status`. Checked: applies after 0001 to `lineage-23.2`; `userdata_extents.cpp` compiles against stub headers; not built in AOSP yet |
+| `android/patches/device/mainline/generic/0002` | `androidboot.mount_userdata=apfs_extents` in `generic_init` (`userdata_extents.cpp`): the volume scan, the checks, dm-linear device `xd-userdata` into a loop device over the APFS partition (node `/dev/block/xd-userdata` made by generic_init itself, since first-stage ueventd may be finished), the ext4 UUID check, a read-only `noload` trial mount, then `/data` as ext4 with `check,quota` in the first stage; `/cache` and `/metadata` stay tmpfs. Any failure: tmpfs, and the reason in `/dev/xd-userdata-status`. Checked: applies after 0001 to `lineage-23.2`; `userdata_extents.cpp` compiles against stub headers; not built in AOSP yet |
 | `scripts/build/build-lineage.sh` `USERDATA=tmpfs\|apfs_extents`, `scripts/host/payload-test.sh --set-bootarg KEY=VALUE` | The mode is only a command-line switch, and Android takes the first occurrence of a key, so the payload's value is replaced, not appended. A build's payload can be switched on the Mac |
+
+**Session 0 (2026-11-29, on the phone, read-only):** a dm-linear table
+cannot point at `nvme0n1p1` itself. The kernel refuses to load it with
+EBUSY (`DM_TABLE_LOAD failed ... Device or resource busy`), because dm
+claims its devices exclusively and the mounted APFS (preboot, which
+stays mounted for the loop-mounted Android images) already holds the
+partition's claim. Claiming the whole disk fails for the same reason.
+So the tables point into a **loop device over the whole partition**
+instead: the same offsets, the same size (63,999,954,944 bytes, checked),
+used only through the dm device (`CONFIG_BLK_DEV_WRITE_MOUNTED=y` allows
+the read-write loop for the write stage). With that, `selftest` passed:
+`vendor.img` in preboot (31 extents) has the same SHA-256 read through the
+read-only loop and dm-linear device as read through Linux's apfs. The
+FIEMAP extents, the table and the dm path are right on this phone. The
+scripts and patch 0002 use the loop (direct I/O in generic_init).
 
 Files in the volume: `android-data/XD-VOLUME`, `userdata-test.img`
 (256 MiB, removed once the tests pass), `userdata.img`, `userdata.uuid`.
@@ -381,7 +396,7 @@ persistent `/data` itself takes two more (4 and 5).
 
 | Session | Where | Steps |
 | --- | --- | --- |
-| 0 | Android, the current build, now | `scripts/host/userdata-android.sh selftest` (read-only). If it fails, stop: the FIEMAP-to-dm path itself is wrong |
+| 0 | Android, the current build | `scripts/host/userdata-android.sh selftest` (read-only). **Done 2026-11-29: passed** (with the loop device, see above) |
 | 1 | jailbroken iOS | `userdata-ios.sh survey` (check `newfs_apfs`, `mount_apfs`, `fsck_apfs`, `apfs_deletefs`, `df` exist and read the `fsck_apfs` usage); `userdata-ios.sh fsck` (baseline; add `-l` or another flag if the usage says a live container needs it); `userdata-ios.sh create-volume --yes`; `userdata-ios.sh stage1` (test file with pattern A, then `userdata.img` and `userdata.uuid`, each compared by hash with the Mac, iOS's extents saved); `userdata-ios.sh fsck` (should match the baseline). Then the DFU combo to Android |
 | 2 | Android, the current build (no new build needed) | `userdata-android.sh readonly`: test file hash through Linux's apfs, FIEMAP checks, Linux's extents identical to iOS's for both files, pattern A through a read-only dm-linear device, `userdata.img`'s UUID and `e2fsck -n` through a read-only mapping. Then `userdata-android.sh write`: pattern 2 through dm-linear (after the full pre-check), read back through dm and through the apfs file with the page cache dropped. Optional, instead of `adb reboot`: `userdata-android.sh reset-test`, then the DFU combo while it writes (a forced reset in the middle of writing, as every DFU entry from Android is) |
 | 3 | jailbroken iOS | `userdata-ios.sh verify`: the test file copied back and checked on the Mac (every block pattern 2, or 2 or 3 after the reset test; nothing else), both files' extents unchanged, `userdata.img`'s hash unchanged; `userdata-ios.sh fsck` (as the baseline); iOS itself normal (home screen, Settings > General > iPhone Storage). If a build with 0002 is ready, copy its images here as usual |

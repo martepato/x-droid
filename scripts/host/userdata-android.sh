@@ -23,6 +23,12 @@
 # this boot with the same table; xd-userdata itself refuses any device but
 # the dm device xd-utest, and checks all of it before the first write.
 #
+# dm-linear cannot sit on nvme0n1p1 directly: the mounted APFS holds the
+# partition's exclusive claim and dm's table load fails with EBUSY
+# (2026-11-29). The tables therefore point into a loop device over the whole
+# partition (read-only for the read-only stages); the loop itself is only
+# ever used through the dm device. Same offsets, same size.
+#
 # Takes the phone lock (.cache/phone.lock) unless XD_LOCK_HELD=1 says the
 # caller holds it. Logs: logs/userdata-android-*.log (git-ignored).
 set -euo pipefail
@@ -65,8 +71,23 @@ prepare() {
   sh_ "grep ' $MNT ' /proc/mounts; dmesg | grep -i apfs | tail -8"
   sh_ "grep -q ' $MNT apfs ro' /proc/mounts" || die "$MNT is not mounted read-only"
 }
-table() { # FILE: the dmctl targets, from xd-userdata's checked FIEMAP
-  sh_ "$XU fiemap $1 --dev $NVME --table" | tr -d '\r'
+table() { # FILE LOOP: the dmctl targets into LOOP, from xd-userdata's checked FIEMAP
+  sh_ "$XU fiemap $1 --dev $2 --table" | tr -d '\r'
+}
+# A loop device over the whole APFS partition; ro or rw. Reuses ours if set up.
+part_loop() {
+  local l
+  l=$(sh_ "losetup -a | grep '($NVME)' | head -1 | cut -d: -f1" | tr -d '\r')
+  if [ -n "$l" ]; then
+    local ro; ro=$(sh_ "blockdev --getro $l" | tr -d '\r')
+    if { [ "$1" = ro ] && [ "$ro" = 1 ]; } || { [ "$1" = rw ] && [ "$ro" = 0 ]; }; then echo "$l"; return; fi
+    sh_ "losetup -d $l" >/dev/null || die "cannot detach $l"
+  fi
+  if [ "$1" = ro ]; then l=$(sh_ "losetup -r -f -s $NVME"); else l=$(sh_ "losetup -f -s $NVME"); fi
+  l=$(echo "$l" | tr -d '\r')
+  [ "$(sh_ "blockdev --getsize64 $l" | tr -d '\r')" = "$(sh_ "blockdev --getsize64 $NVME" | tr -d '\r')" ] \
+    || die "loop $l over $NVME has the wrong size"
+  echo "$l"
 }
 dm_path() { sh_ "dmctl getpath $1" | tr -d '\r' | awk '{print $NF}'; }
 compare_extents() { # LINUX-FILE IOS-FILE
@@ -99,10 +120,11 @@ selftest)
   F=/mnt/vendor/generic_init/android/android/vendor.img
   sh_ "$XU fiemap $F --dev $NVME" | tr -d '\r' | tee "$ST/selftest-extents.txt"
   grep -q "RESULT: OK" "$ST/selftest-extents.txt" || die "fiemap checks failed on vendor.img"
-  tt=$(table $F)
+  lp=$(part_loop ro)
+  tt=$(table $F $lp)
   sh_ "dmctl delete xd-selftest 2>/dev/null; dmctl create xd-selftest -ro $tt" || die "dmctl create failed"
   dev=$(dm_path xd-selftest)
-  sh_ "blockdev --getro $dev; sha256sum $F $dev; dmctl delete xd-selftest" | tr -d '\r' | tee "$ST/selftest-sha.txt"
+  sh_ "blockdev --getro $dev; sha256sum $F $dev; dmctl delete xd-selftest; losetup -d $lp" | tr -d '\r' | tee "$ST/selftest-sha.txt"
   [ "$(awk 'NF==2{print $1}' "$ST/selftest-sha.txt" | sort -u | wc -l | tr -d ' ')" = 1 ] \
     || die "vendor.img and its dm-linear mapping differ"
   echo "SELFTEST PASSED: vendor.img read through dm-linear from its FIEMAP extents equals the file"
@@ -123,29 +145,32 @@ readonly)
   compare_extents "$ST/linux-extents-test.txt" "$ST/ios-extents-test-1.txt" || die "test file: Linux and iOS disagree"
   compare_extents "$ST/linux-extents-userdata.txt" "$ST/ios-extents-userdata-1.txt" || die "userdata.img: Linux and iOS disagree"
   echo "== test file through dm-linear, read-only"
-  tt=$(table $DIR/userdata-test.img)
+  lp=$(part_loop ro)
+  tt=$(table $DIR/userdata-test.img $lp)
   sh_ "dmctl delete xd-utest 2>/dev/null; dmctl create xd-utest -ro $tt" || die "dmctl create failed"
   dev=$(dm_path xd-utest)
   sh_ "dmctl table xd-utest; blockdev --getro $dev; $XU check $dev $TEST_BLOCKS 1" | tr -d '\r' | tee "$ST/ro-check.txt"
   sh_ "dmctl delete xd-utest"
   grep -q "RESULT: OK" "$ST/ro-check.txt" || die "pattern A not found through dm-linear: the mapping is wrong"
   echo "== userdata.img through dm-linear, read-only"
-  ut=$(table $DIR/userdata.img)
+  ut=$(table $DIR/userdata.img $lp)
   sh_ "dmctl delete xd-udata-ro 2>/dev/null; dmctl create xd-udata-ro -ro $ut" || die "dmctl create failed"
   udev=$(dm_path xd-udata-ro)
   sh_ "$XU sb $udev; e2fsck -n -f $udev; echo e2fsck exit \$?" | tr -d '\r' | tee "$ST/ro-e2fsck.txt"
-  sh_ "dmctl delete xd-udata-ro"
+  sh_ "dmctl delete xd-udata-ro; losetup -d $lp"
   grep -q "uuid $(cat "$ST/userdata.uuid")" "$ST/ro-e2fsck.txt" || die "userdata.img's ext4 UUID is not the Mac's"
   grep -q "e2fsck exit 0" "$ST/ro-e2fsck.txt" || die "e2fsck -n found problems"
-  # Remember the table this boot verified; `write` insists on the same one.
-  sh_ "echo '$tt' > $T/xd-utest.table"
+  # Remember the extents this boot verified (the table without the loop's
+  # name); `write` insists on the same ones.
+  sh_ "echo '${tt//$lp/LOOP}' > $T/xd-utest.table"
   echo "READ-ONLY STAGE PASSED"
   ;;
 write)
   prepare
-  tt=$(table $DIR/userdata-test.img)
+  lp=$(part_loop rw)
+  tt=$(table $DIR/userdata-test.img $lp)
   saved=$(sh_ "cat $T/xd-utest.table 2>/dev/null" | tr -d '\r')
-  [ -n "$saved" ] && [ "$saved" = "$tt" ] || die "run readonly first in this boot (no or different verified table)"
+  [ -n "$saved" ] && [ "$saved" = "${tt//$lp/LOOP}" ] || die "run readonly first in this boot (no or different verified table)"
   sh_ "dmctl delete xd-utest 2>/dev/null; dmctl create xd-utest $tt" || die "dmctl create failed"
   dev=$(dm_path xd-utest)
   sh_ "$XU write $dev $TEST_BLOCKS 2 --from 1,2" | tr -d '\r'
@@ -153,16 +178,17 @@ write)
   # The same blocks read back through Linux's apfs, page cache dropped.
   sh_ "sync; echo 3 > /proc/sys/vm/drop_caches; $XU check $DIR/userdata-test.img $TEST_BLOCKS 2" | tr -d '\r' \
     | tee "$ST/rw-check-apfs.txt"
-  sh_ "dmctl delete xd-utest"
+  sh_ "dmctl delete xd-utest; losetup -d $lp"
   grep -q "RESULT: OK" "$ST/rw-check-dm.txt" && grep -q "RESULT: OK" "$ST/rw-check-apfs.txt" \
     || die "pattern 2 check failed"
   echo "WRITE STAGE PASSED on Linux; iOS's own check follows in the next iOS session (userdata-ios.sh verify)"
   ;;
 reset-test)
   prepare
-  tt=$(table $DIR/userdata-test.img)
+  lp=$(part_loop rw)
+  tt=$(table $DIR/userdata-test.img $lp)
   saved=$(sh_ "cat $T/xd-utest.table 2>/dev/null" | tr -d '\r')
-  [ -n "$saved" ] && [ "$saved" = "$tt" ] || die "run readonly first in this boot"
+  [ -n "$saved" ] && [ "$saved" = "${tt//$lp/LOOP}" ] || die "run readonly first in this boot"
   sh_ "dmctl delete xd-utest 2>/dev/null; dmctl create xd-utest $tt" || die "dmctl create failed"
   dev=$(dm_path xd-utest)
   sh_ "setsid nohup $XU write $dev $TEST_BLOCKS 3 --from 2,3 --forever 2 > $T/xd-reset.log 2>&1 &"
@@ -171,7 +197,9 @@ reset-test)
   echo "writing in a loop: now the forced reset (the DFU button combo for the iOS session)"
   ;;
 cleanup)
-  sh_ "pkill -f 'xd-userdata write' 2>/dev/null; dmctl delete xd-utest 2>/dev/null; dmctl delete xd-udata-ro 2>/dev/null; umount $MNT 2>/dev/null; dmctl list devices" || true
+  sh_ "pkill -f 'xd-userdata write' 2>/dev/null; dmctl delete xd-utest 2>/dev/null; dmctl delete xd-udata-ro 2>/dev/null; dmctl delete xd-selftest 2>/dev/null
+    for l in \$(losetup -a | grep '($NVME)' | cut -d: -f1); do losetup -d \$l; done
+    umount $MNT 2>/dev/null; dmctl list devices; losetup -a | grep nvme || true" || true
   ;;
 *)
   sed -n '2,24p' "$0"; exit 1 ;;

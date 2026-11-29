@@ -15,7 +15,11 @@ Its extents are read with FIEMAP and checked: no holes, no unknown,
 delayed, encoded or unwritten extents, 4 KiB aligned, inside the block
 device, not overlapping, covering the whole file, not compressed, fully
 allocated. The volume is unmounted again, and a dm-linear device
-"xd-userdata" is built over exactly those ranges. Its ext4 superblock
+"xd-userdata" is built over exactly those ranges. dm cannot claim the
+APFS partition itself while APFS is mounted from it (the table load
+fails with EBUSY; the Android images stay loop-mounted from the
+container), so the table points into a loop device (direct I/O) over the
+whole partition, used only through the dm device. Its ext4 superblock
 must carry the UUID in userdata.uuid next to the image, and a read-only
 trial mount (noload) must work. Only then is /data mounted from it
 (ext4, check, quota, first stage); /cache and /metadata stay tmpfs.
@@ -28,10 +32,10 @@ mount_userdata=tmpfs. The outcome is in /dev/xd-userdata-status.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  services/generic_init/Android.bp           |   1 +
- services/generic_init/mount_handler.cpp    |  46 ++++
- services/generic_init/userdata_extents.cpp | 277 +++++++++++++++++++++
- services/generic_init/userdata_extents.h   |  23 ++
- 4 files changed, 347 insertions(+)
+ services/generic_init/mount_handler.cpp    |  51 ++++
+ services/generic_init/userdata_extents.cpp | 281 +++++++++++++++++++++
+ services/generic_init/userdata_extents.h   |  25 ++
+ 4 files changed, 358 insertions(+)
  create mode 100644 services/generic_init/userdata_extents.cpp
  create mode 100644 services/generic_init/userdata_extents.h
 
@@ -48,7 +52,7 @@ index 2ac3834..89031f7 100644
  
      static_libs: [
 diff --git a/services/generic_init/mount_handler.cpp b/services/generic_init/mount_handler.cpp
-index 8abfea6..405bbad 100644
+index 8abfea6..096d933 100644
 --- a/services/generic_init/mount_handler.cpp
 +++ b/services/generic_init/mount_handler.cpp
 @@ -5,6 +5,7 @@
@@ -99,7 +103,7 @@ index 8abfea6..405bbad 100644
  
      ret = fs_mgr_get_boot_config(kMountFirmwareParam, &tmp);
      if (ret) {
-@@ -956,6 +962,46 @@ void OnPostBlockDevices(bool is_recovery_mode) {
+@@ -956,6 +962,51 @@ void OnPostBlockDevices(bool is_recovery_mode) {
          }
      }
  
@@ -115,9 +119,14 @@ index 8abfea6..405bbad 100644
 +                if (info->fs_type == "apfs") apfs_dev = path;
 +            }
 +        }
-+        bool mapped = !apfs_dev.empty() &&
-+                      UserdataExtents::Map(apfs_dev, config_userdata_apfs_dir, kTryMountTarget,
-+                                           &data_dev, &why);
++        // dm cannot claim the APFS partition while APFS is mounted from it,
++        // so the table points into a loop device over the whole partition.
++        std::string loop_dev = apfs_dev.empty() ? "" : SetupLoopDevice(apfs_dev, true);
++        if (!apfs_dev.empty() && loop_dev.empty()) why = "no loop device over " + apfs_dev;
++        bool mapped = !loop_dev.empty() &&
++                      UserdataExtents::Map(apfs_dev, loop_dev, config_userdata_apfs_dir,
++                                           kTryMountTarget, &data_dev, &why);
++        if (!mapped && !loop_dev.empty()) LoopControl().Detach(loop_dev);
 +        for (const auto& entry : fstab_userdata_on_tmpfs) {
 +            if (mapped && entry.mount_point == "/data") {
 +                FstabEntry data = {
@@ -148,10 +157,10 @@ index 8abfea6..405bbad 100644
              fstab.push_back(std::move(entry));
 diff --git a/services/generic_init/userdata_extents.cpp b/services/generic_init/userdata_extents.cpp
 new file mode 100644
-index 0000000..8aa0b8f
+index 0000000..3429e0f
 --- /dev/null
 +++ b/services/generic_init/userdata_extents.cpp
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,281 @@
 +/*
 + * SPDX-FileCopyrightText: The LineageOS Project
 + * SPDX-License-Identifier: Apache-2.0
@@ -342,15 +351,19 @@ index 0000000..8aa0b8f
 +
 +}  // namespace
 +
-+bool Map(const std::string& apfs_dev, const std::string& dir_name, const std::string& try_target,
-+         std::string* data_dev, std::string* why) {
-+    uint64_t dev_size = 0;
-+    {
-+        unique_fd fd(TEMP_FAILURE_RETRY(open(apfs_dev.c_str(), O_RDONLY | O_CLOEXEC)));
-+        if (fd < 0 || ioctl(fd.get(), BLKGETSIZE64, &dev_size) || dev_size == 0) {
-+            *why = "cannot get the size of " + apfs_dev;
-+            return false;
-+        }
++static uint64_t DeviceSize(const std::string& dev) {
++    uint64_t size = 0;
++    unique_fd fd(TEMP_FAILURE_RETRY(open(dev.c_str(), O_RDONLY | O_CLOEXEC)));
++    if (fd < 0 || ioctl(fd.get(), BLKGETSIZE64, &size)) return 0;
++    return size;
++}
++
++bool Map(const std::string& apfs_dev, const std::string& table_dev, const std::string& dir_name,
++         const std::string& try_target, std::string* data_dev, std::string* why) {
++    uint64_t dev_size = DeviceSize(apfs_dev);
++    if (dev_size == 0 || DeviceSize(table_dev) != dev_size) {
++        *why = "cannot get the size of " + apfs_dev + ", or " + table_dev + " differs";
++        return false;
 +    }
 +
 +    // Find the volume and read the image's extents, read-only.
@@ -385,7 +398,7 @@ index 0000000..8aa0b8f
 +    // dm-linear over exactly those ranges.
 +    DmTable table;
 +    for (const auto& e : extents) {
-+        table.AddTarget(std::make_unique<DmTargetLinear>(e.logical / 512, e.length / 512, apfs_dev,
++        table.AddTarget(std::make_unique<DmTargetLinear>(e.logical / 512, e.length / 512, table_dev,
 +                                                         e.physical / 512));
 +    }
 +    auto& dm = DeviceMapper::Instance();
@@ -431,10 +444,10 @@ index 0000000..8aa0b8f
 +}  // namespace UserdataExtents
 diff --git a/services/generic_init/userdata_extents.h b/services/generic_init/userdata_extents.h
 new file mode 100644
-index 0000000..191f20d
+index 0000000..fd8a979
 --- /dev/null
 +++ b/services/generic_init/userdata_extents.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,25 @@
 +/*
 + * SPDX-FileCopyrightText: The LineageOS Project
 + * SPDX-License-Identifier: Apache-2.0
@@ -451,11 +464,13 @@ index 0000000..191f20d
 +
 +// Finds <dir_name>/userdata.img in a volume of the APFS container on
 +// apfs_dev (mounted read-only at try_target and unmounted again), checks it
-+// and maps its extents through dm-linear. On success *data_dev is the block
-+// device holding the ext4 file system; on failure nothing is left mapped and
-+// *why says what failed.
-+bool Map(const std::string& apfs_dev, const std::string& dir_name, const std::string& try_target,
-+         std::string* data_dev, std::string* why);
++// and maps its extents through dm-linear into table_dev: a loop device over
++// all of apfs_dev, because dm cannot claim apfs_dev itself while APFS is
++// mounted from it (EBUSY). On success *data_dev is the block device holding
++// the ext4 file system; on failure nothing is left mapped and *why says what
++// failed.
++bool Map(const std::string& apfs_dev, const std::string& table_dev, const std::string& dir_name,
++         const std::string& try_target, std::string* data_dev, std::string* why);
 +
 +}  // namespace UserdataExtents
 -- 
