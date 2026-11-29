@@ -1,4 +1,4 @@
-From 7eaa0cd13e5f115edd8be8f8f721707617244b57 Mon Sep 17 00:00:00 2001
+From c0a035c825c20dddfb3093d90392f4c4b9e93ccc Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:40:59 +0100
 Subject: [PATCH] x-droid: resume table for cores that powered down
@@ -26,16 +26,16 @@ the Mac (C and assembly); the image links on the build machine (Rust).
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  Makefile            |   1 +
- src/chickens.c      |  19 +++++++--
+ src/chickens.c      |  19 ++++++--
  src/chickens.h      |   1 +
  src/kboot.c         |   3 ++
  src/payload.c       |   4 ++
  src/smp.c           |   2 +
  src/start.S         |  41 ++++++++++++++++++
  src/startup.c       |   2 +
- src/xdroid_resume.c | 100 ++++++++++++++++++++++++++++++++++++++++++++
- src/xdroid_resume.h |  35 ++++++++++++++++
- 10 files changed, 205 insertions(+), 3 deletions(-)
+ src/xdroid_resume.c | 103 ++++++++++++++++++++++++++++++++++++++++++++
+ src/xdroid_resume.h |  35 +++++++++++++++
+ 10 files changed, 208 insertions(+), 3 deletions(-)
  create mode 100644 src/xdroid_resume.c
  create mode 100644 src/xdroid_resume.h
 
@@ -254,10 +254,10 @@ index 61afe16..d70b1fa 100644
  
 diff --git a/src/xdroid_resume.c b/src/xdroid_resume.c
 new file mode 100644
-index 0000000..476f046
+index 0000000..45881d0
 --- /dev/null
 +++ b/src/xdroid_resume.c
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,103 @@
 +/* SPDX-License-Identifier: MIT */
 +
 +#include "xdroid_resume.h"
@@ -276,9 +276,12 @@ index 0000000..476f046
 +
 +/*
 + * Read by the reset path (start.S) with the MMU and caches off: kept clean
-+ * to the point of coherency by everyone who writes it.
++ * to the point of coherency by everyone who writes it. In .data, not .bss:
++ * its zeros come with the image, so a secondary starting at boot (before
++ * anything was published, possibly before CPU0's zeroing of .bss reached
++ * DRAM) can never find a stale slot.
 + */
-+struct xdroid_resume xdroid_resume_table[MAX_CPUS] ALIGNED(128);
++struct xdroid_resume xdroid_resume_table[MAX_CPUS] ALIGNED(128) __attribute__((section(".data")));
 +u8 xdroid_resume_stacks[MAX_CPUS][XDROID_RESUME_STACK] ALIGNED(16);
 +
 +/*
