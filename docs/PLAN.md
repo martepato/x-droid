@@ -82,8 +82,8 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
   **Done the same day:** all test sessions passed (Apple's driver and
   `fsck_apfs` confirm what Linux wrote), and `/data` now mounts as ext4
   from `userdata.img` in the "Android" APFS volume; files, settings and
-  the saved Wi-Fi network survive a reboot. Left: a build with the fixed
-  0002 (`USERDATA=apfs_extents`).
+  the saved Wi-Fi network survive a reboot. Built with
+  `USERDATA=apfs_extents` the same day: the normal boot mounts it.
 - Real partitions (shrink the APFS container), then upstream device tree and
   driver work to Hoolock / LineageOS where it fits.
 

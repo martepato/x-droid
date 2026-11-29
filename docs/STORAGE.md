@@ -464,10 +464,16 @@ Status: `ext4 /dev/block/xd-userdata`. Left marker files in `/sdcard` and
 **Session 5 (2026-11-29, Android after a reboot):** the same payload
 mapped and mounted the image again; both marker files with their contents,
 the setting (314159) and the saved Wi-Fi network survived: Wi-Fi joined by
-itself 2 s after the screen came on. Persistent userdata works. Left to
-do: a build with the fixed 0002 (`USERDATA=apfs_extents`, no directory
-override), one more `fsck_apfs -n -l` in a later jailbroken iOS session,
-and removing `userdata-test.img`.
+itself 2 s after the screen came on. Persistent userdata works.
+
+**The build (2026-11-29, `USERDATA=apfs_extents`, fixed 0002):** in the
+jailbroken iOS session that copied its images, `fsck_apfs -n -l` was
+clean for all eight volumes and the container after Android's writes to
+`/data` through the image, and `userdata-test.img` was removed (iOS
+mounted the volume, the marker was confirmed first, only that file was
+deleted; 27 GB free). The build's own payload, with no override, mounted
+`/data` from the image; the session-4 marker, the setting and the saved
+Wi-Fi network were all there.
 
 Files in the volume: `android-data/XD-VOLUME`, `userdata-test.img`
 (256 MiB, removed once the tests pass), `userdata.img`, `userdata.uuid`.
