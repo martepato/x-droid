@@ -650,6 +650,115 @@ on, firmware loaded).
   D221 would let Android autosuspend; the power button already wakes it
   (macsmc-input) and 0018 delivers the press.
 
+## Standby: alarms, autosuspend, the floor (2026-11-29)
+
+The build of 2026-11-29 (persistent /data, Wi-Fi with D3 and wake on
+WLAN: kernel patches 0021-0024, 0017-0020, phase-1 0060-0063 and
+0070/0071), display off, Wi-Fi connected. Currents from `charge_counter`
+over 10 minutes with `charge_behaviour` = `force-discharge`.
+
+**A wake source for Android's alarms.** The phone's RTC
+(`rtc-apple-pmic`, the PMU's counter over SPMI, rtc0) reads and sets the
+time but has no alarm, so alarmtimer had no RTC and Android's alarms could
+not wake a suspended phone. The SMC's RTC (`rtc-macsmc`, key `CLKM`) needs
+an mfd cell and a device-tree node, and has no alarm either. iOS wakes the
+AP for time through the PMU (`ap-wake-sources`: `NUB.APWakeupTime`,
+`NUB.SPMIAPIRQ`), whose alarm has no Linux driver. Meanwhile kernel patch
+0025, `rtc-xdroid-wake`: an RTC whose alarm is an hrtimer that reports a
+hard wakeup. Without cpuidle the timers keep running in s2idle, so it ends
+the suspend on time. On the phone (the same file built out of tree,
+CRCs from the phone's modules): alarmtimer took it (`alarmtimer.0.auto`),
+`wakealarm` +25 s woke an s2idle on time, and in autosuspend it woke the
+phone for Android's alarms. It stops working once s2idle freezes the tick
+(a cpuidle state with `enter_s2idle`); then the PMU's alarm is needed.
+
+**Wake on WLAN works:** a ping from the Mac during s2idle woke the phone
+at once (first reply 0.3 s).
+
+**What kept Android awake with the screen off** (`dumpsys
+suspend_control_internal`, `dumpsys power`):
+- `suspend_blocker` (mainline/common), by design;
+- audioserver's `AudioMix` wakelock, for ever after the first sound: the
+  AOSP example audio HAL's primary output opens ALSA card 0, which the A11
+  has none of (`proxy_open() pcm_is_ready() failed ... card (0)`), the
+  stream goes to ERROR, AudioFlinger's writes fail (`Frames written: 0`),
+  SystemUI's sound tracks never drain and the mixer never goes to
+  standby. A notification sound at 15:06 brought it back after a
+  restart of audioserver. The HAL has a switch for this,
+  `ro.boot.audio.tinyalsa.ignore_output` (a real-time stub instead of
+  ALSA); snowcastle 0019 sets it on D221.
+
+**Autosuspend on the phone** (`stop suspend_blocker`, audioserver
+restarted, ringer silent so no sound came back): Android suspended by
+itself. In 650 s it suspended 15 times, 629 s of it (97%) in s2idle,
+waking about once a minute for its alarms (rtc-xdroid-wake fired 12
+times; 3 suspends were refused by alarmtimer, -EBUSY, an alarm under 2 s
+away, as designed).
+
+| 10 minutes, display off | Average |
+| --- | --- |
+| Awake (`suspend_blocker` held) | 268 mA |
+| Autosuspend, `AudioMix` back after 3 minutes | 256 mA |
+| Autosuspend, 97% in s2idle | 252 mA |
+
+So suspend now works end to end, and saves 6%: **the s2idle floor is
+about 250 mA.** In s2idle every core still idles in a clock-gated WFI
+(no power-down without the resume path below), and the domains kept on
+for s2idle (0019) include the whole display pipe and the MIPI DSI link:
+the panel is dark but not powered off (GPU-DRIVER.md: its power-off
+sequence is not derived). Those two, then the SoC/DRAM performance
+states, are where standby power is; Android's side is done (snowcastle
+0019: the audio fix, autosuspend on request, the wake alarm).
+
+Restored afterwards: `suspend_blocker` running, ringer normal,
+`pw-s2wake` unloaded. `rtc-xdroid-wake` stays loaded (alarmtimer holds it).
+
+## CPU deep idle: prepared, nothing booted (2026-11-29)
+
+**Step 1, the park test, is ready to boot.** The build's m1n1
+(`out/android/m1n1-android-d221.bin`) already carries m1n1 patch 0002
+(`x-droid.park=`), so no m1n1 build is needed:
+
+    scripts/host/payload-test.sh x-droid.park=30    # both P-cores parked
+    MODE=android-test scripts/host/boot.sh           # DFU
+
+then the same 10-minute `charge_counter` measurement as for standby (display
+off, force-discharge), against the build. `x-droid.park=e` parks E-cores
+1-3 instead (core power-down without a whole cluster). Linux then runs
+on the remaining cores (kboot drops parked CPUs from the device tree), so
+it is a measurement, not a configuration.
+
+**Step 2, a resume path (design).** A powered-down A11 core restarts at
+its IORVBAR, which m1n1 points at its own `_vectors_start` and which iBoot
+locks (`RVBAR_LOCK`; m1n1 checks that it matches, `smp.c`). So the reset
+always lands in m1n1, whose image stays in memory below Linux's usable
+RAM (the spin tables a kexec uses live there too). An m1n1 patch:
+- a per-CPU resume table in m1n1's memory, its physical address passed to
+  Linux in the device tree (`/chosen/x-droid,cpu-resume-table`);
+- on reset, before the normal secondary path: if the core's entry is set,
+  re-apply what m1n1 sets on every core at boot (`init_t8015_*` chickens
+  and tunables, `SYS_IMP_APL_CYC_OVRD` fields, `ACC_CFG` branch-predictor
+  sleep, the fast-IPI setup), drop to the kernel's exception level with
+  the MMU off and jump to the entry, as PSCI's CPU_SUSPEND resume does for
+  arm64's `cpu_resume`;
+- the same table also lets spin-table cores go offline and back
+  (hotplug), which tests the path before any idle state uses it.
+
+**Step 3, the idle state (design).** In `cpuidle-apple` for t8015 a state
+after WFI: `cpu_pm_enter()`, `cpu_suspend()` whose finisher writes
+`__pa_symbol(cpu_resume)` to the table, toggles `HID10.DisHwpGups` on
+P-cores (XNU's prefetcher workaround), sets CYC_OVRD's power-down field
+back to the hardware's choice (m1n1 forces 2, "stay up"), `dsb; wfi`, and
+restores 2 if the core comes back without having powered down. Open
+questions for the first boot: whether the core's own timer wakes it from
+power-down (XNU idles all cores this way, which suggests it does;
+otherwise the state needs `CPUIDLE_FLAG_TIMER_STOP` and a broadcast
+timer, which the A11 does not have in Linux), and XNU's
+`BROKEN_FRIGGING_SLEEP` flag for T8015 (spurious wakes). s2idle would then
+use the same state through `enter_s2idle`, which freezes the tick: the
+hrtimer wake alarm (kernel patch 0025) would stop working there, and
+Android's alarms need the PMU's alarm by then.
+
 ## Plan, by expected gain
 
 1. **CPU idle**, in steps that each stand alone:
@@ -687,7 +796,9 @@ on, firmware loaded).
 2. **The GPU off when idle**: Fender state 0 after a short idle, back up
    before the next job (Orchard's notes: the A10 firmware still answers in
    state 0). A driver change, like devfreq (phase-1 patch 0054).
-3. **System suspend**: s2idle works on the phone with the Wi-Fi driver
-   removed (237 against 315 mA, above). Next: brcmfmac's D3 entry, an
-   alarm wake source (the SMC's RTC), then drop `suspend_blocker` on D221.
+3. **System suspend**: works end to end (Wi-Fi D3 and WoWLAN, the wake
+   alarm 0025, snowcastle 0019), but the s2idle floor is about 250 mA:
+   the gain now comes from items 1 and 5.
 4. **The memory and SoC performance state**: from iOS's PMGR driver.
+5. **The panel off with the screen**: the display pipe and DSI link stay
+   on while the backlight is off (the panel's power-off sequence).
