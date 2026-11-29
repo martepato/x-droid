@@ -715,18 +715,30 @@ Restored afterwards: `suspend_blocker` running, ringer normal,
 
 ## CPU deep idle: prepared, nothing booted (2026-11-29)
 
-**Step 1, the park test, is ready to boot.** The build's m1n1
-(`out/android/m1n1-android-d221.bin`) already carries m1n1 patch 0002
-(`x-droid.park=`), so no m1n1 build is needed:
+**Step 1, the park test: first boot hung in m1n1 (2026-11-29), fixed.**
+The first boot (`x-droid.park=30`, the build of 2026-11-29) stopped
+CPU 4 ("Presumed stopped") and then hung at "Stopping CPU 5". The cause
+is in m1n1 patch 0002: it stopped cores while the other secondaries
+still waited in WFI for their IPI (m1n1 starts in IPI mode), where
+`smp_stop_secondaries()` switches them to WFE first. On the A11
+(`SLEEP_CLUSTER`) a P-core's `cpu_sleep(true)` sets `ACC_OVRD` deep
+sleep for the whole P-cluster, so CPU 5, idle in WFI, powered down with
+CPU 4 and never answered the next `smp_call`. 0002 now calls
+`smp_set_wfe_mode(true)` before parking (kboot sets WFE mode before the
+kernel anyway). It needs a new m1n1 (`STEP_KERNEL=0 STEP_INITRAMFS=0
+STEP_PAYLOAD=0 scripts/build/build-bootchain.sh` on the build machine),
+then:
 
-    scripts/host/payload-test.sh x-droid.park=30    # both P-cores parked
+    scripts/host/payload-test.sh --m1n1 <new m1n1.bin> x-droid.park=30
     MODE=android-test scripts/host/boot.sh           # DFU
 
 then the same 10-minute `charge_counter` measurement as for standby (display
-off, force-discharge), against the build. `x-droid.park=e` parks E-cores
-1-3 instead (core power-down without a whole cluster). Linux then runs
-on the remaining cores (kboot drops parked CPUs from the device tree), so
-it is a measurement, not a configuration.
+off, force-discharge), against the build. Linux then runs on the
+remaining cores (kboot drops parked CPUs from the device tree), so it is
+a measurement, not a configuration. **Do not boot `x-droid.park=e`**
+(E-cores 1-3): the E-cluster's `EBLK_OVRD` deep sleep is cluster-wide
+too, and the E-cluster holds the boot CPU, which then risks powering down
+with the cluster at a WFI under Linux and not coming back.
 
 **Step 2, the resume path: m1n1 patch 0003 (compiled, not booted).** A
 powered-down A11 core restarts at its IORVBAR, which m1n1 points at its
@@ -856,8 +868,9 @@ before it.
    minutes, display off, force-discharge (`charge_counter`), against the
    build's 268 mA awake / 252 mA autosuspend. The P-cluster powered off
    should take tens of mA off; if it does nothing, power-down is not where
-   the floor is, and steps 3-4 lose their point. Optionally
-   `x-droid.park=e` (E-cores 1-3).
+   the floor is, and steps 3-4 lose their point. Needs the m1n1 with the
+   fixed 0002 (WFE mode before parking; the first try hung, above).
+   Not `x-droid.park=e`: it would take the boot CPU's cluster down.
 2. **Resume path, inert:** a build-machine m1n1 with 0003 (the next build
    has it), `x-droid.cpuidle=1`, and a Mac kernel with 0026 and
    `CONFIG_CPU_IDLE`/`CONFIG_ARM_APPLE_CPUIDLE` (built 2026-11-29:

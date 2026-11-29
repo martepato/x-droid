@@ -15,9 +15,9 @@ CPUs in deep sleep right after the secondaries started; the boot CPU is
 never parked. Without the variable nothing changes.
 ---
  src/payload.c | 15 +++++++++++++++
- src/smp.c     | 23 +++++++++++++++++++++++
+ src/smp.c     | 32 ++++++++++++++++++++++++++++++++
  src/smp.h     |  1 +
- 3 files changed, 39 insertions(+)
+ 3 files changed, 48 insertions(+)
 
 diff --git a/src/payload.c b/src/payload.c
 index 802b369..9f2bbf1 100644
@@ -60,10 +60,10 @@ index 802b369..9f2bbf1 100644
          if (enable_tso) {
  
 diff --git a/src/smp.c b/src/smp.c
-index 83eadff..274b18f 100644
+index 83eadff..7fae70f 100644
 --- a/src/smp.c
 +++ b/src/smp.c
-@@ -435,6 +435,29 @@ void smp_stop_secondaries(bool deep_sleep)
+@@ -435,6 +435,38 @@ void smp_stop_secondaries(bool deep_sleep)
      }
  }
  
@@ -75,6 +75,15 @@ index 83eadff..274b18f 100644
 + */
 +void smp_park_cpus(u32 mask)
 +{
++    /*
++     * As smp_stop_secondaries(): the secondaries wait in WFE, not WFI, while
++     * cores are stopped. On the A11 (SLEEP_CLUSTER) the first P-core's
++     * deep sleep sets ACC_OVRD for the whole cluster, and its sibling
++     * waiting in WFI for the IPI then powers down with it and never answers
++     * the next smp_call. kboot sets WFE mode before the kernel anyway.
++     */
++    smp_set_wfe_mode(true);
++
 +    for (int i = 0; i < MAX_CPUS && i < 32; i++) {
 +        int node = cpu_nodes[i];
 +        u32 reg;

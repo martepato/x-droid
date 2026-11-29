@@ -1,4 +1,4 @@
-From c0a035c825c20dddfb3093d90392f4c4b9e93ccc Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:40:59 +0100
 Subject: [PATCH] x-droid: resume table for cores that powered down
@@ -154,7 +154,7 @@ index 9f2bbf1..373fe9a 100644
          /* a hex mask of CPU indices to power down before the kernel */
          park_mask = 0;
 diff --git a/src/smp.c b/src/smp.c
-index 274b18f..635cc2a 100644
+index 7fae70f..f01f707 100644
 --- a/src/smp.c
 +++ b/src/smp.c
 @@ -1,6 +1,7 @@
@@ -402,6 +402,3 @@ index 0000000..afb2f1e
 +int xdroid_resume_publish(void *dt, int chosen);
 +
 +#endif
--- 
-2.54.0 (Apple Git-157)
-
