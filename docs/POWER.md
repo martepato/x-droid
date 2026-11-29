@@ -793,9 +793,9 @@ Android's alarms need the PMU's alarm by then.
    carries `BROKEN_FRIGGING_SLEEP`); the core's timer and AIC fast-IPI state
    after a reset. Unknown: whether an A11 core's own timer wakes it from
    power-down, and what decides when iOS's hardware gates.
-2. **The GPU off when idle**: Fender state 0 after a short idle, back up
-   before the next job (Orchard's notes: the A10 firmware still answers in
-   state 0). A driver change, like devfreq (phase-1 patch 0054).
+2. **The GPU off when idle**: done (phase-1 0070/0071, about 35 mA).
+   Next: the firmware's own 40 ms core power-off, iOS's way (its
+   init-data fields).
 3. **System suspend**: works end to end (Wi-Fi D3 and WoWLAN, the wake
    alarm 0025, snowcastle 0019), but the s2idle floor is about 250 mA:
    the gain now comes from items 1 and 5.
