@@ -740,6 +740,27 @@ a measurement, not a configuration. **Do not boot `x-droid.park=e`**
 too, and the E-cluster holds the boot CPU, which then risks powering down
 with the cluster at a WFI under Linux and not coming back.
 
+**Result (2026-11-29, second boot with the fixed m1n1): the P-cluster
+off saves 26 mA.** m1n1 parked CPUs 4 and 5 ("Presumed stopped", then
+WFE mode and the kernel); Android came up on CPUs 0-3 (`nproc` 4,
+`possible` 0-3), everything else normal (persistent `/data`, GPU,
+`rtc_xdroid_wake`, Wi-Fi connected). Same measurement as the 268 mA
+baseline (awake, `suspend_blocker` held, display off, force-discharge,
+`charge_counter` over 600 s, Wi-Fi connected, load average under 0.1,
+die 48 °C):
+
+| 10 minutes, display off | Average |
+| --- | --- |
+| All six cores (baseline, above) | 268 mA |
+| P-cores parked, run 1 | 242 mA |
+| P-cores parked, run 2 | 241 mA |
+
+So an idle P-cluster in clock-gated WFI costs about 26 mA (10% of the
+awake floor), more than autosuspend saved (252 mA). That is the most a
+P-core power-down in idle can win while they are idle; the E-cores' share
+is unmeasured (`park=e` is unsafe, above) and comes with step 3. Steps 2-4
+are worth doing.
+
 **Step 2, the resume path: m1n1 patch 0003 (compiled, not booted).** A
 powered-down A11 core restarts at its IORVBAR, which m1n1 points at its
 own `_vectors_start` (m1n1 `smp.c`; on the A11 the system registers are
@@ -871,6 +892,7 @@ before it.
    the floor is, and steps 3-4 lose their point. Needs the m1n1 with the
    fixed 0002 (WFE mode before parking; the first try hung, above).
    Not `x-droid.park=e`: it would take the boot CPU's cluster down.
+   **Done 2026-11-29: 241-242 mA against 268 mA, 26 mA saved.**
 2. **Resume path, inert:** a build-machine m1n1 with 0003 (the next build
    has it), `x-droid.cpuidle=1`, and a Mac kernel with 0026 and
    `CONFIG_CPU_IDLE`/`CONFIG_ARM_APPLE_CPUIDLE` (built 2026-11-29:
