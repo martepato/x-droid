@@ -728,36 +728,162 @@ off, force-discharge), against the build. `x-droid.park=e` parks E-cores
 on the remaining cores (kboot drops parked CPUs from the device tree), so
 it is a measurement, not a configuration.
 
-**Step 2, a resume path (design).** A powered-down A11 core restarts at
-its IORVBAR, which m1n1 points at its own `_vectors_start` and which iBoot
-locks (`RVBAR_LOCK`; m1n1 checks that it matches, `smp.c`). So the reset
-always lands in m1n1, whose image stays in memory below Linux's usable
-RAM (the spin tables a kexec uses live there too). An m1n1 patch:
-- a per-CPU resume table in m1n1's memory, its physical address passed to
-  Linux in the device tree (`/chosen/x-droid,cpu-resume-table`);
-- on reset, before the normal secondary path: if the core's entry is set,
-  re-apply what m1n1 sets on every core at boot (`init_t8015_*` chickens
-  and tunables, `SYS_IMP_APL_CYC_OVRD` fields, `ACC_CFG` branch-predictor
-  sleep, the fast-IPI setup), drop to the kernel's exception level with
-  the MMU off and jump to the entry, as PSCI's CPU_SUSPEND resume does for
+**Step 2, the resume path: m1n1 patch 0003 (compiled, not booted).** A
+powered-down A11 core restarts at its IORVBAR, which m1n1 points at its
+own `_vectors_start` (m1n1 `smp.c`; on the A11 the system registers are
+unlocked and m1n1 writes it without the lock bit). m1n1's image is
+memreserved, so its code and tables survive under Linux (the spin tables
+of a kexec live there too). With the payload variable `x-droid.cpuidle=1`:
+- kboot publishes `/chosen/x-droid,cpu-resume-table` and `-entries`: a
+  128-byte slot per secondary core (one cache line each, so the kernel only
+  ever cleans or invalidates its own), holding the core's MPIDR with a
+  valid bit, the kernel's resume entry, CYC_OVRD as the core came out of
+  reset at boot (noted before `init_cpu()` changes it), and a resume
+  count;
+- the reset vector first walks the table with the MMU off, registers
+  only, before anything touches the UART (the kernel's console). A slot
+  with an entry gets its own stack and `xdroid_resume_c()`:
+  `init_cpu()` without printing (OSLAR, the HID4/EHID4 bits, NEX power
+  gating on P-cores, `init_t8015_*`'s chickens, CYC_OVRD's IRQ/FIQ and
+  "stay up" fields, ACC_CFG's branch-predictor sleep: exactly the setup
+  every secondary gets at boot, so it comes back in the state it booted
+  in), the entry cleared, the count incremented, and a jump to the entry
+  at EL1 with the MMU off, which is how PSCI's CPU_SUSPEND resume enters
   arm64's `cpu_resume`;
-- the same table also lets spin-table cores go offline and back
-  (hotplug), which tests the path before any idle state uses it.
+- without the variable nothing is published and every reset takes the
+  old path. The build applies m1n1 patches automatically, so its m1n1
+  carries this, switched off.
+Built on the Mac: every C and assembly file compiles (`make build/*.o`
+with Homebrew LLVM); the image links on the build machine, which has
+cargo for m1n1's Rust part. Not on the A11: XNU's reset path re-applies
+far more errata bits (start.s), but m1n1 never set those on any secondary
+either, so a resumed core is exactly as a booted one.
 
-**Step 3, the idle state (design).** In `cpuidle-apple` for t8015 a state
-after WFI: `cpu_pm_enter()`, `cpu_suspend()` whose finisher writes
-`__pa_symbol(cpu_resume)` to the table, toggles `HID10.DisHwpGups` on
-P-cores (XNU's prefetcher workaround), sets CYC_OVRD's power-down field
-back to the hardware's choice (m1n1 forces 2, "stay up"), `dsb; wfi`, and
-restores 2 if the core comes back without having powered down. Open
-questions for the first boot: whether the core's own timer wakes it from
-power-down (XNU idles all cores this way, which suggests it does;
-otherwise the state needs `CPUIDLE_FLAG_TIMER_STOP` and a broadcast
-timer, which the A11 does not have in Linux), and XNU's
-`BROKEN_FRIGGING_SLEEP` flag for T8015 (spurious wakes). s2idle would then
-use the same state through `enter_s2idle`, which freezes the tick: the
-hrtimer wake alarm (kernel patch 0025) would stop working there, and
-Android's alarms need the PMU's alarm by then.
+**Step 3, the idle state: kernel patch 0026 (compiled, not booted).**
+`cpuidle-apple` on the A11 registers only when m1n1's table is there (so
+a build without the switch behaves as today; the A11 also leaves the
+WFI-only list, whose s2idle state would freeze the tick and stop the
+hrtimer wake alarm). Its second state:
+- the finisher invalidates its slot (m1n1 wrote it with the MMU off),
+  writes `cpu_resume`'s physical address, cleans it to PoC, sets
+  CYC_OVRD[25:24] to the value the core came out of reset with and does
+  `dsb; wfi`. That is XNU's idle on this SoC (`cpu_idle()`: a plain WFI;
+  it writes force-up only for `wfi=2`, force-down only for S2R in
+  `arm64_prepare_for_sleep`, which also toggles HID10.DisHwpGups, bit 0,
+  on P-cores, because cores must gate there; idle tolerates a core that
+  does not). A core that stays up returns, restores force-up, clears the
+  entry and reports it;
+- `CPUIDLE_FLAG_TIMER_STOP`: the core's timer is lost with it (XNU
+  re-arms its decrementer after a reset, `arm_init_idle_cpu()` ->
+  `cpu_idle_exit()`), so the kernel's hrtimer broadcast, on a core that
+  stays up, wakes it; `CPUIDLE_FLAG_RCU_IDLE` because `cpu_suspend()`
+  does the RCU idle accounting;
+- CPU0 has no slot (m1n1 never restarted it; iBoot set it up) and never
+  powers down;
+- AIC re-quiets the per-core FIQ sources (fast-IPI pending, PMC, uncore
+  PMC) after a CPU PM exit, as at bring-up; the timer and the software
+  mask state stay;
+- off by default (`CPUIDLE_FLAG_OFF`): per core with
+  `echo 0 > /sys/devices/system/cpu/cpuN/cpuidle/state1/disable`.
+
+**The first test of the path, one power-down at a time.** arm64 cannot
+offline a spin-table CPU (no `cpu_die`), so instead of hotplug:
+`cpuidle_apple.pwrdn_once=1` makes each core that has state1 enabled
+power down once, then disables the state again and logs whether it
+powered down and resumed through m1n1 (m1n1's resume count before and
+after), CNTV_CTL before and after, and CYC_OVRD. One core, one restart,
+woken by the broadcast timer's IPI.
+
+Needs `CONFIG_CPU_IDLE=y` and `CONFIG_ARM_APPLE_CPUIDLE=y`, which
+snowcastle's config does not set: the build carries the patch but does
+not compile it. A Mac test kernel with both (`android-linux-thermal` at
+0026 plus the Mac-test module hack) links; see the test plan below.
+
+## The panel off with the screen: what iOS does (2026-11-29)
+
+Today Android's screen-off turns the layer off (`h10p`, 0027: the pipe
+stops fetching) and the brightness to 0; the display pipe, the DSI link
+and the panel stay powered, and the domains stay on over s2idle (0019).
+
+**iOS (pinned 16.7.16 kernelcache, `AppleSummitLCD`,
+`AppleSynopsysMIPIDSI`; the D221 ADT):**
+- The panel is `lcd,summit` under `/arm-io/mipi-dsim`
+  (`mipi-dsim-1,synopsys`: a Synopsys DesignWare DSI host at
+  `0x218400000`, 2 lanes, `power-gates`/`clock-gates` 0x71 = `mipi_dsi`).
+  Its supplies and reset are ADT functions:
+  - `function-vdd` = SMC-PMU (`smc-pmu`, phandle 0x50) function `pKW4`
+    with key `rLDe`, value 0; `function-vci` = the same with key `rLDa`:
+    the panel's two rails are SMC keys written through the SMC;
+  - `function-reset` = AP GPIO (`/arm-io/gpio`) pin 107 (0x6b), active
+    high (argument 1);
+  - delays: `power-to-reset-delay` 10 ms (ADT; kext default 25),
+    `reset-to-poweroff-delay` and `vdd-to-vci-delay` 0 (kext defaults,
+    not in the ADT), `sleepout-to-displayon-delay` (kext default).
+- `AppleSummitLCD::_lcdEnable(false)` (earlier notes, GPU-DRIVER.md K3d):
+  video off, HS mode off, the DSI interface off
+  (`AppleSynopsysMIPIDSIController::enableVideoGated`,
+  `enableHighSpeedModeGated`, `enableInterfaceGated`, `_enableDSIM`), reset
+  asserted, then the rails cut (vci, then vdd). It never sends the DCS
+  sleep commands (0x28, 0x10).
+- `_lcdEnable(true)` is the cold start: rails (vdd, vci), reset released
+  after `power-to-reset-delay`, the DSI interface on (its PLL computed in
+  `_calculateRegisterValues` from the display timing; "MIPI PLL Failed to
+  lock" on failure), the panel's init commands (vendor commands such as
+  0x15 `B2 AC`, `53 20`), sleep out, `sleepout-to-displayon-delay`,
+  display on, then video.
+
+**For Linux, in `h10p` on DPMS off and on:** the off half is fully known
+(above). The on half needs two things not derived yet: the DSI host's PLL
+and PHY programming for this panel (iBoot does it today; Linux has never
+started the link) and the panel's complete init command list. Without
+them a panel switched off stays off until the next boot, so no patch is
+prepared yet. Next: read `_calculateRegisterValues` and
+`enableInterfaceGated` against the DesignWare host's register map (Linux's
+`dw-mipi-dsi` knows the core's registers), and capture the init commands
+from `AppleSummitLCD` (or dump iBoot's DSI registers at probe and replay
+them). Until then the dark screen costs the panel's idle draw plus the
+pipe's, part of the 250 mA s2idle floor.
+
+## First boots when the user is back (2026-11-29)
+
+Every step is one DFU boot (`MODE=android-test`, a test payload from
+`scripts/host/payload-test.sh`), safest first; each step needs the one
+before it.
+
+1. **Park test** (no code change: the build's m1n1 has 0002):
+   `scripts/host/payload-test.sh x-droid.park=30`, boot. Expected: Linux
+   on CPUs 0-3 only (`nproc` 4), everything else normal. Measure 10
+   minutes, display off, force-discharge (`charge_counter`), against the
+   build's 268 mA awake / 252 mA autosuspend. The P-cluster powered off
+   should take tens of mA off; if it does nothing, power-down is not where
+   the floor is, and steps 3-4 lose their point. Optionally
+   `x-droid.park=e` (E-cores 1-3).
+2. **Resume path, inert:** a build-machine m1n1 with 0003 (the next build
+   has it), `x-droid.cpuidle=1`, and a Mac kernel with 0026 and
+   `CONFIG_CPU_IDLE`/`CONFIG_ARM_APPLE_CPUIDLE` (built 2026-11-29:
+   `.cache/pw-testboot/Image-cpuidle.gz` and `t8015-d221-cpuidle.dtb`,
+   the Android tree at 0026 with the Mac-test module hack):
+   `scripts/host/payload-test.sh --m1n1 <build m1n1 with 0003> --kernel
+   .cache/pw-testboot/Image-cpuidle.gz --dtb
+   .cache/pw-testboot/t8015-d221-cpuidle.dtb x-droid.cpuidle=1`. Expected in dmesg:
+   `cpuidle-apple: CPUn: resume slot ...` for CPUs 1-5 with CYC_OVRD out
+   of reset, state1 present and disabled; the phone behaves as today.
+3. **One power-down:** same boot, `echo 1 >
+   /sys/module/cpuidle_apple/parameters/pwrdn_once`, then `echo 0 >
+   /sys/devices/system/cpu/cpu5/cpuidle/state1/disable` (a P-core first).
+   Expected: one log line, "powered down and resumed through m1n1" with
+   the resume count up by one. "Stayed up in WFI" means the hardware did
+   not gate with the reset value of the field: then try force-down (3), as
+   S2R does, in the finisher. If the core never comes back the phone runs
+   on five cores and needs a reboot (DFU). Then the same for each other
+   core, one at a time.
+4. **The idle state:** enable state1 on CPUs 1-5 without `pwrdn_once`.
+   Expected: `state1/usage` counting, no hangs over an hour of use;
+   measure as in 1. Exit latency from `state1/time` and the governor's
+   behaviour; tune `target_residency`.
+5. **Panel off** (once the cold start is derived, above): DPMS off/on
+   cycles with the console open; expected: the panel comes back with the
+   same picture, and a lower floor with the screen off.
 
 ## Plan, by expected gain
 
