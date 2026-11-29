@@ -1004,6 +1004,65 @@ than the earlier 66 mA. Battery state differs between runs, so compare
 windows from the same boot. The last "on" window matches the 216 mA of
 the test kernel.
 
+## The P-cluster parked on top of deep idle (2026-11-29)
+
+`x-droid.park=30` (m1n1 0002 powers CPUs 4-5 down before Linux) with the
+build's deep idle on CPUs 0-3: Linux on four cores, `resume slot 1-3`,
+pmgr-pwrstate logs "Failed to reach power state" for cpu4/cpu5 (parked by
+m1n1, as before). Display off, 10 minutes after 11 minutes of uptime:
+**236.3 mA**, against 216-224 mA on the build with all six cores in deep
+idle. Powering the whole P-cluster down adds nothing measurable to the
+cores' own power-down (it costs two cores of capacity), so CPU idle work
+stops here.
+
+## SoC fabric and memory performance states (2026-11-29)
+
+**iOS (pinned 16.7.16 kernelcache, `AppleT8015PMGR`, non-PMP path; on the
+phone iOS hands these domains to the PMP: the ADT's `perf-domains` mark
+SOC and DDR with flag 0x04 = PMP-managed and `pmp` = 1):**
+- SOC (fabric): PMGR + `0x68000`, bits 3:0 = index, `0xd` low (state 0),
+  `0xc` high (state 1); bit 31 = change pending. DDR: PMGR + `0x6c000`,
+  bits 2:0 = index, 4 slowest, 3 middle, 2 fastest. The index is written
+  alone (no read-modify-write). `setPerfState` 0xfffffff00626ced4,
+  `getPerfStateTableIndex` 0xfffffff00626d6e4 (SOC `0xd - state`, DDR
+  `4 - state`), `perfStateChangePending` 0xfffffff00626d5fc,
+  `_waitPerfStateChange` 0xfffffff00626d430 (panics after 8 ms).
+- Order: the fabric goes high before memory goes to its fastest state
+  and comes back down after it; DDR steps through 3 between 4 and 2.
+- Per-index tables at `0x68010 + 0x10 * i` and `0x6c008 + 8 * i` carry a
+  voltage code (byte 3), applied by the hardware with the index.
+- Who asks: media blocks (ISP, AVE, VXD, JPEG, AVD) hold SOC at 1 while
+  powered; CLPC's fabric and DCS DVFM follow the P-cluster
+  (`*-follows-accp` = 1, floors 0), so both fall to state 0 when idle.
+- Same register and encoding for SOC as Orchard's A10 (`0x68000`,
+  `0xd`/`0xc`); the A11 adds DDR's own register.
+
+**On the phone (read-only probe module, build boot):** iBoot leaves SOC
+at **`0xccc` (high)** and DDR at **`0x333` (middle)**, and nothing changes
+them over 10 s (the PMP, booted by pmp_t8015, does not act on its own).
+Voltage codes: SOC index `0xc` `0x50`, `0xd` `0x36`; DDR 2 `0x71`, 3
+`0x49`, 4 `0x29`. Unlike the A10, which booted low, the A11 boots fast.
+
+**Lowering them (a test module that writes like `setPerfState`: DDR 4
+first, then SOC `0xd`; back up SOC first):** both changes complete at
+once (DDR has its own pending bit, bit 31 of `0x6c000`, still set right
+after the write: poll both). The screen kept drawing, touch and the UI
+worked. Same boot, display off, 5-minute windows:
+
+| SOC / DDR | Current |
+| --- | --- |
+| `0xd` / 4 (low) | 214.3 mA |
+| `0xc` / 3 (iBoot's) | 231.3 mA |
+| `0xd` / 4 (low) | 214.2 mA |
+| `0xc` / 3 (iBoot's) | 232.2 mA |
+
+**17-18 mA saved with the display off**, the phone on four cores (park
+test boot). The cost is memory bandwidth (about half on the A10); not
+measured here. Next: a kernel driver that holds both low when idle and
+raises them under load, as CLPC does (the fabric with the P-cluster's
+frequency or GPU activity, DDR with the fabric), polling both pending
+bits; until it exists, iBoot's fast setting stays.
+
 ## The panel off with the screen: what iOS does (2026-11-29)
 
 Today Android's screen-off turns the layer off (`h10p`, 0027: the pipe
@@ -1137,6 +1196,7 @@ before it.
 3. **System suspend**: works end to end (Wi-Fi D3 and WoWLAN, the wake
    alarm 0025, snowcastle 0019), but the s2idle floor is about 250 mA:
    the gain now comes from items 1 and 5.
-4. **The memory and SoC performance state**: from iOS's PMGR driver.
+4. **The memory and SoC performance state**: derived and measured
+   (2026-11-29, above): 17-18 mA with both low; needs a driver.
 5. **The panel off with the screen**: the display pipe and DSI link stay
    on while the backlight is off (the panel's power-off sequence).
