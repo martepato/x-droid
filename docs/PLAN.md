@@ -65,7 +65,7 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
 - Face ID: out of scope (lives in the SEP).
 
 ### Phase 6: persistence and upstreaming
-- **Pending (2026-11-28): persistent userdata.** `/data` is a tmpfs
+- **Persistent userdata (pending 2026-11-28, working 2026-11-29).** `/data` is a tmpfs
   (`androidboot.mount_userdata=tmpfs`, about 1.3 GB of RAM): apps,
   settings and downloads are lost at every reboot, and Android reports its
   storage full after a few large files (dEQP and Skia output alone filled
@@ -78,8 +78,12 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
   Linux maps through dm-linear after checking them at every boot. Linux
   never writes APFS, and tmpfs stays the fallback. 2026-11-29: tools,
   iOS and Android test scripts and the `generic_init` patch
-  (`mount_userdata=apfs_extents`, mainline/generic 0002) are written; the
-  test sessions on the phone are next (STORAGE.md, "Sessions").
+  (`mount_userdata=apfs_extents`, mainline/generic 0002) are written.
+  **Done the same day:** all test sessions passed (Apple's driver and
+  `fsck_apfs` confirm what Linux wrote), and `/data` now mounts as ext4
+  from `userdata.img` in the "Android" APFS volume; files, settings and
+  the saved Wi-Fi network survive a reboot. Left: a build with the fixed
+  0002 (`USERDATA=apfs_extents`).
 - Real partitions (shrink the APFS container), then upstream device tree and
   driver work to Hoolock / LineageOS where it fits.
 

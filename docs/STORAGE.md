@@ -449,6 +449,26 @@ iOS's disk-writes resource notice for `xd-ios-file` writing the 16 GiB
 image in session 1. Stages 1-5 of the plan are done; Linux writing the
 image's blocks through dm-linear leaves APFS consistent.
 
+**Session 4 (2026-11-29, Android, persistent `/data`):** the build's own
+payload (which already carries patch 0002, with the empty-directory bug)
+booted with `payload-test.sh --set-bootarg
+androidboot.mount_userdata=apfs_extents --set-bootarg
+androidboot.userdata_apfs_dir=android-data`. generic_init found the image
+in APFS volume 7, checked its 54 extents (17179869184 bytes), mapped it as
+`xd-userdata`, passed the read-only trial mount, and `/data` came up as
+ext4 on `/dev/block/xd-userdata`, read-write, 15 GB (`/metadata` tmpfs).
+Status: `ext4 /dev/block/xd-userdata`. Left marker files in `/sdcard` and
+`/data/local/tmp`, set `screen_off_timeout` to 314159, joined Wi-Fi, then
+`adb reboot` (into stock iOS).
+
+**Session 5 (2026-11-29, Android after a reboot):** the same payload
+mapped and mounted the image again; both marker files with their contents,
+the setting (314159) and the saved Wi-Fi network survived: Wi-Fi joined by
+itself 2 s after the screen came on. Persistent userdata works. Left to
+do: a build with the fixed 0002 (`USERDATA=apfs_extents`, no directory
+override), one more `fsck_apfs -n -l` in a later jailbroken iOS session,
+and removing `userdata-test.img`.
+
 Files in the volume: `android-data/XD-VOLUME`, `userdata-test.img`
 (256 MiB, removed once the tests pass), `userdata.img`, `userdata.uuid`.
 The image's UUID, hashes and the extent lists stay in `.cache/userdata`
