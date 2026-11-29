@@ -973,17 +973,36 @@ use, and periodic loads of 0.5-5 ms (audio, games, sensors) get the
 saving the 5 ms value threw away. CPU latency QoS requests under 90 us
 keep a core in WFI.
 
-**In the build (2026-11-29, not booted from a build yet):** snowcastle
+**In the build (2026-11-29):** snowcastle
 patch 0020 sets `CONFIG_CPU_IDLE` and `CONFIG_ARM_APPLE_CPUIDLE`;
 `build-lineage.sh` adds the m1n1 variable `x-droid.cpuidle=1` to both
 payloads (`CPUIDLE=0` leaves it out, and the cores idle in WFI as
 before); 0026 no longer sets `CPUIDLE_FLAG_OFF`, so state1 is on from
 boot on all six cores (CPU0's hosts the broadcast). `payload-test.sh`
 keeps the build payload's `x-droid.*` variables. The kernel with the
-committed 0026 compiles on the Mac without warnings (`W=1`). Expected
-on the first build boot: `resume slot 1-5` in dmesg, `state1/usage`
-counting on CPUs 1-5 with nothing written to sysfs, and about 216 mA
-with the display off (the 10-minute measurement).
+committed 0026 compiles on the Mac without warnings (`W=1`).
+
+**Booted from the build (2026-11-29):** the images copied through iOS,
+the build payload booted with nothing written to sysfs. dmesg has
+`cpuidle-apple: CPU1..5: resume slot 1..5`, the driver is
+`apple_t8015_cpuidle` with the menu governor, state1 is `PWRDN` with
+latency 90 and residency 500 on all six cores, and CPUs 1-5 had about
+61,000 power-downs at 52 s of uptime (CPU0 none: it hosts the
+broadcast timer). Display off, force-discharge, current from
+`charge_counter`, 10-minute windows:
+
+| Uptime at the end | Deep idle | Current | Power-downs |
+| --- | --- | --- | --- |
+| 11 min (right after boot) | on, as built | 226.9 mA | 60/s |
+| 22 min | on, as built | 223.5 mA | 58/s |
+| 32 min | off (`state1/disable` = 1) | 315.6 mA | 0 |
+| 42 min | on, as built | 215.6 mA | 36/s |
+
+About 90 mA saved with the display off on this boot. The "off" window
+is higher than the 282 mA from the test boots, so the saving is larger
+than the earlier 66 mA. Battery state differs between runs, so compare
+windows from the same boot. The last "on" window matches the 216 mA of
+the test kernel.
 
 ## The panel off with the screen: what iOS does (2026-11-29)
 
