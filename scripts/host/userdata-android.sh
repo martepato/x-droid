@@ -50,7 +50,7 @@ fi
 
 prepare() {
   [ -x tools/userdata/xd-userdata ] || tools/userdata/build.sh
-  "$ADB" push -q tools/userdata/xd-userdata $XU >/dev/null
+  "$ADB" push tools/userdata/xd-userdata $XU >/dev/null
   sh_ "chmod 755 $XU"
   # Find the volume holding android-data/XD-VOLUME, mounted read-only.
   vol=$(sh_ "mkdir -p $MNT
@@ -94,7 +94,7 @@ selftest)
   # already there, the read-only vendor.img in preboot. Read-only throughout:
   # a read-only dm device, compared with the file read through apfs.
   [ -x tools/userdata/xd-userdata ] || tools/userdata/build.sh
-  "$ADB" push -q tools/userdata/xd-userdata $XU >/dev/null
+  "$ADB" push tools/userdata/xd-userdata $XU >/dev/null
   sh_ "chmod 755 $XU; dmctl help 2>&1 | head -20" || true
   F=/mnt/vendor/generic_init/android/android/vendor.img
   sh_ "$XU fiemap $F --dev $NVME" | tr -d '\r' | tee "$ST/selftest-extents.txt"

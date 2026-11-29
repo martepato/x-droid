@@ -37,7 +37,11 @@ MNT=/private/var/mnt/xd-android
 DIR=$MNT/android-data
 TEST_BLOCKS=65536                       # 256 MiB test file
 IMG_BYTES=$(( ${XD_USERDATA_GIB:-16} << 30 ))
-P='export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin:/System/Library/Filesystems/apfs.fs;'
+# Remote prelude: PATH with the jailbreak's tools, and mounted DEV (prints
+# DEV's mount line, status 0 if mounted) without grep, which palera1n's
+# rootless shell may lack.
+P='export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin:/System/Library/Filesystems/apfs.fs;
+mounted() { mount > /private/var/tmp/xd-mounts; r=1; while read -r a b c; do [ "$a" = "$1" ] && { echo "$a $b $c"; r=0; }; done < /private/var/tmp/xd-mounts; return $r; };'
 
 ios() { "$SSH" "$P $1"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -53,13 +57,13 @@ tools() {
 mount_ours() {
   local dev; dev=$(voldev)
   ios "set -e; d=/dev/$dev; mkdir -p $MNT
-    if mount | grep -q \"^\$d on\"; then echo \"\$d is already mounted:\"; mount | grep \"^\$d on\"; exit 1; fi
+    if mounted \$d; then echo \"\$d is already mounted\"; exit 1; fi
     mount_apfs -o rdonly \$d $MNT
     if [ ! -f $DIR/XD-VOLUME ]; then umount $MNT; echo \"\$d has no android-data/XD-VOLUME: not ours\"; exit 1; fi
     if [ $1 = rw ]; then umount $MNT; mount_apfs \$d $MNT; fi
-    mount | grep \"^\$d on\""
+    mounted \$d"
 }
-umount_ours() { ios "sync; umount $MNT && echo unmounted $MNT"; }
+umount_ours() { ios "sync 2>/dev/null; umount $MNT && echo unmounted $MNT"; }
 
 case "${1:-}" in
 survey)
@@ -69,12 +73,12 @@ survey)
     echo "== df"; df -k 2>&1 || true
     echo "== tools"; for t in newfs_apfs mount_apfs fsck_apfs apfs_deletefs apfs.util snaputil diskutil du dd shasum sha256sum; do printf "%-14s %s\n" $t "$(command -v $t || echo -)"; done
     echo "== apfs.fs"; ls -l /System/Library/Filesystems/apfs.fs/ 2>&1
-    echo "== fsck_apfs usage"; fsck_apfs 2>&1 | head -40 || true
-    echo "== newfs_apfs usage"; newfs_apfs 2>&1 | head -40 || true
-    echo "== volume names"; for d in /dev/disk0s1s*; do printf "%s: " $d; (apfs.util -p $d 2>&1 || echo "?") | head -1; done
+    echo "== fsck_apfs usage"; fsck_apfs 2>&1 || true
+    echo "== newfs_apfs usage"; newfs_apfs 2>&1 || true
+    echo "== volume names"; for d in /dev/disk0s1s*; do printf "%s: " $d; apfs.util -p $d 2>&1 || echo "?"; done
     echo "== preboot"; ls -la /private/preboot /private/preboot/android 2>&1
     du -sk /private/preboot/* 2>/dev/null || echo "(no du)"
-    echo "== snapshots"; for m in / /private/preboot /private/var; do echo "-- $m"; snaputil -l $m 2>&1 | head -10 || true; done'
+    echo "== snapshots"; for m in / /private/preboot /private/var; do echo "-- $m"; snaputil -l $m 2>&1 || true; done'
   echo "survey saved to $LOG"
   ;;
 fsck)
@@ -99,11 +103,11 @@ create-volume)
   [ "$(printf '%s\n' "$new" | grep -c .)" = 1 ] || die "expected exactly one new volume, got: $new"
   dev=${new#/dev/}
   ios "set -e; d=/dev/$dev; mkdir -p $MNT
-    if mount | grep -q \"^\$d on\"; then echo \"iOS mounted \$d itself:\"; mount | grep \"^\$d on\"; exit 1; fi
+    if mounted \$d; then echo \"iOS mounted \$d itself\"; exit 1; fi
     mount_apfs \$d $MNT
     mkdir $DIR
     echo 'x-droid persistent userdata volume (docs/STORAGE.md)' > $DIR/XD-VOLUME
-    ls -la $MNT $DIR; sync; umount $MNT"
+    ls -la $MNT $DIR; sync 2>/dev/null; umount $MNT"
   echo "$dev" > "$ST/ios-volume"
   echo "created $VOLNAME as $dev (recorded in $ST/ios-volume)"
   ;;
@@ -117,7 +121,7 @@ stage1)
   [ "$(stat -f %z "$ST/userdata.img")" = "$IMG_BYTES" ] || die "$ST/userdata.img is not $IMG_BYTES bytes"
   mount_ours rw
   trap 'umount_ours || true' EXIT
-  free=$(ios "df -k $MNT 2>/dev/null | tail -1" | awk '{print $4}')
+  free=$(ios "df -k $MNT 2>/dev/null" | tail -1 | awk '{print $4}')
   need=$(( (IMG_BYTES + (10 << 30)) / 1024 ))
   if [ -z "$free" ]; then
     [ -n "${XD_SKIP_DF:-}" ] || die "no df on iOS: check the container's free space another way (Android: df /mnt/vendor/generic_init/android), then XD_SKIP_DF=1"
@@ -158,8 +162,10 @@ verify)
   echo "== extents unchanged?"
   ios "/var/root/xd-ios-file extents $DIR/userdata-test.img" > "$ST/ios-extents-test-2.txt"
   ios "/var/root/xd-ios-file extents $DIR/userdata.img" > "$ST/ios-extents-userdata-2.txt"
-  diff <(grep ^EXT "$ST/ios-extents-test-1.txt") <(grep ^EXT "$ST/ios-extents-test-2.txt") && echo "test file extents unchanged"
-  diff <(grep ^EXT "$ST/ios-extents-userdata-1.txt") <(grep ^EXT "$ST/ios-extents-userdata-2.txt") && echo "userdata.img extents unchanged"
+  diff <(grep ^EXT "$ST/ios-extents-test-1.txt") <(grep ^EXT "$ST/ios-extents-test-2.txt") && echo "test file extents unchanged" \
+    || die "test file extents changed: STOP, do not use this volume from Android"
+  diff <(grep ^EXT "$ST/ios-extents-userdata-1.txt") <(grep ^EXT "$ST/ios-extents-userdata-2.txt") && echo "userdata.img extents unchanged" \
+    || die "userdata.img extents changed: STOP, do not use this volume from Android"
   ph=$(ios "/var/root/xd-ios-file sha256 $DIR/userdata.img" | cut -d' ' -f1)
   [ "$ph" = "$(cat "$ST/userdata.sha256")" ] && echo "userdata.img unchanged (Android only read it)" \
     || echo "NOTE: userdata.img hash changed (expected only after Android used it as /data)"
