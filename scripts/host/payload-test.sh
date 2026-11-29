@@ -3,16 +3,21 @@
 # build's own parts in out/android, booted with MODE=android-test:
 #
 #   scripts/host/payload-test.sh [--m1n1 FILE] [--kernel FILE] [--dtb FILE]
-#                                [--append-bootargs "ARGS"] [VAR=VALUE...]
+#                                [--append-bootargs "ARGS"] [--set-bootarg KEY=VALUE]
+#                                [VAR=VALUE...]
 #       e.g. scripts/host/payload-test.sh --m1n1 m1n1.bin x-droid.park=30
 #            scripts/host/payload-test.sh --append-bootargs module_blacklist=powervr_t8015
 #            scripts/host/payload-test.sh --kernel Image.gz --dtb t8015-d221.dtb
+#            scripts/host/payload-test.sh --set-bootarg androidboot.mount_userdata=apfs_extents
 #
 # Writes out/android/m1n1-android-$BOARD-test.bin: m1n1 (FILE, default the
 # build's out/android/m1n1.bin), the build payload's variable line (the
 # kernel's arguments, with ARGS appended), one line per VAR=VALUE, then the
 # device trees, kernel and ramdisk, as build-lineage.sh assembles the real
-# one. --kernel and --dtb replace the build's kernel (Image.gz) and device
+# one. --set-bootarg replaces KEY's value in place (or appends it): Android's
+# boot config takes the first occurrence of a key, so appending a second
+# androidboot.* would not override the build's. It may be repeated.
+# --kernel and --dtb replace the build's kernel (Image.gz) and device
 # trees (dtb.img: one or more concatenated .dtb, m1n1 takes the board's) with
 # a test build's, e.g. a kernel built on the Mac; its modules still come from
 # the build's vendor_dlkm. Its
@@ -26,17 +31,19 @@ m1n1=$D/m1n1.bin
 kernel=$D/kernel
 dtb=$D/dtb.img
 append=
+set_args=()
 while :; do
   case "${1:-}" in
     --m1n1) m1n1=$2; shift 2 ;;
     --kernel) kernel=$2; shift 2 ;;
     --dtb) dtb=$2; shift 2 ;;
     --append-bootargs) append=$2; shift 2 ;;
+    --set-bootarg) set_args+=("$2"); shift 2 ;;
     *) break ;;
   esac
 done
-[ $# -gt 0 ] || [ -n "$append" ] || [ "$kernel" != "$D/kernel" ] || [ "$dtb" != "$D/dtb.img" ] ||
-  { echo "usage: $0 [--m1n1 FILE] [--kernel FILE] [--dtb FILE] [--append-bootargs ARGS] [VAR=VALUE...]" >&2; exit 1; }
+[ $# -gt 0 ] || [ -n "$append" ] || [ ${#set_args[@]} -gt 0 ] || [ "$kernel" != "$D/kernel" ] || [ "$dtb" != "$D/dtb.img" ] ||
+  { echo "usage: $0 [--m1n1 FILE] [--kernel FILE] [--dtb FILE] [--append-bootargs ARGS] [--set-bootarg KEY=VALUE] [VAR=VALUE...]" >&2; exit 1; }
 for f in "$m1n1" "$D/m1n1-android-$BOARD.bin" "$dtb" "$kernel" "$D/ramdisk.img"; do
   [ -f "$f" ] || { echo "ERROR: no $f" >&2; exit 1; }
 done
@@ -44,15 +51,29 @@ done
   || { echo "ERROR: $D/m1n1-android-$BOARD.bin does not match $D/SHA256SUMS" >&2; exit 1; }
 
 out=$D/m1n1-android-$BOARD-test.bin
+XD_SET_BOOTARGS=$(printf '%s\n' ${set_args[@]+"${set_args[@]}"}) \
 python3 - "$D/m1n1-android-$BOARD.bin" "$m1n1" "$out" "$dtb" "$kernel" "$D/ramdisk.img" \
   "$append" ${@+"$@"} <<'PY'
-import sys
+import os, sys
 payload, m1n1, out, dtb, kernel, ramdisk, append, *extra = sys.argv[1:]
 data = open(payload, 'rb').read()
 i = data.find(b'chosen.bootargs=')
 if i < 0:
     sys.exit("ERROR: no chosen.bootargs line in " + payload)
 line = data[i:data.index(b'\n', i) + 1]
+for kv in filter(None, os.environ.get("XD_SET_BOOTARGS", "").split("\n")):
+    if "=" not in kv or " " in kv:
+        sys.exit("ERROR: --set-bootarg needs KEY=VALUE without spaces: " + kv)
+    key = kv.split("=", 1)[0].encode()
+    words = line[:-1].split(b" ")
+    for n, w in enumerate(words):
+        pre = b"chosen.bootargs=" if w.startswith(b"chosen.bootargs=") else b""
+        if w[len(pre):].split(b"=", 1)[0] == key:
+            words[n] = pre + kv.encode()
+            break
+    else:
+        words.append(kv.encode())
+    line = b" ".join(words) + b"\n"
 if append:
     if '\n' in append:
         sys.exit("ERROR: a line break in --append-bootargs")

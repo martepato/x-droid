@@ -37,6 +37,12 @@ VARIANT="${VARIANT:-userdebug}"
 # "apfs": system/vendor images sit as files in an APFS volume, userdata lives
 # in RAM, iOS stays intact. "normal": real partitions (phase 6).
 PARTITION_SCHEME="${PARTITION_SCHEME:-apfs}"
+# With the apfs scheme: where /data lives. "tmpfs" (RAM, snowcastle's
+# default) or "apfs_extents": an ext4 image in its own APFS volume, mapped
+# through dm-linear by generic_init (mainline/generic patch 0002), with tmpfs
+# as the fallback; docs/STORAGE.md. Only the payload's command line differs,
+# so scripts/host/payload-test.sh --set-bootarg can switch a built payload.
+USERDATA="${USERDATA:-tmpfs}"
 # The kernel is built with LLVM 18 from LLVM_PATH (scripts/build/common.sh),
 # the toolchain this kernel and config were test-compiled with, instead of
 # the clang that ships with the platform source.
@@ -87,6 +93,7 @@ need() { [ "$FORCE" = 1 ] && { echo "WARNING: $* (continuing, FORCE=1)"; return;
 [ "$(uname -s)" = "Linux" ] || die "this script builds on Linux only"
 [ "$(uname -m)" = "x86_64" ] || die "the Android build tools only run on x86_64"
 case "$PARTITION_SCHEME" in apfs|normal) ;; *) die "PARTITION_SCHEME must be apfs or normal" ;; esac
+case "$USERDATA" in tmpfs|apfs_extents) ;; *) die "USERDATA must be tmpfs or apfs_extents" ;; esac
 case "$GPU_STACK" in angle|xdroid) ;; *) die "GPU_STACK must be angle or xdroid" ;; esac
 [ "$GPU_STACK" = angle ] || [ "$DISPLAY_STACK" = drm ] \
   || die "GPU_STACK=xdroid needs DISPLAY_STACK=drm (the GPU renders into its buffers)"
@@ -511,7 +518,8 @@ PY
     {
       cat "$dst/m1n1.bin"
       printf '%s androidboot.x_droid_board=%s powervr_t8015.apple_enable=1 %s %s\n' \
-        "$(tr -d '\n' < "$dst/$1")" "$BOARD" "$cma" "$EXTRA_BOOTARGS" | sed 's/  */ /g; s/ *$//'
+        "$(tr -d '\n' < "$dst/$1")" "$BOARD" "$cma" "$EXTRA_BOOTARGS" \
+        | sed "s/  */ /g; s/ *\$//; s/androidboot\.mount_userdata=[^ ]*/androidboot.mount_userdata=$USERDATA/"
       cat "$dst/dtb.img" "$dst/kernel" "$dst/$2"
     } > "$dst/$3"
   }

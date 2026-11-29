@@ -76,8 +76,10 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
   means a restore off 16.1.1). Recommended: a pre-allocated
   `userdata.img` in a new APFS volume created from iOS, whose extents
   Linux maps through dm-linear after checking them at every boot. Linux
-  never writes APFS, and tmpfs stays the fallback. Next: the staged
-  read-only and pattern tests in STORAGE.md, then a `generic_init` patch.
+  never writes APFS, and tmpfs stays the fallback. 2026-11-29: tools,
+  iOS and Android test scripts and the `generic_init` patch
+  (`mount_userdata=apfs_extents`, mainline/generic 0002) are written; the
+  test sessions on the phone are next (STORAGE.md, "Sessions").
 - Real partitions (shrink the APFS container), then upstream device tree and
   driver work to Hoolock / LineageOS where it fits.
 
