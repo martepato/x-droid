@@ -14,7 +14,14 @@
  *                                   (scripts/host/userdata-image.py) inside
  *                                   the file's current size, never past it
  *   xd-ios-file sha256 FILE         SHA-256 of the whole file
+ *   xd-ios-file delete-volume --probe | /dev/diskNsM
+ *                                   APFS.framework's APFSVolumeDelete (iOS 16
+ *                                   ships no apfs_deletefs); --probe only checks
+ *                                   that it can be found. The caller
+ *                                   (userdata-ios.sh) checks the volume's marker
+ *                                   file first.
  */
+#include <dlfcn.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -223,6 +230,32 @@ static int cmd_sha256(const char *path)
 	return 0;
 }
 
+static int cmd_delete_volume(const char *arg)
+{
+	void *h = dlopen("/System/Library/PrivateFrameworks/APFS.framework/APFS", RTLD_NOW);
+	int (*del)(const char *) = h ? (int (*)(const char *))dlsym(h, "APFSVolumeDelete") : NULL;
+	if (!del) {
+		fprintf(stderr, "xd-ios-file: APFSVolumeDelete not found: %s\n", dlerror());
+		return 1;
+	}
+	if (!strcmp(arg, "--probe")) {
+		printf("APFSVolumeDelete found\n");
+		return 0;
+	}
+	const char *name = arg;
+	if (!strncmp(name, "/dev/", 5))
+		name += 5;
+	unsigned a, b;
+	char end;
+	if (sscanf(name, "disk%us%u%c", &a, &b, &end) != 2) {
+		errno = 0;
+		die("not a volume device (diskNsM)", arg);
+	}
+	int r = del(name);
+	printf("APFSVolumeDelete(%s) = %d\n", name, r);
+	return r ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 3 && !strcmp(argv[1], "extents"))
@@ -233,6 +266,9 @@ int main(int argc, char **argv)
 		return cmd_patch(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "sha256"))
 		return cmd_sha256(argv[2]);
-	fprintf(stderr, "usage: xd-ios-file extents FILE | create FILE BYTES | patch FILE | sha256 FILE\n");
+	if (argc == 3 && !strcmp(argv[1], "delete-volume"))
+		return cmd_delete_volume(argv[2]);
+	fprintf(stderr, "usage: xd-ios-file extents FILE | create FILE BYTES | patch FILE | sha256 FILE |\n"
+			"       delete-volume --probe|/dev/diskNsM\n");
 	return 2;
 }

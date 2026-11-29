@@ -18,10 +18,13 @@
 #                                                 checked, extents and the
 #                                                 image's hash unchanged
 #   scripts/host/userdata-ios.sh delete-volume --yes
-#                                                 undo create-volume
+#                                                 undo create-volume (iOS 16 has
+#                                                 no apfs_deletefs: xd-ios-file
+#                                                 calls APFS.framework's
+#                                                 APFSVolumeDelete)
 #
 # Logs go to logs/userdata-ios-*.log (git-ignored: device names, sizes).
-# State (which disk0s1sN is ours, extents, hashes) stays in .cache/userdata.
+# State (which disk1sN is ours, extents, hashes) stays in .cache/userdata.
 # Nothing here touches any volume but the new one; that volume is found by
 # the device name recorded at creation and confirmed by its marker file
 # android-data/XD-VOLUME before anything is written.
@@ -44,6 +47,13 @@ P='export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bi
 mounted() { mount > /private/var/tmp/xd-mounts; r=1; while read -r a b c; do [ "$a" = "$1" ] && { echo "$a $b $c"; r=0; }; done < /private/var/tmp/xd-mounts; return $r; };'
 
 ios() { "$SSH" "$P $1"; }
+# iOS 16 synthesizes the APFS container as its own disk (disk1, volumes
+# disk1s1..); disk0s1 is only the physical store, which fsck_apfs checks.
+container() {
+  local c; c=$(ios 'mount' | awk '$3 == "/private/preboot" {print $1}')
+  c=${c%s[0-9]*}
+  case "$c" in /dev/disk[0-9]*) echo "$c" ;; *) die "cannot find the APFS container from the preboot mount" ;; esac
+}
 die() { echo "ERROR: $*" >&2; exit 1; }
 voldev() {
   [ -s "$ST/ios-volume" ] || die "no $ST/ios-volume: run create-volume first"
@@ -75,7 +85,7 @@ survey)
     echo "== apfs.fs"; ls -l /System/Library/Filesystems/apfs.fs/ 2>&1
     echo "== fsck_apfs usage"; fsck_apfs 2>&1 || true
     echo "== newfs_apfs usage"; newfs_apfs 2>&1 || true
-    echo "== volume names"; for d in /dev/disk0s1s*; do printf "%s: " $d; apfs.util -p $d 2>&1 || echo "?"; done
+    echo "== volume names"; for d in /dev/disk[0-9]s[0-9]*; do printf "%s: " $d; apfs.util -p $d 2>&1 || echo "?"; echo; done
     echo "== preboot"; ls -la /private/preboot /private/preboot/android 2>&1
     du -sk /private/preboot/* 2>/dev/null || echo "(no du)"
     echo "== snapshots"; for m in / /private/preboot /private/var; do echo "-- $m"; snaputil -l $m 2>&1 || true; done'
@@ -92,12 +102,16 @@ create-volume)
   [ "${2:-}" = --yes ] || die "this adds an APFS volume to iOS's container: run with --yes"
   [ ! -s "$ST/ios-volume" ] || die "$ST/ios-volume exists ($(cat "$ST/ios-volume")): volume already created"
   ios 'command -v newfs_apfs >/dev/null || { echo "no newfs_apfs"; exit 1; }
-    command -v apfs_deletefs >/dev/null || [ -n "'"${XD_NO_UNDO:-}"'" ] ||
-      { echo "no apfs_deletefs, so no way to undo: stop (XD_NO_UNDO=1 overrides)"; exit 1; }'
-  before=$(ios 'ls /dev/disk0s1s*' | tr '\n' ' ')
+'
+  tools
+  C=$(container)
+  echo "APFS container: $C"
+  ios "/var/root/xd-ios-file delete-volume --probe" || [ -n "${XD_NO_UNDO:-}" ] \
+    || die "no way to delete a volume again (APFSVolumeDelete not found): stop (XD_NO_UNDO=1 overrides)"
+  before=$(ios "ls ${C}s*" | tr '\n' ' ')
   echo "volumes before: $before"
-  ios "newfs_apfs -A -v $VOLNAME /dev/disk0s1"
-  after=$(ios 'ls /dev/disk0s1s*' | tr '\n' ' ')
+  ios "newfs_apfs -A -v $VOLNAME $C"
+  after=$(ios "ls ${C}s*" | tr '\n' ' ')
   echo "volumes after:  $after"
   new=$(comm -13 <(tr ' ' '\n' <<<"$before" | sort) <(tr ' ' '\n' <<<"$after" | sort) | grep . || true)
   [ "$(printf '%s\n' "$new" | grep -c .)" = 1 ] || die "expected exactly one new volume, got: $new"
@@ -176,7 +190,8 @@ delete-volume)
   dev=$(voldev)
   mount_ours ro
   umount_ours
-  ios "apfs_deletefs $dev"
+  tools
+  ios "/var/root/xd-ios-file delete-volume /dev/$dev"
   rm -f "$ST/ios-volume"
   echo "deleted $dev"
   ;;

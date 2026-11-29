@@ -16,5 +16,5 @@ clang $W -o xd-userdata-mac xd-userdata.c
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 xcrun --sdk iphoneos clang -isysroot "$SDK" -arch arm64 -miphoneos-version-min=16.0 $W \
   -o xd-ios-file xd-ios-file.c
-codesign -f -s - xd-ios-file
+codesign -f -s - --entitlements ios-ent.plist xd-ios-file
 file xd-userdata xd-userdata-mac xd-ios-file
