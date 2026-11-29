@@ -1,4 +1,4 @@
-From 4c437822c17c2d92ccd22ded46455dcd6fbe1905 Mon Sep 17 00:00:00 2001
+From 1935a414a4e11db56dbb18a2c5dde9bacb5eb8bb Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:41:31 +0100
 Subject: [PATCH] cpuidle: apple: x-droid: core power-down on the A11, through
@@ -38,8 +38,8 @@ the restart takes) are in docs/POWER.md.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  drivers/cpuidle/cpuidle-apple.c | 193 +++++++++++++++++++++++++++++++-
- drivers/irqchip/irq-apple-aic.c |  32 ++++++
- 2 files changed, 224 insertions(+), 1 deletion(-)
+ drivers/irqchip/irq-apple-aic.c |  40 +++++++
+ 2 files changed, 232 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/cpuidle/cpuidle-apple.c b/drivers/cpuidle/cpuidle-apple.c
 index f782bf2f0..17c3c82d0 100644
@@ -271,7 +271,7 @@ index f782bf2f0..17c3c82d0 100644
  		return -ENODEV;
  
 diff --git a/drivers/irqchip/irq-apple-aic.c b/drivers/irqchip/irq-apple-aic.c
-index 4a3141d9f..35da90b3f 100644
+index 4a3141d9f..42183cbcc 100644
 --- a/drivers/irqchip/irq-apple-aic.c
 +++ b/drivers/irqchip/irq-apple-aic.c
 @@ -48,6 +48,7 @@
@@ -282,31 +282,39 @@ index 4a3141d9f..35da90b3f 100644
  #include <linux/io.h>
  #include <linux/irqchip.h>
  #include <linux/irqchip/arm-vgic-info.h>
-@@ -919,6 +920,34 @@ static int aic_init_cpu(unsigned int cpu)
+@@ -919,6 +920,42 @@ static int aic_init_cpu(unsigned int cpu)
  	return 0;
  }
  
 +/*
 + * x-droid: an A7-A11 core that powered down in idle (cpuidle-apple's
 + * T8015 state) comes back from reset with its own registers at their reset
-+ * values. The per-core sources aic_init_cpu() quiets are quieted again;
-+ * the timers' and the software mask state are left alone, since the timer
-+ * is reprogrammed on its way out of idle and its FIQ stays wanted. AIC's
-+ * own per-core registers live in the AIC, which stays up.
++ * values. The per-core PMC sources aic_init_cpu() quiets are quieted
++ * again; the timers' and the software mask state are left alone, since the
++ * timer is reprogrammed on its way out of idle and its FIQ stays wanted.
++ * AIC's own per-core registers live in the AIC, which stays up.
++ *
++ * The fast IPI that woke the core is not acked here: when the core stayed
++ * up it is still pending and is handled once FIQs are unmasked. When the
++ * core powered down, the reset cleared IPI_SR, but the IPIs' payload lives
++ * in ipi_mux's per-CPU bits: the core sends itself one fast IPI, whose
++ * handler runs ipi_mux_process() and finds whatever was sent while it was
++ * down (or nothing). Acking here lost function-call IPIs, and a CPU
++ * waiting on one spun forever.
 + */
 +static int aic_cpu_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 +{
 +	if (action != CPU_PM_EXIT)
 +		return NOTIFY_OK;
 +
-+	if (static_branch_likely(&use_fast_ipi))
-+		write_sysreg_s(IPI_SR_PENDING, SYS_IMP_APL_IPI_SR_EL1);
 +	sysreg_clear_set_s(SYS_IMP_APL_PMCR0_EL1, PMCR0_IMODE | PMCR0_IACT,
 +			   FIELD_PREP(PMCR0_IMODE, PMCR0_IMODE_OFF));
 +	if (static_branch_likely(&use_fast_ipi))
 +		sysreg_clear_set_s(SYS_IMP_APL_UPMCR0_EL1, UPMCR0_IMODE,
 +				   FIELD_PREP(UPMCR0_IMODE, UPMCR0_IMODE_OFF));
 +	isb();
++	if (static_branch_likely(&use_fast_ipi))
++		aic_ipi_send_fast(smp_processor_id());
 +	return NOTIFY_OK;
 +}
 +
@@ -317,7 +325,7 @@ index 4a3141d9f..35da90b3f 100644
  static struct gic_kvm_info vgic_info __initdata = {
  	.type			= GIC_V3,
  	.no_maint_irq_mask	= true,
-@@ -1098,6 +1127,9 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
+@@ -1098,6 +1135,9 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
  	cpuhp_setup_state(CPUHP_AP_IRQ_APPLE_AIC_STARTING,
  			  "irqchip/apple-aic/ipi:starting",
  			  aic_init_cpu, NULL);
