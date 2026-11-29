@@ -890,12 +890,21 @@ minutes of background work (19.7 s busy, 70 s at the top clock of each
 cluster), not because of the state; 30-second samples of both modes show
 the same load, interrupts and softirqs.
 
+**Soak: an hour with the display on, stable.** 44 cycles over 61
+minutes: Settings, Contacts, Gallery, Calculator and Clock each launched
+and scrolled (six swipes), the app drawer opened, then a static screen
+for 40 s, with Wi-Fi connected and PWRDN on all cores. About 1,070,000
+power-downs (180,000-240,000 per core, roughly 60 per second per core,
+the P-cores included), no hang, no new kernel warning (only the RCU
+expedited stalls at 40 s into boot, there before cpuidle), no GPU
+faults or resets, no app crash or ANR. The die zone read 65 C right
+after.
+
 **For the build (not done yet):** `CONFIG_CPU_IDLE` and
 `CONFIG_ARM_APPLE_CPUIDLE` in snowcastle's config, `x-droid.cpuidle=1`
 in the boot variables, and state1 enabled at boot on all six cores
 (today `CPUIDLE_FLAG_OFF` keeps it off; enabling CPU0's with them gives
-the broadcast a host). Open: an hour of normal use with the display on
-(the plan's soak), the exit latency (`exit_latency` 100 us and
+the broadcast a host). Open: the exit latency (`exit_latency` 100 us and
 `target_residency` 5 ms are guesses), and suspend (s2idle) with the
 state on.
 
@@ -986,7 +995,8 @@ before it.
    measure as in 1. Exit latency from `state1/time` and the governor's
    behaviour; tune `target_residency`. **Done 2026-11-29 after a fix
    to 0026 (lost IPIs): stable, 282 -> 216 mA. The hour of use with the
-   display on and the tuning are open.**
+   display on passed too (about a million power-downs); the tuning is
+   open.**
 5. **Panel off** (once the cold start is derived, above): DPMS off/on
    cycles with the console open; expected: the panel comes back with the
    same picture, and a lower floor with the screen off.
