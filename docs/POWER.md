@@ -900,13 +900,34 @@ expedited stalls at 40 s into boot, there before cpuidle), no GPU
 faults or resets, no app crash or ANR. The die zone read 65 C right
 after.
 
+**s2idle with the state on: works, 211 mA suspended.** The driver has no
+`enter_s2idle`, so s2idle takes the deepest enabled state (PWRDN) with the
+tick stopped and the timers running: CPU0 hosts the broadcast timer and
+rtc-xdroid-wake's alarm still ends the suspend. Seven suspends in a row
+(`echo mem`, woken by rtc1 or Android's alarms), all succeeded, no
+warning, Wi-Fi associated through them and passing traffic after. Each
+secondary core powered down about once a second while suspended (40-70
+times in 50 s), against 5-15 times a second awake.
+
+| s2idle, display off, Wi-Fi connected | Average |
+| --- | --- |
+| PWRDN on (four suspends, 20-50 s) | 206-212 mA |
+| PWRDN off (two suspends, 50 s) | 230, 238 mA |
+| For comparison: awake, PWRDN on (above) | 216 mA |
+
+The state saves about 22 mA in s2idle (10%), close to what parking the
+P-cluster saved (26 mA): in s2idle the cores were mostly in WFI already,
+so the gain is the leakage of the gated cores. Suspended, the phone draws
+hardly less than awake and idle with the state on (216 mA): the remaining
+~210 mA is outside the CPUs (the display pipe and DSI link kept on, the
+SoC and DRAM performance states).
+
 **For the build (not done yet):** `CONFIG_CPU_IDLE` and
 `CONFIG_ARM_APPLE_CPUIDLE` in snowcastle's config, `x-droid.cpuidle=1`
 in the boot variables, and state1 enabled at boot on all six cores
 (today `CPUIDLE_FLAG_OFF` keeps it off; enabling CPU0's with them gives
 the broadcast a host). Open: the exit latency (`exit_latency` 100 us and
-`target_residency` 5 ms are guesses), and suspend (s2idle) with the
-state on.
+`target_residency` 5 ms are guesses).
 
 ## The panel off with the screen: what iOS does (2026-11-29)
 
