@@ -713,7 +713,7 @@ states, are where standby power is; Android's side is done (snowcastle
 Restored afterwards: `suspend_blocker` running, ringer normal,
 `pw-s2wake` unloaded. `rtc-xdroid-wake` stays loaded (alarmtimer holds it).
 
-## CPU deep idle: prepared, nothing booted (2026-11-29)
+## CPU deep idle: works in a test boot, 66 mA saved (2026-11-29)
 
 **Step 1, the park test: first boot hung in m1n1 (2026-11-29), fixed.**
 The first boot (`x-droid.park=30`, the build of 2026-11-29) stopped
@@ -813,9 +813,10 @@ hrtimer wake alarm). Its second state:
   does the RCU idle accounting;
 - CPU0 has no slot (m1n1 never restarted it; iBoot set it up) and never
   powers down;
-- AIC re-quiets the per-core FIQ sources (fast-IPI pending, PMC, uncore
-  PMC) after a CPU PM exit, as at bring-up; the timer and the software
-  mask state stay;
+- AIC re-quiets the per-core PMC FIQ sources (PMC, uncore PMC) after a
+  CPU PM exit, as at bring-up, and sends the core one fast IPI to itself
+  (fixed after the first step-4 boot, below: acking the fast IPI there
+  lost function-call IPIs); the timer and the software mask state stay;
 - off by default (`CPUIDLE_FLAG_OFF`): per core with
   `echo 0 > /sys/devices/system/cpu/cpuN/cpuidle/state1/disable`.
 
@@ -831,6 +832,72 @@ Needs `CONFIG_CPU_IDLE=y` and `CONFIG_ARM_APPLE_CPUIDLE=y`, which
 snowcastle's config does not set: the build carries the patch but does
 not compile it. A Mac test kernel with both (`android-linux-thermal` at
 0026 plus the Mac-test module hack) links; see the test plan below.
+
+**Booted 2026-11-29 (steps 2-4 of the plan below, three DFU boots).**
+Payload: the build-machine m1n1 with 0002 (fixed) and 0003,
+`x-droid.cpuidle=1`, and the Mac kernel with 0026 and
+`CONFIG_CPU_IDLE`/`CONFIG_ARM_APPLE_CPUIDLE`
+(`.cache/pw-testboot/Image-cpuidle2.gz`, the device tree as before).
+- **Step 2, inert: as expected.** `resume slot 1-5` in dmesg, CYC_OVRD
+  out of reset 0 on every core, PWRDN registered and off, the phone as
+  before (six cores, persistent `/data`, GPU, Wi-Fi, wake alarm).
+- **A lone core never enters the state.** With state1 enabled on CPU5
+  only, `usage`, `above` and `below` stayed 0: the kernel's hrtimer
+  broadcast (`bc_hrtimer`, the only broadcast device) pins its hrtimer
+  to the CPU that arms it (`bc_set_next`, `HRTIMER_MODE_ABS_PINNED`), so
+  the only CPU entering a `TIMER_STOP` state always hosts the broadcast
+  itself and `___tick_broadcast_oneshot_control` answers busy;
+  `cpuidle_enter_state` then falls back to WFI. Enabling CPU0's state1
+  as well (plain WFI there, no slot) gives the broadcast a host. For
+  the build: enable state1 on CPU0 with the others.
+- **Step 3, one power-down per core: every core gates and comes back.**
+  `pwrdn_once` on each core (CPU0's state1 on): CPU1 5 of 5, CPU2 2 of
+  3, CPU3 3 of 3, CPU4 3 of 3, CPU5 4 of 6 powered down and resumed
+  through m1n1 (resume count up by one each); the rest "stayed up in
+  WFI" (woken before the hardware gated). So the reset value of the
+  WFI-mode field (0) is enough, as XNU's idle suggests; no force-down
+  needed, and the P-cores gate despite the prefetcher erratum XNU
+  works around for S2R.
+- **Step 4, first try: hang within seconds.** State1 on all cores, no
+  `pwrdn_once`: the phone stopped dead (adb and serial silent, nothing
+  logged). A staged retry (`stage4.sh`: usage to `/dev/kmsg` every 5 s)
+  hung at the first stage, CPU1 alone: the rate, not concurrency. The
+  cause was 0026's AIC `CPU_PM_EXIT` hook, which acked `IPI_SR`: a core
+  that stayed up lost the fast IPI that woke it, and a core that powered
+  down loses `IPI_SR` in its reset anyway. `ipi_mux` keeps the IPIs'
+  payload in per-CPU bits, so a function-call IPI was never processed
+  and its sender spun with the others piling up behind it. In step 3
+  only the broadcast timer's IPI woke the cores, whose loss is harmless
+  (the local timer is reprogrammed in `tick_broadcast_exit`). Fixed:
+  the hook sends the core a fast IPI to itself instead.
+- **Step 4 with the fix: stable.** The staged run passed (one E-core,
+  all E-cores, a P-core, both P-cores: about 6100 power-downs in five
+  minutes, 5-15 per second per idle core), then about 35,000 more over
+  the measurements below without a hang.
+
+| 10 minutes, display off, Wi-Fi connected | Average | CPU busy | Top clock E / P |
+| --- | --- | --- | --- |
+| Build kernel (baseline, above) | 268 mA | | |
+| P-cores parked (step 1) | 241 mA | | |
+| Test kernel, PWRDN off | 282 mA | 8.5 s | 7.8 s / 7.4 s |
+| Test kernel, PWRDN on, all cores | 216 mA | 6.7 s | 6.7 s / 7.5 s |
+| Test kernel, PWRDN on (runs 1, 2) | 222, 216 mA | 6.6 s | 5 s / 5 s |
+
+**Idle power-down saves 66 mA (23%) of the display-off floor** against
+the same kernel without it, and lands 52 mA under the build. Two earlier
+"off" windows read 324-326 mA: they ran back to back in the same 20
+minutes of background work (19.7 s busy, 70 s at the top clock of each
+cluster), not because of the state; 30-second samples of both modes show
+the same load, interrupts and softirqs.
+
+**For the build (not done yet):** `CONFIG_CPU_IDLE` and
+`CONFIG_ARM_APPLE_CPUIDLE` in snowcastle's config, `x-droid.cpuidle=1`
+in the boot variables, and state1 enabled at boot on all six cores
+(today `CPUIDLE_FLAG_OFF` keeps it off; enabling CPU0's with them gives
+the broadcast a host). Open: an hour of normal use with the display on
+(the plan's soak), the exit latency (`exit_latency` 100 us and
+`target_residency` 5 ms are guesses), and suspend (s2idle) with the
+state on.
 
 ## The panel off with the screen: what iOS does (2026-11-29)
 
@@ -903,6 +970,7 @@ before it.
    .cache/pw-testboot/t8015-d221-cpuidle.dtb x-droid.cpuidle=1`. Expected in dmesg:
    `cpuidle-apple: CPUn: resume slot ...` for CPUs 1-5 with CYC_OVRD out
    of reset, state1 present and disabled; the phone behaves as today.
+   **Done 2026-11-29: as expected.**
 3. **One power-down:** same boot, `echo 1 >
    /sys/module/cpuidle_apple/parameters/pwrdn_once`, then `echo 0 >
    /sys/devices/system/cpu/cpu5/cpuidle/state1/disable` (a P-core first).
@@ -911,11 +979,14 @@ before it.
    not gate with the reset value of the field: then try force-down (3), as
    S2R does, in the finisher. If the core never comes back the phone runs
    on five cores and needs a reboot (DFU). Then the same for each other
-   core, one at a time.
+   core, one at a time. **Done 2026-11-29: every core powers down and
+   resumes (17 times); CPU0's state1 must be on too (broadcast host).**
 4. **The idle state:** enable state1 on CPUs 1-5 without `pwrdn_once`.
    Expected: `state1/usage` counting, no hangs over an hour of use;
    measure as in 1. Exit latency from `state1/time` and the governor's
-   behaviour; tune `target_residency`.
+   behaviour; tune `target_residency`. **Done 2026-11-29 after a fix
+   to 0026 (lost IPIs): stable, 282 -> 216 mA. The hour of use with the
+   display on and the tuning are open.**
 5. **Panel off** (once the cold start is derived, above): DPMS off/on
    cycles with the console open; expected: the panel comes back with the
    same picture, and a lower floor with the screen off.
