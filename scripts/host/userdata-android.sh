@@ -197,7 +197,7 @@ reset-test)
   echo "writing in a loop: now the forced reset (the DFU button combo for the iOS session)"
   ;;
 cleanup)
-  sh_ "pkill -f 'xd-userdata write' 2>/dev/null; dmctl delete xd-utest 2>/dev/null; dmctl delete xd-udata-ro 2>/dev/null; dmctl delete xd-selftest 2>/dev/null
+  sh_ "pkill -f '[x]d-userdata write' 2>/dev/null; dmctl delete xd-utest 2>/dev/null; dmctl delete xd-udata-ro 2>/dev/null; dmctl delete xd-selftest 2>/dev/null
     for l in \$(losetup -a | grep '($NVME)' | cut -d: -f1); do losetup -d \$l; done
     umount $MNT 2>/dev/null; dmctl list devices; losetup -a | grep nvme || true" || true
   ;;

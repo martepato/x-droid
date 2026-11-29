@@ -32,10 +32,10 @@ mount_userdata=tmpfs. The outcome is in /dev/xd-userdata-status.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  services/generic_init/Android.bp           |   1 +
- services/generic_init/mount_handler.cpp    |  51 ++++
+ services/generic_init/mount_handler.cpp    |  55 ++++
  services/generic_init/userdata_extents.cpp | 281 +++++++++++++++++++++
  services/generic_init/userdata_extents.h   |  25 ++
- 4 files changed, 358 insertions(+)
+ 4 files changed, 362 insertions(+)
  create mode 100644 services/generic_init/userdata_extents.cpp
  create mode 100644 services/generic_init/userdata_extents.h
 
@@ -52,7 +52,7 @@ index 2ac3834..89031f7 100644
  
      static_libs: [
 diff --git a/services/generic_init/mount_handler.cpp b/services/generic_init/mount_handler.cpp
-index 8abfea6..096d933 100644
+index 8abfea6..130b500 100644
 --- a/services/generic_init/mount_handler.cpp
 +++ b/services/generic_init/mount_handler.cpp
 @@ -5,6 +5,7 @@
@@ -95,15 +95,19 @@ index 8abfea6..096d933 100644
  };
  
  MountFirmwareParam param_mount_firmware = MountFirmwareParam::ALL_POSSIBLE_DIRS;
-@@ -298,6 +303,7 @@ void ParseConfig(void) {
+@@ -298,6 +303,11 @@ void ParseConfig(void) {
          }
      }
      fs_mgr_get_boot_config(kAndroidDirParam, &config_android_dir);
-+    fs_mgr_get_boot_config(kUserdataApfsDirParam, &config_userdata_apfs_dir);
++    // fs_mgr_get_boot_config() clears its output when the key is absent,
++    // so only a given, non-empty value replaces the default.
++    if (std::string dir; fs_mgr_get_boot_config(kUserdataApfsDirParam, &dir) && !dir.empty()) {
++        config_userdata_apfs_dir = dir;
++    }
  
      ret = fs_mgr_get_boot_config(kMountFirmwareParam, &tmp);
      if (ret) {
-@@ -956,6 +962,51 @@ void OnPostBlockDevices(bool is_recovery_mode) {
+@@ -956,6 +966,51 @@ void OnPostBlockDevices(bool is_recovery_mode) {
          }
      }
  

@@ -413,6 +413,31 @@ scripts and patch 0002 use the loop (direct I/O in generic_init).
   `fsck_apfs -n -l` afterwards: all eight volumes and the container OK,
   no warnings.
 
+**Session 2 (2026-11-29, Android, a build that already had 0002 and
+booted with `mount_userdata=apfs_extents`):**
+
+- generic_init fell back to tmpfs ("no APFS volume with /userdata.img"):
+  the directory name was empty. `fs_mgr_get_boot_config()` clears its
+  output when the key is absent, which wiped the default `android-data`.
+  Fixed in 0002 (only a given, non-empty `androidboot.userdata_apfs_dir`
+  replaces the default). Until a build with the fix, that build can be
+  pointed at the volume with
+  `payload-test.sh --set-bootarg androidboot.userdata_apfs_dir=android-data`.
+  The fallback itself worked as intended.
+- `readonly` passed: the volume is `vol=7` for Linux, with no "encrypted"
+  warning (only vol 1, iOS's Data volume, gets one); the test file read
+  through Linux's apfs has the Mac's hash; FIEMAP checks OK; Linux's
+  extents are identical to iOS's `F_LOG2PHYS_EXT` ones (36 and 54, same
+  physical offsets, so iOS reports them relative to the partition as
+  well); pattern A in all 65536 blocks through the read-only loop and
+  dm-linear device; `userdata.img` through a read-only mapping: ext4
+  magic, the Mac's UUID, `e2fsck -n -f` clean.
+- `write` passed: pre-check of all blocks, pattern 2 written and synced,
+  then 65536 of 65536 blocks pattern 2 both through dm and through the
+  apfs file with the page cache dropped.
+- `cleanup` left the read-only APFS mount behind: its `pkill -f` matched
+  the shell running the cleanup itself. Unmounted by hand; fixed.
+
 Files in the volume: `android-data/XD-VOLUME`, `userdata-test.img`
 (256 MiB, removed once the tests pass), `userdata.img`, `userdata.uuid`.
 The image's UUID, hashes and the extent lists stay in `.cache/userdata`
@@ -429,7 +454,7 @@ persistent `/data` itself takes two more (4 and 5).
 | --- | --- | --- |
 | 0 | Android, the current build | `scripts/host/userdata-android.sh selftest` (read-only). **Done 2026-11-29: passed** (with the loop device, see above) |
 | 1 | jailbroken iOS (**done 2026-11-29**, see above) | `userdata-ios.sh survey` (check `newfs_apfs`, `mount_apfs`, `fsck_apfs`, `apfs_deletefs`, `df` exist and read the `fsck_apfs` usage); `userdata-ios.sh fsck` (baseline; add `-l` or another flag if the usage says a live container needs it); `userdata-ios.sh create-volume --yes`; `userdata-ios.sh stage1` (test file with pattern A, then `userdata.img` and `userdata.uuid`, each compared by hash with the Mac, iOS's extents saved); `userdata-ios.sh fsck` (should match the baseline). Then the DFU combo to Android |
-| 2 | Android, the current build (no new build needed) | `userdata-android.sh readonly`: test file hash through Linux's apfs, FIEMAP checks, Linux's extents identical to iOS's for both files, pattern A through a read-only dm-linear device, `userdata.img`'s UUID and `e2fsck -n` through a read-only mapping. Then `userdata-android.sh write`: pattern 2 through dm-linear (after the full pre-check), read back through dm and through the apfs file with the page cache dropped. Optional, instead of `adb reboot`: `userdata-android.sh reset-test`, then the DFU combo while it writes (a forced reset in the middle of writing, as every DFU entry from Android is) |
+| 2 | Android, the current build (**done 2026-11-29**, see above) | `userdata-android.sh readonly`: test file hash through Linux's apfs, FIEMAP checks, Linux's extents identical to iOS's for both files, pattern A through a read-only dm-linear device, `userdata.img`'s UUID and `e2fsck -n` through a read-only mapping. Then `userdata-android.sh write`: pattern 2 through dm-linear (after the full pre-check), read back through dm and through the apfs file with the page cache dropped. Optional, instead of `adb reboot`: `userdata-android.sh reset-test`, then the DFU combo while it writes (a forced reset in the middle of writing, as every DFU entry from Android is) |
 | 3 | jailbroken iOS | `userdata-ios.sh verify`: the test file copied back and checked on the Mac (every block pattern 2, or 2 or 3 after the reset test; nothing else), both files' extents unchanged, `userdata.img`'s hash unchanged; `userdata-ios.sh fsck` (as the baseline); iOS itself normal (home screen, Settings > General > iPhone Storage). If a build with 0002 is ready, copy its images here as usual |
 | 4 | Android, a build with 0002 | payload with `USERDATA=apfs_extents`, or `payload-test.sh --set-bootarg androidboot.mount_userdata=apfs_extents` and `MODE=android-test`. Check `cat /dev/xd-userdata-status` (`ext4 /dev/block/xd-userdata`), `mount \| grep ' /data '`, `df -h /data` (about 16 GB). Put a marker file on `/sdcard`, change a setting, then `adb reboot` |
 | 5 | Android again (the reboot lands in stock iOS; DFU from there) | The marker and the setting are still there; `dmesg \| grep -i -E 'userdata\|ext4'` shows a clean mount. A later jailbroken iOS session: `userdata-ios.sh fsck` once more |
