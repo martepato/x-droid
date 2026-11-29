@@ -973,11 +973,17 @@ use, and periodic loads of 0.5-5 ms (audio, games, sensors) get the
 saving the 5 ms value threw away. CPU latency QoS requests under 90 us
 keep a core in WFI.
 
-**For the build (not done yet):** `CONFIG_CPU_IDLE` and
-`CONFIG_ARM_APPLE_CPUIDLE` in snowcastle's config, `x-droid.cpuidle=1`
-in the boot variables, and state1 enabled at boot on all six cores
-(today `CPUIDLE_FLAG_OFF` keeps it off; enabling CPU0's with them gives
-the broadcast a host). The state's values are measured (above).
+**In the build (2026-11-29, not booted from a build yet):** snowcastle
+patch 0020 sets `CONFIG_CPU_IDLE` and `CONFIG_ARM_APPLE_CPUIDLE`;
+`build-lineage.sh` adds the m1n1 variable `x-droid.cpuidle=1` to both
+payloads (`CPUIDLE=0` leaves it out, and the cores idle in WFI as
+before); 0026 no longer sets `CPUIDLE_FLAG_OFF`, so state1 is on from
+boot on all six cores (CPU0's hosts the broadcast). `payload-test.sh`
+keeps the build payload's `x-droid.*` variables. The kernel with the
+committed 0026 compiles on the Mac without warnings (`W=1`). Expected
+on the first build boot: `resume slot 1-5` in dmesg, `state1/usage`
+counting on CPUs 1-5 with nothing written to sysfs, and about 216 mA
+with the display off (the 10-minute measurement).
 
 ## The panel off with the screen: what iOS does (2026-11-29)
 

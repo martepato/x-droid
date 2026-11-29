@@ -67,6 +67,11 @@ GPU_STACK="${GPU_STACK:-angle}"
 # Bluetooth Patchram go under the names brcmfmac and btbcm load
 # (scripts/host/brcm-firmware.py; docs/WIFI.md, open question 1)
 export BRCM_MODULE_VENDOR="${BRCM_MODULE_VENDOR:-murata}"
+# CPU deep idle (docs/POWER.md): 1 adds the m1n1 variable x-droid.cpuidle=1
+# to the payloads, which publishes m1n1's resume table (m1n1 patch 0003);
+# with it the kernel's cpuidle-apple powers idle A11 cores down (kernel
+# patch 0026). 0 leaves it out: the cores idle in a clock-gated WFI.
+CPUIDLE="${CPUIDLE:-1}"
 STEP_BUILD="${STEP_BUILD:-1}"     # breakfast + m snow
 STEP_COLLECT="${STEP_COLLECT:-1}" # copy results to out/android/, assemble payloads
 FORCE="${FORCE:-0}"               # 1 = continue despite too little disk or RAM
@@ -520,6 +525,7 @@ PY
       printf '%s androidboot.x_droid_board=%s powervr_t8015.apple_enable=1 %s %s\n' \
         "$(tr -d '\n' < "$dst/$1")" "$BOARD" "$cma" "$EXTRA_BOOTARGS" \
         | sed "s/  */ /g; s/ *\$//; s/androidboot\.mount_userdata=[^ ]*/androidboot.mount_userdata=$USERDATA/"
+      [ "$CPUIDLE" = 1 ] && printf 'x-droid.cpuidle=1\n'
       cat "$dst/dtb.img" "$dst/kernel" "$dst/$2"
     } > "$dst/$3"
   }

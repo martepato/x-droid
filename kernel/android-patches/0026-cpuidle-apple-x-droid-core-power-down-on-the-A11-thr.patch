@@ -1,4 +1,4 @@
-From 0ec18bc322b34c1935c7fc479184e64a25b57a53 Mon Sep 17 00:00:00 2001
+From 300df84e8206c97d8a871c833140ce10d6060f9f Mon Sep 17 00:00:00 2001
 From: martepato <1168358+martepato@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:41:31 +0100
 Subject: [PATCH] cpuidle: apple: x-droid: core power-down on the A11, through
@@ -21,9 +21,12 @@ With that table, the A11 gets a second idle state:
 - the timer is lost with the core (XNU re-arms its decrementer after a
   reset), so the state stops the timer and the hrtimer broadcast wakes
   it; CPU0, which iBoot set up and has no slot, never powers down;
-- off by default (CPUIDLE_FLAG_OFF): per core through sysfs, or with
-  cpuidle_apple.pwrdn_once=1 one power-down per enabled core, logged with
-  m1n1's resume count, CNTV_CTL and CYC_OVRD: the first test of the path.
+- on from boot on every core, CPU0's included (plain WFI there): a lone
+  core in a timer-stopping state hosts the broadcast itself and falls
+  back to WFI, so CPU0 hosts it for the others. Per core through sysfs;
+  cpuidle_apple.pwrdn_once=1 powers each enabled core down once, logged
+  with m1n1's resume count, CNTV_CTL and CYC_OVRD, then disables the
+  state: the first test of the path.
 
 Without the table the A11 gets no cpuidle driver, as before (the A11 is
 no longer in the WFI-only list, whose s2idle state freezes the tick and
@@ -39,12 +42,12 @@ energy break-even at idle stretches of about 0.2-0.3 ms.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- drivers/cpuidle/cpuidle-apple.c | 199 +++++++++++++++++++++++++++++++-
+ drivers/cpuidle/cpuidle-apple.c | 203 +++++++++++++++++++++++++++++++-
  drivers/irqchip/irq-apple-aic.c |  40 +++++++
- 2 files changed, 238 insertions(+), 1 deletion(-)
+ 2 files changed, 242 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/cpuidle/cpuidle-apple.c b/drivers/cpuidle/cpuidle-apple.c
-index f782bf2f0..a468174a7 100644
+index f782bf2f0..258cb1088 100644
 --- a/drivers/cpuidle/cpuidle-apple.c
 +++ b/drivers/cpuidle/cpuidle-apple.c
 @@ -11,12 +11,19 @@
@@ -67,7 +70,7 @@ index f782bf2f0..a468174a7 100644
  
  static __cpuidle int apple_cpuidle_wfi(struct cpuidle_device *dev,
  				       struct cpuidle_driver *drv, int index)
-@@ -48,6 +55,194 @@ static struct cpuidle_driver apple_cpuidle_driver = {
+@@ -48,6 +55,198 @@ static struct cpuidle_driver apple_cpuidle_driver = {
  	.state_count = 2,
  };
  
@@ -95,10 +98,14 @@ index f782bf2f0..a468174a7 100644
 + * resume), so the state stops the timer and the kernel's hrtimer
 + * broadcast (on a core that stays up) wakes it.
 + *
-+ * The state is off by default (CPUIDLE_FLAG_OFF): per core through
-+ * /sys/devices/system/cpu/cpuN/cpuidle/state1/disable, or with
-+ * cpuidle_apple.pwrdn_once=1 for one power-down per core enabled that way,
-+ * reported in the log: the first test of the resume path.
++ * The state is on from boot on every core, CPU0's included: a lone core in
++ * a timer-stopping state always hosts the hrtimer broadcast itself and
++ * falls back to WFI, so CPU0 (plain WFI in this state) takes the broadcast
++ * for the others. Per core through
++ * /sys/devices/system/cpu/cpuN/cpuidle/state1/disable;
++ * cpuidle_apple.pwrdn_once=1 powers each enabled core down once, reports it
++ * in the log and disables the state again: the first test of the resume
++ * path.
 + */
 +#define SYS_IMP_APL_CYC_OVRD	sys_reg(3, 5, 15, 5, 0)
 +#define CYC_OVRD_WFI_MODE	GENMASK_ULL(25, 24)	/* XNU: ok2pwrdn */
@@ -211,7 +218,7 @@ index f782bf2f0..a468174a7 100644
 +			 */
 +			.exit_latency = 90,
 +			.target_residency = 500,
-+			.flags = CPUIDLE_FLAG_TIMER_STOP | CPUIDLE_FLAG_RCU_IDLE | CPUIDLE_FLAG_OFF,
++			.flags = CPUIDLE_FLAG_TIMER_STOP | CPUIDLE_FLAG_RCU_IDLE,
 +			.name = "PWRDN",
 +			.desc = "power-down via m1n1 reset",
 +		},
@@ -262,7 +269,7 @@ index f782bf2f0..a468174a7 100644
  /* WFI is what these SoCs idle in anyway, so this asks nothing new of them. */
  static const char *const apple_cpuidle_socs[] __initconst = {
  	"apple,s5l8960x",
-@@ -58,12 +253,14 @@ static const char *const apple_cpuidle_socs[] __initconst = {
+@@ -58,12 +257,14 @@ static const char *const apple_cpuidle_socs[] __initconst = {
  	"apple,s8001",
  	"apple,t8010",
  	"apple,t8011",

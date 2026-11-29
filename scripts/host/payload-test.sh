@@ -12,7 +12,9 @@
 #
 # Writes out/android/m1n1-android-$BOARD-test.bin: m1n1 (FILE, default the
 # build's out/android/m1n1.bin), the build payload's variable line (the
-# kernel's arguments, with ARGS appended), one line per VAR=VALUE, then the
+# kernel's arguments, with ARGS appended), the build payload's own m1n1
+# variables (x-droid.cpuidle=1 unless built with CPUIDLE=0; a VAR=VALUE of the
+# same name replaces one), one line per VAR=VALUE, then the
 # device trees, kernel and ramdisk, as build-lineage.sh assembles the real
 # one. --set-bootarg replaces KEY's value in place (or appends it): Android's
 # boot config takes the first occurrence of a key, so appending a second
@@ -61,6 +63,13 @@ i = data.find(b'chosen.bootargs=')
 if i < 0:
     sys.exit("ERROR: no chosen.bootargs line in " + payload)
 line = data[i:data.index(b'\n', i) + 1]
+# the build's own m1n1 variables after it (x-droid.cpuidle=1), kept unless
+# a VAR=VALUE argument names the same variable
+j, build_vars = i + len(line), []
+while data.startswith(b'x-droid.', j):
+    k = data.index(b'\n', j) + 1
+    build_vars.append(data[j:k - 1].decode())
+    j = k
 for kv in filter(None, os.environ.get("XD_SET_BOOTARGS", "").split("\n")):
     if "=" not in kv or " " in kv:
         sys.exit("ERROR: --set-bootarg needs KEY=VALUE without spaces: " + kv)
@@ -84,6 +93,9 @@ with open(out, 'wb') as f:
     for e in extra:
         if '=' not in e or '\n' in e:
             sys.exit("ERROR: not a VAR=VALUE: " + e)
+    names = {e.split('=', 1)[0] for e in extra}
+    extra = [v for v in build_vars if v.split('=', 1)[0] not in names] + extra
+    for e in extra:
         f.write(e.encode() + b'\n')
     for p in (dtb, kernel, ramdisk):
         f.write(open(p, 'rb').read())

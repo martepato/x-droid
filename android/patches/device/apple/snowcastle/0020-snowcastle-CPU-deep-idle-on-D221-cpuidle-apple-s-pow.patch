@@ -1,0 +1,40 @@
+From ec4dc6d2731244b8e19742899e4a8390528b6743 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:49:17 +0100
+Subject: [PATCH] snowcastle: CPU deep idle on D221 (cpuidle-apple's power-down
+ state)
+
+x-droid kernel patch 0026 gives the A11 a cpuidle state that powers an
+idle core down and resumes it through m1n1's resume table (m1n1 patch
+0003, payload variable x-droid.cpuidle=1). Without CONFIG_CPU_IDLE the
+patch was carried but not built.
+
+Measured on the phone (docs/POWER.md in x-droid): 282 -> 216 mA with
+the display off, 230-238 -> 211 mA in s2idle; an hour of use with the
+display on and seven suspends without a hang. Without m1n1's table
+(other boards, or CPUIDLE=0 in build-lineage.sh) the A11 gets no
+cpuidle driver and idles in WFI as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ configs/kernel/x-droid.config | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/configs/kernel/x-droid.config b/configs/kernel/x-droid.config
+index 145e3d9..8fdbf48 100644
+--- a/configs/kernel/x-droid.config
++++ b/configs/kernel/x-droid.config
+@@ -53,3 +53,10 @@ CONFIG_APPLE_T8015_THERMAL=y
+ # alarms while the A11's PMU RTC alarm has no driver (kernel patch 0025),
+ # loaded from modules.load.normal.
+ CONFIG_RTC_DRV_XDROID_WAKE=m
++
++# CPU deep idle (D221, docs/POWER.md in x-droid): cpuidle-apple's power-down
++# state for idle A11 cores (kernel patch 0026), with the menu governor. It
++# registers only when m1n1 publishes its resume table (the payload variable
++# x-droid.cpuidle=1, which x-droid's build-lineage.sh adds by default).
++CONFIG_CPU_IDLE=y
++CONFIG_ARM_APPLE_CPUIDLE=y
+-- 
+2.54.0 (Apple Git-157)
+
