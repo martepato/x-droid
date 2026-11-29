@@ -4,4 +4,9 @@
   <key>platform-application</key><true/>
   <key>com.apple.private.security.no-sandbox</key><true/>
   <key>get-task-allow</key><true/>
+  <!-- what newfs_apfs carries: raw disk access and the APFS user client,
+       which APFS.framework's APFSVolumeDelete goes through -->
+  <key>com.apple.private.security.disk-device-access</key><true/>
+  <key>com.apple.security.iokit-user-client-class</key>
+  <array><string>AppleAPFSUserClient</string></array>
 </dict></plist>
