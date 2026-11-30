@@ -998,11 +998,10 @@ broadcast timer). Display off, force-discharge, current from
 | 32 min | off (`state1/disable` = 1) | 315.6 mA | 0 |
 | 42 min | on, as built | 215.6 mA | 36/s |
 
-About 90 mA saved with the display off on this boot. The "off" window
-is higher than the 282 mA from the test boots, so the saving is larger
-than the earlier 66 mA. Battery state differs between runs, so compare
-windows from the same boot. The last "on" window matches the 216 mA of
-the test kernel.
+92-100 mA less than this boot's one "off" window. That window was not
+repeated and is well above the 282 mA of the test boots, so it may be an
+outlier: the earlier 66 mA (282 -> 216) stays the figure to quote. The
+last "on" window matches the test kernel's 216 mA.
 
 ## The P-cluster parked on top of deep idle (2026-11-29)
 
@@ -1011,9 +1010,10 @@ build's deep idle on CPUs 0-3: Linux on four cores, `resume slot 1-3`,
 pmgr-pwrstate logs "Failed to reach power state" for cpu4/cpu5 (parked by
 m1n1, as before). Display off, 10 minutes after 11 minutes of uptime:
 **236.3 mA**, against 216-224 mA on the build with all six cores in deep
-idle. Powering the whole P-cluster down adds nothing measurable to the
-cores' own power-down (it costs two cores of capacity), so CPU idle work
-stops here.
+idle. One
+window against another boot's, so a small difference cannot be told
+apart; there is no sign of a gain from powering the whole P-cluster down,
+and it costs two cores.
 
 ## SoC fabric and memory performance states (2026-11-29)
 
@@ -1046,8 +1046,10 @@ Voltage codes: SOC index `0xc` `0x50`, `0xd` `0x36`; DDR 2 `0x71`, 3
 **Lowering them (a test module that writes like `setPerfState`: DDR 4
 first, then SOC `0xd`; back up SOC first):** both changes complete at
 once (DDR has its own pending bit, bit 31 of `0x6c000`, still set right
-after the write: poll both). The screen kept drawing, touch and the UI
-worked. Same boot, display off, 5-minute windows:
+after the write: poll both). With the states low the phone
+took an injected swipe, logged no display error and rendered a screenshot;
+the panel itself (scanout underruns), touch, Wi-Fi under load and long use
+were not checked. Same boot, display off, 5-minute windows:
 
 | SOC / DDR | Current |
 | --- | --- |
@@ -1058,8 +1060,10 @@ worked. Same boot, display off, 5-minute windows:
 
 **17-18 mA saved with the display off**, the phone on four cores (park
 test boot). The cost is memory bandwidth (about half on the A10); not
-measured here. Next: a kernel driver that holds both low when idle and
-raises them under load, as CLPC does (the fabric with the P-cluster's
+measured here. A driver was written (2026-11-29, a
+T8015 variant of apple-pmgr-misc; compiles, never booted, kept as
+`.cache/pw-testboot/apple-pmgr-misc-t8015-untested.patch`) that holds both
+low when idle and raises them under load, as CLPC does (the fabric with the P-cluster's
 frequency or GPU activity, DDR with the fabric), polling both pending
 bits; until it exists, iBoot's fast setting stays.
 
