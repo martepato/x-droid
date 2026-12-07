@@ -9,8 +9,10 @@ encode(); parse() turns A11 bytes into an Ins. The round trip parses every
 instruction of the encodable classes from the corpus (tools/re/g10isa.py)
 and Apple's driver kernels (ds.g10p), encodes it again and compares the
 bytes: a class that comes back exact is fully specified, the others show the
-bits still missing. The field layout is docs/G10-ISA.md's; this is the
-template for a G10 packer in Mesa (docs/MESA-G10.md).
+bits still missing. The field layout is docs/G10-ISA.md's. This was the
+template for the G10 packer in Mesa (src/xdroid/compiler/xd_pack.c in the
+Mesa tree, docs/MESA-G10.md), which packs every instruction the driver
+emits; this encoder covers the ALU classes only.
 """
 
 import collections
@@ -47,8 +49,9 @@ class Ins:
     long: bool = False
     bsext: bool = False     # iadd/isub: B sign-extended (bit 44)
     xy32: bool = False      # icmpsel: the selected values X, Y are 32-bit (bit 32)
-    ext: int = 0            # long integer forms: byte 7 bits 61:56 (most likely the
-                            # register extension bits; which belongs to D/A/B is open)
+    dhi: int = 0            # compare-selects and long iadd/isub: the destination's two
+                            # extra bits (half index bits 7:6, registers above r31)
+    ext: int = 0            # other long integer forms: byte 7 bits 61:56 as they are
     szraw: int = -1         # bfi/bfeil/asr/imadd: byte 4's size flags as they are (their
                             # meaning per bit is not decoded yet); -1 = not used
     d32: bool = False       # header bit 8 for the integer classes that use it
@@ -70,6 +73,12 @@ def imm_hi(s):
     return (s.value >> 6) & 3 if s.hint == 0 else 0
 
 
+def hi2(s):
+    """The two extra bits of an operand: an immediate's bits 7:6, or a register's
+    half index bits 7:6 (registers above r31)."""
+    return (s.value >> 6) & 3
+
+
 def hdr(op_byte, d, dsize_bit, cache):
     return op_byte | dsize_bit << 8 | int(cache) << 9 | (d & 0x3f) << 10
 
@@ -87,7 +96,9 @@ def encode(i):
         b = i.srcs[1]
         v = w | src_byte(a) << 16 | src_byte(b) << 24
         v |= (int(a.abs) | int(a.neg) << 1 | int(a.size == 32) << 2 | int(b.abs) << 3 |
-              int(b.neg) << 4 | int(b.size == 32) << 5 | int(i.sat) << 6) << 32
+              int(b.neg) << 4 | int(b.size == 32) << 5) << 32
+        if i.op != "fcmpsel":                   # compare-selects: bits 39:38 are Y's
+            v |= int(i.sat) << 38
         if i.op in ("fadd", "fmul"):
             if b.hint == 0:
                 v |= ((b.value >> 6) & 3) << 44     # 8-bit immediate's bits 7:6
@@ -97,7 +108,11 @@ def encode(i):
         if i.op == "ffma":
             v |= (int(c.abs) | int(c.neg) << 1 | int(c.size == 32) << 2) << 48
         else:
-            v |= src_byte(i.srcs[3]) << 48 | imm_hi(c) << 56 | imm_hi(i.srcs[3]) << 60
+            # the operands' two extra bits: D 57:56, A 59:58, B 61:60, X 63:62, Y 39:38
+            # (corrected 2026-11-23, docs/G10-ISA.md; as Mesa's xd_pack.c packs them)
+            y = i.srcs[3]
+            v |= src_byte(y) << 48 | hi2(y) << 38
+            v |= i.dhi << 56 | hi2(a) << 58 | hi2(b) << 60 | hi2(c) << 62
         return (v | i.extra).to_bytes(8, "little")
     if i.op in INT_OPS:
         w = hdr(INT_OPS[i.op] << 4 | 0xe, i.d, 0, i.dcache)
@@ -115,21 +130,26 @@ def encode(i):
             v |= (int(i.xy32) | int(a.size == 32) << 1 | int(b.size == 32) << 2 |
                   (i.sel & 7) << 3) << 32
             v |= src_byte(x) << 40 | src_byte(y) << 48
-            # 8-bit immediates: bits 7:6 of B in 39:38, of X in 57:56, of Y in 61:60
-            v |= imm_hi(b) << 38 | imm_hi(x) << 56 | imm_hi(y) << 60
+            # the operands' two extra bits, as in the fp compare-selects
+            v |= hi2(y) << 38 | i.dhi << 56 | hi2(a) << 58 | hi2(b) << 60 | hi2(x) << 62
             return (v | i.extra).to_bytes(8, "little")
         elif i.op in ("bfi", "bfeil"):
             v |= (i.width & 0x1f) << 40
         if i.szraw >= 0:
             v |= (i.szraw & 0x3f) << 32
         v |= int(i.d32) << 8
-        if i.op in ("iadd", "isub", "bitop") and b.hint == 0 and not (i.long or len(i.srcs) > 2):
-            v |= imm_hi(b) << 44                    # B immediate bits 7:6 (6-byte forms)
+        # B immediate bits 7:6 in the 6-byte bitop. The 6-byte iadd/isub has no
+        # such bits (on the phone, 2026-11-23): bit 44 only sign-extends a register B
+        if i.op == "bitop" and b.hint == 0 and not (i.long or len(i.srcs) > 2):
+            v |= imm_hi(b) << 44
         if i.long or len(i.srcs) > 2:
             v |= 1 << 47
             if len(i.srcs) > 2:
                 v |= src_byte(i.srcs[2]) << 48
-            v |= (i.ext & 0x3f) << 56
+            if i.op in ("iadd", "isub"):            # D 57:56, A 59:58, B 61:60
+                v |= (i.dhi | hi2(a) << 2 | hi2(b) << 4) << 56
+            else:
+                v |= (i.ext & 0x3f) << 56
             return (v | i.extra).to_bytes(8, "little")
         return (v | i.extra).to_bytes(6, "little")
     raise ValueError("cannot encode %s" % i.op)
@@ -157,7 +177,8 @@ def parse(b):
             a = src_from(b[2], 32 if m & 4 else 16, bool(m & 1), bool(m & 2))
             bb = src_from(b[3], 32 if m & 0x20 else 16, bool(m & 8), bool(m & 0x10))
             name = {0x4: "fmul", 0x8: "fadd", 0xc: "ffma"}.get(sel, "fcmpsel")
-            i = Ins(name, fp16, d, dsize, cache, [a, bb], sat=bool(m & 0x40), sel=sel)
+            i = Ins(name, fp16, d, dsize, cache, [a, bb],
+                    sat=bool(m & 0x40) and name != "fcmpsel", sel=sel)
             if name in ("fadd", "fmul") and bb.hint == 0:
                 bb.value |= ((b[5] >> 4) & 3) << 6
             if name == "ffma":
@@ -165,9 +186,10 @@ def parse(b):
                                        bool(b[6] & 2)))
             elif name == "fcmpsel":
                 i.srcs += [src_from(b[5]), src_from(b[6])]
-                for s_, hi in ((i.srcs[2], b[7] & 3), (i.srcs[3], (b[7] >> 4) & 3)):
-                    if s_.hint == 0:
-                        s_.value |= hi << 6
+                i.dhi = b[7] & 3
+                for s_, hi in ((a, b[7] >> 2), (bb, b[7] >> 4), (i.srcs[2], b[7] >> 6),
+                               (i.srcs[3], m >> 6)):
+                    s_.value |= (hi & 3) << 6
         enc = encode(i)
         i.extra = int.from_bytes(bytes(x ^ y for x, y in zip(b[:len(enc)], enc)), "little")
         return i
@@ -179,12 +201,11 @@ def parse(b):
             i = Ins(name, False, d, sizes[m & 3], cache,
                     [src_from(b[2], sizes[(m >> 2) & 3]), src_from(b[3], sizes[(m >> 4) & 3])],
                     shift=b[5] & 0xf, long=bool(b[5] & 0x80))
-            if i.srcs[1].hint == 0 and not i.long:
-                i.srcs[1].value |= ((b[5] >> 4) & 3) << 6
-            else:
-                i.bsext = bool(b[5] & 0x10)
+            i.bsext = bool(b[5] & 0x10)
             if i.long:
-                i.ext = b[7] & 0x3f
+                i.dhi = b[7] & 3
+                i.srcs[0].value |= ((b[7] >> 2) & 3) << 6
+                i.srcs[1].value |= ((b[7] >> 4) & 3) << 6
         elif name in ("bitop", "bitcount", "icmpsel"):
             i = Ins(name, False, d, 32 if m & 1 else 16, cache,
                     [src_from(b[2], 32 if m & 2 else 16), src_from(b[3], 32 if m & 4 else 16)],
@@ -196,10 +217,10 @@ def parse(b):
             if name == "icmpsel":
                 i.dsize = 32 if b[1] & 1 else 16
                 i.srcs += [src_from(b[5]), src_from(b[6])]
-                for s_, hi in ((i.srcs[1], (b[4] >> 6) & 3), (i.srcs[2], b[7] & 3),
-                               (i.srcs[3], (b[7] >> 4) & 3)):
-                    if s_.hint == 0:
-                        s_.value |= hi << 6
+                i.dhi = b[7] & 3
+                for s_, hi in ((i.srcs[0], b[7] >> 2), (i.srcs[1], b[7] >> 4),
+                               (i.srcs[2], b[7] >> 6), (i.srcs[3], b[4] >> 6)):
+                    s_.value |= (hi & 3) << 6
         else:
             i = Ins(name, False, d, 32, cache, [src_from(b[2]), src_from(b[3])],
                     width=b[5] & 0x1f if name in ("bfi", "bfeil") else 0,

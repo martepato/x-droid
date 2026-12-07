@@ -155,9 +155,10 @@ def g10_len(b):
         return 4
     if op == 0x1e and len(b) > 1 and b[1] & 1:  # icmpsel (destination type 1 or 3): long;
         return 8                                # types 0 and 2 are the if forms
-    if op == 0x41:                              # before the final stop of driver kernels
-        return 4
-    if op == 0x71:                              # condition before push_exec (driver kernels)
+    if op == 0x41:                              # fe RR 23: the fragment's depth output;
+        return 4                                # 01 00 80 before the stop of Apple's
+                                                # driver shaders: not known
+    if op == 0x71:                              # end-of-tile store (not a condition)
         return 6
     if op & 0x3f == 0x12:                       # immediate: bit 6 = 32 bits
         return 6 if op & 0x40 else 4

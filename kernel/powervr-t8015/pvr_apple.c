@@ -26,10 +26,18 @@
  * K2b: the GPU runs on powervr's page tables (the kernel VM context's root
  * for every GPU context) and the self-test's memory is mapped through
  * powervr's MMU code (powervr.apple_heap_tables=1: the lab's tables in the
- * heap, as in K2a). The ioctls that need firmware objects return
- * -EOPNOTSUPP until they are translated into Apple commands (K2c).
+ * heap, as in K2a).
+ * K2c to K4n: SUBMIT_JOBS takes compute and render jobs in this driver's
+ * own format (struct pvr_apple_compute, struct pvr_apple_render;
+ * pvr_apple_submit_jobs() below), which Mesa's xdroid driver writes. The
+ * ioctls for Imagination's firmware objects (free lists, HWRT datasets)
+ * return -EOPNOTSUPP: Apple's firmware takes none.
  *
- * Nothing happens unless the kernel command line has powervr.apple_enable=1.
+ * Nothing happens unless the driver is enabled: powervr.apple_enable=1 on
+ * the kernel command line when it is built in; the out-of-tree module
+ * (PVR_T8015_MODULE) is named powervr_t8015, so there it is
+ * powervr_t8015.apple_enable=1, or apple_enable=1 to insmod. The other
+ * parameters named powervr.* in this file follow the same rule.
  * The gfx-kf test driver (xdroid_gfx_kf.enable=1) drives the same hardware:
  * enable one of the two.
  */
@@ -154,7 +162,9 @@ struct pvr_apple {
 	bool base_job;		/* a kernel job ran: its structures are in the heap */
 	void *own_target;	/* that job's target without a self-test (64x64) */
 	dma_addr_t own_target_dma;
-	bool wedged;		/* a job did not complete: no more jobs */
+	bool wedged;		/* no more jobs: the firmware could not be restarted
+				 * after a job that did not complete, or not woken,
+				 * or the device is shut down */
 	/*
 	 * The GPU's performance states (Fender + 0x1000, as on the A10,
 	 * Orchard's power-display.md): 1 is the slowest, perf_max the fastest.
@@ -598,7 +608,8 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	int err;
 
 	if (!pvr_apple_enable) {
-		dev_info(dev, "Apple GPU not started (boot with powervr.apple_enable=1)\n");
+		dev_info(dev, "Apple GPU not started (boot with " KBUILD_MODNAME
+			 ".apple_enable=1)\n");
 		return -ENODEV;
 	}
 
@@ -2641,8 +2652,9 @@ out_put_ctx:
  *    vm_context_handle and the ioctl returns when it has completed; no sync
  *    operations.
  *
- * A render needs the kernel's job in the heap (powervr.apple_selftest=1);
- * neither runs while the self-test's cube does (selftest 2/3).
+ * A render needs the kernel's job in the heap (run at probe: the
+ * self-test's, or without a self-test a clear of the driver's own 64x64
+ * target); neither runs while the self-test's cube does (selftest 2/3).
  *
  * Return: 0, -%EINVAL for a malformed job, or the queueing or job error
  * (-%ENODEV without a kernel job for a render, -%EBUSY while the cube runs,

@@ -67,9 +67,15 @@ FIELDS[0x9e] = dict(ALU_HDR, **SRC_AB, sizes=(32, 34), cc=(35, 37), n=(38, 39))
 
 # Byte-identical to the A12's encoding (applegpu's fields apply), and the
 # memory instructions (the A12's but bit 44).
-A12_SAME = {0x20, 0x00, 0x21, 0x61, 0xa1, 0x0f, 0x8f, 0x09, 0x89, 0x48, 0x58, 0x51, 0x01,
-            0x81, 0x83, 0x87}
+A12_SAME = {0x20, 0x00, 0x0f, 0x8f, 0x09, 0x48, 0x58, 0x51, 0x01, 0x81, 0x83, 0x87}
 MEMORY = {0x05, 0x45, 0x85, 0x15, 0xc5}
+# The A11's own encodings whose fields are written down in the docs but not
+# in FIELDS: the texture sample and read (docs/G10-ISA.md "Textures"; first
+# taken for the A12's iter), st_tile with format bit 0 set
+# (docs/G10-TILE-STORES.md; first taken for a tile load), the end-of-tile
+# store (docs/G10-ISA.md, notes on the lengths table) and push_exec
+# (docs/G10-ISA.md "Control flow").
+IN_DOCS = {0x21, 0x61, 0xa1, 0x89, 0x71, 0x26}
 
 
 def instructions():
@@ -99,7 +105,7 @@ def main():
     by = collections.defaultdict(list)
     for op, v, n in instructions():
         by[op].append((v, n))
-    total_named = total = total_a12 = 0
+    total_named = total = total_a12 = total_docs = 0
     rows = []
     for op, items in sorted(by.items(), key=lambda kv: -len(kv[1])):
         n = max(l for _, l in items)
@@ -118,16 +124,21 @@ def main():
             total_named += len(items)
         elif op in A12_SAME or op in MEMORY:
             total_a12 += len(items)
+        elif op in IN_DOCS:
+            total_docs += len(items)
         rows.append((op, len(items), n, bin(varying).count("1"), bits))
     print("%d instructions: %d (%.0f %%) in classes with an A11 field map, %d (%.0f %%) in"
-          " A12-identical or memory classes (applegpu's fields), %.0f %% left" %
+          " A12-identical or memory classes (applegpu's fields), %d (%.0f %%) in classes"
+          " whose fields are in the docs only, %.1f %% left" %
           (total, total_named, 100.0 * total_named / total, total_a12,
-           100.0 * total_a12 / total, 100.0 * (total - total_named - total_a12) / total))
+           100.0 * total_a12 / total, total_docs, 100.0 * total_docs / total,
+           100.0 * (total - total_named - total_a12 - total_docs) / total))
     print(" op   count  len  varying bits  not yet in a named field")
     for op, count, n, nvar, bits in rows:
         if count < 20:
             continue
         mark = "" if op in FIELDS else ("  (applegpu)" if op in A12_SAME | MEMORY
+                                        else "  (fields in the docs)" if op in IN_DOCS
                                         else "  (no field map)")
         print(" %02x  %6d  %3d  %12d  %s%s" % (op, count, n, nvar,
                                               ",".join(map(str, bits)) or "-", mark))

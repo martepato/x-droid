@@ -56,10 +56,13 @@ the item they concern.
 | `g10gfx.py` | the same for render pipelines: 58 pipelines, and 12 more with several colour attachments (`--mrt`) |
 | `ds.py`, `fbs.py` | readers for Apple's precompiled driver shaders (`ds.g10p`) and the metadata of compiled objects |
 
-`g10fields.py`, `g10spec.py`, `g10dis.py` and `g10enc.py` were last changed
-on 2026-11-23 and hold the fields known that day. `g10isa.py`'s length
-function, the emulator and `g10gfx.py` were kept up to 2026-11-28,
-`g10test.py` to 2026-11-24. The complete packer is the one in Mesa
+`g10fields.py` was last changed on 2026-11-23 and holds the fields known
+that day. `g10spec.py`, `g10dis.py` and `g10enc.py` were brought up to the
+notes of this document on 2026-12-07 (instruction names, the operand bits
+of the compare-selects and of the long iadd/isub); `g10spec.py`'s field
+table itself is still that of 2026-11-23. `g10isa.py`'s length function,
+the emulator and `g10gfx.py` were kept up to 2026-11-28, `g10test.py` to
+2026-11-24. The complete packer is the one in Mesa
 (`src/xdroid/compiler/xd_pack.c`).
 
 ## Method: Apple's compiler as the oracle
@@ -158,8 +161,13 @@ of 2026-11-23. Later work, in this file and elsewhere, settled these:
   rows (its texture sample is `31`/`71`, and applegpu decodes neither the
   A12's nor the A11's varying instructions, see "Graphics I/O" and
   "Textures"), so "G13-compatible" is too strong for varyings and textures.
-- `tools/re/g10dis.py` still prints the first names for `89`, `11`, `41`
-  and `71` (`ld_tile`, `frag_coord`, `end_prep`, `cond`).
+- `tools/re/g10dis.py` printed the first names for these until 2026-12-07
+  (`ld_tile` for `89`, `frag_coord` for `11`, `end_prep` for `41`, `cond`
+  for `71`, the A12's `iter` for `21`/`61`). It now prints `st_tile` for
+  `09`/`89`, `ld_tile` for `79`/`f9`, `ldcf_noperspective` and `ldcf_flat`
+  for `11` and `91`, `depth_out` for `41 fe RR 23` (`op41` for the form
+  that is not known), `st_eot` for `71`, and `texture_sample` /
+  `texture_read` with raw operand bytes for `21`/`61`.
 
 ## Operand fields
 
@@ -313,6 +321,15 @@ registers up to r63 (Mesa `0093`, on the phone 2026-11-28). `ae` is still
 not decoded: the emulator stops at it in Apple's end-of-tile shader
 (`docs/G10-CAPTURES-SET4.md` section 2).
 
+The count of 2026-12-07 (158 263 instructions; the tool's field table is
+unchanged, only its class lists were corrected): 67 % in classes with an
+A11 field map, 16 % in classes that are byte-identical to the A12 or are
+memory instructions, 16 % in classes whose fields are in this document and
+`docs/G10-TILE-STORES.md` but not in the tool's table (push_exec `26`, the
+end-of-tile store `71`, the texture instructions `21`/`61`/`a1`, st_tile
+`89`; the last two were counted as the A12's before), 0.3 % left (`08`,
+`41`, `ae`).
+
 ## Reference encoder (`tools/re/g10enc.py`)
 
 Instructions as semantic records (operation, destination, sources with
@@ -329,12 +346,20 @@ Note (2026-12-07): the packer is `src/xdroid/compiler/xd_pack.c` in the
 Mesa tree (`mesa/patches/0001` onwards). It also packs what this encoder
 does not cover: moves, memory, control flow, varyings, textures, tile
 stores and reads. The round-trip figures above are those of 2026-11-23.
-`g10enc.py` itself was not changed after that day: for compare-select
-immediates it still has the first assignment (B in 39:38, X in 57:56, Y
-in 61:60), not the corrected one below, it still puts a 6-byte iadd's
-immediate bits 7:6 in 45:44, and it carries the register extension bits
-only as raw fields. The emulator and the Mesa packer have the corrected
-fields (Mesa `0004`, `0007`, `0015`).
+Until 2026-12-07 `g10enc.py` had the first assignment for compare-select
+immediates (B in 39:38, X in 57:56, Y in 61:60), put a 6-byte iadd's
+immediate bits 7:6 in 45:44, and carried the register extension bits only
+as raw fields. It now has the corrected fields below for the
+compare-selects (each operand's two extra bits, an immediate's bits 7:6 or
+a register's index bits 7:6: D 57:56, A 59:58, B 61:60, X 63:62, Y 39:38)
+and for iadd/isub (no immediate bits in 45:44; the long form's byte 7 as
+D 57:56, A 59:58, B 61:60), as the emulator and the Mesa packer have
+(Mesa `0004`, `0007`, `0015`). The other long forms still carry byte 7 as
+a raw field. The round trip of 2026-12-07: **40 673 of 41 354 (98.4 %)
+byte-exact**; icmpsel 9285 of 9285, every fcmpsel class and iadd (8526)
+completely. Not exact: fop `0a` (212 of 572), ffma `c6` (1 of 181) and
+`ca` (54 of 60), imadd `8e` (548 of 658), bitop (3273 of 3289), fmul `4a`
+(438 of 444), fadd `8a` (1274 of 1277).
 
 Fields the round trip established (beyond those above):
 
@@ -815,7 +840,9 @@ driver's render path runs on the phone (`docs/MESA-G10.md`).
   cube gradients failed dEQP's cases ("Textures").
 - Operands above r31 for the mask instructions, asr, the 6-byte imul, and
   tile stores and reads.
-- `tools/re/g10dis.py`, `g10enc.py`, `g10spec.py` and `g10fields.py` have
-  not followed the findings after 2026-11-23 (the notes at the lengths
-  table and at "Reference encoder"); the emulator, the length function and
-  the Mesa packer have.
+- `tools/re/g10fields.py` and the field table in `g10spec.py` have not
+  followed the findings after 2026-11-23, and `g10dis.py` prints the
+  texture instructions, tile stores and reads and the end-of-tile store
+  with raw operand bytes; `g10enc.py` does not yet re-encode every fop,
+  ffma and imadd ("Reference encoder"). The emulator, the length function
+  and the Mesa packer have the fields.

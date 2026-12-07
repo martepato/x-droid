@@ -1,17 +1,19 @@
-# dEQP-GLES2 cases known to fail or warn (Mesa 0066, kernel 0049, 2026-11-25;
-# docs/MESA-G10.md "dEQP-GLES2"). The 6 failures are cube maps with linear
-# minification: the A11 always filters across cube faces (seamless, as
-# OpenGL ES 3 requires; Apple's sampler encoder has no per-face mode,
-# docs/GPU.md), while dEQP expects per-face clamping on a context that is
-# not ES 3 compatible. They pass once the driver offers ES 3. The warnings
-# are line interpolation quality and flush/finish timing. Compare a run with:
+# dEQP-GLES2 cases known to warn. No case is known to fail: the last run
+# (2026-11-28, Mesa 0116, docs/MESA-G10.md "dEQP-GLES2") had 17051 pass,
+# 0 fail, 110 not supported and 4 warnings. The names of that run's four
+# warnings were not kept; the four below are those of the run of
+# 2026-11-25 (Mesa 0066): line interpolation quality and flush/finish
+# timing.
+#
+# Until the driver offered OpenGL ES 3.0 (Mesa 0111) this file also listed
+# six failures, dEQP-GLES2.functional.texture.mipmap.cube.{basic,projected,
+# bias}.{linear_nearest,linear_linear}: the A11 always filters across cube
+# faces (seamless, as OpenGL ES 3 requires; Apple's sampler encoder has no
+# per-face mode, docs/GPU.md), and dEQP expects per-face clamping only on a
+# context that is not ES 3 compatible.
+#
+# Compare a run with:
 #   grep -vE ' (Pass|NotSupported)$' OUTDIR/results.txt | diff tools/deqp/known-failures.txt -
-dEQP-GLES2.functional.texture.mipmap.cube.basic.linear_nearest Fail
-dEQP-GLES2.functional.texture.mipmap.cube.basic.linear_linear Fail
-dEQP-GLES2.functional.texture.mipmap.cube.projected.linear_nearest Fail
-dEQP-GLES2.functional.texture.mipmap.cube.projected.linear_linear Fail
-dEQP-GLES2.functional.texture.mipmap.cube.bias.linear_nearest Fail
-dEQP-GLES2.functional.texture.mipmap.cube.bias.linear_linear Fail
 dEQP-GLES2.functional.rasterization.interpolation.basic.lines QualityWarning
 dEQP-GLES2.functional.rasterization.interpolation.projected.lines QualityWarning
 dEQP-GLES2.functional.flush_finish.flush CompatibilityWarning

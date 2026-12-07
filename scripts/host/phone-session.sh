@@ -22,7 +22,7 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 case "${1:-}" in
 prepare)
   step "Compiler (xd_compile) and the lab's shaders"
-  PATH="$PWD/.cache/mesa/venv/bin:/opt/homebrew/opt/llvm/bin:$PATH" \
+  PATH="$PWD/.cache/mesa-venv/bin:/opt/homebrew/opt/llvm/bin:$PATH" \
     ninja -C .cache/mesa-lineage/build src/xdroid/compiler/xd_compile >/dev/null || die "xd_compile build"
   scripts/host/build-lab-shaders.sh || die "lab shaders"
   step "Offline checks: compute kernels against Apple's (emulator)"

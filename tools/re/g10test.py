@@ -14,9 +14,11 @@ Apple's compiler compiles the Metal one for applegpu_g10p
 xd_compile, built by scripts/host/build-mesa-mac.sh). Both programs run in
 the emulator (tools/re/g10emu.py) on the same random inputs; the output
 buffers must match bit for bit (or within the test's ulp tolerance). Apple's
-program is the reference, so the test checks our compiler and the emulator's
-reading of Apple's instructions at the same time; a test whose Apple program
-the emulator cannot run is reported as such, never as a pass.
+program is the reference for ours, and is itself checked first against the
+test's body compiled as host C (ref_binary; a mismatch is reported as
+APPLE!=C). So the test checks our compiler and the emulator's reading of
+Apple's instructions at the same time; a test whose Apple program the
+emulator cannot run is reported as such, never as a pass.
 """
 
 import hashlib
@@ -484,7 +486,7 @@ def main():
     subprocess.run(["ninja", "-C", os.path.join(MESA, "build"),
                     "src/xdroid/compiler/xd_compile"], check=True, stdout=subprocess.DEVNULL,
                    # the venv's Python (mako) for a reconfigure after a meson change
-                   env=dict(os.environ, PATH=os.path.join(REPO, ".cache/mesa/venv/bin") + ":" +
+                   env=dict(os.environ, PATH=os.path.join(REPO, ".cache/mesa-venv/bin") + ":" +
                             LLVM + ":/opt/homebrew/bin:" + os.environ["PATH"]))
     ours = our_binaries(tests)
     refexe = ref_binary(tests)

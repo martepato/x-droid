@@ -9,7 +9,8 @@ powervr for the A10). The DRM driver keeps powervr's name and UAPI, which
 Mesa's xdroid driver opens on the render node.
 
 **Status (2026-12-07):** the sources are the phase-1 tree's with every
-patch in `kernel/phase1-patches/` applied, through 0071. That is all of
+patch in `kernel/phase1-patches/` applied, through 0072 (0072 changes
+comments and one message and is in no build yet). That is all of
 `docs/GPU-DRIVER.md`'s milestones, K1 to K4n:
 - compute and render jobs for Mesa's driver, with which Android runs
   OpenGL ES 3.0 on the phone (`docs/MESA-G10.md`, `docs/ANDROID-GPU.md`);

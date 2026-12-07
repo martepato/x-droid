@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 /*
- * gles-test: OpenGL ES 2.0 through Mesa on the phone's phase-1 Linux, with
- * x-droid's gallium driver for the A11 (docs/MESA-G10.md, stage 3).
+ * gles-test: OpenGL ES through Mesa on the phone, with x-droid's gallium
+ * driver for the A11 (docs/MESA-G10.md, stage 3). Written for OpenGL ES 2.0
+ * on the phase-1 Linux; it asks for an ES 2 context and gets the driver's
+ * ES 3.0 one since Mesa 0111, and it also runs next to Android
+ * (scripts/host/gl-android.sh).
  *
  *   gles-test clear [OUT.rgba]   clear a 64x64 pbuffer, read it back
  *   gles-test tri VERTS.f32 [OUT.rgba]
@@ -50,6 +53,22 @@
  *                                "Performance"
  *   gles-test load-check [FRAMES] loading passes into two alternating
  *                                framebuffers, each frame checked
+ *   gles-test scissor | offset | uniforms | builtins | points | limits |
+ *             rtformats | tilecheck | cube SIZE nearest|linear|trilinear
+ *             [OPTS] [map] | msaazs | msrtt | msstencil | mswedge | msspos
+ *                                further checks, each described at its
+ *                                "---- NAME:" comment below (scissored
+ *                                draws, glPolygonOffset, uniforms past the
+ *                                registers, built-in variables, points,
+ *                                the queryable limits, ES 3.0's render
+ *                                target formats, a tile's raw bytes, cube
+ *                                maps, and 4x multisampling: depth,
+ *                                render to texture, stencil-then-cover,
+ *                                thin wedges, sample positions)
+ *   gles-test showcase SECONDS [/dev/dri/card1]
+ *   gles-test showcase-shot OUT [T W H]
+ *                                every feature on one screen, ten animated
+ *                                panels; or one frame of it read back
  *   gles-test show SECONDS [/dev/dri/card1]
  *                                a GLSL spinning cube on the whole screen:
  *                                the display's two XRGB8888 dumb buffers
@@ -63,7 +82,7 @@
  * Prints what EGL and GL report and the first pixels; OUT gets the 64x64
  * RGBA pixels as glReadPixels returns them (bottom row first).
  *
- * Built by scripts/host/build-gles-test.sh against Mesa's libEGL and
+ * Built by "scripts/host/build-mesa-phone.sh gl" against Mesa's libEGL and
  * libGLESv2 (musl, dynamic).
  */
 
@@ -6421,7 +6440,8 @@ int main(int argc, char **argv)
                     strcmp(argv[1], "clear")) ||
        (tri && argc < 3)) {
       fprintf(stderr, "usage: gles-test clear [OUT] | tri VERTS.f32 [OUT] | show SECONDS [card] | "
-                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins | points | queries | cube SIZE nearest|linear|trilinear [OPTS] [map] | showcase SECONDS [card] | showcase-shot OUT [T W H] | perf [NAME...]\n");
+                      "demo SECONDS [card] | demo-shot OUT [T] | suite [OUT] | tex | prim | scissor | offset | uniforms | builtins | points | limits | queries | rtformats | tilecheck | "
+                      "msaazs | msrtt | msstencil | mswedge | msspos | load-check [FRAMES] | cube SIZE nearest|linear|trilinear [OPTS] [map] | showcase SECONDS [card] | showcase-shot OUT [T W H] | perf [NAME...]\n");
       return 1;
    }
 

@@ -4,10 +4,13 @@
     from g10emu import run_kernel
     out = run_kernel(code, buffers, threads, main_offset=0)
 
-Executes one thread at a time (no SIMD groups, no divergence yet): the
-instructions whose semantics docs/G10-ISA.md establishes (moves, immediates,
-special registers, integer and fp ALU, compare-selects, converts, device
-loads and stores, waits). Apple's compute kernels start with a preamble at
+Executes the instructions whose semantics docs/G10-ISA.md establishes:
+moves, immediates, special registers, integer and fp ALU, compare-selects,
+converts, device loads and stores, waits, and control flow, where the
+threads of a group run together under the execution-mask stack
+(run_group). run_graphics runs vertex and fragment programs with varyings,
+texture instructions (a model that derives each result from every field the
+instruction passes) and tile stores and reads. Apple's compute kernels start with a preamble at
 offset 0 (it fills uniform registers) and the main program at a 64-byte
 boundary after it; run_kernel runs the preamble once, then the main program
 for every thread. Kernel buffers are given as bytearrays; buffer i's address

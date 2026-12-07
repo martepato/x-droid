@@ -136,8 +136,8 @@ rm -rf "$P"; mkdir -p "$P"
 "$LLVM/llvm-strip" -o "$P/deqp-gles2" "$D/build/modules/gles2/deqp-gles2"
 cp -R "$D/build/modules/gles2/gles2" "$P/"
 cp "$D/src/external/openglcts/data/gl_cts/data/mustpass/gles/aosp_mustpass/main/gles2-main.txt" "$P/"
-# GLES 3 (docs/MESA-G10.md "OpenGL ES 3.0"): run with MESA_GLES_VERSION_OVERRIDE=3.0
-# until the driver offers ES 3.0 itself
+# GLES 3 (docs/MESA-G10.md "OpenGL ES 3.0"): the driver offers ES 3.0 itself
+# since Mesa 0111, no MESA_GLES_VERSION_OVERRIDE is needed
 "$LLVM/llvm-strip" -o "$P/deqp-gles3" "$D/build/modules/gles3/deqp-gles3"
 cp -R "$D/build/modules/gles3/gles3" "$P/"
 cp "$D/src/external/openglcts/data/gl_cts/data/mustpass/gles/aosp_mustpass/main/gles3-main.txt" "$P/"

@@ -385,8 +385,9 @@ These are the notes of the first write-up. The same day (2026-11-28) the
 tools were changed, as "Ours" below says: `g10isa.py`'s `g10_len` knows
 `79`/`f9` and `59`, `g10emu.py` runs `09`/`89`/`79`/`f9` with format,
 offset and mask, and Mesa's `xd_pack.c` packs every field of section 6
-(Mesa `0088`; the sample mask since `0109`). Only the first point still
-holds on 2026-12-07: `g10dis.py` prints `89` as "ld_tile".
+(Mesa `0088`; the sample mask since `0109`). The first point held until
+2026-12-07: `g10dis.py` now prints `89` as "st_tile" and `79`/`f9` as
+"ld_tile", with raw operand bytes.
 
 - `tools/re/g10dis.py` names `89` "ld_tile": it is st_tile with format bit
   0 set (16-bit raw, snorm, RGB9E5). The tile read is `79`/`f9`;

@@ -139,7 +139,7 @@ EOF
 log "Mesa (the tree build-mesa-mac.sh keeps in .cache/mesa-lineage/src)"
 [ -d .cache/mesa-lineage/src/src/gallium/drivers/xdroid ] || \
   { echo "ERROR: run scripts/host/build-mesa-mac.sh first (it applies mesa/patches)" >&2; exit 1; }
-export PATH="$REPO/.cache/mesa/venv/bin:$LLVM:/opt/homebrew/bin:$PATH"
+export PATH="$REPO/.cache/mesa-venv/bin:$LLVM:/opt/homebrew/bin:$PATH"
 B=.cache/mesa-lineage/build-phone
 if [ ! -f "$B/build.ninja" ]; then
   meson setup "$B" .cache/mesa-lineage/src --cross-file "$S/aarch64-musl.cross" \

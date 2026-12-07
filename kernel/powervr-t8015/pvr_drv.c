@@ -1162,7 +1162,10 @@ pvr_ioctl_submit_jobs(struct drm_device *drm_dev, void *raw_args,
 	int idx;
 	int err;
 
-	/* Apple: render jobs of its own format, run synchronously (pvr_apple.c) */
+	/*
+	 * Apple: compute and render jobs of its own format, queued on a
+	 * context or run synchronously (pvr_apple.c)
+	 */
 	if (pvr_device_is_apple(pvr_dev))
 		return pvr_apple_submit_jobs(pvr_dev, pvr_file, args);
 

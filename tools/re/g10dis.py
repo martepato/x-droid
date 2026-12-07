@@ -257,16 +257,24 @@ def decode(b):
             cc = (b[4] >> 3) & 7
             ops = [ICMP_CC.get(cc, "cc%d" % cc)] + ops + [src(b[5]), src(b[6])]
         return n, name, ", ".join(ops), f
-    if op in (0x20, 0x00, 0x0f, 0x48, 0x58, 0x09, 0x51) or op & 0x3f == 0x21 or \
-            (op & 0x7f == 0x01 and n == 4):
+    if op in (0x20, 0x00, 0x0f, 0x48, 0x58, 0x09, 0x51) or (op & 0x7f == 0x01 and n == 4):
         r = a12_decode(bytes(b[:n]) + b"\0" * 8)     # byte-identical to the A12's
         if r and r[0] not in ("TODO", "<unknown>"):
             return n, r[0], r[1], f
+    # 89 is st_tile with format bit 0 set, the tile reads are 79/f9
+    # (docs/G10-TILE-STORES.md); 51/11/91 read a varying with perspective,
+    # without, and flat; 71 is the end-of-tile store (docs/G10-ISA.md, notes
+    # on the lengths table)
     known = {0x20: "jmp_exec_none", 0x00: "jmp_exec_any", 0x0f: "texture", 0x48: "wait_pix",
-             0x58: "signal_pix", 0x09: "st_tile", 0x89: "ld_tile", 0x11: "frag_coord",
-             0xc1: "discard", 0x41: "end_prep", 0x71: "cond", 0x51: "ldcf"}
+             0x58: "signal_pix", 0x09: "st_tile", 0x89: "st_tile", 0x79: "ld_tile",
+             0xf9: "ld_tile", 0x51: "ldcf", 0x11: "ldcf_noperspective", 0x91: "ldcf_flat",
+             0xc1: "discard", 0x71: "st_eot"}
+    if op == 0x41 and n == 4 and b[1] == 0xfe:      # 41 fe RR 23: the depth output;
+        return n, "depth_out", b[2:n].hex(" "), f   # 41 01 00 80 is not known (op41)
     if op & 0x3f == 0x21:
-        return n, "iter", b[1:n].hex(" "), f
+        # the A11's own texture instruction, not the A12's iter: 21 sample, 61
+        # read, bit 7 for 3D and arrays (docs/G10-ISA.md "Textures")
+        return n, "texture_read" if op & 0x40 else "texture_sample", b[1:n].hex(" "), f
     if op & 0x81 == 0x81 and n == 6:
         return n, "texture_load", b[1:n].hex(" "), f
     if op & 0x7f == 0x01:

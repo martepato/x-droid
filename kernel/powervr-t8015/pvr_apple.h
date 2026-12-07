@@ -88,7 +88,9 @@ struct pvr_apple_render {
 	__u64 stencil_va;		/* PVR_APPLE_RENDER_STENCIL_SEPARATE: the stencil plane */
 };
 
-/* tiles start as the target's pixels instead of the clear colour (xrgb8888) */
+/* tiles start as the target's pixels instead of the clear colour (every
+ * format but x2r10g10b10; not with PVR_APPLE_RENDER_CLIENT_PROGRAMS, where
+ * the client's background program decides what a tile starts as) */
 #define PVR_APPLE_RENDER_LOAD		(1 << 0)
 /* the depth buffer at depth_va: tiles load their depth from it (else
  * depth_clear), and store it back at the end */
