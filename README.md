@@ -128,6 +128,7 @@ from a jailbroken iOS session; iOS itself is not modified beyond that.
 | `out/` | Build artifacts (not in git; `out/SHA256SUMS` lists them) |
 | `logs/` | Serial logs (not in git, they contain device identifiers) |
 | `docs/` | Plan and findings |
+| `LICENSE`, `LICENSES/` | Which licence covers what, and the licence texts |
 
 ## Building
 
@@ -190,6 +191,16 @@ Code), directed and tested on the phone by the owner. The Mesa patches say
 so in every commit (`Generated-by: LLM`), as Mesa asks. Because Mesa and the
 Asahi project do not accept AI-written changes to the Asahi driver, the Mesa
 driver here is independent of it.
+
+## Licence
+
+See [LICENSE](LICENSE). In short: what was written for x-droid (scripts,
+tools, documentation) is under the MIT License. What is a copy of or a
+change to another project keeps that project's licence: the kernel driver
+is GPL-2.0-only OR MIT, the kernel patches GPL-2.0-only, the Mesa and m1n1
+patches MIT, the Android patches mostly Apache-2.0. x-droid's own lines in
+those are offered under MIT as well, as far as they can be separated from
+the upstream code.
 
 ## Credits
 
