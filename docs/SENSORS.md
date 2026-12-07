@@ -1,6 +1,11 @@
 # Proximity and ambient light sensors (phase 5)
 
-**Status (2026-11-26): research only, nothing built or tried on the phone.**
+**Status (2026-12-07):** research only, nothing built or tried on the
+phone. This page was written on 2026-11-26 and nothing has been done on it
+since: no step of the [plan](#plan) is started, no AOP firmware script,
+kernel patch or device-tree node exists, and every
+[open question](#open-questions) is still open. What other projects had
+reached is given as of 2026-11-26 and has not been checked again.
 Android has no light and no proximity sensor: automatic brightness is off and
 the screen stays on during calls. This page says where the two sensors are,
 what iOS does with them, what Linux already has, and how to bring them up.
@@ -260,6 +265,12 @@ PMP's and SMC's), power domain `ps_aop_base`.
    SMC (its `smc-control` link stays unconfigured), the speaker amp?
 
 ## Plan
+
+State on 2026-12-07: not started; all eight steps are open. One thing
+has changed around the plan since it was written: the phone now has
+suspend-to-idle (`docs/POWER.md`), and kernel patch 0019 keeps the AOP's
+power domains (`aop_cpu`, `aop_filter`) on over it. How a running AOP
+firmware behaves over a suspend is a new open point for step 4.
 
 Order: kernel transport first, then light (simpler, gives automatic
 brightness), then proximity. Each step builds on the previous.

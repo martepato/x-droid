@@ -6,8 +6,47 @@ statically from `AGXMetalA11` in the iOS **16.7.16** dyld shared cache
 (`.cache/ios/dyld/`, `tools/re/dsc.py` with its local symbols; addresses
 are cache addresses, as elsewhere in `docs/GPU.md`). The phone runs 16.1.1:
 tables and encodings are expected to be the same, struct offsets may not
-be. Nothing here was run on the phone. Each fact says where it comes from
-and how sure it is:
+be. Nothing here was run on the phone when it was written (2026-11-26).
+
+**Status (2026-12-07):** the driver has since used almost all of this,
+and OpenGL ES 3.0 runs on the phone (2026-11-28: dEQP-GLES3 44570 pass, 0
+fail, `docs/MESA-G10.md`). Facts the driver uses are thereby confirmed on
+the hardware; dated notes at the items say which. By section:
+
+1. **Format codes.** The texture table is in the driver (Mesa `0075`,
+   `xd_texture.c`), and so are the PBE channels, types, selects and the
+   sRGB bit (Mesa `0092`, `xd_rt.c`). The integer and float targets were
+   also captured from iOS (`docs/G10-CAPTURES-SET4.md` section 3.1): the
+   words match. The tile format codes are Apple's driver's own numbering
+   (they show in iOS's captured draw-buffer words). x-droid's driver does
+   not need them: the fragment shader's store takes a different format
+   number (`docs/G10-TILE-STORES.md`), and the tile layout follows from
+   the sizes and alignments.
+2. **Image descriptors.** 2D arrays, 3D textures and depth cube maps
+   work on the phone as described (Mesa `0077`, `0078`). The 3D slice
+   layout, open here, was settled by dEQP. 1D textures, cube arrays and
+   the multisample dimension are not used by the driver.
+3. **Render targets.** One PBE descriptor per attachment, the tile pixel
+   layout and the `71` store with I = the slot are confirmed by iOS
+   captures and on the phone (kernel patch 0057, Mesa `0092`). K, open
+   here, was measured on the phone (Mesa `0094`, `0095`). One statement
+   was too wide: a multisampled target's descriptor has dimension 4, not
+   2 (capture, note at the item).
+4. **Occlusion queries.** Captured from iOS and running (kernel patch
+   0056, Mesa `0083`); the notes of 2026-11-27 and 2026-11-28 are in the
+   section.
+5. **Instancing and restart.** Captured from iOS
+   (`docs/G10-CAPTURES-SET4.md` section 8) and in the driver's draw
+   command since Mesa `0115`: the instance count, and hardware restart in
+   strips with 16- and 32-bit indices.
+
+Still unconfirmed or open on 2026-12-07: the sRGB bits' single meanings;
+RGB9E5 as a render target; image state word 2 bits 36-51; the PBE's
+internal sint 16x2 mode and the flags over 64 bytes per pixel; byte 1's
+low bits in the `71` store and what K Apple's own shader picks; 8-bit
+hardware indices and `start_present`. Each is marked where it stands.
+
+Each fact says where it comes from and how sure it is:
 
 - **certain**: read directly from the code or a data table, no
   interpretation beyond what the instructions do;
@@ -145,6 +184,11 @@ and the 3-bit field at 12-14 the type; "format code" in docs/GPU.md is
   (unorm), the 16- and 32-bit ones and RGB10A2Uint types 2/3. Likely: the
   PBE copies 8-bit tile bytes raw, and only the wider formats need the
   integer type to pick the right width.
+  Confirmed 2026-11-28: iOS's captured PBE words have type 0 for RGBA8Uint
+  and types 2, 3 and 4 for the wider formats
+  (`docs/G10-CAPTURES-SET4.md` section 3.1), and the driver renders into
+  all of them with these types (Mesa `0092`, with the end-of-tile K of
+  Mesa `0094` and `0095`). Sampling the integer textures: Mesa `0075`.
 - **Half float** (certain): channel codes `0x09` (R16), `0x23` (RG16),
   `0x32` (RGBA16) with type 4. There is **no filterable flag** in the
   record or in the image state: linear filtering is entirely the sampler's
@@ -153,6 +197,8 @@ and the 3-bit field at 12-14 the type; "format code" in docs/GPU.md is
   (`0x209e22444`, `mov w0, #0`), so 32-bit float textures must not be
   linearly filtered (ES 3.0 does not require it); 16-bit float filtering is
   supported (Metal's A11 feature set; nothing in the driver gates it).
+  In the driver since Mesa `0075` (2026-11-26): half floats filter
+  linearly, 32-bit floats are not offered with linear filtering.
 - **sRGB is not a format code** (certain): the sRGB formats have the same
   channel code and type 0 as their linear formats, plus the gamma code at
   `+0x54`. In the **image state** (`ImageStateEncoderGen3<G10>::
@@ -164,16 +210,27 @@ and the 3-bit field at 12-14 the type; "format code" in docs/GPU.md is
   `0x209df52a0`) word 1 **bit 42 = gamma != 0** (sRGB encode on store).
   `FramebufferGen3` passes gamma 0 instead when the attachment's flag bit 8
   (attachment word `+0x530`) is set (`0x209e9d720`).
+  On the phone: the driver sets word 1 bits 44-45 to 1 for RGBA8/BGRA8
+  sRGB and to 3 for R8/RG8 sRGB (Mesa `0075`), and PBE word 1 bit 42 for
+  sRGB targets drawn through its own tile programs (Mesa `0092`); sRGB
+  textures and targets pass dEQP-GLES3. What bit 44 and bit 45 each do
+  alone is still only the reading above. No sRGB target was captured from
+  iOS.
 - **RGB10A2** (certain): channels `0x26` for RGB10A2Unorm (type 0),
   RGB10A2Uint (type 2) and BGR10A2Unorm (type 0, BGRA swizzle). The tile
   format differs: unorm `0x13` (4 packed bytes in the tile), uint `0x12`,
   which `buildDrawBufferState` remaps to `0x9` (four uint16 in the tile, 8
   bytes; `0x209e09780`).
+  Confirmed on the phone 2026-11-28: RGB10A2 unorm as 4 packed tile bytes,
+  RGB10A2Uint as four uint16, which the end-of-tile store packs correctly
+  only with K 1 (Mesa `0092`, `0095`).
 - **RG11B10F** (certain): channels `0x25`, type 4, texture swizzle RGB1,
   tile code `0x15` (4 bytes). **RGB9E5**: channels `0x27`, type 4, tile code
   `0x14` (4 bytes). Both have a PBE swizzle, i.e. the driver can render to
   them; whether Metal exposes RGB9E5 as renderable on the A11 is not
   checked (ES 3.0 does not need it).
+  Both are sampled on the phone (Mesa `0075`). The driver renders into
+  RG11B10Float (Mesa `0092`); rendering into RGB9E5 is still not tried.
 - **Depth** (certain): Depth32Float = channels `0x21`, type 4; Depth16 =
   `0x09`, type 0; Depth32Float_Stencil8 = the same depth plane plus a
   second plane of 1 byte per pixel (`+0x18` = 2, `+0x58` = `0x104`);
@@ -181,6 +238,11 @@ and the 3-bit field at 12-14 the type; "format code" in docs/GPU.md is
   channels `0x00`, texture type 2 (uint). Depth24_Stencil8 does not exist on
   the A11. The texture swizzle for depth is RRR1 (Metal); GL ES wants
   (d, 0, 0, 1), a swizzle the driver chooses.
+  On the phone since Mesa `0078` (2026-11-27): depth cube maps and 2D
+  arrays with these codes; GL's 24-bit depth formats and
+  DEPTH32F_STENCIL8 are stored as floats and converted in the transfers.
+  A separate Stencil8 buffer as a stencil plane: Mesa `0092` with kernel
+  patch 0057.
 - **Per-format swizzle fields** (certain): the image state takes the
   record's `+0x40` swizzle through four tables (`0x209f707d0`, `...870`,
   `...810`, `...8b0`, index = 3-bit component ^ 4): word 0 bits 15, 18, 21,
@@ -236,7 +298,11 @@ already uses.
 
 - bits 2-37: address >> 2 (16-byte aligned, low 2 bits clear);
 - bits 0-1: (fifth unsigned argument >> 2) & 3: open (0 in the driver so
-  far);
+  far). From the captures of 2026-11-28: in a multisampled texture's
+  image state these bits are 0 at 2 samples and 1 at 4
+  (`docs/G10-CAPTURES-SET4.md` section 5.2), which is what a sample count
+  gives in this formula, so the argument is likely the sample count. The
+  driver has no multisampled image states and keeps 0;
 - bits 38-43: multisample fields (only for 2D with flags bit 2);
 - bits 44-45: sRGB (above);
 - **bits 46-61, twiddled: slices - 1, where slices = the array length when
@@ -249,11 +315,13 @@ already uses.
 - **bit 62** (twiddled or layout 2, and array, 3D or cube): set when the
   per-slice size (first `unsigned long` argument) is 16 KiB or more:
   slices are then 16 KiB aligned, else 128 bytes (the cube-face rule the
-  driver already uses, now known to apply to 2D arrays and 3D textures);
+  driver already uses, now known to apply to 2D arrays and 3D textures;
+  confirmed on the phone 2026-11-27, Mesa `0077`);
 - bit 63 = not twiddled; then **word 2** = an address-like value >> 4 in
   bits 0-35 and (third `unsigned long` argument - 1) in bits 36-51. The
   driver puts the layer stride / 16 there for linear textures; the 36-51
-  field (likely the linear array length) is open.
+  field (likely the linear array length) is open (still open on
+  2026-12-07: the driver's layered textures are all twiddled).
 
 **There is no layer-stride field for twiddled textures**: the stride is
 implied (the slice size rounded to 128 bytes or 16 KiB). What one slice
@@ -270,6 +338,17 @@ layers - 1 at word 1 bits 46-61 (filtering.2d_array 222/222).
 6 with the depth format's channel code (`0x21` float / `0x09` unorm), as
 the driver's cube colour maps and 2D depth textures already do. Shadow
 comparison is the sampler's (compare bits 39-42, docs/GPU.md).
+Confirmed on the phone 2026-11-27, Mesa `0078`: depth cube maps and depth
+2D arrays as twiddled textures with these codes, and the sampler's
+compare function at bits 39-41 (less 0, greater 1, lequal 2, gequal 3,
+equal 4, notequal 5, always 6, never 7) with the enable at bit 42;
+dEQP-GLES3's texture.shadow cases pass for 2D, 2D arrays and cube maps.
+
+Two more rules for layered textures came from the phone, not from this
+reading (2026-11-28): the sampler finds a slice as if it held every level
+of GL's full chain, however many were allocated (Mesa `0102`), and an
+image state cannot start a layered texture at a base level above 0, so
+such a view samples its own copy of the levels (Mesa `0108`).
 
 ## 3. Render targets (PBE) and multiple render targets
 
@@ -291,7 +370,8 @@ texture's format record (`[texture+0xc8]`):
 
 Exception (`0x209e9d730`): attachments whose bit is set in
 `[framebuffer+0xbe8]` get channels `0x23`, type 3, swizzle RGBA, i.e. a
-sint 16x2 view (an internal mode; open what for).
+sint 16x2 view (an internal mode; open what for; still open on
+2026-12-07, the driver has no use for it).
 
 `PBEStateEncoderGen4<kAGXRevG10>::StateFields` (`0x209df5004`) then builds
 three qwords (correcting the argument order in docs/GPU.md: as compiled,
@@ -312,6 +392,14 @@ the `_AGCDrawBuffer` and rotation arguments are gone):
 - word 2 (with bit 63): the second plane's address >> 4 and its pitch / 16
   - 1 at bit 36 (Depth32Float_Stencil8's stencil).
 
+From the captures of 2026-11-28 (`docs/G10-CAPTURES-SET4.md` sections 3.1
+and 5.2): every captured PBE word 0 is dimension 2, twiddled, channels,
+type and selects as above, and word 1 has 4 at bits 39-41. For a
+multisampled target word 0 has dimension 4 and bit 56 is 0 at 2 samples
+and 1 at 4, so the 2-bit field at 56-57 is likely a samples code. The
+driver builds its PBE descriptors from this layout (Mesa `0092`,
+`xd_rt.c`).
+
 **Render targets are always 2D descriptors** (certain): `pbeState` calls
 `StateFields` with write type 0, and for write type 0 every texture kind
 gets dimension 2 (arrays and 3D textures only get 3/5/6/7 with write type
@@ -319,6 +407,14 @@ gets dimension 2 (arrays and 3D textures only get 3/5/6/7 with write type
 (`Texture::getGPUVirtualAddress` with level, slice + `[texture+0x88]` and
 depth plane). So rendering to an array layer or a 3D slice is the slice's
 address with a 2D descriptor of the level's size.
+Confirmed on the phone for texture levels, cube faces, array layers and
+3D slices (2026-11-27, Mesa `0077`: fbo.color.tex2darray and tex3d 22 of
+22; Mesa `0092`). Corrected for multisampling: iOS's captured
+multisampled target has a PBE descriptor (and an image state) of
+dimension 4, not 2 (`docs/G10-CAPTURES-SET4.md` section 5.2), so "always
+2D" holds for single-sample targets only. The driver does not use
+dimension 4: it stores only the resolve, into a single-sample 2D
+descriptor.
 
 ### Integer, sRGB and RGB10A2 render targets (certain, from the table)
 
@@ -360,6 +456,11 @@ address with a 2D descriptor of the level's size.
    `0x2000000`) when the total exceeds 64 bytes (offsets then continue past
    `0x40`; likely memory spill). Four RGBA8 targets = offsets 0, 4, 8, 12,
    16 bytes per pixel in all.
+   Confirmed 2026-11-28 by iOS captures (the draw-buffer words and
+   offsets of five multi-target passes, `docs/G10-CAPTURES-SET4.md`
+   section 4) and on the phone: the driver uses the same layout (Mesa
+   `0092`). Layouts over 64 bytes and the two flags are still open; the
+   driver refuses them.
 4. **The end-of-tile program** stores each attachment with one `71` (PBE
    emit) instruction. The single-target `agc.eot` is `02 00 04 00`, `71 01 00
    41 00 74`, `08 01` (docs/GPU.md). Apple's precompiled `eot_uber` programs
@@ -377,14 +478,33 @@ address with a 2D descriptor of the level's size.
    program would be: one `0x17` load of 4 descriptors, uniforms with the 4
    tile offsets, and four `71` with I = 0..3. The field split of byte 1 and
    the meaning of K are open.
+   Settled since (2026-11-28): **I is the slot**, certain from the code of
+   Apple's shader (`docs/G10-CAPTURES-SET4.md` section 2), and the program
+   sketched here is what the driver emits and what runs on the phone:
+   per attachment a move of its tile offset into a register and one `71`
+   with that register and I = the slot, 8 + i for a resolve (Mesa `0092`).
+   **K was measured on the phone:** 2 for 32-bit components, 1 for 16-bit
+   lanes, 4 for the rest (Mesa `0094`, `0095`). Byte 1 as the driver
+   writes it is the register's half index << 2 | 1; what the low two bits
+   mean (Apple's values have 1 or 2 there) and which K Apple's own shader
+   derives are still open.
 5. The background (load/clear) program is the same idea in reverse (the
    background descriptor block at `+0x4c0`, docs/GPU.md); a GL driver can
    keep its own clear shader writing each attachment's tile offset.
+   That is what the driver does since Mesa `0091` and `0092`: a background
+   program from x-droid's compiler stores each attachment's clear value,
+   or loads its pixel, at its tile offset.
 
 Open: which 3D-pass register (if any) carries the tile pixel size; the
 fragment shader's tile-store encoding for integer formats and for offsets
 other than 0 (both offline with Apple's compiler on the Mac: a Metal
 fragment function with four `[[color(n)]]` outputs of mixed formats).
+
+Both settled on 2026-11-28. The tile pixel size reaches the hardware in
+three places: `0x11f70` (the tile buffer in 2 KiB units), the tile size
+in `0x10008`, and bits of every launch word
+(`docs/G10-CAPTURES-SET4.md` section 3.2; kernel patch 0057, Mesa
+`0092`). The tile stores are in `docs/G10-TILE-STORES.md`.
 
 ## 4. Occlusion (visibility) queries
 
@@ -438,6 +558,11 @@ sample counts, or sets non-zero for Boolean) during the 3D pass, after the
 clear ran in the tiler pass; Metal reads the slot as 64 bits with the upper
 half left zero. Whether it adds or ORs, and per tile or once per pass, is
 for the capture.
+
+The "likely" items of this section were confirmed on 2026-11-27 and
+2026-11-28 (the next two paragraphs): the word is ISPCTL, the buffer
+address goes to `0x15310`, and the hardware writes a 32-bit value into
+the slot, adding the passing samples for a counting query.
 
 **Ours (2026-11-27):** iOS's 3D builder writes block B in the order
 `0x10008, 0x15368, 0x15370, 0x10018, 0x15108, 0x15100, 0x15110, 0x15020,
@@ -504,6 +629,12 @@ index offset present, 22 split count present, 17-18 index size (B8 0, B16
 1, B32 2), 8-11 topology, 0-7 address high bits. The non-indexed form has
 no address and index size 2. Our driver's `0x6e440600, count, 0, 0, 0xaa`
 is the same token with one instance.
+Confirmed 2026-11-28: iOS's captured instanced draw has `4` in word 2 for
+5 instances, and its restart draw is the indexed form above
+(`docs/G10-CAPTURES-SET4.md` section 8). The driver puts instances - 1
+into the draw command since Mesa `0115` (before: a draw per instance,
+Mesa `0072`), and writes hardware index lists with index size 1 or 2 for
+strips with restart.
 
 **Topologies** (certain, tables `0x209f750a0`/`0x209f750c8`, 7 entries
 though Metal has 5 primitive types): points 0 (split `0x200`), lines 1
@@ -512,6 +643,12 @@ though Metal has 5 primitive types): points 0 (split `0x200`), lines 1
 callers: **5 = line loop** (`0x1ff`) and **11 = triangle fan** (`0x1fe`)
 (Rogue's numbering). So GL_LINE_LOOP and GL_TRIANGLE_FAN can likely be
 drawn natively.
+They are: the driver has drawn line loops (5) and triangle fans (11)
+natively since 2026-11-24 (Mesa `0040`, `0042`, `gles-test prim` on the
+phone), with these topology numbers. One limit found on the phone (Mesa
+`0086`): a triangle strip with flat varyings is drawn as a list, because
+the hardware's odd strip triangles do not have GL's last vertex as the
+varying table's third copy.
 
 **Base instance is not in the VDM token** (certain): `baseInstance` (and
 `baseVertex`, or `vertexStart` for non-indexed draws when a context flag is
@@ -525,6 +662,11 @@ compiler adds `base_instance` where Metal's `[[instance_id]]` needs it.
 GL ES 3.0 has no base instance, so `gl_InstanceID` = the hardware index.
 Rogue's `start_present` (bit 24, `INDEX_LIST5/6` start index/instance) is
 never set by Apple; whether the A11 supports it is open.
+Confirmed 2026-11-28: in iOS's captured instanced draw the vertex shader
+adds the base instance from a uniform to r6
+(`docs/G10-CAPTURES-SET4.md` section 8), and on the phone r6 starts at 0
+for every draw (Mesa `0115`: the shader adds the draw's first instance).
+`start_present` is still open; the driver does not set it.
 
 **Primitive restart in hardware** (certain): before every indexed draw
 the encoder writes the 64-bit VDM state `{0x50000000 | 0x20 if restart |
@@ -542,9 +684,17 @@ setPrimitiveRestartEnabled:]` (`0x209f020f8`, index `0xffffffff`) and
 `setPrimitiveRestartEnabled:index:` (`0x209f0211c`, any index), the calls
 Apple's own GL uses. GL ES 3.0's PRIMITIVE_RESTART_FIXED_INDEX maps to
 enable + `0xffff`/`0xffffffff`, so the CPU split can go.
+Confirmed 2026-11-28 by capture (`50004020 0000ffff` before the index
+list, `docs/G10-CAPTURES-SET4.md` section 8) and on the phone since Mesa
+`0115`: restart in line and triangle strips with 16- and 32-bit indices
+is the hardware's. The CPU split (Mesa `0074`) stays for restart in other
+primitives, which Metal never restarts, and for 8-bit indices. Other
+indexed draws still do not use hardware index lists: with them, pixels
+exactly on an edge two triangles share go to the other triangle, which
+dEQP's texture.mipmap projected cases see (Mesa `0115`).
 
 8-bit indices: Metal has none; by Rogue's encoding index size 0 would be
-B8, untested (open).
+B8, untested (open). Still untested on 2026-12-07.
 
 ## What still needs a live iOS capture
 
@@ -552,6 +702,25 @@ All in user space (`tools/ios-capture`, `scripts/host/ios-capture.sh`,
 `--all` dumps), no kernel reads. Offline first: compile the shaders below
 with `scripts/host/g10-compile.py` on the Mac to know the expected tile
 stores and vertex code before the capture.
+
+**What became of this list (2026-12-07).** It is kept as the plan of
+2026-11-26.
+
+1. Not captured as described. The format codes, the sRGB bits, arrays
+   and 3D textures were settled by the driver on the phone instead (Mesa
+   `0075`, `0077`, `0078`). Capture set 4 has the image states of integer
+   and float render targets (`docs/G10-CAPTURES-SET4.md` section 3.1).
+2. Captured on 2026-11-28 in another form (`ios-capture-set4.sh`,
+   `-set5.sh`): one pass per format for the integer and float formats,
+   and passes with 2, 4 and 8 targets (`docs/G10-CAPTURES-SET4.md`
+   sections 2 to 4). No sRGB and no RGB10A2 target was captured; those run
+   on the phone from the static facts.
+3. Captured on 2026-11-28 (`ios-capture-set3.sh`); section 4 above has
+   the result.
+4. Captured on 2026-11-28 (`docs/G10-CAPTURES-SET4.md` section 8).
+
+The tile stores were compiled offline first, as planned
+(`docs/G10-TILE-STORES.md`).
 
 1. **Image states for the new formats and kinds.** Confirms channels/type
    per format, sRGB word 1 bits 44-45, word 1 bits 46-61 and bit 62 for

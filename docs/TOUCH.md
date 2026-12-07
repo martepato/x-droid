@@ -1,8 +1,16 @@
 # Touchscreen (phase 3)
 
-**Status (2026-11-16): first boot on the phone found two bugs, both fixed in
-`kernel/android-patches` (0005, 0006); the fixed build has not been booted
-yet.** See [First boot on the phone](#first-boot-on-the-phone-2026-11-16).
+**Status (2026-12-07): touch works on the phone under Android.** The first
+boot (2026-11-16) found two bugs, both fixed in `kernel/android-patches`
+(0005, 0006); with the fixes the driver loads its firmware on the first
+try and registers the touchscreen about 12 s into the boot (2026-11-22,
+`docs/ANDROID-BUILD.md`), and the phone has been used by touch since. The
+firmware is built into the images since 2026-11-25 (step 2 below). Our
+unit asks for the variant `C1R1FC0,2`, the one Orchard tested; the other
+two variants are still untried. 3D Touch reports are still ignored.
+Brightness from Android works too (snowcastle 0010-0014, confirmed on the
+phone 2026-11-26).
+
 We did not start from zero and did not write a driver: the iPhone X touch
 stack already exists in [OrchardLinux](https://github.com/OrchardLinux/orchard)
 and is reported working there on a D221. This phase switches our Android
@@ -127,7 +135,8 @@ file there later. The touch request should be served earlier by
   rebase) and the snowcastle patch applies with the new config fragment.
 - 0005 and 0006 apply with `git am` to `fs/fs_struct.c` and
   `drivers/input/touchscreen/apple_hidspi_ts.c` at `ANDROID_LINUX_COMMIT`.
-  They have not been compiled yet.
+  They have not been compiled yet. (Since: both are in every build and
+  boot from 2026-11-22 on.)
 - The kernel compiles with the configuration the LineageOS build generates,
   using LLVM 18: `apple_hidspi_ts.ko` is built, the brightness driver is built
   in, and the D221 device tree contains the touchscreen, PMU and brightness
@@ -137,11 +146,19 @@ file there later. The touch request should be served earlier by
 - Orchard's m1n1 builds through `build-bootchain.sh` in a clean Ubuntu 22.04
   container and contains the touch calibration code.
 
-## Not verified yet
+## What was open on 2026-11-16, and what became of it
 
-- Touch input on our phone. Orchard's result is from one unit of theirs.
-- That `generic_init` hands the module the firmware from
-  `/private/preboot/android/firmware` once probe no longer blocks it (0006).
-- That boot gets past `wait_for_coldboot_done` with 0005.
-- Brightness control from Android (the kernel driver is enabled; Android has
-  no lights service wired to it yet).
+- Touch input on our phone (Orchard's result was from one unit of theirs):
+  **works**, see the status at the top.
+- That `generic_init` hands the module the firmware once probe no longer
+  blocks it (0006): **yes**. The firmware loads on the first try, from
+  `/private/preboot/android/firmware` at first and from the images'
+  `/vendor/firmware/` since 2026-11-25.
+- That boot gets past `wait_for_coldboot_done` with 0005: **yes**, Android
+  boots to completion.
+- Brightness control from Android: **works** since snowcastle 0010 (the
+  lights HAL may write the backlight) and 0011-0014 (the slider's range),
+  2026-11-26; `docs/ANDROID-BUILD.md`.
+
+Still open: the variants `C1R1FC0,1` and `C1R1FC0,2-W3` have not run on any
+phone we know of, and 3D Touch reports are not used.

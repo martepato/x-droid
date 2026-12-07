@@ -1,15 +1,50 @@
 # A11 (G10) fragment tile stores and tile reads, every render-target format
 
+**Status (2026-12-07):** this file is the reference for the fragment
+shader's tile store (`09`) and tile read (`79`): every field, for every
+render-target format and for several attachments. Sections 1 to 6 were
+derived offline on 2026-11-28 from Apple's compiler for the A11, without
+the phone. The section "Ours" compares x-droid's compiler with it. Since
+then:
+
+- **Confirmed in iOS's own pipelines** (2026-11-28): the fragment
+  programs in the iOS captures have these stores, offsets and waits byte
+  for byte (`docs/G10-CAPTURES-SET4.md` section 3.3).
+- **Confirmed on the phone** (2026-11-28, kernel patch 0057, Mesa `0088`
+  and `0091`-`0110`): the driver renders through these encodings. Its
+  format table (`xd_rt.c`, Mesa `0092`) uses formats F 0, 1, 2, 4, 8, 10
+  and 12, up to 8 attachments in a tile pixel of at most 64 bytes, the
+  per-attachment waits and signals of section 2 in Apple's store order,
+  tile reads for blending and framebuffer fetch (Mesa `0104`), and one
+  store and read per sample with its own sample mask (Mesa `0109`,
+  `0110`). With them dEQP-GLES3's fragment_out passes 520 of 520, and the
+  whole list 44570 cases with no failure (`docs/MESA-G10.md`).
+- **Nothing in sections 1 to 6 was found wrong.** What had to be measured
+  on the phone lies outside the fragment program: the end-of-tile store's
+  K per format (`docs/G10-CAPTURES-SET4.md` section 2; Mesa `0094`,
+  `0095`). A multisampled 32-bit float target does not resolve correctly
+  under any K (Mesa `0106`).
+- **Not used by the driver, so still unconfirmed on the phone:** formats
+  F 5, 6, 7 and 13 (snorm8, unorm16, snorm16, RGB9E5); F 1 for 565, 4444,
+  5551 and XR targets (the driver packs those in the shader and stores
+  bytes with F 4, Mesa `0039`, `0092`); the write mask as GL's colour mask
+  (the driver masks through the blend code's tile read); Apple's coverage
+  read `59` and the register sample-mask mode; Apple's integer clamps and
+  fp16 saturation (ours leaves them out).
+- **Still open:** the list under "Still open", with a note at each item.
+
 Derived offline, 2026-11-28, from Apple's compiler for the A11
 (`scripts/host/g10-compile.py`, `-arch applegpu_g10p`, iOS 16 pipeline
-scripts). Nothing here was run on the GPU. Method: one Metal vertex
+scripts). Nothing in sections 1 to 6 was run on the GPU when they were
+written. Method: one Metal vertex
 function and small fragment functions, compiled into render pipelines that
 differ in one thing at a time (a colour attachment's pixel format, the
 number of attachments, a `[[color(i)]]` input, write mask, sample count),
 then the fragment programs' bytes compared.
 
-`g10-compile.py` got three options for this (backward compatible, not
-committed): `--color-format I=NAME` (attachment I's MTLPixelFormat, name
+`g10-compile.py` got three options for this (backward compatible; in the
+repository since 2026-11-28, committed together with this file):
+`--color-format I=NAME` (attachment I's MTLPixelFormat, name
 without the prefix; gaps are `Invalid`), `--color-attr I:KEY=JSON` and
 `--pipeline-attr KEY=JSON` (any key of `metal-pipelines-script(5)`, e.g.
 `0:write_mask="Red Alpha"`, `raster_sample_count=4`). Example:
@@ -69,6 +104,9 @@ attachments + depth: the depth output went to r32, `41 fe 00 27`, the
 stores stayed at r0-r31; programs with 48 live float4 temporaries and 4
 reads/stores: all tile registers <= r23). So the compiler must allocate
 tile sources/destinations in r0-r31 (32-bit: even half index).
+Still open on 2026-12-07: x-droid's compiler does exactly that (tile
+stores and reads are kept out of the registers above r31), so nothing
+higher was ever tried on the phone.
 
 ### Format (4 bits: b0.7 | b1[1:0] << 1 | b6.0 << 3), certain
 
@@ -98,6 +136,17 @@ the PBE's). sRGB: format 10 instead of 4, nothing else changes. The
 conversion to unorm8/sRGB/RGB10A2 is the store's: Apple passes fp32 or fp16
 registers directly (`09 02 .. f2` / `f0`, `09 01 .. f3` / `f1`, `09 00 ..
 f3` / `f1`).
+
+On the phone (2026-11-28): the driver's table (`xd_rt.c`, Mesa `0092`)
+gives F 4 to the unorm8 formats, F 10 to their sRGB forms, F 0 to the
+8-bit integer formats, F 1 to the 16-bit integer and float formats and
+RGB10A2Uint, F 2 to the 32-bit formats, F 8 to RGB10A2 and BGR10A2 unorm
+and F 12 to RG11B10Float, for passes that take the driver's own tile
+programs (several attachments, multisampling, or a format the kernel's
+programs do not store). dEQP-GLES3 passes with these. F 5, 6, 7 and 13
+are not in the table, and the 565, 4444 and 5551 formats are packed by
+the shader into bytes stored with F 4, so those rows are as derived here
+and not confirmed on the phone.
 
 ### Single attachment, `[[color(0)]]`, every format GL ES 3.0 renders to
 
@@ -148,6 +197,11 @@ format's range with `icmpsel` (ult/slt, sgt), then moves the 32-bit results
 into consecutive halves (`16 04 c6 c6 00 c6 c6 00` and `7e .. 3f 80 30`
 forms). GL ES 3.0 leaves out-of-range integer outputs undefined, so the
 clamp is optional for us; the move into halves is not.
+Confirmed on the phone 2026-11-28 (Mesa `0088`, `0092`): our programs
+store 8- and 16-bit integer targets without the clamp, and 16-bit float
+targets by a plain convert without the ±65504 saturation, and
+dEQP-GLES3's fragment_out and fbo.color cases pass. What the hardware
+does with a value outside the format's range was not looked at.
 
 ## 2. Several attachments
 
@@ -176,6 +230,15 @@ A pipeline over 64 bytes per pixel (e.g. 4 x RGBA32Float + one more) makes
 Apple's compiler crash (SIGSEGV), so Metal on the A11 stops at 64 bytes
 and offsets up to 48 + alignment are all we need (b4 bits 0-1 suffice;
 whether b4 has more offset bits for the driver's >64-byte spill is open).
+Still open on 2026-12-07. An iOS capture with exactly 64 bytes (four
+RGBA32Uint) has offsets 0, 16, 32 and 48
+(`docs/G10-CAPTURES-SET4.md` section 4). Our driver refuses a layout over
+64 bytes and clears colour buffers that do not fit on the CPU (Mesa
+`0092`, `0104`).
+
+The offsets are confirmed on the phone (2026-11-28, Mesa `0092`): the
+driver lays the tile pixel out by the same rule and renders into up to 8
+attachments of mixed formats.
 
 ### Pixel ordering waits per attachment (certain for what Apple emits)
 
@@ -206,6 +269,12 @@ meaning open) before its first tile access or discard. Then:
   80 00 01` (6), `09 42 40 00 01` (5), `09 22 00 00 01` (4), `09 02 c0 00
   00` (3), `08 01`). Whether another order works is open (likely yes, as
   long as each store has its waits).
+  On the phone (2026-11-28, Mesa `0088`, `0092`) our programs store in
+  this same order with these waits, so the order question is still open.
+  One difference does run (independent blending on several attachments,
+  Mesa `0092`, `0103`): ours reads all blended attachments first, in index
+  order, and then stores, where Apple reads and stores attachment 2
+  before it reads the others ("Ours" below).
 - Single attachment i alone: the same pair: color(0) `48 0c`, color(1)
   `48 30`, color(2) `48 c0`, color(3..7) `48 03`. The pair depends on the
   attachment index, not on the offset.
@@ -273,9 +342,18 @@ the first varying read's long-form byte from `10` to `14`; open why.)
   ff` from r0. `None`: no store and no wait at all. That GL's colour mask
   per channel works the same way on the GPU (the other components keep
   their tile contents) is likely, not checked.
+  Still not checked on 2026-12-07: the driver applies GL's colour mask in
+  the blend code (a tile read, then a store of all the format's
+  components, Mesa `0030`, `0092`). On the phone the mask field only
+  selects the components the format has (`12` for R8, `32` for RG8) and
+  those the program wrote. A colour mask of 0 on an integer target drops
+  the store, as Apple's `None` (Mesa `0103`).
 - **MSAA, per-pixel shading** (`raster_sample_count=4`, no sample input):
   bytes identical to 1 sample (`.. f2 ff`): b7 `ff` broadcasts to the
   covered samples (certain).
+  Confirmed in iOS's captured multisampled pass
+  (`docs/G10-CAPTURES-SET4.md` section 5.1) and on the phone (2026-11-28,
+  Mesa `0092`: 2 and 4 samples, the multisample cases 32 of 32).
 - **Per-sample shading** (`[[sample_id]]`): the program computes all four
   samples and stores each with its own mask: `09 62 .. f2 01`, `09 42 ..
   f2 02`, `09 22 .. f2 04`, `09 02 .. f2 08`, after one `48 0c` (certain).
@@ -292,12 +370,23 @@ the first varying read's long-form byte from `10` to `14`; open why.)
   additive blending pass, 2026-11-28).
 - **`[[sample_mask]]` output, alpha-to-coverage**: not in the store; they
   use the discard form `48 01, c1 fe RR 23, 58 01` with the mask register.
+  Ours does not use that form for them: sample coverage and alpha to
+  coverage leave out or keep single samples in the per-sample stores
+  (Mesa `0110`, on the phone 2026-11-28). A `c1` mask that keeps only
+  some of a pixel's samples is not tried on the phone.
 - **Depth output with several attachments**: `48 01, 41 fe RR 23, 08 00`,
   then the stores (att 3's wait reduced to `02`); with 8 attachments +
   depth the `08 00` was absent (f8z). What `08 00` does is open
   (G10-ISA.md: seen between vertex outputs).
 
 ## 5. Notes for our tools (not changed)
+
+These are the notes of the first write-up. The same day (2026-11-28) the
+tools were changed, as "Ours" below says: `g10isa.py`'s `g10_len` knows
+`79`/`f9` and `59`, `g10emu.py` runs `09`/`89`/`79`/`f9` with format,
+offset and mask, and Mesa's `xd_pack.c` packs every field of section 6
+(Mesa `0088`; the sample mask since `0109`). Only the first point still
+holds on 2026-12-07: `g10dis.py` prints `89` as "ld_tile".
 
 - `tools/re/g10dis.py` names `89` "ld_tile": it is st_tile with format bit
   0 set (16-bit raw, snorm, RGB9E5). The tile read is `79`/`f9`;
@@ -344,6 +433,13 @@ P & 0x55` if it was read earlier, the read itself waiting `48 P & 0xaa`),
 the store, and `58 P` unless it is the last store; Apple's order: 2, 1, 0,
 then 3-7 under one `48 03`.
 
+Note (2026-12-07): this summary is what the driver uses on the phone,
+with two differences. RGB565, RGBA4 and RGB5_A1 targets are not stored
+with F 1: the shader packs them and stores bytes with F 4 (Mesa `0039`,
+`0092`). And a `58` is emitted only when another wait follows the store
+("Ours" below). RG11B10F, which the table leaves out, is stored with F 12
+from halves.
+
 ## Still open
 
 - Encoding of registers above r31 for tile stores/reads (Apple never used
@@ -357,6 +453,24 @@ then 3-7 under one `48 03`.
 - Whether a raw-16 store from 32-bit registers (or an fp32 source with an
   integer format) is legal on the GPU: Apple never emits it.
 - All of this is static; nothing was checked on the phone.
+
+State of this list on 2026-12-07:
+
+- The last point no longer holds: the stores, reads, offsets, waits and
+  sample masks run on the phone since 2026-11-28 (the status at the top).
+- Registers above r31: still open; our compiler keeps tile accesses in
+  r0-r31.
+- The unnamed bits and formats 3, 9, 11, 14, 15: still open. Ours writes
+  0 in those bits.
+- Store order and signals: ours follows Apple's order and Apple's signal
+  rule (a `58` only when another wait follows, "Ours" below), so neither
+  question was tried the other way.
+- `48 00 c2 00`'s byte 2 and the `08 00` after a depth output: still
+  open; ours emits both as Apple does. `59` and the register sample-mask
+  mode: still open and not needed, since Mesa `0109`/`0110` give every
+  sample's read and store an immediate mask.
+- A raw-16 store from 32-bit registers: still open; ours never emits it
+  either.
 
 ## Ours (x-droid's compiler, 2026-11-28)
 
@@ -420,3 +534,28 @@ Not done / open: Apple's integer clamps and fp16 saturation (GL leaves
 the results undefined); registers above r31 for tile accesses (kept out:
 ST_TILE/LD_TILE are not high_ok); MSAA sample masks (b7 always `ff`);
 nothing run on the GPU.
+
+Since then (2026-11-28, later the same day; state on 2026-12-07):
+
+- **Run on the GPU.** Mesa `0088` is this compiler work. With kernel
+  patch 0057 and Mesa `0091`-`0095` the driver renders into up to 8
+  attachments of every ES 3.0 format through these stores and reads.
+  The first full dEQP-GLES3 run on that kernel had 1981 failures and 162
+  crashes. The fixes that followed (`docs/MESA-G10.md`, "On the GPU")
+  changed no field of sections 1 to 6. One was in this code: the store's
+  in-place check read the size of a constant component and crashed (Mesa
+  `0093`).
+- **Sample masks** are done: with `rt_per_sample` every colour store and
+  tile read is one sample's, b7 = 1 << sample (Mesa `0109`), used for
+  multisampled blending, sample coverage and alpha to coverage (Mesa
+  `0110`).
+- **Background programs:** the same stores without any `48`/`58`
+  (`rt_nowait`), as Apple's background programs have none (Mesa `0091`).
+  The driver's clear and load programs are compiled this way.
+- **A colour mask of 0 on an integer target** drops the attachment's
+  store (Mesa `0103`); outputs past the pass's attachments are dropped
+  too (Mesa `0095`).
+- **Framebuffer fetch** uses the same tile read for every colour buffer
+  (Mesa `0104`).
+- Still not done: Apple's integer clamps and fp16 saturation, and
+  registers above r31 for tile accesses.

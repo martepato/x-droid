@@ -111,14 +111,14 @@ GPL-2.0-only kernel code only under GPL-2.0-only.
 4. What no licence here covers
 ------------------------------
 
-Nothing of Apple's is in this repository, and nothing here gives any right
+No file of Apple's is in this repository, and nothing here gives any right
 to Apple's firmware, software or trademarks. Firmware that the build
 scripts extract from Apple's iOS archive stays Apple's; images that contain
 it must not be redistributed.
 
-The short GPU programs described under "Apple's material" in README.md
-(output of Apple's Metal compiler, and two programs of Apple's driver) are
-not x-droid's work. x-droid claims no rights in them and grants none.
+The short GPU programs, byte sequences and messages described under
+"Apple's material" in README.md (output of Apple's Metal compiler, programs
+of Apple's driver, quotes in the documentation) are not x-droid's work. x-droid claims no rights in them and grants none.
 
 iPhone, iOS, Metal and Apple are trademarks of Apple Inc. Android is a
 trademark of Google LLC. PowerVR is a trademark of Imagination Technologies

@@ -5,10 +5,17 @@ LineageOS [snowcastle](https://github.com/LineageOS/android_device_apple_snowcas
 device tree, our kernel pin and the patches in this repo, and turns the result
 into a payload that `scripts/host/boot.sh` can send to the phone.
 
-**Status (2026-11-15): builds end to end and boots to the lock screen on the
-phone.** First boot showed a diagonally skewed picture; the fix for that is
-in the patch set but not yet confirmed on the device. See
-[What is verified](#what-is-verified).
+**Status (2026-12-07):** the build runs end to end and its result is what
+the phone boots: LineageOS 23.2 to the launcher, on the DRM display stack,
+with touch, brightness, Wi-Fi, thermal protection and CPU deep idle. Built
+with `GPU_STACK=xdroid` Android renders with OpenGL ES 3.0 on the A11's GPU
+(`docs/MESA-G10.md`, `docs/ANDROID-GPU.md`); built with
+`USERDATA=apfs_extents` `/data` survives a reboot (`docs/STORAGE.md`).
+For Bluetooth the kernel side comes up at boot and nothing is tested from
+Android. No audio, camera or cellular. The first boot to the lock screen
+was on 2026-11-15, rendered on the CPU. The table below lists every change the build makes; the dated
+paragraphs under [What is verified](#what-is-verified) are the record of
+how it got here, and [Known gaps](#known-gaps-2026-12-07) is today's list.
 
 ## How D221 fits into snowcastle
 
@@ -24,17 +31,20 @@ kernel version:
 | Handle `D22`/`D221` in `generate_firmware` | `android/patches/device/apple/snowcastle` | The boot-time firmware script exits with "not supported" for any board it does not list. With the entry, it extracts the PMP firmware (`apple/pmp-t8015.bin`, the file missing in phase 1) from the phone's own kernelcache. |
 | Fix the `hKernelFWExtractor` argument order | same patch | The tool takes the output directory first since May 2026; snowcastle still passes it last, which extracts nothing. Affects every device, worth reporting upstream. |
 | `RTC_DRV_APPLE_PMIC`, `BACKLIGHT_APPLE_PMIC`, `NVMEM_SIMPLE_MFD` | same patch (`configs/kernel/hoolock-7.2.config`) | Hoolock 7.2 renamed these drivers; snowcastle's config still uses the old names, so the PMIC RTC silently drops out. On A11 that also loses the SPMI PMIC glue driver and the PMIC nvmem driver. |
-| Six Android kernel patches | `kernel/android-patches` | Four required by snowcastle (the upstream copy of one no longer applies to 7.2; ours is rebased), two of ours for Orchard's 7.3 tree: one stops the kernel from moving init's property thread into nullfs (boot hung at `wait_for_coldboot_done`), one stops the touch driver from stalling first-stage init. See the README there. |
+| Android kernel patches (26 today) | `kernel/android-patches` | The first six: four required by snowcastle (the upstream copy of one no longer applies to 7.2; ours is rebased), two of ours for Orchard's 7.3 tree: one stops the kernel from moving init's property thread into nullfs (boot hung at `wait_for_coldboot_done`), one stops the touch driver from stalling first-stage init. The later ones add the display and GPU glue, Wi-Fi, Bluetooth, thermal zones, suspend and CPU deep idle; the README there has one row per patch. |
 | Connectivity: log instead of abort | `android/patches/packages/modules/Connectivity` | snowcastle asks for LineageOS change 494663 on kernels 7.2 and later. That change was abandoned on Gerrit, so it is kept here. |
 | boringssl visibility, four `system/core` changes | `android/patches/external/boringssl`, `android/patches/system/core` | The patch list of `device/mainline/generic`, which snowcastle builds on. Without the boringssl one the build stops in Soong (`libcrypto_static ... not visible`); the others are runtime fixes, one of them for zram on kernels 6.15+. All abandoned on Gerrit, so kept here. See `android/patches/README.md`. |
 | Framebuffer copy, row by row | `android/patches/hardware/libhardware` | The stock gralloc rounds buffer widths up to an even number while its framebuffer code copies as if they matched the panel. The iPhone X is 1125 px wide, so each row landed one pixel further along: a diagonally skewed picture on the first boot. |
 | A11 display driver | `kernel/android-patches/0007`, `CONFIG_DRM_APPLE_H10P` in `x-droid.config` (snowcastle patch 0001) | x-droid's KMS driver for the display pipe (`docs/GPU-DRIVER.md` K3d) replaces simpledrm. Android's framebuffer path keeps working on its `/dev/fb0`, now the full panel (1125x2436, simpledrm had m1n1's 2346-row window below the notch); page flips at 60 Hz and 10-bit scanout are there for the DRM composer stack later. |
 | DRM display stack | `android/patches/device/apple/snowcastle` (0003), `DISPLAY_STACK` in the build script (default `drm`) | `SNOWCASTLE_DISPLAY=drm` replaces the framebuffer HALs with minigbm and drm_hwcomposer on the display driver: tear-free 60 Hz flips with events, 10-bit capable, and the pipe turned off while the screen is off. On D221 `init.snowcastle.rc` points both at `/dev/dri/card1`; SurfaceFlinger's client target on a physical display is always RGBA_8888 (hardcoded), which the driver scans out as ABGR8888 (phase-1 patch 0029). Every graphics buffer is then a contiguous, cached buffer of the display driver, so the payload adds `cma=256M` (the default pool is 16 MiB). `DISPLAY_STACK=framebuffer` builds the old path. minigbm-upstream patch 0001: the allocator (and every mapper user) opens the card node first and the kernel makes the first opener DRM master; drm_hwcomposer, which opens it only when SurfaceFlinger connects, then logs `DRM/KMS master access required` and runs headless (SurfaceFlinger: `Invalid present fence` every frame, the screen keeps the console). minigbm now drops master right after opening. |
 | A11 GPU driver | `kernel/powervr-t8015` (copied next to `linux-apfs-rw`), `kernel/android-patches/0008`, `android/patches/device/apple/snowcastle` (0004), `powervr_t8015.apple_enable=1` added by the build script | The GPU driver as the external module `powervr-t8015`, loaded from `modules.load.normal` at early-boot; its firmware (iOS 16.7.16's, the one the driver is built against, not the phone's own) comes with the images like the touch firmware. `CONFIG_DRM_POWERVR=y` brings in the DRM helpers it needs. `docs/ANDROID-GPU.md` stage 2. |
-| GLES on the GPU | `android/patches/device/apple/snowcastle` (0005), `GPU_STACK` in the build script (default `angle`) | `GPU_STACK=xdroid` (`SNOWCASTLE_GPU`) replaces ANGLE on SwiftShader with Mesa's GLES 2 on x-droid's gallium driver: the build script applies `mesa/patches` to `external/mesa` at `MESA_COMMIT`, and snowcastle sets `BOARD_MESA3D_GALLIUM_DRIVERS := xdroid`, `ro.opengles.version=131072`, and RenderEngine and HWUI on GL (SwiftShader's Vulkan stays for apps). Needs the DRM display. On the build host Mesa's meson needs `/usr/bin/pkg-config` (its Android makefile names it in the cross file) and a python ≥ 3.9 with mako and PyYAML; Ubuntu 20.04's python3 is 3.8, so the build makes a venv (`MESA_PYTHON_PKGS`, from `python3.9` and `python3.9-venv` there) and puts it first through a `python3` in `prebuilts/mesa-build-dep/bin`; meson's `ninja` is linked there from `prebuilts/build-tools` (the host need not have one). `docs/ANDROID-GPU.md` stage 3. |
+| GLES on the GPU | `android/patches/device/apple/snowcastle` (0005, 0017), `GPU_STACK` in the build script (default `angle`) | `GPU_STACK=xdroid` (`SNOWCASTLE_GPU`) replaces ANGLE on SwiftShader with Mesa's GLES on x-droid's gallium driver: the build script applies `mesa/patches` to `external/mesa` at `MESA_COMMIT`, and snowcastle sets `BOARD_MESA3D_GALLIUM_DRIVERS := xdroid`, `ro.opengles.version`, and RenderEngine and HWUI on GL (SwiftShader's Vulkan stays for apps). 0005 offered OpenGL ES 2.0 (`ro.opengles.version=131072`); since 0017 (2026-11-28) it is OpenGL ES 3.0 (196608). Needs the DRM display. On the build host Mesa's meson needs `/usr/bin/pkg-config` (its Android makefile names it in the cross file) and a python ≥ 3.9 with mako and PyYAML; Ubuntu 20.04's python3 is 3.8, so the build makes a venv (`MESA_PYTHON_PKGS`, from `python3.9` and `python3.9-venv` there) and puts it first through a `python3` in `prebuilts/mesa-build-dep/bin`; meson's `ninja` is linked there from `prebuilts/build-tools` (the host need not have one). `docs/ANDROID-GPU.md` stage 3. |
 | CPU deep idle | m1n1 patches 0002-0003, `kernel/android-patches/0026`, `android/patches/device/apple/snowcastle` (0020), `CPUIDLE` in the build script (default `1`) | The payloads carry the m1n1 variable `x-droid.cpuidle=1`: m1n1 publishes a resume table, and `cpuidle-apple` (`CONFIG_CPU_IDLE`, `CONFIG_ARM_APPLE_CPUIDLE`) powers idle A11 cores down and resumes them through it (booted from the build 2026-11-29). `CPUIDLE=0` leaves the variable out; the driver then does not register and the cores idle in WFI. `docs/POWER.md` |
+| Thermal protection | `android/patches/device/apple/snowcastle` (0016, 0018), `kernel/android-patches` (thermal zones, the A11's die sensors) | Thermal zones on the battery, SoC and die sensors throttle the CPU clusters and the GPU, and Android gets a thermal HAL configuration. Before, a sustained GPU test heated the battery to 54 C and the phone reset. `docs/POWER.md` |
+| Standby | `android/patches/device/apple/snowcastle` (0019), `kernel/android-patches/0025` | The example audio HAL without a sound card no longer holds a wakelock for ever, a wake alarm for suspend-to-idle, and Android's autosuspend on request (off by default). `docs/POWER.md` |
+| Persistent userdata | `android/patches/device/mainline/generic` (0002), `USERDATA` in the build script (default `tmpfs`) | `USERDATA=apfs_extents` puts `androidboot.mount_userdata=apfs_extents` on the command line: `/data` is an ext4 image in its own APFS volume, mapped through dm-linear, with tmpfs as the fallback. Works on the phone and in the build (2026-11-29). `docs/STORAGE.md` |
 | Touch and GPU firmware in the images | `android/patches/device/apple/snowcastle` (0006), the build script's TOOLS step (`scripts/host/touch-firmware.py`; `ios-files.py` and `gpu-firmware.py`, checked against `GPU_FIRMWARE_SHA256`; on Linux these need the `lzfse` tool; without one, as on Ubuntu 20.04, the build compiles it from source at `LZFSE_COMMIT`) | The touch firmware comes from Apple's IPSW, not the kernelcache, so `generate_firmware` cannot make it; the GPU firmware has to be iOS 16.7.16's, while the phone runs 16.1.1. It used to live only in the preboot `android/firmware` folder and was lost with it twice. The build now puts it into snowcastle's `prebuilts/firmware/` (into `vendor.img` and the boot ramdisk as `/vendor/firmware/`), and 0006 adds that to the firmware search list. Images built this way contain Apple's code: never publish them. `docs/TOUCH.md`. |
-| Wi-Fi and Bluetooth firmware in the images | the build script's TOOLS step (`scripts/host/brcm-firmware.py`, checked against the `BRCM_*` hashes in `pins.env`; `BRCM_MODULE_VENDOR=murata` or `usi`), `android/patches/device/apple/snowcastle` (0015), `kernel/android-patches/0011`-`0015` | The BCM4357B1's Wi-Fi firmware, CLM/TxCap blobs and NVRAMs (iOS's AppleBCMWLAN DriverKit extension) and its Bluetooth Patchram (embedded in `/usr/sbin/BlueTool`), read from the same IPSW's root filesystem image with Orchard's range reader, go into `prebuilts/firmware/brcm/` and so into the vendor image as `/vendor/firmware/brcm/`; 0015 keeps them out of the boot and recovery ramdisks. As with touch and GPU, images built this way contain Apple's code: never publish them. Not yet tested on the phone; `docs/WIFI.md`, `docs/BLUETOOTH.md`. |
+| Wi-Fi and Bluetooth firmware in the images | the build script's TOOLS step (`scripts/host/brcm-firmware.py`, checked against the `BRCM_*` hashes in `pins.env`; `BRCM_MODULE_VENDOR=murata` or `usi`), `android/patches/device/apple/snowcastle` (0015), `kernel/android-patches/0011`-`0015` | The BCM4357B1's Wi-Fi firmware, CLM/TxCap blobs and NVRAMs (iOS's AppleBCMWLAN DriverKit extension) and its Bluetooth Patchram (embedded in `/usr/sbin/BlueTool`), read from the same IPSW's root filesystem image with Orchard's range reader, go into `prebuilts/firmware/brcm/` and so into the vendor image as `/vendor/firmware/brcm/`; 0015 keeps them out of the boot and recovery ramdisks. As with touch and GPU, images built this way contain Apple's code: never publish them. Wi-Fi works on the phone with these files (`docs/WIFI.md`); for Bluetooth the kernel loads its file at boot, and nothing is tested from Android (`docs/BLUETOOTH.md`). |
 | `generate_firmware` finds its toybox | `android/patches/device/apple/snowcastle` (0007) | The script runs from first-stage init with `PATH=/vendor/bin:/vendor/xbin` and calls `toybox_vendor_bootstrap`, which LineageOS 23 installs in `/vendor/bin/bootstrap/`: every call failed and nothing was extracted. The bootstrap directory now comes first. |
 | The iPhone X's notch and corners | `android/patches/device/apple/snowcastle` (0009, 0012, 0014) | Android took the panel for a plain rectangle: a 70 px status bar under the 90 px sensor housing, its items high, the clock inside the rounded corner, content (Settings' search bar) right at the housing. Two static overlays, enabled only when `ro.boot.x_droid_board` is `d221`: the housing as the display cutout (627 x 90 px, 209 x 30 points), a 132 px status bar (iOS's 44 points), 117 px corners, and SystemUI padding that keeps the clock clear of the corner. On the phone (2026-11-26) both overlays came up on D221: the clock clears the corner, content starts 20 px below the housing. The status bar came out 90 px, the housing's depth (SystemUI takes the larger of `status_bar_height_default` and the cutout), with its items at 43 px against 64 px in the notification shade and on the lock screen; 0012 moves them to 64 px (`status_bar_padding_top`), keeps the lock screen's header at 132 px and gives the older height resources their real values. On the phone (0012, evening of 2026-11-26) the items were too low at 64 px, and the notification shade's quick settings touched the housing: the shade's header is as tall as `status_bar_height_portrait`, which 0012 had lowered to 90 px (the header's clock went from 64 to 45 px, the tiles from 132 to 90). 0014 puts it back to 132 px and the items at 55 px on the home screen, in apps and on the lock screen (padding 20 px, lock screen header 90 px). Confirmed on the phone (2026-11-26): status bar right on the home screen, in apps and on the lock screen, quick settings well spaced below the housing. Left open: in the shade the status bar items still sit lower (centred in the 132 px header, about 64 px) than elsewhere (55 px), so they jump when the shade opens; the shade header's own clock and icons would need moving up without shrinking the header. Deferred: UI polish is not the focus. |
 | Brightness slider | `android/patches/device/apple/snowcastle` (0010) | The backlight stayed at iBoot's 740 of 2047 whatever the slider said: LineageOS's lights HAL runs as `system`, and its rc hands only well-known backlight names to that user. snowcastle's rc now hands it `218400000.backlight`; in the build, the backlight is `system`'s from boot. |
@@ -76,7 +86,12 @@ fewer parallel jobs, for example `JOBS=4`.
 ```
 STEP_DEPS=1 scripts/build/build-lineage.sh    # first run, as root, installs packages
 scripts/build/build-lineage.sh                # later runs
+GPU_STACK=xdroid USERDATA=apfs_extents scripts/build/build-lineage.sh
 ```
+
+The last line is the build the phone runs today: Android on the GPU and
+`/data` kept across reboots. Without the two settings the script builds
+its defaults, ANGLE on the CPU and `/data` in RAM.
 
 Settings are at the top of the script and can be set from the environment.
 The steps, each switchable with `STEP_<NAME>=0`:
@@ -116,8 +131,10 @@ Only the kernel and ramdisk travel over USB at each boot. The three images are
 far too large for that (the phone has ~2.8 GB of RAM), so with the `apfs`
 scheme they are stored once as plain files inside iOS's preboot volume, in
 `/private/preboot/android/`. Android's init finds that directory by scanning
-the APFS volumes, mounts the images read-only and keeps user data in RAM. iOS
-is not modified beyond those added files.
+the APFS volumes, mounts the images read-only and keeps user data in RAM
+(or, with `USERDATA=apfs_extents`, in an image in a second APFS volume that
+is created once from iOS, `docs/STORAGE.md`). iOS is not modified beyond
+those added files.
 
 Copying them needs a root shell on iOS, that is a palera1n jailbreak. On A11
 with iOS 16 that requires a phone that was erased and has never had a passcode
@@ -140,6 +157,19 @@ What worked on our phone (2026-11-15):
    the Mac.
 
 The images only need copying again after a new Android build.
+
+Since 2026-11-22 the copy is scripted over USB, without the phone's network
+address: `scripts/host/ios-ssh.sh` reaches palera1n's SSH server through
+`usbmux-forward.py` and logs in with a key kept in `.cache/ios-ssh/`
+(`--install-key` once). For each of the three images:
+
+```bash
+scripts/host/ios-ssh.sh "cat > /private/preboot/android/vendor.img.new" < out/android/vendor.img
+```
+
+then compare its SHA-256 on the phone with `out/android/SHA256SUMS`, rename
+it over the old file, and reboot out of iOS before the next
+`MODE=android scripts/host/boot.sh`.
 
 ### Updating a running Android without iOS
 
@@ -202,10 +232,13 @@ Checked on 2026-11-14 against the commits in `pins.env`:
   the result booted on the phone to the lock screen: kernel, first-stage init
   finding the images in the APFS volume, and Android itself all work.
 
-Not verified yet:
+Not verified (as of 2026-12-07):
 
 - The display skew fix (`hardware/libhardware` patch) on the device. Its copy
-  logic was only tested off-device with the panel's numbers.
+  logic was only tested off-device with the panel's numbers. The fix is
+  for the framebuffer HALs; since 2026-11-22 the build uses the DRM display
+  stack, where the picture is right, so the old path is no longer what
+  runs.
 - `generate_firmware` at boot with snowcastle 0007. It never ran a tool
   before (its bootstrap toybox is in `/vendor/bin/bootstrap/`, not on its
   `PATH`); run by hand with the fix on 2026-11-25, `hKernelFWExtractor`
@@ -281,17 +314,26 @@ DRM display stack on the phone (2026-11-22, snowcastle 0003, minigbm-upstream
   composition, no failed commits (since boot: 0 in 2640 frames, 1 failed
   test commit); 89 % of all pixels since boot scanned out directly.
 
-## Known gaps for D221 once it boots
+## Known gaps (2026-12-07)
 
 - Screen density is the generic 400 dpi; the panel is 458 ppi. If the UI
   scale is off, `adb shell wm density <n>` changes it at runtime.
-- No display cutout or rounded-corner overlay, so the status bar runs under
-  the notch.
-- Touch works (phase 3, `docs/TOUCH.md`). Wi-Fi and Bluetooth: built in
-  but not yet tested on the phone (`docs/WIFI.md`, `docs/BLUETOOTH.md`).
-  Brightness: not yet.
-- No GPU driver: no Linux driver exists for the A11 GPU. SurfaceFlinger
-  composes every frame on the CPU (ANGLE on SwiftShader Vulkan) at the full
-  1125x2436, and keeps a core busy. Rendering at a lower resolution is the
-  next thing to try. Switching RenderEngine to Vulkan directly
-  (`debug.renderengine.backend=skiavkthreaded`) froze the UI.
+- Display cutout and rounded corners: done (snowcastle 0009, 0012, 0014).
+  Left open: the status bar items sit lower in the notification shade than
+  elsewhere (see the table above).
+- Touch works (`docs/TOUCH.md`), Wi-Fi works (`docs/WIFI.md`), the
+  brightness slider works (snowcastle 0010-0014). Bluetooth: the kernel
+  finds the controller and loads its firmware at boot; nothing is tested
+  from Android (`docs/BLUETOOTH.md`).
+- GPU: with `GPU_STACK=xdroid` SurfaceFlinger and apps render on the A11's
+  GPU with OpenGL ES 3.0. 60 fps is not confirmed: the last measured rate
+  is about 43 fps scrolling Settings (2026-11-25), before queued renders
+  and GPU clock scaling. No Vulkan on the GPU: apps that ask for Vulkan get SwiftShader on the CPU
+  (`docs/ANDROID-GPU.md`). Without `GPU_STACK=xdroid` everything is drawn
+  on the CPU (ANGLE on SwiftShader), about 32 ms per frame.
+- No audio (no sound card; the example audio HAL runs as a stub), camera, cellular modem,
+  haptics, NFC or GPS. Proximity and light sensors: research only
+  (`docs/SENSORS.md`).
+- Power: suspend only on request, and the idle draw with the display off
+  is still above 200 mA (`docs/POWER.md`).
+- Every boot is tethered: a computer and the DFU button sequence.

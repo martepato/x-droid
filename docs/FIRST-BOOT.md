@@ -1,5 +1,11 @@
 # First boot on the phone
 
+**Status (2026-12-07):** both test boots below passed on 2026-11-14, and the
+same script has booted every payload since. This page is the guide for
+those first two boots; it still holds for a new setup. Booting Android
+(`MODE=android`) and installing its images are in
+[ANDROID-BUILD.md](ANDROID-BUILD.md).
+
 Two test boots, in this order. Both only load into RAM; a forced restart
 (volume up, volume down, then hold the side button) returns to iOS.
 
@@ -22,12 +28,20 @@ Two test boots, in this order. Both only load into RAM; a forced restart
 
 ## Running it
 
+From the repository's root:
+
 ```
-cd ~/Documents/Github/iphone-droid
-scripts/host/boot.sh
+MODE=m1n1 scripts/host/boot.sh
+MODE=linux scripts/host/boot.sh
 ```
 
-Settings are at the top of the script (`MODE`, serial device, sudo). The script:
+Settings are at the top of the script (`MODE`, `CONSOLE`, serial device,
+sudo); `MODE` and `CONSOLE` can also come from the environment. Besides
+`m1n1` and `linux` (the default) there are `linux-nofw`, `android`,
+`android-recovery` and `android-test` today. With `CONSOLE=agent` the serial
+port goes to `scripts/host/console.py`, which logs the boot and runs
+commands on the phone for scripts, instead of an interactive shell. The
+script:
 
 1. checks `out/` against `out/SHA256SUMS`,
 2. starts recording serial into `logs/serial-<time>-<mode>.log`,
@@ -73,6 +87,8 @@ port 23, e.g. `nc 172.16.42.1 23`), a serial port and a small FAT disk with logs
   framebuffer, NVMe visible (`nvme0n1`, one partition = the iOS container).
 - Shell works on the DCSD serial line and over USB networking (`nc 172.16.42.1 23`).
 - `apple/pmp-t8015.bin` is missing (comes from the iOS kernelcache); the driver
-  fails cleanly for now.
+  fails cleanly for now. (Since: the file is kept locally in
+  `firmware/apple/`, see `firmware/README.md`; under Android snowcastle's
+  `generate_firmware` writes it at boot.)
 - macOS tries and fails to attach its ECM driver to the ramdisk's serial
   function on every connect. Harmless so far.

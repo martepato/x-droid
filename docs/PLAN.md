@@ -1,10 +1,18 @@
 # Plan
 
+**Status (2026-12-07):** phases 1 to 4 have met their exits on the phone,
+apart from Bluetooth (the kernel side comes up, Android untested) in phase 3. Phase 5 has
+not started beyond research on the sensors. In phase 6 persistent userdata
+works; real partitions and upstreaming are open. Each phase below carries
+its own dated status. The current state of every area is in the table in
+`README.md`.
+
 Goal: a current, native Android (LineageOS/AOSP) on the iPhone X A1901
 (D221AP, iPhone10,6, Apple A11 / T8015), booted via checkm8 and pongoOS.
 
 Device facts: iOS 16.1.1 installed, expendable, DCSD serial cable available,
-host is an Apple Silicon Mac mini. A Linux build machine for Android comes later.
+host is an Apple Silicon Mac mini. Android is built on a separate Linux
+machine (x86_64).
 
 ## What already exists (surveyed 2026-11-14)
 
@@ -22,7 +30,8 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
 
 ## Phases
 
-### Phase 1: boot chain (this repo, now)
+### Phase 1: boot chain
+- **Done 2026-11-14:** exit met ([FIRST-BOOT.md](FIRST-BOOT.md)).
 - Build m1n1, Hoolock kernel, D221 device tree, test ramdisk payload.
 - Boot m1n1 alone, then Linux, with serial log over DCSD.
 - Dump Apple's device tree (ADT) and SysCfg from the phone for later phases.
@@ -39,6 +48,9 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
   to the lock screen. snowcastle turned out to be one generic target, so D221
   needs patches rather than a target of its own. Open: confirm the display
   skew fix and `adb shell`. Details in [ANDROID-BUILD.md](ANDROID-BUILD.md).
+- **Done:** exit met. Android boots to the launcher and adb works over USB.
+  The display moved from the framebuffer to x-droid's KMS driver and the
+  DRM composer stack on 2026-11-22, which made the skew fix moot.
 - **Exit:** Android boot animation and `adb shell`.
 
 ### Phase 3: usable UI
@@ -50,6 +62,11 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
   extraction, calibration hand-off through m1n1, SPI and power rails.
 - Wi-Fi (BCM4357 over PCIe, brcmfmac), Bluetooth, battery/charging, OLED
   brightness.
+- **Done:** exit met. Touch works (by 2026-11-22), the brightness slider
+  works (2026-11-26), Wi-Fi works including sleep states and wake on WLAN
+  (2026-11-28 and 2026-11-29, [WIFI.md](WIFI.md)). For Bluetooth the kernel
+  side comes up at boot, and nothing is tested from Android
+  ([BLUETOOTH.md](BLUETOOTH.md)).
 - **Exit:** Android usable by touch with Wi-Fi.
 
 ### Phase 4: GPU
@@ -57,9 +74,18 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
   through ANGLE. x-droid built its own instead: an A11 kernel driver and a
   Mesa GLES 2 driver, complete on phase-1 Linux (`GPU-DRIVER.md`,
   `MESA-G10.md`). Bringing it to Android: [ANDROID-GPU.md](ANDROID-GPU.md).
+- **Done:** exit met on 2026-11-25: SurfaceFlinger and apps render on the
+  GPU. The driver reached OpenGL ES 3.0 on 2026-11-28 (dEQP-GLES3: 44570
+  pass, 0 fail). Open: the frame rate (60 fps is not confirmed; about
+  43 fps scrolling Settings was the last measured rate, 2026-11-25),
+  Vulkan, OpenGL ES 3.1.
 - **Exit:** hardware-accelerated SurfaceFlinger.
 
 ### Phase 5: phone features
+- Not started. Research only for the proximity and light sensors
+  ([SENSORS.md](SENSORS.md), 2026-11-26). Power work that was not in the
+  original plan (thermal protection, suspend, CPU deep idle) is in
+  [POWER.md](POWER.md).
 - Audio, sensors, haptics: tractable.
 - Camera, cellular modem (Intel on A1901): hard, maybe never.
 - Face ID: out of scope (lives in the SEP).
@@ -85,12 +111,13 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
   the saved Wi-Fi network survive a reboot. Built with
   `USERDATA=apfs_extents` the same day: the normal boot mounts it.
 - Real partitions (shrink the APFS container), then upstream device tree and
-  driver work to Hoolock / LineageOS where it fits.
+  driver work to Hoolock / LineageOS where it fits. Not started.
 
 ## Known limits
 
 - Tethered forever: checkm8 needs a USB host and DFU at every boot.
-- Software rendering at 1125x2436 will be slow until phase 4.
+- Software rendering at 1125x2436 will be slow until phase 4. (Phase 4 is
+  done; a build without `GPU_STACK=xdroid` still renders on the CPU.)
 - Internal storage under Linux needs iOS 14+ firmware on the phone; stay on
   16.1.1, do not update.
 

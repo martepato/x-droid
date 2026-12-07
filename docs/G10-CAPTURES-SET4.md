@@ -2,12 +2,43 @@
 
 Offline analysis (2026-11-28) of iOS 16.1.1 user-space captures
 (`.cache/ios-capture/<name>`, made by `tools/ios-capture/capture.m` through
-`scripts/host/ios-capture-set4.sh` and `-set5.sh`, plus `msaa2`). Nothing
-here was run on the phone, no iOS kernel memory was read; the iOS kernel
+`scripts/host/ios-capture-set4.sh` and `-set5.sh`, plus `msaa2`). When
+sections 0 to 11 were written, nothing in them had been run on the phone
+and no iOS kernel memory had been read; the iOS kernel
 functions were run under Unicorn (`tools/re/kemu.py`) on the captured
-records. Marks: **certain** = read from the capture bytes (or the kernel code
+records. The last section ("Kernel reads") was added later the same day.
+Marks: **certain** = read from the capture bytes (or the kernel code
 run on them); **likely** = an interpretation the bytes support across all
 captures; **open** = not settled.
+
+**Status (2026-12-07):** the checklist of section 10 is implemented, in
+another shape than planned: the kernel takes the client's background and
+end-of-tile programs and the tile parameters (kernel patch 0057), and
+Mesa builds the programs, descriptors and launch words (Mesa `0088`,
+`0090`-`0095`, `0105`, `0109`, `0110`, `0115`). On 2026-11-28 the phone
+passed dEQP-GLES3 with it (44570 pass, 0 fail, `docs/MESA-G10.md`). Dated
+notes at the items say what that confirmed. In short:
+
+- **Confirmed on the phone:** the tile pixel layout and size; `0x10008`,
+  `0x11f70` and the launch-word bits; one PBE descriptor per attachment
+  and the `71` store with I = the slot; the resolve as the end-of-tile
+  store of slot 8 + i; the fragment state program's `58 MM`; the
+  multisampled depth and stencil planes; separate stencil; textures in the
+  vertex stage; the instance count and the restart state in the draw
+  command; the anisotropy bits.
+- **Measured on the phone, not derivable here:** the K of the `71` store
+  (section 2).
+- **Corrected by the kernel reads:** `0x11f70` is certain; the sample
+  positions go to `0x10018` and to the tiler's `0x10138` (kernel patches
+  0057 and 0059); the firmware command's multisample flag is at `+0x88c`,
+  not `+0x86c` byte 3 (note in section 5.1).
+- **Not used by the driver, so unconfirmed on the phone:** iOS's own data
+  block and state words (section 2; the driver has its own block and its
+  own short end-of-tile program instead of Apple's shader); descriptors of
+  dimension 4 and stored samples (section 5.2; the driver keeps only the
+  resolved image); the compressed format codes (section 9; the driver has
+  no compressed formats in its table).
+- **Still open:** section 11, with a note at each item.
 
 Captures used: `draw-ref` (one green triangle, 64x64 BGRA8), `f-rgba32ui`,
 `f-rg32ui`, `f-r32ui`, `f-rgba32si`, `f-rgba16ui`, `f-rgba8ui`, `f-rgba32f`,
@@ -32,9 +63,11 @@ earlier sets `s-test-64` (Depth32Float_Stencil8, 1 sample) and `p-d32-64`
   `0xfffffff006b64244` with x1 = record + 0x5f8, and the S copier
   `0xfffffff006b642d0` with **x1 = record + 0x1e0** (R + 0x1c0; this reproduces
   isp_ctl `0x4000`, `0x15048` `0x100000`, bgobj `1.0`/`0x300` and the program
-  pairs), then the 3D builder `0xfffffff006ba0384`. Harness:
-  `kchain.py` in the session scratchpad (kemu with the record page as a
-  buffer and x1 an address inside it; outside the sandbox).
+  pairs), then the 3D builder `0xfffffff006ba0384`. Harness: a short
+  script, `kchain.py`, that calls kemu with the record page as a buffer
+  and x1 an address inside it. It was a scratch file and is not in the
+  repository; `tools/re/kemu.py` and the addresses above are all it
+  needs.
 - **GPU data**: CPU = GPU - `0x15_0000_0000` + K, with K taken from the
   end-of-tile data block's self pointer (`000e0000 00000340` followed by a
   `0x15_...` qword pointing 8 bytes past itself). Only that 16 KiB chunk maps
@@ -58,7 +91,9 @@ So 0x15368 = background (it reads the target through texture image
 states, i.e. a load) and 0x15378 = end of tile (PBE descriptors, `71`
 stores), exactly our kernel's assignment; only the header words are the
 other way round (iOS: `0xffff8212` with the background, `0x22` with the end
-of tile; ours the opposite, and ours works). The record's second S-shaped
+of tile; ours the opposite, and ours works; the driver's own tile programs
+of Mesa `0092` keep ours: `0xffff8000 | counts` with the end of tile, the
+plain count word with the background). The record's second S-shaped
 block (record `+0x448`: `{0xffff8212, 0x74004}`, `{0x22, 0x74084}`) is a
 variant (block `+0` instead of `+0x260`; MSAA: a different end-of-tile, see
 5); the 3D builder takes the first one.
@@ -112,8 +147,18 @@ r32f/rg32f/rgba32f), so the driver offers no multisampled 32-bit float
 targets. Which K Apple's uber derives from the state word stays open:
 `tools/re/g10emu.py` stops at the uber's 6th instruction (`ae 1a ca cc 07
 80 10 00`, an integer op it does not know); with that op added, running the
-uber on each capture's block (`emu_eot.py` in the scratchpad) would list
-the `71` executed per format.
+uber on each capture's block (`emu_eot.py`, a scratch script that is not
+in the repository) would list the `71` executed per format.
+
+State on 2026-12-07: the driver does not run Apple's uber and does not
+build this data block. Its end-of-tile program is its own: per attachment
+a move of the tile offset into a register and one `71` with I = the slot
+and the measured K (Mesa `0092`, `xd_rt.c`), with its own block of PBE
+descriptors and offsets. So of this section the phone confirms the PBE
+descriptors, the slot numbering (resolve at 8 + i) and the `71` form; the
+state words, masks and size words at `+0x64c..+0x69c` are iOS's shader's
+inputs and remain as read from the captures. `ae` is still not in the
+emulator.
 
 ## 3. Integer and 32-bit float targets (one attachment)
 
@@ -141,6 +186,9 @@ type (RGBA8Uint: 2). Our kernel's `w0 & 0x7fffff` for these formats is the
 iOS word's low 23 bits: RGBA32UI `0x72270a`, RGBA32I `0x72370a`, RGBA32F
 `0x72470a`, RG32UI `0x02262a`, R32UI `0x00242a` (R32F `0x00442a`), RGBA16UI
 `0x72264a` (RGBA16F `0x72464a`), RGBA8UI `0x72050a` (same as RGBA8).
+On the phone since 2026-11-28: the driver's PBE descriptors are built from
+these channels, types and selects (Mesa `0092`, `xd_rt.c`), and it renders
+into all of these formats.
 
 ### 3.2 What changes with the tile pixel size (certain)
 
@@ -161,9 +209,15 @@ addresses that move with the texture sizes (`+0x20`, `+0x80`, `+0x88`,
   2048**, i.e. the tile buffer in 2 KiB units (likely; fits all 13
   combinations: 4, 4, 8, 8, 16, 16, 16, 8 (msaa2), 8 (msaa4)). Our kernel
   writes 0; that worked for <= 8 B pixels, wider pixels need it.
+  Certain since the kernel reads (last section: 4, 8, `0x10` in iOS's own
+  commands). Since kernel patch 0057 our kernel writes it for passes with
+  the client's programs; its own programs keep 0.
 - The tile halves to 32x16 when the tile buffer would exceed 32 KiB
   (mrtu4: 32x32x64 = 64 KiB) and for 4 samples (likely rule; 2 samples
   keep 32x32).
+  The driver applies exactly this rule (Mesa `0092`), and passes of 2 and
+  4 samples and of every pixel size up to 64 bytes run on the phone with
+  it. Whether iOS's rule has other cases is still open.
 - **USC launch words** (certain, background, end-of-tile and the draw's
   fragment state program alike): bits 19-21 = tile buffer size one-hot (8
   KiB `0x08`, 16 KiB `0x10`, 32 KiB `0x20` in byte 2), bits 22-23 = samples
@@ -174,6 +228,11 @@ addresses that move with the texture sizes (`+0x20`, `+0x80`, `+0x88`,
   `0x00000df1_0009012f`, f-rgba32ui `..df2_0011012f`, mrt `..e74_0021012f`,
   mrtu4 `..e78_0021012f`, msaa4 `..df1_0091012f`. Our `frag_launch()` and
   Mesa's fragment launch hard-code bit 19 and bit 32 (8 KiB, 8 B).
+  Since Mesa `0092` (2026-11-28) the launch words of the driver's
+  background and end-of-tile state programs and of every draw's fragment
+  state program carry these bits from the pass's layout
+  (`xd_rt_launch_bits`); the kernel's own programs still have the
+  8 KiB, 8-byte words.
 - Nothing else changes: PPP/ISP words of the draw, VDM words, isp_ctl,
   0x15048, 0x10038 are identical.
 
@@ -181,6 +240,8 @@ So for 16-byte pixels: `0x11f70` = 8, launch words bit 20 (instead of 19) and
 bits 32-35 = 2, the summary/size words, and the fragment store
 `09 01 .. f2 ff` (G10-TILE-STORES). Whether the end-of-tile `71` needs
 another K for 16-byte pixels is open (section 2).
+Settled on the phone 2026-11-28: K does not follow the pixel size but
+the lane size of the attachment (section 2; Mesa `0094`, `0095`).
 
 ### 3.3 Fragment programs (certain, from the dumps)
 
@@ -217,8 +278,20 @@ G10-TILE-STORES tables, now confirmed in iOS's own pipelines.
   of the written attachments)**: `f3` (one, pair `0c`), `c3` (two: `0c`,
   `30`), `00` (four or more) (likely: the start-of-program signal for the
   attachments this shader does not write). Mesa's `FS58` hard-codes `f3`.
+  Since Mesa `0092` (2026-11-28) the driver computes MM this way from the
+  attachments the fragment variant stores (`xd_rt_fs58`: pairs `0c`,
+  `30`, `c0`, and `03` for the fourth and later ones), and passes with
+  several targets run on the phone with it. The meaning stays likely.
 - Record / registers: only tile pixel size, tile size and `0x11f70`
   (3.2); mrt8 needs no other register.
+
+On the phone since 2026-11-28 (Mesa `0092`, kernel patch 0057): one PBE
+descriptor per attachment, the tile offsets and one `71` per attachment
+with I = the slot are what the driver does, for up to 8 targets of mixed
+formats. The driver lays the tile pixel out by its own rule (attachments
+in index order, each aligned to its component size); for the five
+captures above that rule gives the same offsets. The clear colours, masks
+and state words of iOS's block are not used (section 2).
 
 ## 5. Multisampling (msaa2, msaa4, msaa4-d, msaa4-ds)
 
@@ -238,12 +311,35 @@ desc `+0x7c0` = 4). kemu without the kernel object gives `0xa000`/`0x6000`.
 The tiler's `0x10148` (same encoding in our kernel) is built from the
 kernel's own object: not visible in user captures (likely the same value).
 
+Settled since (2026-11-28, "Kernel reads" at the end, kernel patches 0057
+and 0059):
+
+- `0x10008` = `0x6002` for 4 samples and the tiler's `0x10148` = `0x6002`
+  are certain: both are in iOS's own commands. `0xa001` for 2 samples is
+  still likely; our kernel writes it and 2-sample passes run on the phone.
+- The sample positions have two consumers. On the 3D side they are
+  register `0x10018`, one byte per sample (x in the low four bits, y in
+  the high four, in 1/16 pixel): `0x88` for one sample, `0xeaa26e26` for
+  4 (both certain, from iOS's commands), `0x44cc` for 2 (likely, from the
+  record's positions above). The tiler has the same word at `0x10138`.
+  Our kernel writes both; without the tiler's word multisampled triangles
+  that cover no pixel corner were dropped (`gles-test mswedge`).
+- The firmware command's flag for several samples is at `+0x88c`, not at
+  `+0x86c` byte 3: in iOS's own 4-sample command `+0x86c` byte 3 is 0 and
+  `+0x88c` is 1 (likely the flag of record `+0x5c8` byte 1). The
+  firmware's use of it is still open.
+- The sample count is in the firmware command at `+0x3c` (certain: 1, 4,
+  1 in the three commands read).
+
 **Per draw nothing changes**: PPP chunks (ISPCTL, ISPA/B, OUTPUT_SEL,
 viewport, W clamp, ISPDBSC) and VDM words of msaa2/msaa4 equal draw-ref's
 (certain). The fragment state program's launch word gets the samples code
 (bits 22-23) and **bit 9** (`1f 07 91 00` vs `1f 05 09 00`; likely the
 "multisample pixel" mode). The fragment main is unchanged (`09 02 .. f0 ff`,
 sample mask `ff` broadcasting to covered samples, as G10-TILE-STORES says).
+The driver sets the samples code and bit 9 in every draw's launch word of
+a multisampled pass (Mesa `0092`), and such passes run on the phone. What
+bit 9 does alone is not tested.
 
 ### 5.2 Descriptors and the resolve (certain for the words)
 
@@ -268,6 +364,16 @@ sample mask `ff` broadcasting to covered samples, as G10-TILE-STORES says).
   partial renders). Which K the uber uses for a resolve is open (section 2).
 - Background (`0x50044`): the image state of the MS texture (dimension 4).
 
+On the phone since 2026-11-28 (Mesa `0092`): the driver does the resolve
+exactly this way, as the end-of-tile store of slot 8 + i into a
+single-sample 2D descriptor, with the K of the attachment's lane size
+(section 2). That part is confirmed; a 32-bit float resolve is not
+(Mesa `0106`). The driver keeps only the resolved image, so descriptors
+of dimension 4, PBE bit 56, image state word 1 bits 0-1 and state-word
+bit 18 are not used and remain as read from the captures; how iOS's
+background program loads stored samples back is not captured
+(`docs/MESA-G10.md`, "Performance", "Not done").
+
 ### 5.3 2 vs 4 samples
 
 Only: sample count and positions (record), tile height (32 vs 16),
@@ -284,6 +390,9 @@ ZLS words are **identical** to the single-sample passes (certain): ISP_ZLSCTL
 clear values. Only the planes are bigger: msaa4-ds depth `0x15_0007_8000`,
 stencil `0x15_0008_8000` (64 KiB apart = 64x64x4 B x 4 samples). The
 sample count reaches the ZLS through `0x10008`/the tile config.
+Confirmed on the phone 2026-11-28: with the same ZLS words the planes
+hold every sample (kernel patch 0057); their layout was measured
+(checklist item 9; Mesa `0105`).
 
 ## 6. Separate stencil (zs-sep)
 
@@ -293,6 +402,11 @@ D32S8's; depth load/store bases `0x15_0006_4000`, **stencil bases
 (256-byte aligned, not page aligned) (certain, kemu). So GL's separate
 stencil renderbuffer = our stencil plane address pointing at its own buffer,
 nothing else.
+Done on 2026-11-28: the kernel takes a stencil plane at any 256-byte
+aligned address (kernel patch 0057, `PVR_APPLE_RENDER_STENCIL_SEPARATE`)
+and the driver puts stencil-only buffers there (Mesa `0092`). A
+framebuffer with different depth and stencil buffers is still refused,
+because gallium has one depth-stencil attachment (`docs/MESA-G10.md`).
 
 ## 7. Textures in the vertex stage (vstex vs tex-ref)
 
@@ -316,6 +430,12 @@ nothing else.
   kill bit). So a vertex `texture()` = explicit level 0 (uniform kept 0, or
   LOD mode 6 with a zero register).
 
+In the driver since 2026-11-28 (Mesa `0090`; the textures of GL vertex
+shaders counted since Mesa `0093`): the vertex state program's `17` and
+`13` loads and the VDM word's counts as above, and a vertex program's
+last sample without the kill bit. Confirmed on the phone the same day
+(the vertex-texture groups of dEQP-GLES3, then the full pass).
+
 ## 8. Instancing and primitive restart (inst, restart)
 
 - **inst** (certain): the draw is draw-ref's except `INDEX_LIST` word 2 =
@@ -330,6 +450,14 @@ nothing else.
   strip, address `0x15_0001_e100`, 7 indices, 1 instance, base vertex 0,
   split `0x1fe`). Exactly G10-GLES3-FACTS section 5.
 
+In the driver since 2026-11-28 (Mesa `0115`), measured on the phone
+(`gles-test perf`): the draw command carries the instance count - 1 and
+the vertex shader reads `gl_InstanceID` from r6; restart in strips with
+16- and 32-bit indices is the hardware's, with these two words
+(`0x50004000 | 0x20`, the cut index, then `0x7e400000 | topology << 8 |
+index size << 17`). Other draws with restart, and 8-bit indices, are
+still split on the CPU (`docs/MESA-G10.md`, "Open").
+
 ## 9. Samplers and compressed formats (aniso16, astc4, etc2, eac)
 
 - **aniso16** sampler: `12ce0000 00c00780` vs `000e0000 00c00780`: max
@@ -341,7 +469,47 @@ nothing else.
   `1cb40b6a` = channels **`0x5b`**, type 0, swizzle R001. All twiddled
   (layout bit 3), width/height in texels (3 at bits 27 / 41) (certain).
 
+State on 2026-12-07: the anisotropy bits are in the driver (Mesa `0090`,
+up to 16); on the phone Skia's `anisomips` GM equals the CPU renderer's
+image with them (2026-11-28, `docs/MESA-G10.md`). The three compressed
+channel codes are not used: the driver's format table has no compressed
+format, and st/mesa decompresses on upload (`docs/MESA-G10.md`, "Open").
+They are unconfirmed on the phone.
+
 ## 10. Implementation checklist
+
+State on 2026-12-07: the list below is kept as it was written, before
+anything of it ran. What became of it:
+
+- **Kernel 1-5 and 9:** done by kernel patch 0057 (2026-11-28) for passes
+  that bring their own tile programs. The render command grew to 152
+  bytes: the client's background and end-of-tile programs, the samples,
+  the tile pixel's bytes, the tile height and a separate stencil address;
+  the kernel derives `0x10008`, `0x10148`, `0x11f70`, `0x10018`, the
+  macrotile counts and the firmware command's fields from them. Item 5's
+  `+0x86c` byte 3 is wrong; the field is `+0x88c` (note in 5.1). Kernel
+  patch 0059 added the tiler's sample positions (`0x10138`), which the
+  list does not have.
+- **Kernel 6-8 and 10:** done in Mesa instead (Mesa `0091`, `0092`,
+  `xd_rt.c`). The driver builds the PBE descriptors, the end-of-tile
+  program and the background program, and the kernel only launches them,
+  so the render command needs no per-attachment fields. The end-of-tile
+  program has the form of item 7, with the K measured on the phone
+  (section 2), not always 4. The background program comes from x-droid's
+  compiler; attachments that are not cleared load their target's pixel.
+  The kernel's own programs remain for passes with one four-byte colour
+  target (RGBA8, BGRA8 or a format the shader packs) and one sample.
+- **Mesa 1-5, 7 and 9:** done (Mesa `0092` launch words and `58`; `0088`
+  and `0092` tile stores; `0090` and `0093` vertex textures; `0115`
+  instancing; `0090` anisotropy; `0092` multisampling). Item 9 is done
+  without descriptors of dimension 4: only the resolve is stored
+  (note in 5.2).
+- **Mesa 6:** done for strips with 16- and 32-bit indices (Mesa `0115`);
+  the CPU split stays for the other cases.
+- **Mesa 8:** not done (note in section 9).
+
+On 2026-11-28 the phone passed dEQP-GLES3 with all of this (44570 pass,
+0 fail, `docs/MESA-G10.md`).
 
 ### Kernel (`kernel/powervr-t8015/xdroid-gfx-render.c`)
 
@@ -420,14 +588,31 @@ nothing else.
 
 - K (and R) of the end-of-tile `71` per format class and for the resolve:
   emulate the uber (needs `ae` in `g10emu.py`) or test on the phone.
+  Settled in part, 2026-11-28: K was measured on the phone (2, 1 or 4 by
+  lane size, section 2; Mesa `0094`, `0095`), for the resolve too. Still
+  open: R's four values, how Apple's uber derives K, and a K for a
+  32-bit float resolve (none of 0-15 works, Mesa `0106`). `ae` is not in
+  the emulator.
 - What `+0x150 + 24 i` (two 1.0 per attachment) is for.
+  Still open on 2026-12-07.
 - Consumers of the sample positions (record `+0x664`) and of the firmware
   command fields `+0x728`, `+0x3c`, `+0x86c` (not referenced by an
   immediate offset in the firmware).
+  Settled in part, 2026-11-28: the positions go to `0x10018` and to the
+  tiler's `0x10138`; iOS's own commands have the fields at `+0x728`,
+  `+0x3c` and `+0x88c` (not `+0x86c`), and our kernel writes them (kernel
+  patches 0057, 0059). What the firmware does with the command fields is
+  still open.
 - The exact tile-height rule (only 4 samples and 64 B pixels seen).
+  Still open; the kernel reads show the same two cases and no other. The
+  driver uses the rule of 3.2.
 - The tiler's utile config for MSAA (built from a kernel object).
+  Settled 2026-11-28: `0x10148` = `0x6002`, the 3D side's value ("Kernel
+  reads", the tiler command).
 - Bit 9 of the MSAA fragment launch word; bit 18 of the end-of-tile state
   word (multisample store) beyond what the two MSAA copies show.
+  Still open on 2026-12-07. The driver sets bit 9 with samples and does
+  not use bit 18.
 
 ## Kernel reads: iOS's own firmware 3D command (2026-11-28)
 
@@ -481,3 +666,12 @@ tiler keeps counting in 32x32 tiles** (as patch 0057 assumes). The
 sample positions `eaa26e26`. A tiler word goes from `0x800` to `0x1000`,
 which fits the doubled TE_TPC stride for 32x16 tiles (likely). Two words
 whose meaning is open change too (`1` to `3`, `0xe` to `0xb`).
+
+What was done with these reads (state on 2026-12-07): kernel patch 0057
+(2026-11-28) writes the words of the first table for passes with the
+client's tile programs, and with them its commands for the three renders
+equal iOS's in every tile- and sample-dependent word. The tiler's sample
+positions were first left 0; kernel patch 0059 (2026-11-28) writes them
+to `0x10138`, after Skia's 4-sample atlas masks came out empty
+(`docs/MESA-G10.md`; `gles-test mswedge`). The two tiler words marked
+open are still open.

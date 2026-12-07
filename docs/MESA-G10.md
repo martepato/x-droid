@@ -14,17 +14,102 @@ Mesa's general interfaces. Hardware formats look the way the hardware
 dictates; the code, its structure and design are ours. Commits to the Mesa
 tree carry `Generated-by: LLM`, as Mesa asks for AI-written code.
 
+**Status (2026-12-07):** the driver offers OpenGL ES 3.0 with GLSL ES 3.00
+on the phone, and Android's SurfaceFlinger and apps render with it
+(`docs/ANDROID-GPU.md`). The patches are `mesa/patches` `0001` to `0116`;
+a `0117` was written and withdrawn on 2026-11-28. The Mesa patches have
+not changed since that day. The last full test runs are of 2026-11-28, on
+the Android build's own images and GPU module ("The build with Mesa
+0115/0116" below):
+
+| suite | pass | fail | not supported |
+| --- | --- | --- | --- |
+| dEQP-GLES3 (44768 cases) | 44570 | 0 | 183 |
+| dEQP-GLES2 (17165 cases) | 17051 | 0 | 110 |
+| multisample cases in a 4x config (16 + 16) | 32 | 0 | 0 |
+| dEQP-EGL | 1829 | 9 known | 1951 |
+| Skia's GMs on the GPU | 945 images in one round, no crash or hang | | |
+
+- **These are local runs, not a Khronos conformance submission.** The
+  case lists are AOSP's must-pass lists, the ones Android's CTS runs.
+- **How they run:** dEQP and `gles-test` go through the test build of
+  Mesa with these patches (musl, EGL's surfaceless platform; dEQP on a
+  256x256 pbuffer), started next to the running Android with
+  `scripts/host/gl-android.sh`. Android's own EGL platform and its window
+  surfaces are used by SurfaceFlinger and the apps, not by dEQP:
+  dEQP-EGL's 1951 unsupported cases are window-system features.
+- **The cases that neither pass nor fail** are warnings: 11 quality and 4
+  compatibility warnings in dEQP-GLES3, 4 quality warnings in dEQP-GLES2.
+- **The nine dEQP-EGL failures** (`tools/deqp/egl-known-failures.txt`) are
+  eight multisampled RGB565 pbuffer cases, an open driver bug, and one
+  pixmap error that belongs to the surfaceless test platform.
+- **Every `gles-test` suite passes** (`tools/gles/gles-test.c`, x-droid's
+  own tests).
+
+## Open (2026-12-07)
+
+What the driver does not do, gathered from the sections below and from
+`docs/GPU-DRIVER.md`:
+
+- **No Vulkan and no OpenGL ES 3.1.** Android's Vulkan stays SwiftShader
+  on the CPU, and Skia was run on its GL backend only
+  (`docs/ANDROID-GPU.md`).
+- **Multisampled RGB565 pbuffers** (2 and 4 samples) come out wrong: the
+  end-of-tile resolve averages the bytes the shader packed. A first fix
+  (`0117`) was withdrawn, because it broke 10-bit and sRGB multisampled
+  pbuffers and did not fix RGB565 (`docs/GPU-DRIVER.md` K4n).
+- **Frame rate under Android:** the last frame rate on record is about
+  43 frames per second while Settings scrolls (2026-11-25); 60 is not
+  confirmed (`docs/ANDROID-GPU.md`).
+- **Multisampled targets keep only their resolved image between passes**
+  ("Performance", "Not done").
+- **A render pass ends after 256K vertices' worth of vertex output.** The
+  next pass loads the target; there are no partial renders.
+- **GPU time per pass and per draw:** each draw loads its own state
+  programs and constants, and the kernel runs one render at a time
+  ("Performance", "Not done").
+- **Primitive restart** outside strips and with 8-bit indices is split on
+  the CPU. Indexed draws without restart do not use the hardware's index
+  lists.
+- **No scratch memory for render jobs:** a shader that would spill is
+  refused. No shader of Skia's GMs has spilled since `0063`.
+- **No reset reporting** (`GL_GUILTY_CONTEXT_RESET`). After a job of a
+  process hung the GPU, the kernel refuses that process's later jobs. The
+  kernel has no preemption between contexts (`docs/GPU-DRIVER.md` K4n).
+- **Compute** stayed at the first slice (`0020`): OpenCL kernels through
+  the test tool `xd-cl-run`, as synchronous jobs. There are no images and
+  no rusticl.
+- **Compressed textures** are st/mesa's decompress-on-upload fallback
+  (measured for S3TC and ETC1 on 2026-11-24; no patch has added a
+  compressed format since). iOS's texture words for ETC2, EAC and ASTC
+  are captured in part (`docs/G10-CAPTURES-SET4.md` section 9) and not
+  used.
+- **Window surfaces exist for Android only** (`0068`). The test builds
+  have no GBM platform.
+- **Limits that stay**, reported by dEQP as not supported: 8 samples (the
+  hardware has 2 and 4), separate depth and stencil buffers, multisampled
+  32-bit float targets, more than 16 vertex attributes, multiview.
+
+The sections below are the dated record, in the order the work was done.
+A "not yet" in them is what was true on that section's date. Where later
+work finished it, a note in brackets says so.
+
 ## Where the code lives
 
 - **Mesa tree:** LineageOS 23.2's `external/mesa` (Mesa 25.3.3, commit
-  `5a6bb76`), so the driver goes into the Android build as patches
-  (`android/patches/external/mesa/`). Development copy:
-  `.cache/mesa-lineage/src` (git, tag `base`).
+  `5a6bb76`), so the driver goes into the Android build as patches:
+  `mesa/patches`, which `scripts/build/build-lineage.sh` applies to
+  `external/mesa` when it is run with `GPU_STACK=xdroid`. Development
+  copy: `.cache/mesa-lineage/src` (git, tag `base`).
 - **New directories only:** `src/xdroid/` (compiler and shared code) and
   `src/gallium/drivers/xdroid/` (the gallium driver), hooked in through
-  Mesa's top-level build files (a `xdroid` gallium driver and tool choice).
-- **Kernel side:** our A11 driver (`kernel/`), with a kernel interface of
-  our own for this driver.
+  Mesa's top-level build files (a `xdroid` gallium driver and tool choice)
+  and, since `0024`, the loader's driver table. Two later patches change
+  shared Mesa code: `0099` (core Mesa, `texparam.c`) and `0116` (EGL,
+  `egl_dri2.c`).
+- **Kernel side:** the A11 driver `kernel/powervr-t8015`
+  (`docs/GPU-DRIVER.md`). It keeps mainline powervr's UAPI and adds the
+  A11's job submission.
 
 ## The compiler (`src/xdroid/compiler`)
 
@@ -40,6 +125,8 @@ NIR in, A11 machine code out:
 3. **Register allocation:** sources address 64 halves (32 full registers)
    without the long forms' extension bits; the first allocator stays below
    that. Uniforms are not ALU sources on the A11: moves into registers.
+   (Since `0007` up to 128 registers, since `0016` spilling to scratch
+   memory; no driver path provides that memory yet, see "Open".)
 4. **Scheduling and waits:** loads complete asynchronously (`wait`).
 5. **Packing:** the encoder (`tools/re/g10enc.py` is the reference, its
    round trip reproduces 97.8 % of Apple's ALU instructions byte-exactly).
@@ -92,6 +179,8 @@ pipelines match**, 27 with textures; fragment programs are now close to
 Apple's size (a texture sample: 38 bytes against 34). Not yet:
 the driver's side (the
 pipeline state for the varying layout, texture and sampler descriptors).
+(Done since: the varying table in `0028`, textures and samplers in `0037`,
+both below.)
 
 `0012` adds the last texture forms: compare with an offset or a level,
 gradients on 3D and cube textures, 3D offsets. **43 of 43 pipelines
@@ -142,7 +231,9 @@ stores against our 113).
 - Not yet: textures and images, shared memory, indirect dispatch, more
   than 128 bytes of arguments, asynchronous jobs and fences, rusticl's NIR
   (it lowers kernel inputs differently), loader integration (the DRM
-  driver name, EGL).
+  driver name, EGL). (Done since: the loader and EGL in `0024`. Renders
+  are queued with fences since `0070`; compute jobs stay synchronous. The
+  rest of this list is still open for compute.)
 
 **Rendering, first slice (2026-11-23, `0021`): clear and draw, on the
 phone.** `xd_draw.c`: a pass (a clear, then draws into colour buffer 0)
@@ -177,7 +268,8 @@ in C):
   blocks captured from iOS), textures and samplers, depth, blending,
   indexed and instanced draws, passes that keep the target's contents
   (the kernel's render job always clears), the GL/EGL frontend (st/mesa's
-  NIR: uniforms, vertex attributes) and the loader.
+  NIR: uniforms, vertex attributes) and the loader. (All done since:
+  `0023` to `0031` below, instancing in `0072` and `0115`.)
 
 **On the screen (2026-11-23, `0022`):** `resource_from_handle` imports a
 dma-buf with its pitch as a render target (PRIME on the powervr node, a
@@ -208,6 +300,7 @@ the cube with a 128x128 texture on the screen (`scripts/host/kernels/
 vtexcube.vert`), confirmed on the glass (quadrants, checker, border and
 diagonal in place on every face: the size fields hold beyond iOS's 4x4). Not yet: linear filtering and wrapping (the sampler
 words), mipmaps, other sizes and formats, more than one texture.
+(Done since: `0037`, "Textures" below.)
 
 **OpenGL ES 2.0, first slice (2026-11-23, `0024`): on the phone.** Mesa's
 GL stack (EGL on the surfaceless platform, GLES2, st/mesa, libgallium with
@@ -241,7 +334,10 @@ gles-phone.sh`):
 - Not yet: everything listed for the draw path above, plus uniforms over
   128 bytes with the vertex attributes (one uniform load), integer and
   normalized vertex formats, `glDrawArrays` from a first vertex other than
-  0, indexed draws, window surfaces (GBM/KMS) and Android.
+  0, indexed draws, window surfaces (GBM/KMS) and Android. (Done since:
+  vertex formats, first vertex and indexed draws in `0026`, uniforms in
+  `0027`, Android's window surfaces in `0068`. A GBM platform is still
+  not built.)
 
 **GL on the screen (2026-11-23, `0025`):** the screen advertises dma-buf
 import (`caps.dmabuf`), so EGL offers `EGL_EXT_image_dma_buf_import`;
@@ -255,7 +351,8 @@ cube (position and colour attributes, an MVP uniform, one varying, back
 faces culled) on the whole panel: **1125x2436 at 60 frames per second,
 2.2 ms per frame in GL**, plum background; confirmed on the glass (the
 right way up, all faces, back faces culled). Window surfaces of their own
-(GBM, Android's) are the next platform step.
+(GBM, Android's) are the next platform step. (Android's are done since
+`0068`, 2026-11-25: `docs/ANDROID-GPU.md`.)
 
 **GL vertex fetch (2026-11-23, `0026`):** vertex pulling in full. Push
 constants: a draw block (index buffer address, first vertex or index,
@@ -289,7 +386,8 @@ push constants, four loads), a 24-vec4 fragment one (three loads), both,
 highp, and a small mediump array, each with terms from every load that
 cancel only when each lands where it belongs: all **identical to the
 reference** cube. Still open: uniforms past 512 bytes and dynamically
-indexed uniform arrays (from memory, not uniform registers).
+indexed uniform arrays (from memory, not uniform registers). (Done since:
+`0043` below; 8 KiB of uniforms in `0098`, uniform buffers in `0071`.)
 
 **Several varyings (2026-11-23, `0028`):** the varying table decoded from
 iOS's `ProgramVaryingTable::updateVaryingTable` (`0x209ef3e3c`) and
@@ -331,6 +429,8 @@ the two interpolations differ by up to 82/255 there). OpenGL ES 2.0 has
 no flat varyings, so GL itself waits for an ES 3 context; the GL suite
 and the gallium renders are unchanged (all identical). Not yet: z read
 with varyings (its table entry), centroid and per-sample varyings.
+(Done since: z with varyings in `0043`, centroid varyings in `0079`, the
+ES 3.0 context in `0111`. Per-sample varyings are still open.)
 
 **Blending and depth (2026-11-23, `0030`):** as Orchard found on the A10,
 the GPU has no blender: Apple's compiler appends the blend to the fragment
@@ -356,7 +456,9 @@ one minus source alpha, one / one, a red-only colour mask and a constant
 colour matches the blend computed on the CPU in every pixel (worst
 0/255). Not yet: depth clears to values other than 1.0, a depth clear
 between draws, depth kept across passes (load/store), stencil, logic
-ops, the 16-bit tile read (packed, not exercised).
+ops, the 16-bit tile read (packed, not exercised). (Done since: depth
+clears and depth across passes in `0033`, stencil in `0034`, both below.
+Nothing later records logic ops.)
 
 **Blending inside control flow (2026-11-24, `0049`, `0050`):** Skia's
 shaders branch and SurfaceFlinger blends, so a tile read must work in
@@ -390,7 +492,8 @@ the pass, so the tile's depth survives them (the depth-tested cube with
 a `glTexSubImage2D` between its draws: one pass, identical). Depth still
 does not survive a pass that does end: loading and storing it (ZLS)
 needs an iOS capture of a depth load/store pass first (Orchard's A10
-notes: iOS's ZLS words alone left stores incomplete).
+notes: iOS's ZLS words alone left stores incomplete). (Done since: `0033`
+below.)
 
 **Buffers rewritten between draws (2026-11-23, `0032`):** a pass runs
 when it is flushed, reading vertex and index buffers at the addresses
@@ -491,7 +594,8 @@ and 2, into BGRA8 24x40 and into a cube face, each in one pass and in two
 cases in all, all as expected. The GL suite runs on the twiddled pbuffer,
 all identical. The full-screen demo frames are byte-identical to before.
 Drawing into 565, 4444 and 5551 textures is still refused, since their
-PBE and tile formats are not known yet.
+PBE and tile formats are not known yet. (Done the next day: `0039`
+below.)
 
 **Drawing into 565, 4444 and 5551 (2026-11-24, `0039`, kernel `0040`):**
 B5G6R5, A4B4G4R4 (GL's 4444), A1B5G5R5 (GL's 5551) and B5G5R5A1 are render
@@ -750,9 +854,14 @@ streams and USC words, `docs/GPU.md` "Stream formats"), shader setup
 (the preamble/state-load program, `docs/GPU.md`), draws, clears and blits,
 the tile buffer's background and end-of-tile programs, fences. OpenGL ES
 features as Android needs them (SurfaceFlinger's RenderEngine, Skia in
-apps), not the whole API at once.
+apps), not the whole API at once. (This paragraph is from 2026-11-23,
+before the graphics driver. All of it is done since: the sections above,
+fences in `0070`, the background and end-of-tile programs in `0091` and
+`0092`.)
 
-## Status
+## The compiler's first stages (2026-11-23)
+
+The state today is in the status at the top of this file.
 
 **Stage 1 started (2026-11-23):** `mesa/patches/0001` (the first slice:
 straight-line compute kernels, kernel arguments, the thread index, 64-bit
@@ -880,7 +989,9 @@ scripts/host/phone-session.sh run        # 86 kernels, 4 renders; report in logs
 
 Not covered until the driver: spilling (scratch memory; no test kernel
 spills since `0017`), textures beyond the lab's 4x4 RGBA8, the other
-render-target formats.
+render-target formats. (Done since, through the driver: textures in
+`0037` and `0075`, render-target formats in `0039`, `0062`, `0076` and
+`0092`. Scratch memory is still open.)
 
 **Result on the phone (2026-11-23):**
 
@@ -904,6 +1015,14 @@ render-target formats.
 Khronos's conformance tests, the ones Android's CTS runs, built for
 phase-1 Linux and run on the phone against the AOSP must-pass list
 (17165 cases).
+
+(Latest result, 2026-11-28, with the driver offering OpenGL ES 3.0: 17051
+pass, 0 fail, 110 not supported, 4 quality warnings; the six cube-map
+failures below are gone. See "OpenGL ES 3.0 without the override" and
+"The build with Mesa 0115/0116". The runs since 2026-11-26 are under
+Android, with `scripts/host/gl-android.sh` in place of `gles-phone.sh`.
+The same build and runner cover dEQP-GLES3 (`gles3-main.txt`) and
+dEQP-EGL (`egl-main.txt`).)
 - **Build:** `scripts/host/build-deqp-phone.sh` (VK-GL-CTS
   `opengl-es-cts-3.2.14.1`, surfaceless EGL target, aarch64 musl,
   linked against `build-mesa-phone.sh gl`; `tools/deqp/cts-gles-only.patch`
@@ -1039,7 +1158,7 @@ written out. `gles-test cube` draws the same through ours.
   Apple's sampler encoder drops `forceSeamsOnCubemapFiltering`, and
   iOS's own OpenGL ES never asks for it (`docs/GPU.md`). With ES 3, as
   Android's contexts are, dEQP expects seamless filtering and these
-  pass.
+  pass. (Confirmed on 2026-11-28: with `0111` the six pass.)
 - **Warnings, not failures:** line interpolation (2 QualityWarning) and
   flush_finish timing (2 CompatibilityWarning).
 - **"High precision not supported in fragment shaders"** in deqp's log
@@ -1169,12 +1288,40 @@ the implementation, or where our precision differs:
   tex) shows no stale texels.
 
 Not covered yet:
-- Skia's Graphite and Vulkan backends: this is Ganesh on GL only;
-- MSAA configs: the driver has no multisampling;
+- Skia's Graphite and Vulkan backends: this is Ganesh on GL only (still
+  so on 2026-12-07);
+- MSAA configs: the driver has no multisampling (done since: 2 and 4
+  samples in `0092`, `0105`, `0109` and `0110`; Skia's MSAA paths ran on
+  2026-11-28, see "OpenGL ES 3.0 without the override");
 - scratch memory, for programs that would still spill (iOS:
-  `AGXSpillBufferManager`).
+  `AGXSpillBufferManager`) (still open).
+
+(Latest Skia result, 2026-11-28: 945 GPU images in one round, in "The
+build with Mesa 0115/0116".)
 
 ## OpenGL ES 3.0: what is missing (2026-11-26)
+
+**All of this list is done (2026-11-28).** The driver offers OpenGL ES 3.0
+by itself since `0111`, and Android's build says so to apps (snowcastle
+`0017`). The list below is kept as the plan it was. What closed each
+item, with the record under "Progress":
+
+| item | closed by |
+| --- | --- |
+| 1 uniform buffers | `0071` |
+| 2 GLSL ES 3.00 | `0085` to `0087`, `0100`, `0101`; the feature levels and fragment-shader texture LOD in `0111` |
+| 3 primitive restart | `0074` on the CPU; the hardware's restart for strips with 16- and 32-bit indices in `0115` |
+| 4, 5 instancing and the draw command's instance count | `0072` as a draw per instance; the hardware's instance count in `0115` (`docs/G10-GLES3-FACTS.md` section 5) |
+| 6 texture formats | `0075`; 2D arrays and 3D textures in `0077`; depth cube maps, depth arrays and shadow samplers in `0078` |
+| 7 render target formats, four render targets | `0076`; eight colour buffers of every ES 3.0 format in `0088`, `0091`, `0092`, `0094` and `0095`, with kernel patch 0057 |
+| 8 occlusion queries | `0083`, with kernel patch 0056 |
+| later: transform feedback | `0079`, `0082` |
+| later: 4x MSAA | `0092`, `0105`, `0106`, `0109`, `0110`, with kernel patches 0057 and 0059 |
+
+The hardware facts the second group asked for are in
+`docs/G10-GLES3-FACTS.md`, `docs/G10-CAPTURES-SET4.md` and
+`docs/G10-TILE-STORES.md`. What is still open is in "Open" at the top of
+this file.
 
 Mesa offers an ES 3.0 context only when every feature in
 `compute_version_es2` (`src/mesa/main/version.c`) is there. On the phone
@@ -1232,12 +1379,14 @@ for it, Mesa's check does not).
   vec3/vec4 loads and per-load 64-bit addresses could not be spilled and
   ran large struct-array shaders out of registers.
 - `0072` instancing: a draw per instance for now (gl_InstanceID and the
-  per-instance attributes' rows in push constants).
+  per-instance attributes' rows in push constants). (Since `0115` the
+  hardware's instance count, "Performance" below.)
 - `0073` the register allocator scanned every value for the few pinned
   ones at each candidate register: large shaders took minutes, now
   seconds (simpleperf on the phone). Same registers chosen; the 92 offline
   equivalence tests pass.
-- `0074` primitive restart, split on the CPU.
+- `0074` primitive restart, split on the CPU. (Since `0115` the
+  hardware's restart in strips with 16- and 32-bit indices.)
 - dEQP-GLES2 with 0071-0074: 16702 pass, the six known cube-map failures,
   no regression.
 - On the phone with 0072/0074: dEQP-GLES3 instanced 45/45, draw
@@ -1247,7 +1396,8 @@ for it, Mesa's check does not).
 - `0076` rendering into the four-byte formats (sRGB, RGB10A2, integers):
   the shader packs the pixel the kernel's end of tile copies; every
   fbo.color / fragment_out case that runs passes (the rest NotSupported:
-  wider integer formats need a wider tile pixel in the kernel).
+  wider integer formats need a wider tile pixel in the kernel). (Done
+  since: `0092` with kernel patch 0057, fragment_out 520/520 below.)
 - `0077` 2D arrays and 3D textures: layers and slices each holding all
   their levels (texture.format.sized.2d_array 102/112, .3d 102/102,
   filtering.2d_array 222/222, filtering.3d 438/438, fbo.color.tex2darray
@@ -1268,6 +1418,7 @@ for it, Mesa's check does not).
   gl_FragDepth, which the compiler cannot do yet ("fragment output",
   FRAG_RESULT_DEPTH): the A11's depth output instruction has to come from
   iOS's compiler first (a Metal fragment function with [[depth(any)]]).
+  (Done since: `0081` and `0084` below.)
 - `0079` (2026-11-27) transform feedback, centroid varyings, 16 vertex
   attributes. No hardware support is needed: ES 3.0 captures only
   DrawArrays of points, lines and triangles, so vertex k of a draw is
@@ -1305,7 +1456,8 @@ for it, Mesa's check does not).
     shifts the locations; more than 8 varyings (the random cases); and
     occlusion queries. dEQP's state reset asks for `GL_ANY_SAMPLES_PASSED`
     after every capture case, gets GL_INVALID_ENUM and restarts the
-    process, so these runs take about 30 minutes.
+    process, so these runs take about 30 minutes. (All three done since:
+    `0082`, `0080` and `0083` below.)
 - `0080` (2026-11-27) 16 varyings (ES 3.0 asks for 15; was 8). Sixteen
   vec4 need vertex slots up to 68 and fragment slots up to 67, past the
   varying instructions' 6-bit slot fields. Apple's compiler on pipelines
@@ -1339,6 +1491,7 @@ for it, Mesa's check does not).
   the shader's, but the depth test seems to compare the interpolated
   depth: writing gl_FragCoord.z passes, constants fail. The state iOS sets
   for such pipelines is the next iOS capture (`ios-capture-set3.sh`).
+  (Done since: `0084` below.)
 - `0082` (2026-11-27) packed stream output. Without the cap st/mesa turned
   off xfb packing, and the linker copied each captured array element into
   an output of its own (`v_varA@1@-xfb`), which took a varying slot and
@@ -1381,7 +1534,9 @@ for it, Mesa's check does not).
 - **The whole dEQP-GLES3 main list** (2026-11-28, 0080-0084, 44768 cases,
   one dEQP process per crash: **11.6 minutes**): **40291 pass**, 2870 fail,
   1588 not supported, 18 quality warnings, 1 crash
-  (negative_api.vertex_array.vertex_attrib_pointer). The failures by cause:
+  (negative_api.vertex_array.vertex_attrib_pointer). (This was the first
+  full run. The last one, the same day, has 44570 pass and 0 fail: "The
+  build with Mesa 0115/0116" below.) The failures by cause:
   - render targets the driver cannot make: dEQP's shader executor writes
     each result into its own 32-bit integer target (R32UI to RGBA32UI,
     several at once), so builtin_functions (1248, among them all of
@@ -1421,7 +1576,9 @@ for it, Mesa's check does not).
   each sample's own values are not kept between passes), separate stencil.
   `XD_DEBUG=noclient` keeps today's path, `allclient` forces the new one;
   `XD_EOT_K`, `XD_EOT_RESOLVE_K` and `XD_DEBUG=eot-r0` try the end-of-tile
-  store's open fields.
+  store's open fields. (All of these ran on the GPU the same day: the
+  next item. Still open from this list: each sample's own values between
+  passes.)
 - **On the GPU (2026-11-28, kernel 0057, Mesa `0093`-`0110`):** a full
   dEQP-GLES3 run gave 44539 pass, 23 fail, 0 crash, 191 not supported, 11
   quality warnings (against 41570 / 1981 / 162 / 203 / 848 on the first
@@ -1647,7 +1804,8 @@ cases: 0 fail; gles-test's suites the same as with `0114` except
 integer average rounds where the float one carried an error) and an
 uninitialized texture `rtformats` reads after a refused upload (reused
 memory). The full no-override set (`allnative.sh`'s suites, the same
-test module):
+test module; that script was a local helper and is not in the
+repository):
 
 | suite | pass | fail | crash | not supported | warnings |
 | --- | --- | --- | --- | --- | --- |
@@ -1666,7 +1824,7 @@ multisample cases in the 4x config were not supported in this boot with
 module), so they are not compared; the fbo-based multisample, fbo.msaa
 and fbo.blit cases (775) all pass.
 
-**Not done:**
+**Not done** (all four still open on 2026-12-07):
 
 - Multisampled targets still keep only their resolved image between
   passes. iOS stores the samples with end-of-tile state word bit 18 into a
@@ -1684,8 +1842,14 @@ and fbo.blit cases (775) all pass.
 
 ## Stages, each checked on the phone
 
+All four stages are done (2026-11-28); what goes beyond them is in "Open"
+at the top of this file.
+
 1. **Compiler, offline:** compute shaders through `xd_compile`, compared
-   with Apple's output.
+   with Apple's output. **Done (2026-11-23), and extended with the later
+   features:** the equivalence tests (`tools/re/g10test.py`, 92 kernels
+   with `0073`) and the render pipelines (`tools/re/g10gfx.py`, 55 with
+   `0080`) match Apple's programs in the emulator.
 2. **Compute on the phone** (phase-1 Linux, kexec loop): the kernel
    interface's buffers, VMs and compute submits on our driver; a compiled
    shader writes memory. **Done (2026-11-23):** all 86 test kernels from
@@ -1696,13 +1860,24 @@ and fbo.blit cases (775) all pass.
 3. **Rendering:** a triangle, then the cube, through OpenGL ES on the
    display driver (phase-1 Linux). **Started (2026-11-23):** the lab's
    triangles and cube through the gallium driver, pixel-identical to
-   Apple's (`0021`); OpenGL ES itself is next.
+   Apple's (`0021`); OpenGL ES itself is next. **Done:** OpenGL ES 2.0 on
+   2026-11-24 (every limit met, dEQP-GLES2 from 2026-11-25), OpenGL ES 3.0
+   on 2026-11-28 (the sections above).
 4. **Android:** the driver in the LineageOS build (`TARGET_GRAPHICS :=
    mesa` with our gallium driver), the GPU driver in the Android kernel,
    buffers shared with the display through PRIME (minigbm,
-   drm_hwcomposer).
+   drm_hwcomposer). **Done (2026-11-25, OpenGL ES 3.0 in the build on
+   2026-11-28):** `GPU_STACK=xdroid scripts/build/build-lineage.sh`;
+   SurfaceFlinger's RenderEngine and HWUI render on the GPU
+   (`docs/ANDROID-GPU.md`). The device configuration sets
+   `TARGET_GRAPHICS_EGL := mesa` and `BOARD_MESA3D_GALLIUM_DRIVERS :=
+   xdroid` (snowcastle patch 0005).
 
 ## Build on the Mac
 
-Homebrew's LLVM 23, meson, ninja, pkg-config, glslang (GLSL -> SPIR-V for
-the test tool), and a Python 3.12 venv with mako (`.cache/mesa/venv`).
+Homebrew's LLVM (23 when this was written), spirv-llvm-translator, meson,
+ninja, pkg-config, glslang (GLSL -> SPIR-V for the test tool), and a
+Python 3.12 venv with mako. `scripts/host/build-mesa-mac.sh` checks for
+the tools and makes the venv as `.cache/mesa-venv`. The phone builds
+(`scripts/host/build-mesa-phone.sh`), the tests and how to run them are
+in `mesa/README.md`.

@@ -1,12 +1,65 @@
 # GPU (phase 4)
 
-**Status (2026-11-18): phase 2 done, the GPU coprocessor's firmware boots and answers over RTKit (experiment 2); its GPU endpoints start and the Fender powers the GPU core, whose registers answer (experiment 3). Phase 3 (init data): **the firmware accepts our init data, handles doorbells and programs the GPU's MMU with our page-table root** (lab sessions 3-4, layout in `scripts/host/gpu-lab.py`); **a first command completes through the whole submission path** (lab session 5, `gpu-lab.py try --job wait0`); **a compute command runs its full life cycle: scheduled, microsequence executed, retired, completion stamp written, event posted to the host** (session 11, `XD_Q20=2 XD_Q38=1 gpu-lab.py try --job compute2`); **and the GPU core runs Apple-compiled Metal compute kernels: 4000 threads in 16 threadgroups, all results correct** (session 13, `XD_SHADER=kernel XD_THREADS=4000 XD_GROUP=250 gpu-lab.py try --job dispatch`).** This is a
-long project: no Linux driver for the A11 GPU exists anywhere, and the
-furthest anyone has got is the step this plan starts with.
+**Status (2026-12-07):** this file is the record of the GPU bring-up through
+the Python lab (`scripts/host/gpu-lab.py`): the A11 GPU's hardware and
+firmware protocol as it was worked out on the phone between 2026-11-16 and
+2026-11-22, from powering the GPU's coprocessor to a rotating cube on the
+panel (with notes on iOS's formats added until 2026-11-25). The kernel
+driver now implements this protocol, so the lab is no longer needed to use
+the GPU. Today x-droid has a kernel driver for the A11's GPU
+(`kernel/powervr-t8015`), a KMS display driver with page flips at vblank,
+and its own Mesa driver with OpenGL ES 3.0 (on the phone, 2026-11-28:
+dEQP-GLES3 44570 pass, 0 fail; dEQP-GLES2 17051 pass, 0 fail). Android's
+SurfaceFlinger and apps render on the GPU since 2026-11-25. Open: the frame
+rate (Settings scrolled at about 43 fps on 2026-11-25, not 60), Vulkan,
+OpenGL ES 3.1, and preemption between GPU contexts.
 
-Today Android draws everything on the CPU (SwiftShader behind ANGLE), so the
-UI is slow even with the foreground on the fast cores. The goal is a GPU
-driver that Android can render with.
+Where the later work is written down:
+
+| Work | Where |
+| --- | --- |
+| Summary of the whole GPU work | `README.md`, "The GPU" |
+| Kernel driver (milestones K1, K2, K4) and display driver (K3) | [GPU-DRIVER.md](GPU-DRIVER.md); patch by patch in `kernel/phase1-patches/README.md` |
+| The shader instruction set | [G10-ISA.md](G10-ISA.md) |
+| Mesa driver and compiler, dEQP and Skia results | [MESA-G10.md](MESA-G10.md) |
+| More of iOS's formats, read for OpenGL ES 3.0 | [G10-GLES3-FACTS.md](G10-GLES3-FACTS.md), [G10-TILE-STORES.md](G10-TILE-STORES.md), [G10-CAPTURES-SET4.md](G10-CAPTURES-SET4.md) |
+| Android on the GPU | [ANDROID-GPU.md](ANDROID-GPU.md) |
+| GPU power-down when idle, thermal limits | [POWER.md](POWER.md) |
+
+What the lab reached, in the order of the sections below:
+
+- 2026-11-17: the GPU coprocessor's firmware boots and answers over RTKit
+  (experiment 2).
+- 2026-11-18: its GPU endpoints start and the Fender powers the GPU core
+  (experiment 3); the firmware accepts our init data, handles doorbells and
+  programs the GPU's MMU with our page-table root (lab sessions 3-4); a
+  first command completes through the whole submission path (session 5);
+  a compute command runs its full life cycle (session 11).
+- 2026-11-19: the GPU core runs a shader (session 12), then Apple-compiled
+  Metal compute kernels, 4000 threads in 16 threadgroups, all results
+  correct (session 13).
+- 2026-11-20: the tiler (TA) completes a pass, then every run.
+- 2026-11-21: the first GPU-drawn image on the screen (a compute kernel);
+  the 3D pass completes; the first triangle through the tiler and the 3D
+  pipeline, in full colour.
+- 2026-11-22: renders over the whole panel, geometry from a vertex buffer,
+  per-vertex colours and textures, clears without geometry, a rotating
+  cube at 60 fps.
+
+This is a lab notebook: the sections are dated and stand as they were
+written, and a later section overrides an earlier one. Notes in brackets
+that say "settled since", "done" or "corrected" with a pointer were added
+on 2026-12-07 where later work answered an open point.
+
+When this work started (2026-11-16), no Linux driver for the A11 GPU
+existed anywhere, and the furthest anyone had got was the step this plan
+starts with: powering the GPU's coprocessor.
+
+Android drew everything on the CPU then (SwiftShader behind ANGLE), so the
+UI was slow even with the foreground on the fast cores. The goal was a GPU
+driver that Android can render with. It was met on 2026-11-25
+([ANDROID-GPU.md](ANDROID-GPU.md), stage 3); a build without
+`GPU_STACK=xdroid` still draws on the CPU.
 
 ## What we build on
 
@@ -15,18 +68,30 @@ driver that Android can render with.
 | [OrchardLinux](https://github.com/OrchardLinux/gpu) | **Working A10 GPU** ("G9P"): kernel driver `drivers/gpu/drm/imagination/pvr_apple*.c` (already in our pinned kernel tree), Mesa fork, Hyprland at 60 fps via Zink | The template for the kernel side |
 | [iPhOmarchy](https://github.com/ryzensnyper/iPhOmarchy/tree/main/GPU-WIP) | A11 GPU research on the iPhone 8 Plus (same chip, T8015): the GPU is **G10P**, the next generation of the A10's. Same Fender power block, firmware on a similar coprocessor ("gfx-kf"). Offline: firmware extracted, init-data layout and runtime size derived, shader instruction lengths solved. On hardware: ~150 boots, stuck at powering the coprocessor | Their findings and addresses; their open problem is our phase 1 |
 
+The table is as written at the start (2026-11-16). What came of it:
+
+- iPhOmarchy's open problem needed no power work: their dark mailbox came
+  from the A10's mailbox layout (experiment 2, 2026-11-17).
+- The A11 kernel driver follows the shape of Orchard's A10 driver
+  (GPU-DRIVER.md, "Shape"). Orchard's `pvr_apple*.c` is in the Android
+  kernel's tree (OrchardLinux's), not in the phase 1 kernel (Hoolock) the
+  lab ran on; x-droid's driver is its own module, `powervr-t8015`
+  (ANDROID-GPU.md).
+- The Mesa side is x-droid's own driver, not Orchard's Mesa fork
+  (MESA-G10.md, decision of 2026-11-23).
+
 ## Phases
 
 Each phase ends with something checkable on the phone.
 
-| Phase | Goal | Done when |
-| --- | --- | --- |
-| 0 | Tooling | `regread`, `gfx-power`, `gpu-probe` in the phase 1 ramdisk; `pmp-patch.py` |
-| 1 | **Power** the GPU's coprocessor (done: only the GFX domain was needed) | Fender `+0x1008`/`+0x1020` read non-zero; the coprocessor's mailbox registers answer |
-| 2 | Boot the GPU firmware (**done 2026-11-17**) | RTKit HELLO from the GFX coprocessor (`pvr_apple` with iPhOmarchy's G10P additions; firmware from the phone's kernelcache, `AGXFirmwareKextG10PRTBuddy`) |
-| 3 | Kernel driver | Firmware initialised with the G10P layout; a first job completes (the A10 compute path as template) |
-| 4 | Shader compiler and driver | Our own Mesa driver for the A11 (`docs/MESA-G10.md`): the instruction set is decoded (`docs/G10-ISA.md`). The largest piece by far |
-| 5 | Android | Mesa in the Android build, buffers shared with the display, SurfaceFlinger and apps on the GPU |
+| Phase | Goal | Done when | State (2026-12-07) |
+| --- | --- | --- | --- |
+| 0 | Tooling | `regread`, `gfx-power`, `gpu-probe` in the phase 1 ramdisk; `pmp-patch.py` | **Done 2026-11-16** |
+| 1 | **Power** the GPU's coprocessor (done: only the GFX domain was needed) | Fender `+0x1008`/`+0x1020` read non-zero; the coprocessor's mailbox registers answer | **Done 2026-11-17.** The test changed: with the GFX domain on, the coprocessor's registers and mailbox answer ("How iOS starts the GPU coprocessor"); the Fender takes a power state once the firmware runs (experiment 3, 2026-11-18) |
+| 2 | Boot the GPU firmware (**done 2026-11-17**) | RTKit HELLO from the GFX coprocessor (`pvr_apple` with iPhOmarchy's G10P additions; firmware from the phone's kernelcache, `AGXFirmwareKextG10PRTBuddy`) | **Done 2026-11-17** (experiment 2), with our own test driver `xdroid-gfx-kf.c` instead of `pvr_apple`, and the firmware from the pinned iOS 16.7.16 kernelcache |
+| 3 | Kernel driver | Firmware initialised with the G10P layout; a first job completes (the A10 compute path as template) | **Done.** In the lab: init accepted and a first command completed on 2026-11-18 (lab sessions 3 and 5). As a kernel driver: milestones K1-K4 on the phone, 2026-11-22 and 2026-11-23, extended until 2026-11-28 (GPU-DRIVER.md) |
+| 4 | Shader compiler and driver | Our own Mesa driver for the A11 (`docs/MESA-G10.md`): the instruction set is decoded (`docs/G10-ISA.md`). The largest piece by far | **Done.** OpenGL ES 2.0 on the phone 2026-11-23, OpenGL ES 3.0 on 2026-11-28 (MESA-G10.md). Not done: Vulkan, OpenGL ES 3.1 |
+| 5 | Android | Mesa in the Android build, buffers shared with the display, SurfaceFlinger and apps on the GPU | **Done 2026-11-25** (ANDROID-GPU.md, stage 3); OpenGL ES 3.0 in the build since 2026-11-28. Open: the frame rate |
 
 ## How we work
 
@@ -47,7 +112,14 @@ the moment of any crash, which iPhOmarchy does not have.
   experiments; `console.py attach` to type yourself.
 - The phase 1 kernel is Hoolock 7.2. It has the PMP driver and `/dev/mem`,
   enough for phase 1. Phase 2 needs Orchard's tree (with `pvr_apple`) in
-  this path.
+  this path. (Settled 2026-11-17: it did not. Our own test driver on this
+  kernel booted the firmware, experiment 2; the lab and the first kernel
+  driver all ran on this kernel with `kernel/phase1-patches`.)
+- Later additions (GPU-DRIVER.md, "kexec instead of DFU", 2026-11-22): the
+  kernel builds on the Mac too (`scripts/host/build-kernel-mac.sh`), and a
+  running Linux starts the next kernel itself (`scripts/host/kexec.sh`), so
+  a kernel change no longer needs the DFU buttons. Since 2026-11-25 the
+  kernel driver also runs under Android (ANDROID-GPU.md).
 
 Rules:
 
@@ -59,7 +131,10 @@ Rules:
   can stop the bus and crash the kernel; `gpu-probe` avoids that.
 - The only write tool is `gfx-power`, and it writes one fixed register (the
   GFX domain's power state), the way the kernel's PMGR driver does. There is
-  no general register write tool.
+  no general register write tool. (True until 2026-11-18. The lab interface
+  then wrote the firmware's window and heap and sent messages, see "The
+  lab", and `tools/peek` from 2026-11-19 reads and writes physical memory
+  through `/dev/mem`, see session 12.)
 
 ## The phase 1 problem
 
@@ -314,7 +389,8 @@ mailbox are alive. Nothing here looks gated or unpowered.
   (re-applied when they change); `kernel/d221.config` enables the driver.
 - Verified: the patch applies to the pinned Hoolock files; the RTKit
   callbacks and the counter helper match the Hoolock 7.2 headers. Not
-  compiled yet (no Linux toolchain on the Mac).
+  compiled yet (no Linux toolchain on the Mac). (Compiled and booted on
+  2026-11-17: the result follows.)
 
 **Result (2026-11-17, kernel `7.2.0-gaf189abb84c2` with the patch, Apple's
 PMP firmware, `xdroid_gfx_kf.enable=1`): the GPU coprocessor boots.**
@@ -335,6 +411,8 @@ window). After 20 s: no crash, the mailbox control words read `0x00026601`
 (traffic, like the PMP's), the GFX domain is on and held by the driver. The
 Fender power state stays 0: the GPU core only powers up once the firmware is
 initialised and asked to (phase 3).
+(Experiment 3, next: the running firmware is enough, before any init
+data; the host asks the Fender for the power state.)
 
 So none of the PMP work was needed: the GFX power domain from the main CPU,
 the V4 mailbox at coprocessor + `0x8000`, and the A10's window and run bit
@@ -382,7 +460,7 @@ gfx-kf: rgx+0x10: 00000000 00000000 000007e1 00000000
   with `regread 0x204000000 <n>` after checking `regread 0x204d01000 1` is 1.
 
 Next (phase 3 proper): the G10P init data sent on endpoint `0x20`, then a
-first job.
+first job. (Done 2026-11-18: lab sessions 3 and 5 below.)
 
 ## Phase 3: the init data
 
@@ -481,6 +559,10 @@ driver's probe fails with -12 and `/sys/kernel/debug/gfx-kf` is missing.
 Next: find what `0x2eacc` state 1 waits for (a settings tag the host is
 expected to fill, a register, or the AP's timebase), make it pass, then
 resend init.
+(Answered in sessions 2 and 3: `0x2eacc` state 1 is the firmware's RTKit
+bring-up and it returns; the main task was already waiting for the init
+message. The message was taken, but RAM snapshots miss the firmware's
+recent writes, and the firmware never came back from mapping a 4 MiB heap.)
 
 ### Lab session 2 (2026-11-18): the firmware's state is not all in the window
 
@@ -568,6 +650,11 @@ Next: what the host is told (the A10 polls a ready flag), the GPU MMU root
 (`P+0x162c`/`+0x1630`, copied to firmware `0x327e0` after init), the I/O
 table entries we only guessed (RGX at entry 3 got no VA), then the queues
 for a first job.
+(The MMU root and the queues: sessions 4 and 5. What the host is told: the
+word T `+0xb188` above; the kernel driver waits for it after the init
+message, `HEAP_T_INIT_DONE` in `kernel/powervr-t8015/pvr_apple.c`. The
+kernel's layout keeps RGX at entry 3, `GFX_IO_RGX` in
+`kernel/gfx/xdroid-gfx-layout.h`.)
 
 ### Lab session 4 (2026-11-18): doorbell, GPU MMU root, work rings
 
@@ -610,6 +697,8 @@ gpu-lab.py try --poke "heap 0x32020 0x1" --poke "heap 0x33004 VA+0x80000" \
 Next: where the scheduler finds that object (tables at fw `0x69538`), then
 the queue's command ring and a command that completes without touching the
 hardware (the A10 has such a "skip" job), which proves the submission path.
+(Done in session 5: a command binds the slot, and the type-4 stamp wait
+completes without the hardware.)
 
 ### Lab session 5 (2026-11-18): the first command completes
 
@@ -658,6 +747,8 @@ a microsequence of StartCompute/WaitIRQ/FinalizeCompute/End) with a GPU
 program that only halts, and a completion stamp the host can read. That
 needs the GPU page tables (context 0 root at `heap + 0x100000`) to map the
 command data.
+(Done: the command in sessions 6-11, the page tables and the shader in
+sessions 12 and 13, 2026-11-19.)
 
 ### Lab session 6 (2026-11-18): compute command, and a wedged Fender
 
@@ -673,6 +764,9 @@ command data.
   rebinds; the PMP's GPU gates (`0x235280000`, `+8`) still read on
   (`0x1f0000ff`). Only a phone reboot clears it. `rebind` now requests
   Fender state 0 through the firmware before unbinding.
+  (The kernel driver keeps to this: it asks for Fender state 0 before the
+  domain may go off, and keeps the domain on if the state is not reached.
+  GPU-DRIVER.md K4m, POWER.md "GPU idle power".)
 
 Next after the reboot: `try --job compute0` with the core powered, then
 follow the compute command's fields as before.
@@ -724,6 +818,7 @@ Compute command (type 3, zeroed, `try --job compute0`/`compute-ringN`):
 Next: read `0x210a0` for how a data master and its ring are chosen (group
 `g` vs ring within the group vs an entry/queue field), then put the compute
 command where the compute handler (`0x28fc` or `0x73e2`) gets it.
+(Done in session 8.)
 
 ### Lab session 8 (2026-11-18): the compute data master
 
@@ -767,6 +862,7 @@ Next: what moves a pre-processed compute command to execution (the callers
 of `0xd694`), then the SKU command set (which ops start the CDM, wait for
 its interrupt, write the completion stamp). iOS's AGXG10P builds these
 programs, so its code is the reference for the op encodings.
+(Done in sessions 9-11; iOS's programs are in "iOS's own SKU programs".)
 
 ### Lab session 9 (2026-11-18): from pre-processing to the kick
 
@@ -807,6 +903,7 @@ Execution path for a pre-processed command, mapped with probes
 
 Next: why `0x13ac0` rejects the slot (its exits), then the first SKU
 command.
+(Done in session 10.)
 
 ### Lab session 10 (2026-11-18): the firmware runs our microsequence
 
@@ -828,6 +925,8 @@ command type 2"), as it should for op 2. The fetch loop advances by
 
 Next: the SKU command set (op handlers from the table at `0xda62`), an End
 op, and the ops that start the compute unit and wait for it.
+(Done in session 11. The end of program iOS uses is op `0x18`: "iOS's own
+SKU programs".)
 
 ### Lab session 11 (2026-11-18): a full compute command life cycle
 
@@ -874,6 +973,9 @@ Next: the compute start op (one of 34-42; the A10's StartCompute takes CDM
 register arguments, a context state and a PDS halt program), GPU page
 tables for the command data, and a halt-only shader. iOS's AGXG10P is the
 reference for the op layouts.
+(Done: the start op is op 41, "The compute start in the firmware and in
+iOS's user-space driver"; page tables and the shader in session 12,
+2026-11-19.)
 
 ### Where this stands, and what is left (2026-11-18)
 
@@ -889,6 +991,9 @@ The SKU programs for TA/3D/CL starts are most likely written by iOS's
 **user-space** Metal driver, not by the kernel (the kernel extension
 contains no such op words): their layouts are in the dyld shared cache of
 the root filesystem, which `scripts/host/ios-files.py` does not fetch yet.
+(Wrong, corrected the same day: the kernel driver writes them, see "iOS's
+own SKU programs" below. `scripts/host/ios-dyld.py` fetches the shared
+cache.)
 
 What is done: the GPU coprocessor boots, the firmware accepts our init
 data, programs the GPU MMU with our root, and runs a compute command's
@@ -898,21 +1003,40 @@ What is left before anything is drawn, roughly in order:
 
 1. The CL start op and the CDM registers it programs (from the firmware's
    op handlers 34-42, ideally with iOS's user-space driver as reference).
+   **Done 2026-11-19:** op 41, "The compute start in the firmware and in
+   iOS's user-space driver" and session 12.
 2. GPU page tables (the format behind `+0x17038`; likely ARM64-style as on
    M1's UAT, to be tested).
+   **Done 2026-11-19** (session 12). Not ARM64-style: three levels with
+   16 KiB pages, the format of mainline's PowerVR driver (GPU-DRIVER.md,
+   K2 "Design").
 3. A shader in the G10 instruction set that only stops, then one that
    writes memory: the first proof the GPU core executes anything. The G10
    ISA is an ancestor of the G13 ISA Asahi documented; iPhOmarchy solved
    its instruction lengths offline.
+   **Done 2026-11-19** (session 12 on the phone). The instruction set was
+   decoded on 2026-11-23 ([G10-ISA.md](G10-ISA.md)); the instructions are
+   not a uniform 6 bytes, as iPhOmarchy's notes had it.
 4. Rendering: TA (tiler) and 3D data masters, parameter buffers, vertex
    and fragment shaders: much more register state than compute.
+   **Done 2026-11-20 to 2026-11-22** (session 13 and everything after it).
 5. A real driver stack for Android: kernel DRM driver, Mesa driver with a
    G10 compiler (Asahi's AGX compiler is the closest starting point),
    gralloc/EGL/Vulkan integration.
+   **Done, except Vulkan:** the kernel driver (GPU-DRIVER.md, from
+   2026-11-22); a Mesa driver with x-droid's own compiler, which takes no
+   code from Asahi's (MESA-G10.md, 2026-11-23 to 2026-11-28); Android
+   through minigbm, drm_hwcomposer and Mesa's Android EGL platform
+   (ANDROID-GPU.md, 2026-11-25).
 
 Unlike Asahi on M1 (which traced macOS under its m1n1 hypervisor), we
 cannot watch iOS drive this GPU, so every field is found by experiment or
 static reading.
+(Since then two more sources. From 2026-11-20: memory dumps of iOS's own
+Metal driver at work on the jailbroken phone, "Capturing iOS's own render
+pass". On 2026-11-28: iOS's finished firmware commands read from kernel
+memory, G10-CAPTURES-SET4.md "Kernel reads". There is still no trace of
+iOS's register writes.)
 
 ### iOS's own SKU programs (2026-11-18)
 
@@ -947,6 +1071,10 @@ Next: the firmware's op-41 handler (`0xed3a`) for the CDM registers it
 writes from these fields, and the kernel code that fills the firmware
 command (`cmd+0x04`, `+0x10`, `+0x1f0`, `+0x27c`) from user space's
 `AGXComputeCommandRec`.
+(The op-41 handler: next section and session 12. How iOS's kernel fills
+the command from `AGXComputeCommandRec` is not recorded here; the lab's own
+command with the fields op 41 reads was enough, and the kernel driver
+builds the same one, `gfx_compute_init()`.)
 
 ### The compute start in the firmware and in iOS's user-space driver
 
@@ -978,6 +1106,8 @@ commands, then launches; a 4-byte token `0xc0000160` follows each launch
 Next: the state-load and launch token layouts (`emitUscStateLoad`,
 `performEnqueueKernel`), a minimal control stream, and a G10 shader that
 only stops (from `AGXCompilerCore`'s encoder).
+(Done: "The state load is a preamble shader", "The CDM control stream"
+and sessions 12 and 13.)
 
 ### How a compute dispatch is put together, and the plan to the first shader
 
@@ -1009,6 +1139,10 @@ Plan:
 4. GPU page tables to place the shader and the stream in GPU memory.
 5. Run it on the phone: the marker in memory = the GPU core executed code.
 
+(Done 2026-11-19. Steps 1 to 4 are the next sections. Step 5 ran with a
+hand-assembled store shader (session 12) and then with kernels from Apple's
+offline compiler (session 13), not with the progress-marker kernel.)
+
 ### Apple's precompiled G10 kernels (`ds.g10p`)
 
 `scripts/host/ios-dyld.py fetch-os` / `extract-os` take the main OS image
@@ -1032,6 +1166,8 @@ in Asahi's notes on the M1 (G13) instruction set, so the G10 encoding is
 related to the documented one, not to the A10's PowerVR. Likely reading of
 the progress marker: set a register to 1, store it to an address taken
 from uniform registers, wait, stop: the first test kernel.
+(G10-ISA.md, "Disassembler", decodes it as `mov_imm r0l, 0x1;
+device_store ...; stop`: the store is 8 bytes and there is no wait.)
 
 ### Apple's compiler for the A11 GPU, on the Mac
 
@@ -1047,6 +1183,8 @@ same `__GPU_METADATA`/`__GPU_LD_MD`/`__GPU_ARCH_LD_MD` FlatBuffers,
 `agc.main` entry). `metal-objdump` has no instruction printer for it, but
 compiling variations and diffing gives the instruction set (the method
 Asahi used on M1).
+(Done 2026-11-23: [G10-ISA.md](G10-ISA.md), with a disassembler,
+`tools/re/g10dis.py`.)
 
 First results:
 
@@ -1061,6 +1199,10 @@ out[tid] = 0x600dc0de + tid:      e2 06 10 04  d2 00 de c0 0d 60  0e 10 86 c0 15
 `52` loads a 32-bit immediate (6 bytes), `12 xx yy zz` looks like a 16-bit
 immediate load, `45` is the device store (address from uniform registers),
 `08 01` stops.
+(Confirmed and completed by G10-ISA.md, "Lengths", 2026-11-23: `12` is the
+16-bit immediate load, 4 bytes; the device store `45` is 8 bytes, so the
+`12 00` and `10 00` set apart after the stores above are the stores' last
+two bytes.)
 
 ### Where the state load comes from
 
@@ -1084,8 +1226,8 @@ What is in hand for the first dispatch:
 | firmware init, queues, scheduler, SKU programs | working (sessions 3-11) |
 | compute start (op 41, CDM registers) | known from firmware and kernel driver |
 | shader machine code | Apple's compiler, on the Mac (`g10-compile.py`) |
-| state load (ESL) | builder located (`ProgramVariantESLState`), not decoded |
-| CDM control stream | builder located (`performEnqueueKernel`), partly read |
+| state load (ESL) | builder located (`ProgramVariantESLState`), not decoded then; decoded and working since session 13 (2026-11-19) |
+| CDM control stream | builder located (`performEnqueueKernel`), partly read then; decoded ("The CDM control stream") and working since session 12 (2026-11-19) |
 | GPU page tables | decoded and working (session 12): three levels, 16 KiB pages |
 
 ### The state load is a preamble shader
@@ -1111,6 +1253,9 @@ uniforms (buffer addresses and so on) from memory into uniform registers
 and then jumps to the compiled kernel, which reads its buffer address from
 those uniforms (the store `45 01 00 09 00 c0`). This is the scheme Asahi
 calls the preamble on M1.
+(Corrected in session 13: the main shader is started per thread by the
+state program's start word. `38 00` + `40 c0 ...` is a wait and a plain
+branch inside the state program.)
 
 ### The CDM control stream
 
@@ -1156,7 +1301,10 @@ firmware's op 41 points the CDM at the stream (`GPU+0x14020`).
 
 16 KiB pages, 40-bit VAs. The leaf's bit 1 is a permission from the
 mapping's flags (set when flag bit 2 is clear: most likely read-only;
-untested), bit 62 is set for the kernel's own regions. The config block
+untested), bit 62 is set for the kernel's own regions. (This is the
+page-table format of mainline's PowerVR driver, where leaf bit 1 is the
+read-only bit, `ROGUE_MMUCTRL_PT_DATA_READ_ONLY`, and bit 62 the
+parameter-manager protect bit: GPU-DRIVER.md, K2 "Design".) The config block
 (`gpu-lab.py gart_config_g10()`): page size `0x4000`, shift 14, 3 levels,
 then per level {entry size, low bits, OA shift, VA shift, entries, page
 size, valid = 1, OA mask, VA mask}; the firmware reads `+0x24` (page size),
@@ -1199,6 +1347,9 @@ an element offset in its high nibble, `FF` bit 3 = address in uniforms,
 else in GPRs; `c4` for 64 bits); `12 00` waits for it; `08 01` stops.
 `out[0] = x` compiles to `52 00 x` + `45 01 00 09 00 c0` (address in `u0:u1`,
 the buffer argument the preamble loads).
+(Corrected 2026-11-23, G10-ISA.md "Lengths": the device store is 8 bytes
+long, so `12 00` is its last two bytes, not a wait. The wait instruction
+is `38`.)
 
 **Launch header for a trivial shader** (`ComputeProgramVariant` ctor):
 word 0 = 3 (no shared memory, uniforms or textures), word 1 = offset |
@@ -1258,6 +1409,7 @@ console with `scripts/host/push-file.py tools/peek/peek /tmp/peek`
 Next: real compiled kernels (the preamble's uniform load and the jump to
 the main shader, `38 00` + `40 c0 ...`), threadgroups larger than one
 thread, then the TA/3D data masters for rendering.
+(Done in session 13 and the sections after it.)
 
 ### Session 13 (2026-11-19): Apple-compiled kernels, thousands of threads
 
@@ -1309,10 +1461,18 @@ thread_position_in_threadgroup, `a2 RR 33 00` thread_index_in_simdgroup,
 threadgroup_position_in_grid, `c2 RR UU 00` move from uniform, `92 RR
 imm16` 16-bit immediate, `0e ...` integer add (with shift), `45 ...`
 device store, `12 00` wait, `08 01` stop.
+(The whole instruction set, with lengths and fields, is in
+[G10-ISA.md](G10-ISA.md) since 2026-11-23. There `12 00` is the end of the
+8-byte store, and the wait is `38`.)
 
 Next: the uniform layout iOS gives a compiled kernel beyond buffer 0 (the
 argument table, from the compiler's metadata), threadgroup memory (launch
 header bits 3:0), then the render data masters.
+(Since: Apple's compiled kernels read buffer i's address from uniforms 2i
+and 2i + 1 (G10-ISA.md, "More fields"), and the lab's `xdtest` job loads
+them there (MESA-G10.md, "Stage 2", 2026-11-23). Threadgroup memory was not
+taken up; MESA-G10.md lists shared memory as not done for compute. The
+render data masters follow.)
 
 ### Session 13, rendering: the data masters and their registers (2026-11-19)
 
@@ -1367,6 +1527,9 @@ the user-space builders (tile size, TVB/tilemap, framebuffer, background
 and end-of-tile programs), (3) a 3D-only clear (background program fills
 each tile, end-of-tile program stores it through a PBE descriptor), then
 (4) a triangle through VDM + PPP.
+(Done: (1) and (2) in the sections of 2026-11-20 and 2026-11-21 below,
+(4) the first triangle on 2026-11-21, (3) a clear of every tile without
+geometry on 2026-11-22.)
 
 **Record -> kernel descriptor** (`AGX3DChannelG10` vtable slot `0x88`,
 `0xfffffff006b5106c`; `tools/re/kcls.py` finds IOKit vtables by class
@@ -1381,6 +1544,8 @@ name): the kernel copies `AGXRenderCommandRec` (x20) into its
 `+0x418` -> `+0x728`, `+0x6b8`, `+0x458` -> `+0x4d0`, `+0x718` -> `+0x730`).
 Still open: descriptor -> firmware 3D command (block A at `+0x3b0`, block B
 at `+0x68`), and the same for TA.
+(Settled 2026-11-20: the TA and 3D builders in "3D pass: register values
+from iOS" below.)
 
 ### Session 13, tiler (TA) on the phone (2026-11-19)
 
@@ -1423,6 +1588,8 @@ stream and consumes the terminate token, but never raises "TA done".
 Open: why the TA never signals done (PB format / which of the three PB
 addresses is which, `0x14820`/`0x14c98`, the 0x88-byte block, op 35), then
 the 3D pass with a background program that writes memory.
+(Settled: the tiler on 2026-11-20, session 14 and "The tiler is reliable";
+the 3D pass on 2026-11-21, "The 3D pass completes".)
 
 **Tiler, 2026-11-20** (`try --job ta`, defaults now `XD_PPP_CTRL` per run,
 Mesa uses `0x202`):
@@ -1556,16 +1723,23 @@ slot block's page list at run time), then the 3D pass.
   = firmware VA of `PM+0xb0`, `+0x74` = 1, `+0x78`/`+0x7c` = `PM+0x16c` /
   `PM+0x164` `<< 5`, `+0x80` = a virtual call's result; not set by the lab
   yet.
+  (`+0x60`, `+0x74` and `+0x78`/`+0x7c` are set since 2026-11-21: "The 3D
+  pass completes".)
 
 The tiler still finishes only some runs (fault word `0x87c2ff63`,
 requestor `0xff`). Next: mirror every field iOS writes for the TA command,
 the slot block and the region sizes before more phone runs.
+(Settled the same day, "The tiler is reliable" below: the page-list
+entries must be physical page numbers, and the parameter-manager pages
+need PTE bit 62.)
 - **Region sizes**: `PM+0x1f8/0x200/0x208` are written by a layout routine
   (`0xfffffff006ba65b0`, continued at `0xfffffff006ba6640`) that packs
   sub-buffers with sizes at `+0x138..+0x170` and alignments at
   `+0x180..+0x1b0` (each offset aligned up, then the next size added) and
   stores the results at `+0x1c8..+0x248`. Next: who sets those inputs (they
   depend on the render target's tile counts) for a 64x64 target.
+  (Found 2026-11-22: "iOS's tiling setup, found" under "Full-screen
+  renders".)
 
 ### The tiler is reliable (2026-11-20)
 
@@ -1616,6 +1790,8 @@ command descriptor, but several are constants or fixed encodings:
   **`0x16048` = desc `+0x7b8 >> 2`** = M1's ISP_RGN `(4 * rgn_size) << 24`
   shifted, i.e. `rgn_size << 24`. With plain `rgn_size` there the IPP
   (unit 4) faulted at VA `0x200040`; with `rgn_size << 24` no fault.
+  (Corrected 2026-11-21, "The 3D pass completes": the plain `rgn_size` is
+  right; `<< 24` only hid the IPP's accesses.)
   Block A tail: `0x15358` = 0x1f, `0x14658` = 0, `0x14610` = 0.
 - **Background/end-of-tile program words** (Metal driver
   `BlitUSCStateLoader<G10>::setupBlitCommand`, `0x209e25e14`): first word
@@ -1632,6 +1808,7 @@ command descriptor, but several are constants or fixed encodings:
 
 Status: the TA finishes, op 36 runs, no MMU fault, but "3D done" (`0x201`)
 does not arrive yet and the background program does not run.
+(Settled 2026-11-21: "The 3D pass completes" below.)
 
 **Where the 3D pass stops** (2026-11-20, later):
 
@@ -1670,6 +1847,8 @@ program with Apple's compiler (`scripts/host/g10-compile.py` handles
 compute today) and read the reply fields iOS copies into the background
 program words (`+0x780/+0x788/+0x798`); and the Metal driver's blit
 render-pass values for the remaining 3D descriptor fields.
+(Done in the next two paragraphs; `g10-compile.py` builds render pipelines
+since then.)
 
 **Fragment programs from Apple's compiler**: `scripts/host/g10-compile.py
 shaders.metal FRAGMENT --vertex VERTEX` builds a render pipeline (script
@@ -1699,6 +1878,8 @@ way, so the stall is before the program words matter.
 Also ruled out: PPP_MULTISAMPLECTL `0x10018` = 0x88. Op 37 (`0xeabe`)
 reads `GPU+0x16058` bit 0 as "3D finished"; no register tables in the
 kext or firmware (the power-up values come from code or reset).
+(The cause of the stall, found 2026-11-21: the values in `0x16048` and
+`0x16040`. "The 3D pass completes" below.)
 
 ### Capturing iOS's own render pass (2026-11-20)
 
@@ -1730,6 +1911,9 @@ BGRA8 texture, optionally draw a triangle) and pulls its dumps into
   (`/private/var/mobile/Library/Logs/CrashReporter/panic-full-*.ips`,
   device identifiers: read, never commit) give the slide of the boot that
   panicked. Only read kernel addresses that are known to be valid.
+  (2026-11-28: reads of whole kernel-map entries work without a panic,
+  `tools/ios-capture/kscan2.m`, and found iOS's firmware TA and 3D
+  commands: G10-CAPTURES-SET4.md, "Kernel reads".)
 - The driver's GPU memory is VM tag 100 in the process. GPU addresses are
   `0x15_xxxx_xxxx`; in that run CPU = GPU - `0x15_0000_0000` + `0x100d7c000`
   (the clear-colour state block points at itself).
@@ -1746,6 +1930,10 @@ BGRA8 texture, optionally draw a triangle) and pulls its dumps into
   0, zls_ctrl `0x15318` = 0, `0x15320` = 0, `0x11f70` = 0, per-cluster
   `0x11890` = 0. The other 3D sources (`+0x7b0..+0x7f0`, `+0x800..+0x838`,
   tile size, scissor/dbias) come from separate setters, not mapped yet.
+  (Mapped since: the table "How the kernel fills the 3D descriptor" below,
+  the render-target setter under "iOS's 3D registers, derived from the
+  16.1.1 kernel", 2026-11-21, and the tiling setup under "Full-screen
+  renders", 2026-11-22.)
 - Other pieces in the dump: a VDM control stream (`4800c040 00000002
   00068004 ...`), two copies of a ~0x260-byte fragment-state block holding
   the clear colour as floats, and a state program `0x000000f0_0001003f` +
@@ -1829,6 +2017,10 @@ end-of-tile, scissor or tile-config fields of this page, and the render size
 (page `+0x670`) is at an offset no copier reads. Open: which descriptor
 class and path the submit call picks for this command type (record header
 `{0x10000, 0x800, 4}`), i.e. IOGPU's command-type dispatch.
+(Not answered as asked. The register values were taken from the kernel's
+builders instead, "iOS's 3D registers, derived from the 16.1.1 kernel"
+below, and on 2026-11-28 iOS's finished firmware 3D command was read from
+kernel memory: G10-CAPTURES-SET4.md, "Kernel reads".)
 
 ### First GPU-drawn image on the screen (2026-11-21)
 
@@ -1853,6 +2045,8 @@ weights blend red, green and blue corners over a dark background. The first vers
 stripes; with 10-bit channels the centre column runs from red `0x33e/0x3ff`
 at the top to equal green and blue at the base. This is shading in compute, not the TA/3D
 pipeline, which still stalls (see above).
+(The TA/3D pipeline completed later the same day: "The 3D pass completes"
+below.)
 
 **Display geometry** (m1n1's boot log): the panel scans out 1125 x 2436,
 30-bit, stride 1136 pixels, from `0x8b1624000` ("fb init: 1125x2436 (30)
@@ -1948,6 +2142,8 @@ The background program's marker is not written yet.
   = (0,1,0,1), `e4` = (0,1,2,3). Format byte `46` (A10 RGBA16F) and `06`
   store zeros. So far two colour channels plus alpha: the full RGBA8 layout
   is open.
+  (Settled later on 2026-11-21: "Full colour from the 3D pipeline" below.
+  What was missing were the descriptor's channel selects.)
 - iOS's clear colour lives only in the end-of-tile block, and the clear
   shader's uniforms (8 dwords at `+0x4c0`) hold a descriptor, not the colour.
 - **On screen** (2026-11-21): `XD_3D_PBE_FB=x,y` points the descriptor at
@@ -1962,6 +2158,9 @@ The background program's marker is not written yet.
   tile of the 64x64 render is stored: tiles without geometry are skipped
   (as Orchard saw on the A10), so the next step is geometry through the
   tiler.
+  (Explained 2026-11-22, "Clears without geometry" below: these passes had
+  no working tiler stream. With the PPP terminate of iOS's clear stream the
+  tiler writes region headers for every tile, and every tile is stored.)
 - Format byte scan (low nibble only matters: `15`, `45` = `05`): `04`
   16-bit-looking values, `07` zeros, `0c` 8-byte pixels of zeros, `0d`
   8-byte pixels `20 50 20 ff`.
@@ -1989,6 +2188,9 @@ The background program's marker is not written yet.
   tile_config `0x10038` already has `0x10000`. iOS stores every tile of a
   clear with isp_ctl 0, so its switch is elsewhere (to find in the kernel's
   3D builder, offline).
+  (Found: tile_config `0x10038` bit 16, which the lab already set, and a
+  PPP terminate in the tiler's stream. "Clears without geometry",
+  2026-11-22.)
 
 **iOS's triangle, fully captured** (2026-11-21, `v-draw64all`,
 `v-draw128all`, `v-c64all`: `ios-capture.sh NAME W H --draw --all`):
@@ -2018,6 +2220,8 @@ The background program's marker is not written yet.
 - iOS's clear executes no draw (post-commit the kernel links the stream head
   past the template blocks to one PPP terminate and STREAM_TERMINATE), yet
   stores every tile: the G10 does have an empty-tile switch, not yet found.
+  (Found 2026-11-22: that PPP terminate is what does it, with tile_config
+  bit 16. "Clears without geometry" below.)
 - `gpu-lab.py XD_TA_DRAW=1` builds this stream (`ta_draw_stream`,
   `draw_programs`; iOS's vmain byte for byte, our fragment main writing half
   0 = 1.0). Lab pages moved to heap `0x1b0000+` (the preempt buffers cover
@@ -2038,8 +2242,14 @@ The background program's marker is not written yet.
   128-383, 256 px base, at (300, 800)) reads back exact. Above 512 pixels
   the macrotiles grow (Orchard: ISP_RGN must follow; the lab still forces
   `0x16048` = 20).
+  (Done 2026-11-22: "Renders above 512 px" and "Full-screen renders"
+  below.)
 
 **Open items, worked on** (2026-11-21, later):
+
+(All three are settled since: full colour later on 2026-11-21, "Full colour
+from the 3D pipeline"; empty tiles on 2026-11-22, "Clears without
+geometry"; sizes above 512 pixels on 2026-11-22, "Full-screen renders".)
 
 - **Full colour.** Mesa's `pbestate.xml` (Rogue PBE: pack modes, source
   format f16/8-bit per channel, source position, per-channel swizzles,
@@ -2100,6 +2310,8 @@ The background program's marker is not written yet.
   kernel fills on iOS (not visible in user captures). Not it: 0x11f70 = 4,
   isp_ctl 0x4000, 0x15048 0x100000 (the record words at +0x388/+0x390/
   +0x3a0), utile_config `0x5000`/`0xa001`/`0xa010`/`0xa100`.
+  (It was not a 3D register: the descriptor's channel selects, "Full
+  colour from the 3D pipeline" below.)
 
 **iOS's 3D registers, derived from the 16.1.1 kernel** (2026-11-21, late):
 
@@ -2118,6 +2330,9 @@ The background program's marker is not written yet.
   look right. Fixed (`XD_3D_PROG_SWAP=1`, default): tiles 1-3 of a drawn
   render are stored, and the triangle's own pixels read back exactly
   (`ff000000` = orange's R/B through the two-channel readout).
+  (Wrong, taken back later the same day: "Background clear works with
+  M1's program assignment" below. `0x15368/70` is the background program,
+  `0x15378/80` the end-of-tile program.)
 - Builder formulas: `0x10008` = 32x32 utiles `0xa000` | samples code
   (desc `+0x41c/+0x420/+0x7c0`); `0x10018` = desc `+0x7b0`; `0x15108/00` =
   desc `+0x428` pair & ~3; `0x15020` (isp_ctl) = desc `+0x6c0` = `0x4000`
@@ -2139,6 +2354,8 @@ The background program's marker is not written yet.
   as its "colour", so on iOS the clear colour most likely comes from the
   PBE state block (`2, 1, r, g, b, a`) for pixels nothing wrote. isp_ctl
   `0x4000` with `0x15048` `0x100000` stores whole one-byte tiles but stale.
+  (Settled later the same day, below: the channel selects, and the
+  background clear with M1's program assignment.)
 - **Tile buffer and PBE readout** (programs in their real slots, triangle
   pixels as the probe): RGBA16F output (`fb44464a`, iOS's f16 store `89 00
   ... f0 ff`) copies tile data raw: the tile pixel holds R, G, B, A as f16 at
@@ -2161,6 +2378,9 @@ The background program's marker is not written yet.
   fields) changes how the PBE walks the tile (one 16-byte pattern repeated
   over the page), so this group is the prime suspect for the channel
   stride.
+  (The writer of these fields was found on 2026-11-22: "iOS's tiling
+  setup, found" under "Full-screen renders". The channel layout had
+  another cause, the channel selects, below.)
 - Also ruled out for the channel stride (with per-run colours so stale
   tile data cannot pass for a result): the fragment state program's `58 f3
   02 00` (variants `58f30000`, `58f30400`, `58f00200`: writes land, layout
@@ -2190,6 +2410,9 @@ The background program's marker is not written yet.
   right selects are (2, 1, 0) (BGRA8 `fb03050a`, BGR10A2 `fb0304ca`) and
   (0, 1, 2) (RGBA8 `fb12050a`), selector 0. Earlier "two channels at a
   double stride" was these selects plus a misread of the format byte.
+  (On iOS's own selects see the note of 2026-11-24 further down, "The
+  end-of-tile descriptor on iOS": that descriptor is a texture image state,
+  read here as a PBE word.)
 - Result: `XD_3D_FMT=bgr10a2 XD_DRAW_COLOR=1.0,0.5,0.25,1.0 XD_TA_DRAW=1
   XD_3D_PBE_FB=x,y` puts the triangle into the 10-bit framebuffer with
   exact pixels (`fff80100`: R 0x3ff, G 0x200, B 0x100); BGRA8 reads
@@ -2204,6 +2427,7 @@ The background program's marker is not written yet.
   and `EndOfTileEmitter::emitEndOfTileArguments{Early,Late}` (the end-of-tile
   block = image-state qwords, then 32-bit uniforms from the
   EndOfTileDriverArgumentTable).
+  (Settled in the next item.)
 - **Background clear works with M1's program assignment** (0x15368/70 =
   background, 0x15378/80 = end of tile; `XD_3D_PROG_SWAP=0`, default
   again). The "swap" read from the emulated record was wrong. With the
@@ -2319,6 +2543,9 @@ What it took, each from an existing source:
   channel read 1/16 with alpha 0 (a 16-sample resolve). iOS's captured
   1024 px descriptor holds about 16370 in both fields, i.e. iOS sets the
   store extent near its maximum. `XD_3D_PBE_DIM=old` keeps the old form.
+  (On iOS's captured descriptor see the note of 2026-11-24 further down,
+  "The end-of-tile descriptor on iOS": it is a texture image state, with
+  the size at bits 27 and 41, not a PBE word.)
 - **The PBE clips to the descriptor's size.** Orchard's A10 notes: for a
   100x60 target "the image state just holds the real size" and linear
   NPOT targets render correctly. With the size in the right bits the same
@@ -2620,6 +2847,8 @@ culls the back faces, interpolates and fills the full 1125x2436 panel.
   address and the vblank interrupt (today Linux has only m1n1's static
   framebuffer through simpledrm). Not a GPU bug; single frames read back
   exact.
+  (Done 2026-11-22: the KMS driver `apple-h10p` flips at vblank and the
+  cube runs full screen at 60 fps without tearing. GPU-DRIVER.md, K3.)
 - **Retirement before the next dispatch** (found 2026-11-22, after the
   kernel cube crashed the firmware at frame 93068, 26 minutes): a command's
   stamp is written before the firmware retires it; its event on the host
@@ -2634,3 +2863,5 @@ culls the back faces, interpolates and fills the full 1125x2436 panel.
   So: stamp, then the event (producer `+0x20` of the event ring's index
   block reaches the command's number), then the next dispatch. The lab's
   short `anim` runs never got near the wrap.
+  (In the kernel since phase 1 patch 0010,
+  `kernel/phase1-patches/README.md`.)

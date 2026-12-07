@@ -1,10 +1,74 @@
 # A11 GPU kernel driver: plan and status
 
 Goal: the kernel drives the A11 (T8015, G10) GPU itself, without the Python
-lab (`scripts/host/gpu-lab.py`), first for an in-kernel self-test render,
-then for userspace through a DRM interface. The hardware and firmware
-protocol it implements is in [GPU.md](GPU.md); everything there was proven
-on the phone through the lab first.
+lab (`scripts/host/gpu-lab.py`): first for an in-kernel self-test render,
+then for userspace through a DRM interface, then as the kernel side of
+x-droid's Mesa driver under Android, next to a KMS driver for the A11's
+display pipe (`apple-h10p`). The hardware and firmware protocol it
+implements is in [GPU.md](GPU.md); everything there was proven on the phone
+through the lab first.
+
+**Status (2026-12-07):** every milestone below runs on the phone.
+- **The GPU driver** boots Apple's GPU firmware, gives each client its own
+  GPU address space and runs compute and render jobs for Mesa's driver
+  through the powervr UAPI: render targets up to 4096x4096 in the formats
+  OpenGL ES 3.0 needs, depth and stencil, several colour targets, 2 and 4
+  samples, occlusion queries (K4a-K4l, patches 0056-0059). Android's
+  SurfaceFlinger and apps render on it in OpenGL ES 3.0
+  ([MESA-G10.md](MESA-G10.md), [ANDROID-GPU.md](ANDROID-GPU.md)); on the
+  build's own images dEQP-GLES3 passed 44570 cases with 0 failures
+  (2026-11-28).
+- **Faults and hangs:** a job that faults or hangs restarts the firmware in
+  about 1.1 s; its client fails and the others carry on (K4k, K4n). The
+  module unloads and loads again (K4m).
+- **Power:** the GPU's clock follows the load (devfreq, 326 to 1140 MHz),
+  the thermal zones cap it, and after 1 s without a job the firmware is
+  stopped and the GPU's power domain goes off; the next job boots it again
+  in about 12 ms ([POWER.md](POWER.md) "Thermal protection", "GPU idle
+  power").
+- **The display driver** flips at vblank at 60 Hz without tearing, on two
+  layers, with iBoot's double sRGB encode bypassed (K3d-K3f). Android's
+  drm_hwcomposer uses both layers.
+- **Patches:** the build carries phase-1 patches 0001-0063, 0070 and 0071
+  (`kernel/phase1-patches`; the numbers 0064-0069 are not used). Android
+  runs the same sources as the module `kernel/powervr-t8015` (0050), with
+  the display driver (phase-1 0024-0031, 0042, 0045) and the GPU's
+  device-tree nodes in `kernel/android-patches` 0007-0009.
+
+**Open (2026-12-07):**
+- **No preemption.** One job runs at a time, tiler then 3D, each waited
+  for; a long job delays every other client (K4n "Preemption").
+- **No GL reset reporting.** After a hang the kernel refuses the client's
+  jobs, but Mesa does not report `GL_GUILTY_CONTEXT_RESET` (K4n "For
+  Mesa").
+- **Two fixes are in the build but not checked by their own test:** 0061's
+  refusal of a context that hung, and 0062's rmmod after an idle
+  power-down (K4n).
+- **Hangs not tried:** one that is not a fault (an endless shader loop),
+  and a firmware crash (K4k, K4n). iOS's pause and resume of the firmware,
+  instead of a restart, is not mapped (K4n). A job longer than
+  `apple_job_timeout_ms` (5 s) fails.
+- **The GPU core stays on between jobs during use.** iOS's firmware powers
+  it off 40 ms after it went idle; the init-data fields for that are not
+  found. The host's power-off after 1 s costs a firmware boot at the next
+  job (POWER.md "GPU idle power").
+- **One GPU address space at a time**, in all 32 MMU slots; the field that
+  selects a job's GPU context is unknown (K2c-1). One job per `SUBMIT_JOBS`
+  and no implicit synchronisation through buffer reservations (K2c-4).
+- **No scratch memory** for shaders that would spill registers (K4a).
+- **Multisampled RGB565 pbuffers** come out wrong: eight dEQP-EGL cases
+  (K4n "dEQP-EGL"). Multisampled targets keep only their resolved image
+  between passes (MESA-G10.md "Performance", "Not done").
+- **Display:** the panel and the display pipe stay powered with the screen
+  off (K3d; POWER.md "The panel off with the screen"); colours show in the
+  panel's native gamut, because the ColorManager's degamma does not take
+  effect (K3f); the layer scaler and YCbCr layers are not used
+  ([DISPLAY-LAYERS.md](DISPLAY-LAYERS.md)).
+- **60 frames per second under Android is not confirmed.** The last rate
+  on record is about 43 while Settings scrolls (2026-11-25). The frame
+  time then fell to a median of 8.3 ms with the clock fixed at its fastest
+  state (2026-11-26), and nothing was measured since the clock scales by
+  itself (0054; ANDROID-GPU.md stage 3).
 
 ## Shape (from Orchard's A10 driver)
 
@@ -26,8 +90,8 @@ userspace (the compiler), not for the kernel.
 | K1b | Render job in C (`kernel/gfx/xdroid-gfx-render.c`): TA + 3D for a full-panel clear, checked word for word against `gpu-lab.py golden --job ta3d` (15,438 words, float register values from integer arithmetic) | **done** (identical, 2026-11-22) |
 | K1c | In-kernel self-test in the gfx-kf driver: layout, firmware init, clear the panel (patch 0005, `xdroid_gfx_kf.selftest=1`), then the endless cube from a kernel thread (rings mod 256, events acknowledged) | clear: **passes on the phone** (2026-11-22, at boot); endless cube + whole panel: **runs on the phone** (patches 0006-0007 + `m1n1-patches/0001`, 2026-11-22) |
 | K2 | Apple variant of `drivers/gpu/drm/imagination` with the powervr UAPI (as Orchard): GEM, VM, contexts, `SUBMIT_JOBS` translated into Apple commands; steps K2a-K2d below | **done** (2026-11-22): K2a-K2d run on the phone; renders from userspace through contexts and syncobjs |
-| K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches"); steps K3a-K3d below | **done** (2026-11-22): the A11's pipe is iOS's block-structured UP pipe, not the A9/A10's ADBE; KMS driver `apple-h10p`, the cube full screen at 60 fps without tearing |
-| K4 | The interface Mesa's driver needs, starting with compute (`docs/MESA-G10.md` stage 2): K4a-K4b below | **runs on the phone** (2026-11-23): all 86 test kernels match through the UAPI and through Mesa's gallium driver |
+| K3 | Display: page flip at vblank (tearing, see GPU.md "Edge glitches"); steps K3a-K3d below, then K3e (a second layer) and K3f (the colour stages) | **done** (2026-11-22): the A11's pipe is iOS's block-structured UP pipe, not the A9/A10's ADBE; KMS driver `apple-h10p`, the cube full screen at 60 fps without tearing. K3e 2026-11-22, K3f 2026-11-24; under Android since 2026-11-22 (`kernel/android-patches` 0007) |
+| K4 | The interface Mesa's driver needs, starting with compute (`docs/MESA-G10.md` stage 2): K4a-K4n below, listed under "K4: what Mesa's driver needs" | **runs on the phone** (2026-11-23): all 86 test kernels match through the UAPI and through Mesa's gallium driver. **Done for OpenGL ES 3.0** (2026-11-28): render jobs with every target, depth and stencil form Mesa uses, hang recovery, module reload, clock scaling and idle power-off; dEQP-GLES3 on the build 44570 pass, 0 fail (`docs/MESA-G10.md`) |
 
 ## K2: the DRM interface
 
@@ -72,6 +136,15 @@ variant keeps the first part and replaces the second:
 - **Power.** Powering Apple's firmware down and back up is not
   implemented, so after init the driver holds a runtime PM reference (the
   GFX power domain would otherwise go off under a running firmware).
+
+(Since: this is K2a's design of 2026-11-22. `CREATE_VM_CONTEXT`,
+`CREATE_CONTEXT` and `SUBMIT_JOBS` work since K2c; `CREATE_FREE_LIST` and
+`CREATE_HWRT_DATASET` are still refused, and the firmware-trace files
+still do not exist, because the A11's jobs need no Imagination firmware
+objects. The firmware is stopped and booted again in place since
+2026-11-24 (K4k, patch 0047), and since 2026-11-28 the driver drops the
+runtime PM reference after 1 s without a job, so the GFX domain goes off
+(patches 0070-0071, POWER.md "GPU idle power").)
 
 ### Steps
 
@@ -261,6 +334,8 @@ builds the self-test's mappings with powervr's MMU code.
   (`T+0x9148`); on the A11 the firmware programs the GPU MMU (`0x17030` /
   `0x17038`) from `T+0x914c` on its power-up path. Whether it reloads a
   changed root on a generation change is still to be read from the firmware.
+  (Answered the same day, K2c-1 below: it does not; the host writes the
+  MMU's root registers itself.)
 
 Running: as K2a. Expected in addition: `GPU page-table root: the kernel VM
 context's at 0x...` and `self-test: 12 GPU mappings (3928 pages) through
@@ -356,7 +431,9 @@ self-test: cube frame 3600, 60 frames/s (last: tiler 152 us, 3D 1092 us), 7201 c
   host while the GPU is idle (Orchard's rule 6), with exactly these writes.
   One slot per client would need the field that selects a job's GPU
   context, which is still unknown; it can come later without changing the
-  UAPI side.
+  UAPI side. (Still so on 2026-12-07: the driver puts the running client's
+  root in all 32 slots. Since patch 0034, K4b, the switch also invalidates
+  the MMU's page-table caches for every slot.)
 
 ### K2c-2: user VMs
 
@@ -380,6 +457,9 @@ self-test: cube frame 3600, 60 frames/s (last: tiler 152 us, 3D 1092 us), 7201 c
   until the A11's is known, and clear of the kernel's GPU addresses (VA 0,
   `0x15_...` data pages, `0x16_...` tiler heap, `0x18_...` scanout buffer),
   which K2c-3's commands will map into client VMs as reserved pages.
+  (Since K4a, 2026-11-23, patch 0033: the PDS code/data heap is at
+  `0x17_0000_0000`, as the state data heap. The other heaps are unchanged,
+  and the A11's data-address limit is still not known.)
 - `pvr_apple_switch_vm()`: one VM at a time, with K2c-1's writes; a VM that
   goes away while active hands the GPU back to the kernel VM context. Used
   by K2c-3's job submission.
@@ -442,6 +522,17 @@ Imagination's ISA), so version 1 of the job format keeps them in the kernel:
   areas are sized for the panel), the clear colour.
 - The ioctl runs it synchronously and returns when both commands have
   retired. Contexts, sync objects and `drm_sched` fences are K2c-4.
+
+(Since: this is the job format of 2026-11-22. The same command has grown
+by optional fields, each shorter form still accepted: 80 bytes with a
+depth buffer (K4d), 96 with scissor and depth-bias tables (K4i), 104 with
+occlusion query results (patch 0056), 152 with the client's own background
+and end-of-tile programs, several targets and 2 or 4 samples (patch 0057;
+`kernel/phase1-patches/README.md`). Targets go up to 4096x4096 (K4j) in
+eight formats (`pvr_apple.h`). The client now has a compiler, x-droid's
+Mesa driver (`docs/MESA-G10.md`). Since patch 0051, 2026-11-25, no
+self-test is needed: without one the first job clears a 64x64 buffer of the
+driver's own.)
 
 **How a client frame runs.** Rebuilding a whole job per render would also
 rewrite the queue structures, whose fields the firmware updates; the proven
@@ -555,7 +646,10 @@ scheduler:
 - Not yet: implicit synchronisation through buffer reservations, more than
   one job per `SUBMIT_JOBS`, renders overlapping on the GPU (the next render
   is queued only after the previous one has retired, so a job waits in the
-  scheduler, not on the GPU).
+  scheduler, not on the GPU). (All three still not done on 2026-12-07.
+  Mesa queues its renders on such a context since Mesa `0070`, 2026-11-26,
+  and gives Android native fences from the syncobj; ANDROID-GPU.md stage
+  3.)
 
 **`pvr-cube queue`**: a VM, a render context and syncobjs A and B; two renders
 (30 and 45 degrees, own stream and target each) queued at once, the second
@@ -597,7 +691,8 @@ Goal: the GPU renders into buffers the display scans out, and the driver
 switches the scanout address at the frame boundary (no tearing, real 60 Hz
 pacing). Today Linux has only m1n1's static framebuffer through simpledrm,
 and the GPU renders straight into the buffer being scanned out (GPU.md
-"Edge glitches").
+"Edge glitches"). (That was the state before K3d; the KMS driver has
+replaced simpledrm since 2026-11-22.)
 
 ### What is known (2026-11-22)
 
@@ -939,6 +1034,16 @@ iBoot's own 'b3a8': 30-bit RGB in plane 0 plus an 8-bit alpha plane.
 cold-start sequence above), and runtime power management of the pipe's
 power domains.
 
+(Since: Mesa on top is done. OpenGL ES through x-droid's Mesa driver has
+drawn on this driver's buffers since 2026-11-23 (K4c: `gles-test demo` on
+the panel; `docs/MESA-G10.md`), and under Android since 2026-11-25
+(`docs/ANDROID-GPU.md` stage 3). The other
+two are still open on 2026-12-07. For the panel, the off half is derived
+and the on half, the DSI host's PLL and PHY setup and the panel's init
+commands, is not (POWER.md "The panel off with the screen", 2026-11-29).
+The pipe's power domains stay on, also over suspend
+(`kernel/android-patches` 0019).)
+
 ### K3e: a second layer (2026-11-22)
 
 Why: SurfaceFlinger composes every frame on the CPU (SwiftShader, about
@@ -946,7 +1051,9 @@ Why: SurfaceFlinger composes every frame on the CPU (SwiftShader, about
 drm_hwcomposer can put the app's buffer on one layer and SurfaceFlinger's
 composition of the rest (status and navigation bars, cached while they do
 not change) on the other. Most frames then need no composition at all, and
-later, with a GPU, they still save power.
+later, with a GPU, they still save power. (Since 2026-11-25 SurfaceFlinger
+composes on the GPU, `docs/ANDROID-GPU.md` stage 3; the second layer is
+still used for direct scan-out.)
 
 **From the kext** (iOS 16.7.16, `AppleMobileDispH10P`, read from the
 kernelcache file):
@@ -970,6 +1077,12 @@ kernelcache file):
 | `+0x5c` | `0x100 \| ` mask of the planes programmed below |
 | `+0x60 + 4i`, `+0x70 + 4i` | per plane: origin and size again, adjusted for horizontal (flag bit 2) and vertical (bit 1) flips (`0xfffffff005c6b3c4`) |
 | `+0xb0`-`+0x130` | the scaler (source size different from destination size), not used yet |
+
+(Corrected on 2026-11-26 by `docs/DISPLAY-LAYERS.md`, "Corrections to
+K3e": `+0x60 + 4i` and `+0x70 + 4i` are up to four active regions of the
+source, not per-plane copies. `+0xb0`-`+0x12c` are the layer's colour
+stages, not the scaler; the scaler is `+0x88`-`+0xac` with coefficient
+RAM at `+0x5818` and `+0x5c98`.)
 
 - **The Blend block** (`UPBlock_Blend_v1`, vtable `0xfffffff006dfd2d0`, at
   pipe `+0x1ba0`) is at `disp0` + `0x60000`. Its reset (`0xfffffff005c6d1e0`)
@@ -1016,6 +1129,13 @@ position updates in 10 s (59.96/s); primary flips unchanged (59.96/s).
 **Next:** Android (drm_hwcomposer assigns layers to both planes), then
 the scaler (from iOS's code, `+0xb0`-`+0x134`) if drm_hwcomposer wants
 scaled layers.
+
+(Since: Android is done. With patch 0031 folded into Android 0007,
+drm_hwcomposer put moving content on the overlay the same day, and on the
+build machine's kernel on 2026-11-23: both planes on the CRTC, 89 % of all
+pixels scanned out directly (`docs/ANDROID-BUILD.md`, "DRM display stack on
+the phone"). The scaler is still not used on 2026-12-07; its registers
+are read from iOS in `docs/DISPLAY-LAYERS.md`, section 5.)
 
 ### K3f: the colour stages (2026-11-24)
 
@@ -1200,9 +1320,36 @@ transitions, not static colours. Under iBoot it is off.
 - The 3D LUT: the static tables, which index this panel has, and the
   matrix chain `0xfffffff005c88e10` composes.
 - `DPCl` from the live ADT.
-- The same patch for the Android kernel.
+- The same patch for the Android kernel. (Done 2026-11-25: Android 0007
+  carries 0042 and 0045, and the colours were seen right on the panel
+  under Android the same day, `kernel/android-patches/README.md`. The
+  three items above are still open on 2026-12-07.)
 
 ## K4: what Mesa's driver needs
+
+### Steps
+
+This table was added on 2026-12-07. The steps without a letter have no
+section in this file; the patch table in `kernel/phase1-patches/README.md`
+and the file named in the row describe them.
+
+| | What | Status |
+| --- | --- | --- |
+| K4a | Compute jobs from userspace (patches 0032-0033) | **runs on the phone** (2026-11-23): all 86 test kernels match |
+| K4b | The MMU's page-table caches invalidated before a job (0034) | **runs on the phone** (2026-11-23): the 86 kernels through Mesa |
+| K4c | Render jobs that load the target (0035) | **runs on the phone** (2026-11-23) |
+| K4d-K4f | Depth buffer, stencil plane, 16-bit depth (0036-0038) | **runs on the phone** (2026-11-23) |
+| K4g, K4h, K4l | Targets: twiddled textures and RGBA8, the 16-bit formats, one byte (0039, 0040, 0049) | **runs on the phone** (2026-11-23 to 2026-11-25) |
+| K4i | Scissor and depth-bias tables (0041) | **runs on the phone** (2026-11-24) |
+| K4j | Targets up to 4096x4096, depth tiles in the twiddle order (0044, 0046) | **runs on the phone** (2026-11-24) |
+| K4k | The firmware restarted after a hung job, a 5 s timeout (0047, 0048) | **runs on the phone** (2026-11-24) |
+| | The same sources as the standalone module `powervr-t8015` (0050); the first job without the screen (0051) | **runs on the phone** under Android (2026-11-25, `docs/ANDROID-GPU.md` stage 2) |
+| | Performance states from m1n1's table, the clock scaled with the load by devfreq (0052, 0054, 0055) | **runs on the phone** (2026-11-26, `docs/ANDROID-GPU.md` stage 3) |
+| | Occlusion query results (0056); client tile programs, several targets, 2 and 4 samples (0057); the tiler's sample positions (0059) | **runs on the phone** (2026-11-28, `docs/MESA-G10.md` "OpenGL ES 3.0: what is missing") |
+| | The GPU as a thermal cooling device (0058) | **runs on the phone** (2026-11-28, `docs/POWER.md` "Thermal protection") |
+| K4m | Unloading and reloading the module (0060) | **runs on the phone** (2026-11-28) |
+| K4n | Hangs found sooner (0061, 0063); a context that hung refused (0053, repaired in 0061); no Fender access at removal after a power-down (0062) | fault detection **runs on the phone** (2026-11-28); the refusal and 0062 are in the build but not checked |
+| | The GPU powered down when idle (0070, 0071) | **runs on the phone** (2026-11-28, `docs/POWER.md` "GPU idle power") |
 
 ### K4a: compute jobs from userspace (2026-11-23)
 
@@ -1250,7 +1397,11 @@ GPU), except the microsequence's tail, which follows iOS's encoder (below).
   it up; no test kernel spills since `0017`), whether the CDM reads past
   the terminate (the lab mapped the rest of the stream's 2 MiB; clients
   keep mapped memory after the stream), jobs longer than the 1 s
-  completion timeout.
+  completion timeout. (On 2026-12-07: the timeout is 5 s and a parameter,
+  `apple_job_timeout_ms`, since patch 0048, K4k; a job longer than that
+  still fails. Scratch memory is still not set up, for compute or render
+  jobs; Mesa's compiler avoids spilling instead, `docs/MESA-G10.md`
+  "Skia's GMs". The terminate question is still open.)
 
 **Running K4a:** the kernel with patches through 0033, booted with
 `powervr.apple_enable=1 powervr.apple_selftest=1 cma=160M nr_cpus=1`, then
@@ -1350,7 +1501,9 @@ Written only for load frames, so the default job keeps the golden layout
 a frame drawn as two passes, a readback between them, equals the
 one-pass reference; the trace shows the first pass cleared, the second
 loading. Depth still starts at 1.0 in each pass (no depth load/store
-yet).
+yet). (Since: depth is loaded and stored from K4d on, the same day. The
+load, here for xrgb8888 only, covers RGBA8 and twiddled targets since
+K4g, the 16-bit formats since K4h and one-byte targets since K4l.)
 
 **Tiles reach past the image** (found with `gles-test demo` on the
 panel): background programs run for every pixel of whole 32x32 tiles,
@@ -1396,10 +1549,13 @@ but 32x32 tiles in Morton order with the y bit first, over a power of two
 square. Measured with a padded, marked buffer: 1125 x 2436 words written,
 the last in tile 6234 = the Morton index of the last tile (35, 76). The
 buffer now reaches that index (25.5 MB at full screen); the register that
-gives iOS's denser layout is not known yet. Through Mesa: a depth-tested
-frame split into two passes equals the one-pass reference, a clear to 0.0
-makes `GL_LESS` draw nothing, and full-size depth frames (1125x2436,
-360x780, 500x333) complete.
+gives iOS's denser layout is not known yet. (Answered in K4e: there is no
+such register, iOS maps the same layout sparsely, and Mesa does so too.
+K4j corrects the order: it is the texture twiddle, which equals the
+Morton square only on squares and on the panel's portrait size.) Through
+Mesa: a depth-tested frame split into two passes equals the one-pass
+reference, a clear to 0.0 makes `GL_LESS` draw nothing, and full-size
+depth frames (1125x2436, 360x780, 500x333) complete.
 
 ### K4e: iOS's depth layouts, stencil (2026-11-23)
 
@@ -1683,7 +1839,10 @@ come from the two problems below.
   stalled everyone. After a hang, the client's later synchronous jobs
   fail at once with -EIO (`pvr_file.apple_hung`). A context's scheduled
   jobs are cancelled through its entity's guilty flag (`ctx->faulty`, as
-  powervr's own queues do).
+  powervr's own queues do). (Since: the cancelling of a context's jobs
+  never worked as written here, K4n found on 2026-11-28; patch 0061
+  replaces it. The 1 s timeout became 5 s the next day, below, and since
+  0061 a fault is found about 2 ms into the wait.)
 
 **On the phone:**
 - Three rounds, each with one `XD_DEBUG_HANG=1 gles-test suite`: one hang
@@ -1702,7 +1861,9 @@ wait polls every 200-500 us after its first 2 ms.
 
 Not covered: a firmware that crashes outright (RTKit's crash handler). The
 same restart path should apply, since RTKit is re-initialized when the
-firmware is crashed, but no reproducer exists yet.
+firmware is crashed, but no reproducer exists yet. (Since patch 0061,
+2026-11-28, a firmware crash ends the job's wait at once, K4n. Still no
+reproducer on 2026-12-07, so the path has not run on the phone.)
 
 ### K4l: render jobs into one-byte targets (2026-11-25)
 
@@ -1889,7 +2050,9 @@ scheduler then cancels the context's queued jobs (-ECANCELED), and
 **0062.** The rmmod oops on POWER's test boot (2026-11-28, SError in
 `pvr_apple_stop_action()`, Fender + `0x2048` read with the GFX domain off
 after an idle power-down) is fixed there: the devm stop action runs only
-while booted.
+while booted. (The build carries 0062 since the night of 2026-11-28. No
+rmmod after an idle power-down is recorded with it, so on 2026-12-07 the
+fix itself is still not checked on the phone.)
 
 **One run for all of it: `tools/deqp/robustness-run.sh`**: the hang test,
 dEQP-EGL and the multi-client stress (dEQP-GLES3 in the background while
@@ -1913,6 +2076,12 @@ A wake from the idle power-down is a cold power-up of the core (Fender
 state 0, then 1), as a restart is, and restarts read a clean status
 (`no fault` in the logs), so no stale record survives into the next job.
 A record from before a wait still leaves that job to the timeout.
+
+(Since: 0063 ran on the phone in the build of the night of 2026-11-28,
+with kernel 0060-0063, 0070 and 0071: dEQP-GLES2, dEQP-GLES3, dEQP-EGL,
+gles-test and Skia's GMs went through with no false GPU fault,
+`docs/MESA-G10.md` "The build with Mesa 0115/0116 and kernel
+0060-0063/0070/0071".)
 
 **dEQP-EGL.** VK-GL-CTS's surfaceless target has no EGL platform, so every
 deqp-egl launch stopped at "EGL is not supported" (`tcuPlatform.cpp:49`),
@@ -1976,6 +2145,12 @@ The rerun with every round's log (Mesa 0116, 2026-11-28) gave 2 Pass
 - `negative_api.create_pixmap_surface`: the surfaceless platform's spec
   behaviour (above), listed in `tools/deqp/egl-known-failures.txt`.
 
+(Since: on the build of the night of 2026-11-28, with OpenGL ES 1 built
+and Mesa `0116`, dEQP-EGL gave 1829 Pass, 1951 NotSupported and the 9
+known failures: the eight multisampled RGB565 pbuffer cases and the pixmap
+case (`docs/MESA-G10.md`). The RGB565 cases are still open on
+2026-12-07.)
+
 **Test client: `tools/deqp/gpu-hang-test.sh`** (runs on the phone, in the
 GL stack's directory). In each round:
 - a bystander runs `gles-test suite` in a loop;
@@ -1997,7 +2172,9 @@ GL stack's directory). In each round:
 - But the guilty client was never refused (the bug above). It ran on for
   168 s and caused a restart with every depth pass. The guilt fix is built
   (its module matches the phone's 302 CRCs) but is not yet checked on the
-  phone. Expected: one restart per guilty client, then -EIO.
+  phone. Expected: one restart per guilty client, then -EIO. (Still so on
+  2026-12-07: the build carries the fix since the night of 2026-11-28, but
+  no run of this test with it is recorded.)
 
 **Not tested: a hang that is not a fault** (an endless shader loop). The
 restart powers the core down (Fender state 0) under a busy USC, which has
@@ -2033,7 +2210,11 @@ process. For EGL/GL robustness:
   job's fence carries -EFAULT, -ETIMEDOUT or -ECANCELED, or a submission
   returns -EIO;
 - create a fresh kernel context for contexts made after that.
-: kexec instead of DFU (2026-11-22)
+
+(Neither is done on 2026-12-07: no Mesa patch up to `0116`, the last,
+sets `get_device_reset_status`. Preemption is not started either.)
+
+## The development loop: kexec instead of DFU (2026-11-22)
 
 Every phone boot through checkm8 needs the DFU button combination. A
 running Linux can boot the next kernel itself:

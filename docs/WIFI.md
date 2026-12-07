@@ -1,29 +1,38 @@
 # Wi-Fi
 
-**Status (2026-11-26): implemented, not yet tested on the phone.** The
-Wi-Fi chip already shows up on the PCIe bus in every Android boot, but no
-driver binds: brcmfmac does not know the chip, and the DART in front of it
-blocks all DMA. The two pieces that fix this exist since today (2026-11-26)
-as Orchard patches for the iPhone 8 Plus, which has the same chip and the
-same SoC; they are now in our kernel patches together with the device-tree
-change and a firmware step. See
-[Implemented (not yet tested on the phone)](#implemented-not-yet-tested-on-the-phone).
-We did not write a driver. The rest of this note says what the hardware is,
-what was missing, and the plan the implementation follows.
+**Status (2026-12-07):** Wi-Fi works on the phone. Since the first boot
+with kernel patches 0011-0013 and the firmware step (2026-11-28) the DART
+no longer blocks the chip's DMA and brcmfmac loads Apple's firmware
+([First boot](#first-boot-2026-11-28)); Android scans, connects on 5 GHz
+and passes traffic, and a saved network is joined again after a reboot
+(`docs/STORAGE.md`, session 5). Suspend works with Wi-Fi loaded: the
+BCM4357 acknowledges D3 and resumes hot (kernel patch 0021), deep-sleeps
+while idle (0022, about 16 mA less while connected), and with 0023/0024
+stays associated over s2idle and wakes the phone for packets addressed to
+it (wake on WLAN). See
+[Suspend: the D3 handshake](#suspend-the-d3-handshake-2026-11-28),
+[Runtime deep sleep](#runtime-deep-sleep-2026-11-28-kernel-patch-0022) and
+[Wake on WLAN](#wake-on-wlan-2026-11-29-kernel-patches-0023-0024). All of
+0011-0013 and 0021-0024 are in the build (`docs/POWER.md`, "Standby", has
+the build of 2026-11-29 with them). Open: which module vendor this unit
+has (the build takes Murata's NVRAM), the unit's calibration does not
+reach the driver, hotspot mode has no recorded test, and iOS's finer wake
+filters are not done ([Open questions](#open-questions),
+[Main risks](#main-risks)).
+
+The chip driver is not ours: the T8015 DART and the BCM4357 support in
+brcmfmac are Orchard patches for the iPhone 8 Plus, which has the same chip
+and the same SoC (2026-11-26). Ours are the device-tree change, the
+firmware step and the power management (0021-0024). The rest of this note
+says what the hardware is, what was missing before the patches, the plan
+the implementation followed, and what was measured on the phone.
 
 PLAN.md guessed "BCM4357 over PCIe, brcmfmac". That is correct.
 
-**Suspend (2026-11-28):** the BCM4357 now acknowledges D3, so s2idle works
-with Wi-Fi loaded and resumes hot (kernel patch 0021), and it deep-sleeps
-while idle (0022). With 0023/0024 it stays associated over s2idle and
-wakes the phone for packets addressed to it (wake on WLAN). See
-[Suspend: the D3 handshake](#suspend-the-d3-handshake-2026-11-28),
-[Runtime deep sleep](#runtime-deep-sleep-2026-11-28-kernel-patch-0022) and
-[Wake on WLAN](#wake-on-wlan-2026-11-29-kernel-patches-0023-0024).
+## Implemented (2026-11-26)
 
-## Implemented (not yet tested on the phone)
-
-Done on 2026-11-26; compiled on the Mac, never booted.
+Done on 2026-11-26; compiled on the Mac, never booted that day. (Booted
+since: first on 2026-11-28, see [First boot](#first-boot-2026-11-28).)
 
 - **Kernel** (`kernel/android-patches/`, README there):
   - 0011 T8015 DART: Orchard's `drivers/iommu/0016` (PR #251), unchanged.
@@ -101,6 +110,33 @@ Success and failure signs are listed under "First test" in the plan below.
 Never copy `brcm,cal-blob`'s bytes or the MAC address into notes or logs
 that go into git.
 
+### First boot (2026-11-28)
+
+No session note was written for the first test itself. What the serial
+logs show (`logs/`, not in git), set against the success list in the plan:
+
+- The first boot with the patches is `logs/console-20261128-000752-android.log`
+  (2026-11-28, 00:07). The boot before it (2026-11-27) still has
+  `translation setup for streams 1 failed: -5` and `blocking DMA`; from
+  this boot on, no log of 2026-11-28 or 2026-11-29 has either line.
+- brcmfmac binds: `using brcm/brcmfmac4357-pcie for chip BCM4357/4`,
+  `TxCap blob found, loading`, then `Firmware: BCM4357/4 wl0: Jan 14 2023
+  ... version 13.10.688.4.0.0.79`. Chip revision 4 answers open question 3.
+- m1n1 prints `ADT: Failed to get wifi-calibration-msf. Replaced module?`
+  in this and every later boot: the unit's calibration is not in the
+  Apple device tree m1n1 gets, so no `brcm,cal-blob` reaches brcmfmac
+  (open question 2).
+- Firmware traps (`TRAP 4`, `Firmware has halted or crashed`) are in one
+  log only, the session of the evening of 2026-11-28 in which test modules
+  for the D3, deep sleep and wake work were tried (see "Suspend: the D3
+  handshake"). The other boots of both days have none.
+
+Scans, a connection, ping and a download are recorded in the dated sections
+below: scans after each resume ("Suspend: the D3 handshake"), a 5 GHz
+connection with ping and a 50 MB download ("Runtime deep sleep"), and the
+saved network joined again after a reboot (`docs/STORAGE.md`, sessions 4
+and 5).
+
 ## What the hardware is
 
 ### Chip, bus, module
@@ -135,8 +171,8 @@ All in `.cache/ios/adt.bin`; the device tree we build already uses most of it.
 | HOST_WAKE? | `uart4/wlan` `interrupts` on the AP GPIO controller, pin 0x10 (16), flags 0x03000002 | not described. Not a host wake: iOS uses it for time sync (see "Wake on WLAN") |
 | Reference clock | from the SoC: `apcie` clock gates, `perst-to-refclk-delay-us = 60`, `t-refclk-to-perst = 100` | `clocks = <&ps_pcie_aux>, <&ps_pcie_ref>` |
 | IOMMU | `dart-apcie3`, `compatible = "dart,t8015"`, instance `TRADDART`, 1 stream, `vm-size 0x3ffff000`; `pci-bridge3` has `function-dart_force_active` on it | `dart_apcie3`, `compatible = "apple,t8015-dart", "apple,s5l8960x-dart"` |
-| MAC address | `/chosen` `mac-address-wifi0` and `uart4/wlan` `local-mac-address`, both from SysCfg `WMac` | nothing yet (see below) |
-| Calibration | `uart4/wlan` `wifi-calibration-msf` = SysCfg `WCAL` | nothing yet |
+| MAC address | `/chosen` `mac-address-wifi0` and `uart4/wlan` `local-mac-address`, both from SysCfg `WMac` | nothing on 2026-11-26; since kernel patch 0013 the `wifi0` alias, which m1n1 needs to fill in `local-mac-address` |
+| Calibration | `uart4/wlan` `wifi-calibration-msf` = SysCfg `WCAL` | nothing on 2026-11-26; with the alias m1n1 looks for it and does not find it on this phone (open question 2) |
 | Antenna SKU | `uart4/wlan` `wifi-antenna-sku-info` = SysCfg `WSKU` | nothing |
 
 Firmware also expects DEVICE_WAKE: all six D221 NVRAM files set
@@ -153,6 +189,9 @@ Bluetooth is a separate path (`/arm-io/uart1/bluetooth`, power on SMC PMU
 GPIO 9) and is not part of this note.
 
 ### What already works on our phone
+
+(Written on 2026-11-26, before kernel patches 0011-0013. Both problems
+below are gone since the boot of 2026-11-28: see "First boot".)
 
 Every Android boot since 2026-11-22 (kernel 7.3.0-rc1, Orchard's tree)
 brings the link up and enumerates the chip:
@@ -184,16 +223,19 @@ Praschl, from the A10 port) work. Two things go wrong in the same log:
 
 ### Linux (our Android kernel tree, OrchardLinux/linux at `ef92d0d3`)
 
+The table is the survey of 2026-11-26, the tree without our patches. The
+rows marked missing were filled the same day: see "Implemented".
+
 | Piece | State |
 | --- | --- |
 | PCIe host `apple,t8015-pcie` (`pcie-apple-h9p.c`) | there, works (link up, enumeration) |
 | PCI power control `pci-pwrctrl-apple-wifi.c` | there; matches our node by its second compatible `pci14e4,440a` and uses the "J172" sequence: REG_ON, wait 100 ms, DEVICE_WAKE left low. A "BCM4350" sequence that holds DEVICE_WAKE high afterwards also exists (its comment: Apple's `device_wake_opt=1` NVRAM makes the firmware depend on it) |
-| T8015 DART | **missing** (see above) |
-| brcmfmac BCM4357 | **missing**: no chip ID 0x4357, no PCI ID 0x440a, no firmware name, no RAM base. Mainline Linux has none either |
+| T8015 DART | **missing** (see above). Since: kernel patch 0011 |
+| brcmfmac BCM4357 | **missing**: no chip ID 0x4357, no PCI ID 0x440a, no firmware name, no RAM base. Mainline Linux has none either. Since: kernel patch 0012 |
 | brcmfmac Apple support | there: board-type firmware names (`brcm,board-type`), Apple OTP parsing, antenna SKU, `brcm,cal-blob` (and an NVMEM `calibration` cell) uploaded with the `calload` iovar, random seed (`WCC_SEED`), `local-mac-address` from the DT. This came from Asahi Linux for the M1 Macs (BCM4377/4378/4387, see below) plus the A10 port's additions (BCM4350 OTP, "mobile devices have no SKU") |
 | Kernel config | already on in the snowcastle fragments (`Pauli1Go-additions.config`): `CONFIG_PCIE_APPLE_H9P=y`, `CONFIG_PCI_PWRCTRL_APPLE_WIFI=y`, `CONFIG_APPLE_T8010_WLAN=y`, `CONFIG_CFG80211=m`, `CONFIG_BRCMFMAC=m`, `CONFIG_BRCMFMAC_PCIE=y`; the last build has `brcmfmac.ko`, `brcmfmac-wcc.ko`, `cfg80211.ko` (`/Volumes/xdroid-kbuild/android-out/.config`) |
-| D221 device tree | `wifi0: wifi@0,0` below `port03`, `compatible = "apple,d221-bcm4357-wifi", "pci14e4,440a"`, REG_ON regulator, DEVICE_WAKE, `brcm,ccode-map-trivial`. **No `brcm,board-type`**, and no `wifi0` alias |
-| m1n1 (`OrchardLinux/m1n1`, our pin) | `dt_set_wifi()` finds the ADT `wlan` node also below a UART (A9-A11 layout) and copies `wifi-calibration-msf` to `brcm,cal-blob` and the antenna SKU to `apple,antenna-sku`; `dt_set_mac_addresses()` copies `/chosen/mac-address-wifi0` to `local-mac-address`. Both only act on the node the **`wifi0` alias** points at, which our D221 DT lacks |
+| D221 device tree | `wifi0: wifi@0,0` below `port03`, `compatible = "apple,d221-bcm4357-wifi", "pci14e4,440a"`, REG_ON regulator, DEVICE_WAKE, `brcm,ccode-map-trivial`. **No `brcm,board-type`**, and no `wifi0` alias. Since: kernel patch 0013 adds both |
+| m1n1 (`OrchardLinux/m1n1`, our pin) | `dt_set_wifi()` finds the ADT `wlan` node also below a UART (A9-A11 layout) and copies `wifi-calibration-msf` to `brcm,cal-blob` and the antenna SKU to `apple,antenna-sku`; `dt_set_mac_addresses()` copies `/chosen/mac-address-wifi0` to `local-mac-address`. Both only act on the node the **`wifi0` alias** points at, which our D221 DT lacked until kernel patch 0013 |
 
 ### What Asahi Linux added, and what applies here
 
@@ -257,7 +299,9 @@ brcmfmac reads it on the older chips (next section).
   brcmfmac unloaded first because the BCM4357 never answers the D3 request;
   Wi-Fi does not change power draw (2.56 W vs 2.57 W). Orchard's D221 row in
   `docs/compatibility.md` says Wi-Fi "untested"; PR #251 asks for a D221
-  retest.
+  retest. (All as read on 2026-11-26. Since then: the D3 request is
+  answered here with kernel patch 0021, so nothing is unloaded for
+  suspend, and Wi-Fi works on our D221.)
 - **[Hoolock](https://github.com/HoolockLinux):** no Wi-Fi on A11.
 
 ## Suspend: the D3 handshake (2026-11-28)
@@ -348,6 +392,11 @@ unchanged), Android's Wi-Fi still enabled and a scan listing networks
 right after each resume. Reconnection after resume is untested (no saved
 network on the phone). The earlier fallback (suspend without the ACK,
 cold restart on resume) is no longer needed and was not kept.
+
+(Since: suspend while connected was tested the same evening, see the end
+of "Runtime deep sleep", and with 0023/0024 the link is kept over suspend,
+see "Wake on WLAN". The build has carried 0021 since 2026-11-29:
+`docs/POWER.md`, "Standby: alarms, autosuspend, the floor".)
 
 ## Runtime deep sleep (2026-11-28, kernel patch 0022)
 
@@ -503,8 +552,16 @@ flag itself; associated, 5 GHz):
 - no reset in 25 suspends on that boot; the one warning (an unbalanced
   `disable_irq_wake`) came from an intermediate test module, not the patch.
 
-Not done: iOS's finer filters (magic packet, ports, ICMP), its event mask
-and extended DTIM; the wake reason is not reported to cfg80211.
+(Since, with the build of 2026-11-29, which has 0021-0024 in its own
+kernel and modules: a ping from the Mac during s2idle woke the phone,
+first reply 0.3 s (`docs/POWER.md`, "Standby: alarms, autosuspend, the
+floor"). In a test boot with CPU deep idle the same day, Wi-Fi stayed
+associated through seven suspends and passed traffic afterwards
+(`docs/POWER.md`, "CPU deep idle").)
+
+Not done, still open on 2026-12-07: iOS's finer filters (magic packet,
+ports, ICMP), its event mask and extended DTIM; the wake reason is not
+reported to cfg80211.
 
 ## Firmware
 
@@ -551,6 +608,11 @@ outputs, with the same hashes as above. At our pinned `ORCHARD_COMMIT`
 reads only the chunks of the IPSW's root DMG that hold these files, over HTTP
 range requests, instead of the 4.7 GB image
 ([Orchard docs/firmware-recipes.md](https://github.com/OrchardLinux/orchard/blob/main/docs/firmware-recipes.md)).
+
+(Done on 2026-11-26: the script is `scripts/host/brcm-firmware.py`, see
+"Implemented". It differs from the list below in one point: snowcastle
+0015 keeps the files out of the boot ramdisk, they are in `vendor.img`
+only.)
 
 `scripts/host/touch-firmware.py` runs the same recipe but only reads
 `{"zip": member}` inputs. A Wi-Fi variant (or a generalised script) needs:
@@ -604,8 +666,9 @@ What snowcastle and `device/mainline/common` already give us (read in
 - Firmware requests are async in brcmfmac, served by ueventd from
   `/vendor/firmware/` (and the preboot folder first).
 - MAC address: brcmfmac takes `local-mac-address` from the DT when it is
-  valid; m1n1 fills it from the ADT once the `wifi0` alias exists. Android
-  randomizes the MAC per network on top of that.
+  valid; m1n1 fills it from the ADT once the `wifi0` alias exists (it
+  does since kernel patch 0013). Android randomizes the MAC per network on
+  top of that.
 - Country: Android sets it through nl80211; `brcm,ccode-map-trivial` (already
   in our node) maps the ISO code straight to the firmware's.
 
@@ -613,9 +676,20 @@ Nothing in snowcastle needs to change for a first test beyond shipping the
 firmware files. Later: a `config_wifi_softap...`/hotspot check (AP mode fails
 on the A10 iPhone), and suspend (see risks).
 
+(State on 2026-12-07: station mode works with nothing changed on the
+Android side but the firmware files and snowcastle 0015. Suspend is done
+in the kernel, patches 0021-0024, again with no Android change. The
+hotspot check has not been made: no test of AP mode is recorded.)
+
 ## Open questions
 
-1. **Murata or USI?** With the OTP read skipped, brcmfmac cannot tell which
+State on 2026-12-07: 1 is open, 2 is answered (no) with its consequence
+open, 3 and 4 are answered, 5 has not been needed.
+
+1. **Murata or USI?** Still open. The build takes Murata's NVRAM
+   (`BRCM_MODULE_VENDOR=murata`, the default) and Wi-Fi works with it,
+   which does not show which module the unit has.
+   With the OTP read skipped, brcmfmac cannot tell which
    module this unit has, and the two NVRAMs differ (board type, PA
    parameters). Ways to find out, without touching the iOS kernel:
    iOS user space on the jailbroken phone (`ioreg -l` on the AppleBCMWLAN
@@ -634,17 +708,30 @@ on the A10 iPhone), and suspend (see risks).
    `ADT: Failed to get wifi-calibration-msf` if not; then brcmfmac would run
    uncalibrated (A10: repeated firmware traps) and the A10 port's SysCfg ->
    NVMEM path (`CONFIG_NVMEM_LAYOUT_APPLE_SYSCFG`) is the fallback.
+   **Answered (boot logs since 2026-11-28): no.** m1n1 prints that line
+   in every boot, so brcmfmac runs without `brcm,cal-blob`. The repeated
+   traps of the A10 did not show (see "First boot"), and everything
+   measured in this note was measured without the calibration. Still
+   open: why the property is missing on this boot path, and whether the
+   NVMEM fallback is worth doing. It has not been tried.
 3. **Chip revision ID** for B1: the Orchard patch matches every revision
    (mask 0xFFFFFFFF), so it does not matter for loading; the first boot
-   prints it.
+   prints it. **Answered (2026-11-28):** brcmfmac reports `BCM4357/4`,
+   revision 4.
 4. **DEVICE_WAKE:** answered (2026-11-28): not the cause. The D3 request
    needs the firmware's in-band deep sleep mode, in which iOS does not
    drive DEVICE_WAKE (see "Suspend: the D3 handshake"). The J172 sequence
    (DEVICE_WAKE low) stays.
 5. Whether the phone's iOS 16.1.1 firmware differs from 16.7.16's (only
-   matters if the 16.7.16 files misbehave).
+   matters if the 16.7.16 files misbehave). Not looked at: the 16.7.16
+   files work.
 
 ## Plan
+
+This is the plan as written on 2026-11-26, kept as the record. Steps 1 to
+3 were done that day, as "Implemented" describes; step 4 ran on
+2026-11-28 (see "First boot"). Notes in brackets say where the result
+differs from the plan.
 
 ### 1. Kernel (`kernel/android-patches/`, or a newer `ANDROID_LINUX_COMMIT`)
 
@@ -652,11 +739,13 @@ OrchardLinux/linux main already carries the BCM4357 patch (`837d69f`, merged
 2026-11-26) and, per Orchard PR #251, the T8015 DART. Either move
 `ANDROID_LINUX_COMMIT` to that main (and rebase our ten Android patches), or
 take the two patches into `kernel/android-patches/` as 0011/0012. The second
-is the smaller step.
+is the smaller step. [Done the second way.]
 
 - **0011 T8015 DART.** Before taking it, check its offsets against iOS's
   `AppleT8015DART` in `.cache/ios/kernelcache.macho` (project rule: derive
-  from iOS first). It must include the T8015 branch of
+  from iOS first). [Not done: the patch was taken unchanged, with the
+  offsets tested on the D21, and it works here since 2026-11-28.] It must
+  include the T8015 branch of
   `apple_dart_reload_configuration()`: our H9P driver calls that for port 3
   (`apple,manual-availability-iommu`), and today it returns `-EOPNOTSUPP` for
   any DART that is not S5L8960X, which would stop the port. Only the two
@@ -670,9 +759,12 @@ is the smaller step.
 - Config: nothing new is required. Optional for the first test:
   `CONFIG_BRCMDBG=y` (then `brcmfmac.debug=0x...`).
 - Later, only if needed: host-wake GPIO 16. (DEVICE_WAKE: not needed, see
-  "Suspend: the D3 handshake".)
+  "Suspend: the D3 handshake".) [GPIO 16 is not a host wake either: see
+  "Wake on WLAN".]
 
 ### 2. Firmware recipe
+
+[Done as `scripts/host/brcm-firmware.py`, shared with Bluetooth.]
 
 `scripts/host/wifi-firmware.py` (or touch-firmware.py generalised), as in
 "Getting them at build time": Orchard's recipe outputs for
@@ -694,6 +786,10 @@ STEP_SYNC=0 scripts/build/build-lineage.sh
 ```
 
 ### 4. First test, on the serial console
+
+[Run on 2026-11-28. What the logs show against the list below is under
+"First boot": the calibration item failed, and the log has no CLM version
+line (it reports the TxCap blob loaded). The other items hold.]
 
 ```
 dmesg | grep -i -E 'dart|h9p|0000:01:00|brcmf|ieee80211'
@@ -724,20 +820,27 @@ Success looks like:
 
 ### Main risks
 
+Written on 2026-11-26; the state on 2026-12-07 is added to each.
+
 - **The DART patch is new** (one boot on one D21) and ours has to fit our
   tree's own S5L8960X/manual-availability changes. If it is wrong, PCIe DMA
   for Wi-Fi stays blocked; NVMe does not go through this DART (it uses SART),
-  so storage is not at stake.
+  so storage is not at stake. Did not happen: it applies and Wi-Fi DMA
+  works since 2026-11-28.
 - **Wrong NVRAM** (Murata vs USI): the chip works but with the other module's
   RF parameters; possibly worse range or TX power outside the intended
-  limits. Settle open question 1 before daily use.
+  limits. Settle open question 1 before daily use. Still open.
 - **OTP read resets the SoC:** never enable a 4357 OTP read at ChipCommon
   0x8c0; any other attempt is a risky experiment on a phone that runs tests.
-- **Calibration missing** on our boot path: repeated firmware traps.
+  Still holds; no OTP read is recorded.
+- **Calibration missing** on our boot path: repeated firmware traps. The
+  calibration is missing (open question 2), the traps did not come. What
+  the missing calibration costs in range or transmit power is not
+  measured.
 - **Suspend:** solved by kernel patch 0021 (in-band deep sleep, mailbox
   data on the control rings); before it, brcmfmac's D3 request was never
   answered and every suspend aborted.
 - **AP mode/hotspot** is untested on A11 and broken on the A10 iPhone; it
-  froze the A10 system once.
+  froze the A10 system once. Still untested here.
 - **Firmware race** if the files come from the phone instead of the images
   (the touch firmware lesson); build-time files avoid it.

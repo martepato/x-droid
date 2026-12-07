@@ -1,9 +1,66 @@
 # The A11 GPU's shader instruction set (G10)
 
 The groundwork for a Mesa compiler backend for the A11's GPU (Apple G10,
-`applegpu_g10p`). Phase 4 of `docs/GPU.md`. Status: **instruction lengths
-known (validated on all of Apple's precompiled A11 kernels); the main
-operand fields known; a disassembler (`tools/re/g10dis.py`).**
+`applegpu_g10p`). Phase 4 of `docs/GPU.md`.
+
+**Status (2026-12-07):** this file is the notebook of the instruction set,
+written from 2026-11-23 to 2026-11-28 (Apple's compiler has run on the Mac
+since 2026-11-18, `scripts/host/g10-compile.py`). Each encoding was derived
+offline from what Apple's compiler emits for our own Metal sources (the
+method below), then used by x-droid's compiler (Mesa `src/xdroid/compiler`,
+`mesa/patches/0001` onwards, `docs/MESA-G10.md`) and so run on the phone's
+GPU. Sections keep their dates; later findings are added as dated notes at
+the item they concern.
+
+- **Known:** the length of every instruction in the corpus and in Apple's
+  precompiled driver shaders; the operand fields of the ALU, move, memory
+  and control-flow instructions; registers up to r127; spills; vertex
+  outputs and varying reads; texture samples and reads; tile stores and
+  reads (in full in `docs/G10-TILE-STORES.md`); discard, depth output and
+  derivatives.
+- **Confirmed on the phone:** our compiler's code for all of the above
+  except spills runs on the A11. Compute: all 74 test kernels matched on
+  the GPU on 2026-11-23, and all 86 through the gallium driver the same
+  day. Graphics: the lab's four renders are pixel-identical to Apple's
+  shaders (2026-11-23), and with the driver the phone passes dEQP-GLES2
+  (17051 cases) and dEQP-GLES3 (44570 cases) with no failure (2026-11-28,
+  Mesa `0111`-`0116`).
+- **Found wrong on the phone and corrected here**, each at its item: the
+  execution-mask counter is all of r0 (Mesa `0004`); the 6-byte iadd has
+  no immediate bits 7:6 (`0004`); the `x2` register move is not a copy
+  (`0006`); a flat varying read writes three registers (`0029`); the
+  discard flag is a sample mask (`0043`); the long form's `10` ends the
+  helper invocations (`0066`); the interpolator's fp16 rounding (`0019`).
+  Found wrong offline: the compare-select immediate bits (`0015`).
+- **Overtaken inside this file:** some rows of the lengths table carry the
+  first reading of 2026-11-23 (`21`/`61`, `89`, `11`, `41`, `71`); notes at
+  the table say what they turned out to be.
+- **Still open:** scratch memory for spills on the driver's side (the
+  driver refuses programs that spill); what `08 00` does; which of the two
+  texture forms Apple picks for 2D; the `ae` instruction and the bits listed
+  under "Coverage"; masks, asr and the 6-byte imul above r31; register
+  fields above r31 for tile stores and reads.
+
+**Tools** (all in `tools/re`, one line each in `tools/re/README.md`):
+
+| Tool | What it does |
+|---|---|
+| `g10-corpus/*.metal` | the corpus: compute kernels `k_*` and render pipelines `fs_*`, each isolating one operation |
+| `g10isa.py` | compiles the corpus for the A11 and the A12 and prints both side by side; `g10_len()`, the length of an instruction |
+| `g10fields.py` | finds operand fields by pairing A11 and A12 instructions |
+| `g10spec.py` | the field table per instruction class and what it does not cover yet |
+| `g10dis.py` | the disassembler |
+| `g10enc.py` | the reference encoder and parser, with a round trip |
+| `g10emu.py` | the emulator: compute kernels, vertex and fragment programs, SIMD groups with the execution-mask stack, a texture model, tile stores and reads |
+| `g10test.py` | 92 compute kernels, each compiled by Apple and by x-droid's compiler, run in the emulator and checked against the same body as host C |
+| `g10gfx.py` | the same for render pipelines: 58 pipelines, and 12 more with several colour attachments (`--mrt`) |
+| `ds.py`, `fbs.py` | readers for Apple's precompiled driver shaders (`ds.g10p`) and the metadata of compiled objects |
+
+`g10fields.py`, `g10spec.py`, `g10dis.py` and `g10enc.py` were last changed
+on 2026-11-23 and hold the fields known that day. `g10isa.py`'s length
+function, the emulator and `g10gfx.py` were kept up to 2026-11-28,
+`g10test.py` to 2026-11-24. The complete packer is the one in Mesa
+(`src/xdroid/compiler/xd_pack.c`).
 
 ## Method: Apple's compiler as the oracle
 
@@ -72,6 +129,38 @@ same instruction (applegpu names them), so most of the fragment pipeline
 (varyings, textures, tile stores, pixel ordering) is G13-compatible already;
 the ALU, move and memory encodings are the A11's own.
 
+**Notes on the table (2026-12-07).** The rows above are the first reading
+of 2026-11-23. Later work, in this file and elsewhere, settled these:
+
+- `21`/`61` are the **texture sample and read** (`a1` with bit 7 for 3D
+  and arrays), 6 bytes, or 10 in the long form ("Textures" below, Mesa
+  `0010`). They are not the A12's iter. `g10_len()` has had them so since
+  2026-11-23, and has had no `0f` entry since then.
+- `51` is the perspective varying read, `11` the read without perspective
+  (noperspective varyings, z and w) and `91` the flat read, each 4 or 8
+  bytes ("Graphics I/O" below). `11` is not a coordinate input: x and y
+  come from sr80/sr81.
+- `89` is a **tile store**, not a load: bit 7 of byte 0 is the lowest bit
+  of the store's 4-bit format. The tile reads are `79`/`f9`. `59` (8
+  bytes) stands before Apple's sample loops in multisampled programs.
+  `docs/G10-TILE-STORES.md` (2026-11-28) has every field; `g10_len()` knows
+  all of them.
+- `41` with `fe RR 23` is the fragment's **depth output** ("Depth output"
+  below; on the phone with Mesa `0081` and `0084`). What `41 01 00 80`
+  does before the stop of Apple's driver shaders is still not known.
+- `71` is the **end-of-tile store**, not a condition: it emits the tile
+  through the pixel back end (`docs/GPU.md`, "the end-of-tile PBE store",
+  2026-11-21). Its form is `71 R (I << 4) (K << 4 | 1) 00 74`, I the
+  descriptor slot (`docs/G10-GLES3-FACTS.md` section 3,
+  `docs/G10-CAPTURES-SET4.md` section 2). The driver emits it since Mesa
+  `0092`; K was measured on the phone (Mesa `0094`, `0095`).
+- "As on the A12" holds against the A12. The M1 differs for some of these
+  rows (its texture sample is `31`/`71`, and applegpu decodes neither the
+  A12's nor the A11's varying instructions, see "Graphics I/O" and
+  "Textures"), so "G13-compatible" is too strong for varyings and textures.
+- `tools/re/g10dis.py` still prints the first names for `89`, `11`, `41`
+  and `71` (`ld_tile`, `frag_coord`, `end_prep`, `cond`).
+
 ## Operand fields
 
 `tools/re/g10fields.py` pairs A11 and A12 instructions (A12 fields decoded
@@ -115,6 +204,15 @@ cc; convert D, src, mode (bits 19:16), rounding (bit 17). Not yet: fmadd32's
 sources (4 pairs only), get_sr's special-register number, memory
 operands.
 
+Note (2026-12-07): the three "not yet" items were found the same day
+(the sections below; the memory operands are in the emulator,
+`tools/re/g10emu.py`, and in "Registers above r31"). The convert's fields
+as x-droid's compiler packs them, on the phone since 2026-11-23: mode in
+byte 2, source in byte 3, and in byte 4 bit 0 = 32-bit destination, bit 5 =
+32-bit source, bit 6 (bit 38) = round to nearest even for integer to
+float. The destination size is byte 4 bit 0, not header bit 8: building
+the equivalence tests corrected that (`docs/MESA-G10.md`, "Status").
+
 ## More fields (2026-11-23)
 
 - **4-byte `x2` class:** bit 4 = immediate, bit 5 = special register, bits
@@ -148,7 +246,8 @@ operands.
   halves above 63) do not exist.
 - **fp destination:** bit 8 = 32-bit result, bit 9 = cache hint
   (`4a 01` writes r0 without the hint, `8a 02` a 16-bit result). For
-  integer results the size is not in bits 9:8 (not yet found).
+  integer results the size is not in bits 9:8 (not yet found; found the
+  same day: byte 4, "Integer sizes" in the next section).
 - **fp single-operand** (`0a`, 4 bytes): source in byte 2, the operation in
   byte 3 bits 6:3: floor 0, rcp 8, rsqrt 9, sin_pt_1 a, log2 c, exp2 d,
   sin_pt_2 e.
@@ -186,7 +285,9 @@ operands.
   clear). fma's C modifiers in byte 6: abs 48, neg 49, 32-bit 50.
 - **fp16:** fma16 and the fp16 compare-selects are 8 bytes; rcp/floor on
   halves are the fp32 single-operand forms with bit 26 (16-bit source) clear
-  and a 16-bit destination.
+  and a 16-bit destination. The 16-bit compare-selects take fp
+  comparisons only; x-droid's compiler widens a 16-bit select on any other
+  condition to 32 bits and narrows the result (2026-11-24, Mesa `0045`).
 - **bfi/bfeil:** A (byte 2), B (byte 3), sizes (byte 4), field width in
   bits 44:40, long flag 47, the shift (C) in byte 6. **asr:** A, B, sizes.
   **pop_exec:** count in bits 39:38. **while_icmp:** A, B, condition 37:35,
@@ -203,6 +304,15 @@ the mapped classes the undecoded bits are mostly byte 7 of the 8-byte forms
 (bits 56-62: X/Y sizes and modifiers) and the `x2` class's bit 14 (a
 seventh destination bit: more than 32 registers are addressable there).
 
+Note (2026-12-07): these numbers are the count of 2026-11-23. Since then
+push_exec (`26`) is decoded ("Control flow"), `71` is the end-of-tile
+store (the notes at the lengths table), and byte 7 of the 8-byte forms
+holds the register extension bits ("Registers above r31"). The `x2`
+class's seventh destination bit is in use: a move from a uniform writes
+registers up to r63 (Mesa `0093`, on the phone 2026-11-28). `ae` is still
+not decoded: the emulator stops at it in Apple's end-of-tile shader
+(`docs/G10-CAPTURES-SET4.md` section 2).
+
 ## Reference encoder (`tools/re/g10enc.py`)
 
 Instructions as semantic records (operation, destination, sources with
@@ -214,6 +324,17 @@ corpus and Apple's kernels, encodes it again and compares the bytes:
 and all fp16 add/multiply/compare-select instructions completely, icmpsel
 9282 of 9285, bitop 3273 of 3289. This is the template for the G10 packer
 in Mesa (`docs/MESA-G10.md`).
+
+Note (2026-12-07): the packer is `src/xdroid/compiler/xd_pack.c` in the
+Mesa tree (`mesa/patches/0001` onwards). It also packs what this encoder
+does not cover: moves, memory, control flow, varyings, textures, tile
+stores and reads. The round-trip figures above are those of 2026-11-23.
+`g10enc.py` itself was not changed after that day: for compare-select
+immediates it still has the first assignment (B in 39:38, X in 57:56, Y
+in 61:60), not the corrected one below, it still puts a 6-byte iadd's
+immediate bits 7:6 in 45:44, and it carries the register extension bits
+only as raw fields. The emulator and the Mesa packer have the corrected
+fields (Mesa `0004`, `0007`, `0015`).
 
 Fields the round trip established (beyond those above):
 
@@ -380,6 +501,26 @@ have exactly one, the others the one above among few, consistent with
 fmadd and the long iadd. Not yet seen above r31: masks, asr, the 6-byte
 imul.
 
+Notes (2026-12-07):
+
+- **Confirmed on the phone, 2026-11-23:** the register-heavy kernels
+  (regs48, sel40, mad40 and the others) match on the GPU with these bits
+  (Mesa `0007` and `0015`; `docs/MESA-G10.md`, "Result on the phone").
+- **More forms with extension bits, found later:** the vertex output
+  (register bits 7:6 in byte 3) and the varying read's long form (byte 7),
+  both under "Graphics I/O" (Mesa `0080`); the texture sample's long form,
+  whose byte 9 bit 0 is the destination's bit 6, so a result reaches r63
+  (Apple's fragment program with 12 textures samples into r44; Mesa `0093`,
+  on the phone 2026-11-28); the `x2` class's 7-bit destination (a move
+  from a uniform up to r63, Mesa `0093`).
+- **What x-droid's compiler allows above r31** (`xd_ra.c`): fadd, fmul,
+  fma, bit operations, both compare-selects, bfi, bfeil, convert, multiply
+  and multiply-add, register copies, loads and stores, vertex outputs and
+  varying reads. Every other form keeps its operands in r0-r31, among
+  them an iadd with a sign-extended B, the single-operand fp operations,
+  the mask instructions, asr, a sample's coordinates, and tile stores and
+  reads. For those nothing above r31 has been seen or tried.
+
 ## Spills: thread-private scratch memory (2026-11-23)
 
 With more values live than 128 registers hold (`g10test.py` spill160: 160
@@ -393,6 +534,14 @@ bit 26. The emulator, given per-thread scratch, reproduces the kernel's
 C results. The driver has to give the pipeline that scratch memory (not
 yet found on the driver side).
 
+Note (2026-12-07): still open, and so never run on the phone. x-droid's
+compiler emits these accesses (Mesa `0016`) and reports the scratch size
+per thread, but neither compute nor render jobs set scratch memory up, and
+the driver refuses a program that spills. In practice nothing spills:
+spill160 itself no longer does since Mesa `0017`, and Skia's and dEQP's
+shaders do not since Mesa `0060`, `0063` and `0093`. iOS's side is
+`AGXSpillBufferManager` (`docs/MESA-G10.md`, "Not covered yet").
+
 ## Graphics I/O, first look (2026-11-23)
 
 From the corpus's render pipelines (`tools/re/g10-corpus/render.metal`,
@@ -404,6 +553,12 @@ kernels:
   (plus the base instance from u4: `c2 08 08 00`, `iadd r4, r4, r6`), no
   instruction reads them; buffer 0's address is u0_u1. `vid + 3` is `0e 22
   03 8a 11 00` (iadd r4, #3, r5).
+  Confirmed on the phone: r5 since the first renders (2026-11-23, Mesa
+  `0021`); r6 on 2026-11-28, when instanced draws went into the draw
+  command (Mesa `0115`: the hardware's instance index starts at 0 for
+  every draw, the shader adds the draw's first instance). An iOS capture
+  shows the same add of the base instance from u2
+  (`docs/G10-CAPTURES-SET4.md` section 8).
 - **Vertex outputs:** `01 RR SS 80` (4 bytes) per 32-bit component: the
   register in byte 1 (header layout: bits 15:10, bit 8 = 32-bit), the
   output slot in byte 2 as `0x40 | n` (position in slots 0-3, then the
@@ -430,12 +585,20 @@ kernels:
   02`, r38 from slot 65 `51 62 01 80 00 00 00 04`; Apple takes the long
   form for these even without flags. Slots go up to 127 (Metal's 124
   fragment input components on the A11, plus w and z).
+  Confirmed on the phone 2026-11-27, Mesa `0080`: 16 vec4 varyings, and 15
+  with a flat vec4 read from slots 62-65, render identical to the
+  reference.
 - **`08 00` between the vertex outputs:** past 32 output slots Apple's
   programs store the outputs in slot order with `08 00` before the first
   store to slot 32 and before the first to slot 64 (6 and 7 vec4: none;
   8 to 12: one; 20: two); only the final store has bit 7. Ours do the same
   (`ST_VAR_FENCE`). What `08 00` does on the GPU is not known; `08 01` is
   the stop.
+  It is needed (on the phone, 2026-11-27, Mesa `0080`): before the
+  compiler emitted it, vertex shaders with more than 32 output slots went
+  wrong. Apple's fragment programs also have it after a depth output when
+  an attachment from 3 up is stored (`docs/G10-TILE-STORES.md`, "Ours").
+  What it does is still open.
 - **Depth output** (2026-11-27, Apple's compiler on fragment functions
   with `[[depth(any)]]`/`[[depth(greater)]]`: the same code): `41 fe RR
   23`, the 32-bit float's register as a header's destination (`20` = r4,
@@ -448,6 +611,13 @@ kernels:
   non-zero drops the pixel) right after wait `00c2` or the tile read, and
   the `41` at the end; ours keeps its `c1 fe RR 23` (the keep flag) in
   that early place. Apple does not clamp the depth in the shader.
+  Confirmed on the phone 2026-11-28 (Mesa `0081`, and `0084` for the
+  draw's state: pass type 2 with the depth-feedback test bit, as iOS sets
+  it): dEQP's shaders.fragdepth 18 of 18. The register is not limited to
+  r0-r31: with 8 attachments Apple's compiler put the depth in r32, `41 fe
+  00 27` (`docs/G10-TILE-STORES.md` section 1), byte 3 `27` where the
+  lower registers have `23`. That is one case; our compiler keeps the
+  depth in r0-r31.
 - **Derivatives** (2026-11-28, Apple's compiler on dfdx/dfdy/fwidth):
   single-operand fp ops of the `0a` class, `0a DD AA 24` dfdx and `0a DD
   AA 34` dfdy (fop 4 and 6 in bits 7:3 of byte 3, with sin_pt_1 `54` and
@@ -456,6 +626,10 @@ kernels:
   (`8a 01 c6 c0 2d 00`). A program with derivatives reads its first varying
   without the long form's `10`, as sampling programs do (the quad's helper
   invocations must keep running).
+  Confirmed on the phone 2026-11-28 (Mesa `0085`). One more rule from the
+  phone (Mesa `0097`): a program with derivatives must not set the "kill
+  helpers" bit on its last texture sample either, or a derivative of the
+  sampled value is wrong along primitive edges.
 - **Constant buffers:** a small Metal `constant T &x [[buffer(1)]]` (a
   float4x4) is not read from memory: Apple's vertex program expects its
   contents preloaded in uniforms from half 8 (`mov r8, u4`, ...), i.e. the
@@ -480,6 +654,9 @@ kernels:
   on the first read of a pipeline that has varyings (any kind; a pipeline
   without varyings reads z in 4 bytes), `02` centroid, `01` per-sample
   position; they combine (`12` = first + centroid).
+  Centroid reads run on the phone since Mesa `0079` (2026-11-27), at one
+  sample per pixel, where the centroid is the pixel's centre. What the
+  two flags do under multisampling has not been looked at on its own.
 - **`10` ends the helper invocations** (measured on the GPU, 2026-11-25):
   Apple sets it only in programs without texture samples. Its cube and 2D
   sampling programs read their first varying in the short form (`51 03
@@ -507,6 +684,12 @@ kernels:
   st_tile): the colour's first register in the header's destination
   field (`09 02` = r0, `09 12` = r2), byte 6 bit 1 = 32-bit components
   (fs_half: `f0 ff` from r0l-r1h).
+  Since 2026-11-28 `docs/G10-TILE-STORES.md` has the whole instruction:
+  the `2` in byte 1 is not part of the register but two bits of a 4-bit
+  format (4 = unorm8), byte 2 holds the attachment's byte offset in the
+  tile pixel, byte 6 bits 4-7 the component mask and byte 7 the sample
+  mask. The compiler packs all of it since Mesa `0088`; on the phone with
+  Mesa `0092` and kernel patch 0057 (2026-11-28).
 - **discard:** a keep flag (16 bits), then `48 00 c2 00`, `48 01 00 00`,
   `c1 fe RR 23` (RR: the flag's register as a header's destination, `10`
   = r2l), `58 01 00 00`, the rest of the program, `48 0c 00 00` and the
@@ -580,6 +763,34 @@ wait": possibly the forms differ in which wait slot reports the result.
 Only the phone can tell; x-droid's compiler uses the long form, Apple's
 usual choice, with the wait it emits anyway. The texture results arrive asynchronously (`wait`), as loads.
 
+Notes (2026-12-07), from the driver on the phone:
+
+- **Both forms work with the same wait.** The compiler takes the long
+  form for 2D textures, explicit LODs and extra operands, and the short
+  one for 3D, cube and arrays, as Apple does. 2D and cube sampling run on
+  the phone since 2026-11-23 (Mesa `0023`, `0037`), 3D and arrays since
+  2026-11-27 (Mesa `0077`); dEQP-GLES3's texture group passes 6481 of 6481
+  (Mesa `0108`). Why Apple takes the short form for some 2D samples is
+  still not understood.
+- **Results up to r63:** in the long form byte 9 bit 0 is the
+  destination's bit 6 (Apple's fragment program with 12 textures; Mesa
+  `0093`). The coordinates stay in r0-r31.
+- **Offsets** are -8..7, as the 4-bit fields say (Mesa `0098`).
+- **Cube gradients are not settled.** With the gradients in the order
+  above, the hardware ignored the x gradients of dEQP's textureGrad cases
+  on the +Z face. The driver now computes the level from the gradients in
+  the shader and samples cube maps with an explicit level (Mesa `0107`).
+  2D, 2D-array and 3D gradients pass as described.
+- **Kill helpers:** a vertex program's sample does not set the bit
+  (Apple's has none, Mesa `0090`), and a fragment program with derivatives
+  does not either (Mesa `0097`).
+- **Vertex programs:** iOS's own vertex sample uses LOD mode 2 with a
+  uniform the driver keeps 0 (`docs/G10-CAPTURES-SET4.md` section 7); ours
+  passes the level in a register. Vertex textures run on the phone since
+  Mesa `0093`.
+- **Sizes and levels:** our driver fills a block of 16 bytes per texture
+  the shader asks about (Mesa `0011`, `0087`).
+
 ## Next
 
 1. The remaining fields: the `x2` class's other members, the A11-only
@@ -587,3 +798,24 @@ usual choice, with the wait it emits anyway. The texture results arrive asynchro
    forms' register extension bits (more than 32 registers).
 2. Graphics: vertex and fragment programs (varyings, tile stores, the
    preamble) for the driver's render path.
+
+Both points are the plan of 2026-11-23 and are done, except `41 01 00 80`
+in Apple's driver shaders: the sections above have the `x2` class, `41`
+as the depth output, `71`, `11`, `c1` and the extension bits, and the
+driver's render path runs on the phone (`docs/MESA-G10.md`).
+
+**Open on 2026-12-07:**
+
+- Scratch memory for spills: the driver's side is not found ("Spills").
+- What `08 00` does between vertex outputs and after a depth output.
+- `41 01 00 80` before the stop of Apple's driver shaders, the `ae`
+  instruction of Apple's end-of-tile shader, and the undecoded bits listed
+  under "Coverage" and "Reference encoder".
+- Which texture form Apple picks for 2D samples, and why the hardware's
+  cube gradients failed dEQP's cases ("Textures").
+- Operands above r31 for the mask instructions, asr, the 6-byte imul, and
+  tile stores and reads.
+- `tools/re/g10dis.py`, `g10enc.py`, `g10spec.py` and `g10fields.py` have
+  not followed the findings after 2026-11-23 (the notes at the lengths
+  table and at "Reference encoder"); the emulator, the length function and
+  the Mesa packer have.

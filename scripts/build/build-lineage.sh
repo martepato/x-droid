@@ -59,7 +59,7 @@ STEP_PATCH="${STEP_PATCH:-1}"     # apply android/patches/ to platform projects
 STEP_KERNEL="${STEP_KERNEL:-1}"   # kernel source + Android patches + APFS and GPU modules
 STEP_TOOLS="${STEP_TOOLS:-1}"     # firmware tools and m1n1 into the device tree
 DISPLAY_STACK="${DISPLAY_STACK:-drm}"  # drm or framebuffer (snowcastle's SNOWCASTLE_DISPLAY)
-# angle: ANGLE on SwiftShader (the CPU). xdroid: Mesa's GLES 2 on x-droid's
+# angle: ANGLE on SwiftShader (the CPU). xdroid: Mesa's GLES 3.0 on x-droid's
 # A11 GPU driver (snowcastle's SNOWCASTLE_GPU, patch 0005; mesa/patches on
 # external/mesa; needs DISPLAY_STACK=drm)
 GPU_STACK="${GPU_STACK:-angle}"

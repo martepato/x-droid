@@ -2,17 +2,25 @@
 
 `scripts/build/build-lineage.sh` applies `android/patches/<project path>/*.patch`
 on top of each project's manifest revision. All of them are other people's
-unmerged work that the device trees need; the snowcastle, libhardware and
-minigbm ones are ours. Projects that `breakfast` fetches (external/minigbm-upstream)
-are patched right after it.
+unmerged work that the device trees need; the snowcastle, libhardware,
+minigbm and `device/mainline/generic` ones are ours. Projects that
+`breakfast` fetches (external/minigbm-upstream) are patched right after it.
 
 | Project | Patch | Needed for | Source |
 | --- | --- | --- | --- |
 | `device/apple/snowcastle` | 0001 D22/D221, extractor arguments, 7.2 config | D221 itself, see `docs/ANDROID-BUILD.md` | ours |
 | `device/apple/snowcastle` | 0002 performance cores on D221 | Speed: snowcastle limits every cpuset to CPUs 0-3, which on the A11 are the slow cores. Opens the foreground cpusets to 0-5 when `ro.boot.x_droid_board=d221`, which our payload sets | ours |
 | `device/apple/snowcastle` | 0003 optional DRM display | Display: `SNOWCASTLE_DISPLAY=drm` (set by the build script) builds minigbm and drm_hwcomposer instead of the framebuffer HALs, for x-droid's A11 display driver; on D221 both get `/dev/dri/card1`; minigbm built with its generic platform only (the bring-up default, every platform, includes Intel's x86-only code) | ours |
+| `device/apple/snowcastle` | 0004 the A11 GPU driver | GPU: builds `kernel/powervr-t8015` as an external kernel module (`TARGET_KERNEL_EXT_MODULES`), loads it from `modules.load.normal` and sets `CONFIG_DRM_POWERVR=y` for the DRM helpers it needs. See `docs/ANDROID-GPU.md` | ours |
+| `device/apple/snowcastle` | 0005 optional GLES on the A11's GPU | GPU: `SNOWCASTLE_GPU=xdroid` (`GPU_STACK=xdroid` in the build script) builds Mesa with x-droid's gallium driver (`mesa/patches`) in place of ANGLE on SwiftShader, with RenderEngine and HWUI on GL. Needs the DRM display | ours |
+| `device/apple/snowcastle` | 0006 firmware built into the images | Runtime: the touch and GPU firmware the build puts into `prebuilts/firmware/` is served from `/vendor/firmware/` too, so it no longer depends on a folder in iOS's preboot volume. See `docs/TOUCH.md` | ours |
+| `device/apple/snowcastle` | 0007 `generate_firmware` finds its toybox | Runtime: the boot-time firmware script called `toybox_vendor_bootstrap`, which is not on its `PATH` in LineageOS 23, so it extracted nothing | ours |
+| `device/apple/snowcastle` | 0008 the foreground app on the performance cores | Speed: 0002 opened the cpusets, but the scheduler still kept the top app on the efficiency cores. A minimum utilization of 50 % for the top-app group moves it: a scrolling frame in Settings took 29 ms instead of 47 | ours |
+| `device/apple/snowcastle` | 0009, 0012, 0014 the notch and rounded corners | Display: the sensor housing as the display cutout, the status bar's height and item positions, corner radius, as overlays enabled on D221 only. See `docs/ANDROID-BUILD.md` | ours |
+| `device/apple/snowcastle` | 0010, 0011, 0013, 0014 the brightness slider | Display: the lights HAL may write the A11's backlight (0010), and the slider's range starts where the OLED panel responds (0011, 0013, the table in 0014). See `docs/ANDROID-BUILD.md` | ours |
 | `device/apple/snowcastle` | 0015 Wi-Fi/Bluetooth firmware in the vendor image only | Size: the build puts the BCM4357B1's Wi-Fi and Bluetooth firmware (Apple's, from the IPSW, `scripts/host/brcm-firmware.py`; images with it must never be published) into `prebuilts/firmware/brcm/`. brcmfmac and hci_uart load from `vendor_dlkm`, so the boot and recovery ramdisks only take `prebuilts/firmware/apple/`; the vendor image keeps all of it. See `docs/WIFI.md`, `docs/BLUETOOTH.md` | ours |
 | `device/apple/snowcastle` | 0016 thermal protection | Runtime: nothing throttled under sustained load (a dEQP run heated the battery to 54 C and the phone reset) and the framework found no thermal HAL. The thermal core, device-tree zones, step_wise, cpufreq/devfreq cooling and thermal netlink in `x-droid.config`; Linaro's thermal HAL (`hardware/linaro/libpm`, added to `lineage.dependencies`, `TARGET_THERMAL_HAL := linaro-libpm`) with `configs/thermal/thermal.json` for kernel patch 0016's zones. See `docs/POWER.md` | ours |
+| `device/apple/snowcastle` | 0017 OpenGL ES 3.0 | GPU: `ro.opengles.version` 196608 instead of 131072, now that x-droid's Mesa driver offers OpenGL ES 3.0 by itself. See `docs/MESA-G10.md` | ours |
 | `device/apple/snowcastle` | 0018 the die temperature zone | Runtime: `CONFIG_APPLE_T8015_THERMAL` for kernel patch 0017 (the A11's seven die sensors, `die-thermal` on the hottest: passive at 75 C, under iOS's 80 C die target) and the zone in `configs/thermal/thermal.json` (Light 80, Severe 95). See `docs/POWER.md` | ours |
 | `device/apple/snowcastle` | 0019 standby on D221 | Runtime: the AOSP example audio HAL's primary output fails without an ALSA card, so audioserver's AudioMix wakelock held the phone awake after any sound; `ro.boot.audio.tinyalsa.ignore_output` (D221) makes it a real-time stub. `persist.vendor.xdroid.autosuspend=1` stops `suspend_blocker` (0 starts it); off by default (adb over USB drops in suspend). Loads kernel patch 0025's `rtc-xdroid-wake` for alarm wakes. See `docs/POWER.md` | ours |
 | `device/apple/snowcastle` | 0020 CPU deep idle on D221 | Kernel config: `CONFIG_CPU_IDLE` and `CONFIG_ARM_APPLE_CPUIDLE`, so kernel patch 0026's power-down state is built; it registers only with m1n1's resume table (`x-droid.cpuidle=1`, added by `build-lineage.sh`). See `docs/POWER.md` | ours |

@@ -1,4 +1,25 @@
-# The GPU under Android: plan (2026-11-24)
+# The GPU under Android: plan and result
+
+**Status (2026-12-07):** the goal of this plan is reached. Built with
+`GPU_STACK=xdroid`, LineageOS renders with x-droid's GPU drivers on the
+iPhone X: SurfaceFlinger's RenderEngine composes on the GPU and apps draw
+through HWUI on it, with minigbm and drm_hwcomposer on the display driver
+(2026-11-25). Since 2026-11-28 the build offers OpenGL ES 3.0
+(`ro.opengles.version` 196608; the test results are in
+`docs/MESA-G10.md`). Without `GPU_STACK=xdroid` the build uses ANGLE on
+SwiftShader, on the CPU; that is still the build script's default.
+
+The exits of all three stages are met except one point of stage 3: 60
+frames per second in Launcher and Settings is not confirmed. The last
+frame rate on record is about 43 while Settings scrolls (2026-11-25).
+Later work made the frames shorter (queued renders, the foreground app on
+the performance cores, the GPU's clock: a median frame of 8.3 ms at the
+fastest GPU state on 2026-11-26), but no frame rate was measured after
+it. What is open is listed under "After the first draft" at the end.
+
+The plan below is from 2026-11-24. It is kept as written, with each
+stage's progress and result under it, and with a note in brackets where a
+statement has been overtaken.
 
 Goal of the first draft: **SurfaceFlinger and apps draw with x-droid's GPU
 driver** on the iPhone X, through the DRM display stack Android already uses
@@ -7,9 +28,37 @@ driver** on the iPhone X, through the DRM display stack Android already uses
 
 This replaces the GPU phase in `PLAN.md`. That phase assumed porting
 Orchard's A10 Vulkan stack and running GLES through ANGLE; x-droid has its own
-GLES 2 driver instead.
+GLES 2 driver instead. (An OpenGL ES 3.0 driver since 2026-11-28.)
 
-## Where things stand
+## Where things stand (2026-12-07)
+
+- **Android renders on the GPU.** RenderEngine and HWUI both run on GL
+  through x-droid's Mesa driver (`debug.renderengine.backend=skiaglthreaded`,
+  `debug.hwui.renderer=skiagl`). SurfaceFlinger reports "OpenGL ES 3.0
+  Mesa 25.3.3" on the A11 (2026-11-28, `docs/MESA-G10.md`) and uses
+  native fences (2026-11-26).
+- **The build option.** `GPU_STACK=xdroid scripts/build/build-lineage.sh`.
+  The default is `angle`. `xdroid` needs `DISPLAY_STACK=drm`, which is the
+  default. The script applies `mesa/patches` (`0001` to `0116`) to
+  LineageOS's `external/mesa` and sets snowcastle's `SNOWCASTLE_GPU`
+  (snowcastle patches 0005 and 0017), which selects Mesa's EGL, the
+  `xdroid` gallium driver and `ro.opengles.version` 196608.
+- **OpenGL ES 3.0** is what the driver offers and what the build tells
+  apps. On the build's own images (2026-11-28): dEQP-GLES3 44570 pass, 0
+  fail, 183 not supported; dEQP-GLES2 17051 pass, 0 fail, 110 not
+  supported. These are local runs, not a Khronos conformance submission
+  (`docs/MESA-G10.md`).
+- **The kernel driver** is the external module `kernel/powervr-t8015`. It
+  is built into `vendor_dlkm` and loaded at boot, and its firmware comes
+  with the images (stage 2). Since then it recovers from hung jobs
+  (`docs/GPU-DRIVER.md` K4k, K4n), scales the GPU's clock with the load
+  and is a thermal cooling device (phase-1 patches 0054, 0058), and powers
+  the GPU down after one second without a job (0070, 0071;
+  `docs/POWER.md`).
+- **Vulkan** is still SwiftShader's, on the CPU.
+- **Not confirmed:** 60 frames per second (above).
+
+## Where things stood when the plan was written (2026-11-24)
 
 - **GLES 2 on phase-1 Linux, complete.** Every GLES 2.0 limit is met, and
   render targets go up to 4096x4096 (`MESA-G10.md`, `gles-test limits`). The
@@ -20,14 +69,17 @@ GLES 2 driver instead.
   provided by Mesa's Android EGL platform. SurfaceFlinger's RenderEngine
   (`SkiaGLRenderEngine.cpp`) uses GLES 3 when the EGL config offers it,
   else 2. Missing fence extensions are not fatal in either: they fall back
-  to CPU waits. (AOSP main, read 2026-11-24.)
+  to CPU waits. (AOSP main, read 2026-11-24.) (The first draft ran on
+  GLES 2.0 as planned. The driver has offered OpenGL ES 3.0 since
+  2026-11-28, and native fences since 2026-11-26.)
 - **Mesa is already Lineage's own.** x-droid's Mesa base *is* LineageOS
   23.2's `external/mesa` (`MESA_COMMIT` in `pins.env`). Lineage builds it with
   meson from `android/mesa3d_cross.mk`, the drivers chosen by
   `BOARD_MESA3D_GALLIUM_DRIVERS`; `-Dplatforms=android` and Mesa's gralloc
   layer already speak minigbm (`u_gralloc_cros_api.c`). The loader maps
   the `powervr` render node to our driver (`drm_helper.h`).
-- **The kernel is the big piece.**
+- **The kernel is the big piece.** (Done since: stage 2, met on
+  2026-11-25. The clash below went away with the module's own name.)
   - **No GPU driver in Android's kernel yet.** It is OrchardLinux's 7.3-rc1
     tree, not phase 1's Hoolock 7.2. Its patches carry only our display
     driver (`kernel/android-patches/0007`, the folded phase-1 h10p
@@ -108,6 +160,13 @@ GLES 2 driver instead.
   tree drift apart. With our drivers as modules, the switch is then a
   rebuild rather than a port.
 
+(State on 2026-12-07: the GPU driver is the standalone module
+`kernel/powervr-t8015`, stage 2 below. It kept powervr's DRM driver name
+and UAPI, so Mesa's loader table did not change. The display driver has
+not followed: it is still a patch, `kernel/android-patches` 0007. The
+Android build is still on Orchard's tree, `ANDROID_LINUX_COMMIT` in
+`pins.env`.)
+
 ## Stages
 
 Each stage ends in a check on the phone. Stages 1 and 2 need no Android
@@ -177,8 +236,11 @@ are cheap to find on phase 1 and expensive to debug under Android.
      Apple's cube-map sampling; Mesa `0066`): 16701 pass. The 6 left are
      cube maps with linear filtering, where dEQP expects ES 2's per-face
      clamping and the A11 only filters seamlessly, as ES 3 requires
-     (`tools/deqp/known-failures.txt`).
+     (`tools/deqp/known-failures.txt`). (Since the driver offers ES 3.0
+     these six pass: 17051 pass, 0 fail on 2026-11-28, `docs/MESA-G10.md`.)
    Next: stage 2; scratch memory for spilling when a shader needs it.
+   (Stage 2 is done, below. Scratch memory is still open: a render
+   program that would spill is refused.)
 
 **Exit:** several concurrent clients run clean; a deliberately hung render
 leaves the GPU usable; dEQP-GLES2's pass rate is known and the corpus of
@@ -199,11 +261,14 @@ draw (above).
    - the shutdown path (0020, 0021, 0043).
    On Orchard's tree, ours would clash with its A10 driver (same file
    names and Kconfig symbol); as a standalone module under its own name it
-   does not.
+   does not. (Done for the GPU driver: `kernel/powervr-t8015`. The display
+   driver is still the patch 0007.)
 2. **Firmware.** Extend snowcastle's `generate_firmware` (our snowcastle
    patch) to write `apple/gfx-t8015.bin` from the phone's kernelcache, as it
    does for the PMP. hKernelFWExtractor may already handle the kext;
-   otherwise port `gpu-firmware.py`'s extraction.
+   otherwise port `gpu-firmware.py`'s extraction. (Done another way: the
+   phone's own kernelcache has the wrong firmware version, so the build
+   puts iOS 16.7.16's into the images. See the progress below.)
 3. **Boot arguments and nodes.**
    - `powervr.apple_enable=1` in the build script's `EXTRA_BOOTARGS`.
    - Check the CMA pool: the payload already passes `cma=256M` for display
@@ -303,7 +368,9 @@ draw (above).
 **Exit:** Android boots with `powervr` bound and the boot self-test passing,
 seen in `dmesg`. `gles-test` (bionic build, or the musl one with its own
 libraries) renders through the render node while Android runs on
-SwiftShader.
+SwiftShader. **Met (2026-11-25):** in the build itself, above. The check
+was `gpu-draw-check.py` through the musl build of `xd-draw`, 5 of 5
+renders identical to Apple's.
 
 ### 3. Mesa in the Lineage build
 
@@ -314,7 +381,8 @@ SwiftShader.
    - `BOARD_MESA3D_USES_MESON_BUILD := true`;
    - `BOARD_MESA3D_GALLIUM_DRIVERS := xdroid`, no Mesa Vulkan driver;
    - `ro.hardware.egl=mesa` in place of ANGLE;
-   - `ro.opengles.version=131072` (GLES 2.0);
+   - `ro.opengles.version=131072` (GLES 2.0) (196608, OpenGL ES 3.0, since
+     snowcastle patch 0017 of 2026-11-28);
    - RenderEngine on GL (`debug.renderengine.backend=skiaglthreaded`);
    - HWUI on GL (`debug.hwui.renderer=skiagl`): with SwiftShader still
      installed as the Vulkan driver, a Vulkan pipeline would stay on the
@@ -335,9 +403,11 @@ SwiftShader.
    is needed for correctness: Mesa hands Android -1, and drm_hwcomposer
    and HWUI treat that as ready. Native fence sync can come later, together
    with queued submission (the kernel already has syncobjs and a scheduler,
-   K2c-4; Mesa does not use them yet).
+   K2c-4; Mesa does not use them yet). (Done since: Mesa `0070`,
+   2026-11-26, below.)
 
-**Prepared (2026-11-25), not built or run yet:**
+**Prepared (2026-11-25), not built or run yet** (built and run later the
+same day, "First run" below):
 - **Mesa:** `build-lineage.sh` with `GPU_STACK=xdroid` applies `mesa/patches`
   to `external/mesa` at `MESA_COMMIT`. It fetches that commit if the shallow
   sync lacks it. The series applies cleanly from the base, giving our tree
@@ -353,7 +423,7 @@ SwiftShader.
     external/mesa and sets `ro.hardware.egl=mesa`; Vulkan stays
     SwiftShader's;
   - `BOARD_MESA3D_GALLIUM_DRIVERS := xdroid`, no Mesa Vulkan driver;
-  - `ro.opengles.version=131072`;
+  - `ro.opengles.version=131072` (196608 since snowcastle patch 0017);
   - `debug.renderengine.backend=skiaglthreaded` and
     `debug.hwui.renderer=skiagl`, since with SwiftShader's Vulkan installed
     they could pick Vulkan, on the CPU.
@@ -363,7 +433,9 @@ SwiftShader.
   buffers on the display card come in as dma-bufs.
 - **To check on the phone:** importing the display driver's buffers (and
   their formats); RenderEngine and HWUI actually on GL; and whether apps
-  that ask for GLES 3 cope with 2.0.
+  that ask for GLES 3 cope with 2.0. (The first two were checked in the
+  first and second runs below. The third no longer arises: the build
+  offers OpenGL ES 3.0 since 2026-11-28.)
 
 **First run (2026-11-25):** the build needed Mesa's host tools on Ubuntu
 20.04 (pkg-config, a python ≥ 3.9 venv with mako and PyYAML, the
@@ -411,7 +483,8 @@ draw the copy back behind (`DST_OVER`). The copy is a blit from the
 window's buffer, an imported dma-buf, which the driver did not map for the
 CPU, so its CPU blit silently did nothing. Mesa `0069` maps imported
 buffers through the dma-buf (glReadPixels on a window failed the same
-way). Not yet on the phone.
+way). Not yet on the phone. (`0069` is in every build since the one of
+2026-11-26 below. No later note records a look at the wheel itself.)
 
 **Performance, first look (2026-11-25):** Settings, scrolling, measured
 with `dumpsys gfxinfo framestats`, simpleperf (`cpu-clock
@@ -509,7 +582,9 @@ snowcastle `0008`):**
   the next one.
 - Phase-1 patch 0054 (not yet on the phone): the clock scaled with the
   load by devfreq, as Orchard's A10 driver does; `apple_perf_state` 0, the
-  new default, scales.
+  new default, scales. (On the phone later on 2026-11-26: the state
+  follows the load, 632, 888 and 1140 MHz under the UI;
+  `kernel/phase1-patches/README.md`, 0054.)
 
 - Memory bandwidth (a static test over adb, CPUs at their top clock): a
   performance core writes 10.0 GB/s and copies 6.4 GB/s (12.8 GB/s of
@@ -519,11 +594,21 @@ snowcastle `0008`):**
   state (PMGR has only its power-domain driver); a full-screen store of
   11 MB at 10 GB/s is about 1.1 ms, close to the cube clear's 3D time.
   Whether the A11's memory runs below its top state needs iOS's PMGR
-  driver (the A11's register is not known); not looked at yet.
+  driver (the A11's register is not known); not looked at yet. (Derived
+  on 2026-11-29, `docs/POWER.md` "SoC fabric and memory performance
+  states": iBoot leaves the fabric in its high state and the memory in
+  the middle one of three, and nothing changes them. What the fastest
+  memory state does to a render is not measured.)
 
 Still to do: what the kernel's completion polling costs (20-50 µs, then
 200-500 µs sleeps); `getenv` on the driver's draw path; the memory
 performance state (above).
+
+(On 2026-12-07: `getenv` on the draw path is gone since Mesa `0115`, which
+also cut the driver's other CPU costs; `docs/MESA-G10.md` "Performance".
+The memory states are derived, as noted above. The cost of the completion
+polling is still not measured, and the kernel still runs one render at a
+time.)
 
 **Exit:** SurfaceFlinger composes on the GPU, so `dumpsys SurfaceFlinger`
 shows RenderEngine on the GPU, not ANGLE. Launcher and Settings run at
@@ -533,30 +618,78 @@ failures (`xd: unsupported` in logcat) and GPU timeouts in dmesg.
 GPU, apps draw through HWUI on it, no compile failures or timeouts;
 Settings scrolls at about 43 fps, not 60.
 
+**On 2026-12-07 this still stands.** The 43 fps are from the second run of
+2026-11-25, when each render waited for the GPU. The build of 2026-11-26
+(queued renders, native fences, the performance cores, the GPU's clock)
+brought the median Settings frame from 47 ms to 8.3 ms at the fastest GPU
+state. Mesa `0115` (2026-11-28) cut the driver's CPU time further. No
+frame rate was measured after either, so 60 fps is neither confirmed nor
+ruled out. The build has offered OpenGL ES 3.0 since 2026-11-28 (Mesa
+`0111`, snowcastle `0017`).
+
 ## After the first draft
+
+The list as written on 2026-11-24, with the state of 2026-12-07 for each
+item.
 
 - **GLES 3.0.** Many apps and games, and Android's CTS, need it. Multiple
   render targets, instancing, integer and float formats, 3D and array
   textures, uniform buffers, transform feedback, MSAA.
+  **Done (2026-11-28):** all of these are in the driver (Mesa `0071` to
+  `0112`), it offers OpenGL ES 3.0 by itself (`0111`), and the build
+  tells apps so (snowcastle `0017`). Results and what is left:
+  `docs/MESA-G10.md`.
 - **Speed.** Queued submission and native fence fds, so the CPU stops
   waiting for every pass; fewer flushes per frame.
+  **Done (2026-11-26):** queued renders and native fences (Mesa `0070`,
+  phase-1 patch 0053). A Settings frame turned out to be one render pass
+  already, so there were no flushes to cut. **Open:** the frame rate
+  itself (above); the kernel runs one render at a time, tiler then 3D;
+  the GPU's own time per pass and per draw (`docs/MESA-G10.md`
+  "Performance", "Not done").
 - **Vulkan**, so HWUI and RenderEngine can use their Vulkan backends, ANGLE
   can run on top for GLES, and Android 16 devices' Vulkan requirements are
   met. This is a new driver, the largest item.
+  **Open, not started.** Android's Vulkan is SwiftShader's, on the CPU.
 - **GPU power management**: the GPU stays powered today.
+  **Done in part (2026-11-26 and 2026-11-28):** devfreq scales the GPU's
+  clock with the load (phase-1 patch 0054), the thermal zones cap it
+  (0058), and the driver stops the firmware and lets the GPU's power
+  domain go off after one second without a job (0070, 0071: about 35 mA
+  less). **Open:** iOS's own way, the firmware powering the core off
+  40 ms after it went idle while the firmware keeps running; the init
+  data fields for it are not derived (`docs/POWER.md` "GPU idle power").
 - **Display layers.** The A11's pipe has two layers, the hardware's
   limit (iOS refuses a third), and the display driver already offers both
   (`docs/GPU-DRIVER.md` K3e: GenPipe 1 as a DRM overlay, used by
   drm_hwcomposer). Left: the layer scaler (1/4x to 4x), straight and
   premultiplied alpha, YUV on the overlay, and a check of the 2048-pixel
   source line limit the driver does not make yet (`docs/DISPLAY-LAYERS.md`,
-  from iOS's kernelcache).
+  from iOS's kernelcache). **Still open:** nothing later records work on
+  these.
+
+Open items that were not on the list in 2026-11-24:
+
+- **OpenGL ES 3.1** is not started.
+- **GPU contexts:** the kernel has no preemption between them, and Mesa
+  reports no context reset to GL after a hung job (`docs/GPU-DRIVER.md`
+  K4n).
+- **Multisampled RGB565 pbuffers** come out wrong, an open driver bug
+  (`docs/MESA-G10.md` "Open").
+- **The display driver as a module**, the second half of the kernel
+  decision above.
 
 ## Open questions
 
-- **Which kernel and packaging** (the options above)?
+All three are answered.
+
+- **Which kernel and packaging** (the options above)? *Option 1 for the
+  GPU driver: the module `kernel/powervr-t8015`, on Orchard's tree (the
+  decision above, stage 2).*
 - **Which HWUI renderer** this Android version picks with a Vulkan driver
   present, and whether the property switches it? *The property switches
   it; on SwiftShader's Vulkan HWUI aborts at start, so GL it is (stage 3
   first run).*
-- **Does hKernelFWExtractor** already extract the GPU firmware kext?
+- **Does hKernelFWExtractor** already extract the GPU firmware kext? *No:
+  it knows only the PMP firmware. The build puts the GPU firmware into the
+  images (stage 2).*

@@ -1,11 +1,25 @@
 # Persistent userdata for Android, with iOS kept
 
-Status (2026-11-29): the tools, scripts and the `generic_init` patch for
-the recommended scheme are written (section "Implementation and test
-sessions" at the end); nothing on the phone has changed yet. Evaluation,
-recommendation and the original plan first.
+**Status (2026-12-07):** persistent userdata works on the phone and in
+the build, since 2026-11-29. `/data` is an ext4 file system in a 16 GiB
+`userdata.img` in its own APFS volume ("Android"), mapped through
+dm-linear after checks at every boot. Linux never writes APFS, and tmpfs
+is the fallback. It is opt-in: a build with `USERDATA=apfs_extents` mounts
+it by itself, the default build keeps `/data` in RAM. Test sessions 0 to 5
+all passed: files, a setting and the saved Wi-Fi network survived a
+reboot, and iOS's `fsck_apfs` was clean after Android's writes
+([Implementation and test sessions](#implementation-and-test-sessions)).
+Not done: the write test with a forced reset, the optional comparison of
+extent lists between boots, `/metadata` and `/cache` (still tmpfs), a fix
+for generic_init's `imgs` mode, and repartitioning (option 3). The
+sections before the last one are the evaluation, recommendation and plan
+of 2026-11-28, kept as written, with notes where the outcome differs.
 
 ## The problem
+
+(The state on 2026-11-28. It is still what a default build does; with
+`USERDATA=apfs_extents` `/data` is on the image, and only `/cache` and
+`/metadata` are tmpfs.)
 
 With the APFS scheme (`docs/ANDROID-BUILD.md`), Android's images are files
 in iOS's preboot volume, loop-mounted read-only through `apfs.ko`, and `/data`,
@@ -49,7 +63,8 @@ may be lost.
   `/data`; and userdata images are tried with the *system* filesystem list
   (ext4, erofs, squashfs), so an f2fs image would not mount at all. A
   writable APFS mount would also need the `readwrite` mount option, which
-  nothing passes.
+  nothing passes. (Since 2026-11-29 our patch 0002 adds a fifth mode,
+  `apfs_extents`. `imgs` is as described here, not fixed.)
 - **linux-apfs-rw** (`APFS_COMMIT` in `pins.env`, 2026-11-10, "Actually
   sync to disk on transaction commit") has write support behind the
   `readwrite` mount option. Its README: experimental, "a real risk of data
@@ -182,7 +197,10 @@ an automatic format would wipe whatever the blocks really hold.
   `apfs_deletefs` on iOS removes it cleanly. It must turn out
   unencrypted, meaning Linux can list it and read a file that iOS wrote
   into it byte for byte; otherwise this volume is out too and preboot
-  is the fallback.
+  is the fallback. (Done on 2026-11-29, sessions 1 and 2: the volume
+  exists and Linux reads it unencrypted. Two details differ: on iOS 16
+  `newfs_apfs -A` takes `/dev/disk1`, and there is no `apfs_deletefs`,
+  so the undo is `xd-ios-file delete-volume`.)
 - **Risk to iOS booting: low.** iOS sees one extra volume (well tested)
   and one large file whose contents change. Linux's only APFS access is
   the read-only mount it already does at every boot. What remains is a
@@ -212,7 +230,8 @@ option 1 (container-wide write path, 16 KiB pages), and Android would also
 lack SELinux xattr labels and quota on APFS. As a home for the image of
 option 1b, it is the recommended place (above). iOS 16 tolerates extra
 volumes. Whether a new volume comes out encrypted on iOS 16 has to be
-checked (step 2 of the plan).
+checked (step 2 of the plan). (Checked on 2026-11-29, session 2: it is
+not encrypted.)
 
 ### 3. Repartitioning: shrink the container, add GPT partitions
 
@@ -242,6 +261,7 @@ checked (step 2 of the plan).
   `mount_userdata=std_parts`), and testing iOS boot afterwards.
 - **Verdict:** worth doing later (`PLAN.md` phase 6 already lists it),
   once 1b has run for a while, if at all. It is not the first step.
+  (Not attempted as of 2026-12-07.)
 
 ### 4. Other ideas
 
@@ -274,11 +294,33 @@ top. Linux never writes APFS. tmpfs stays as the automatic fallback.
 way later). Repartitioning stays a possible later step, after a full-disk
 backup.
 
+(Implemented as recommended on 2026-11-29. The `metadata.img` and
+repartitioning are not started.)
+
 ## Plan
 
 Every step on the phone is read-only until step 5, and step 5 writes
 only inside the test file. iOS-side commands run over
 `scripts/host/ios-ssh.sh` with the phone jailbroken (`palera1n -l`).
+
+State on 2026-12-07 (the plan below is as written on 2026-11-28; the
+sessions are in the last section):
+
+- Steps 1 to 4: done on 2026-11-29, sessions 0 to 2. Differences: the
+  volume is made on `/dev/disk1`; there is no `apfs_deletefs`; the
+  dm-linear table points into a loop device over the partition, not at
+  `nvme0n1p1` itself.
+- Step 5: done, sessions 2 and 3. The repeat with a forced reset in the
+  middle of writing is not recorded as done.
+- Step 6: done in session 1, before the write test and not with `dd`:
+  `xd-ios-file` writes the file, and the ext4 file system in it comes
+  from the Mac. The test file was deleted later, after the first use.
+- Step 7: done, `android/patches/device/mainline/generic/0002` and
+  `USERDATA=apfs_extents`. Nothing is formatted on the phone. `imgs`
+  mode's bugs are documented above and not fixed.
+- Step 8: `fsck_apfs -n -l` was run once after real use and was clean
+  ("The build", 2026-11-29). No later run, no `e2fsck -n` after use and
+  no backup of `/data` are recorded.
 
 1. **Read-only survey on iOS** (no changes):
    - `mount; ls -l /dev/disk0s1s*` lists the container's volumes and
@@ -345,15 +387,16 @@ What can still go wrong, and what catches it:
 | --- | --- |
 | Our fiemap or table code maps wrong blocks | Steps 4 and 5 (pattern checks in both directions) before real data; at boot, the superblock UUID check and the optional extent-list comparison |
 | iOS or the jailbreak deletes or rewrites the file (preboot lost its `android` folder twice) | Per-boot checks, then tmpfs fallback; the dedicated volume makes it unlikely |
-| A new iOS volume comes out encrypted | Step 4: then use preboot as the volume, with the same checks |
+| A new iOS volume comes out encrypted | Step 4: then use preboot as the volume, with the same checks (did not happen, session 2) |
 | Forced resets lose recent writes | ext4 journal; `adb reboot` before DFU, as now |
 | Someone mounts the APFS volume read-write from Linux | Never pass `readwrite`; generic_init and the scripts mount APFS only with `ro` |
 
 ## Implementation and test sessions
 
-Written on 2026-11-29, not yet run on the phone. One change from the plan
-above: the ext4 file system is made on the Mac, not formatted on the
-phone. iOS writes it into the file (step 6), so Android never formats
+Written on 2026-11-29, before the first run on the phone. (All of it
+ran the same day: sessions 0 to 5 and "The build" below.) One change from
+the plan above: the ext4 file system is made on the Mac, not formatted on
+the phone. iOS writes it into the file (step 6), so Android never formats
 anything, and nothing on Android writes outside the test file before
 iOS has checked the write test.
 
@@ -364,7 +407,7 @@ iOS has checked the write test.
 | `scripts/host/userdata-image.py` | `make`: `.cache/userdata/userdata.img` (16 GiB, sparse on the Mac) with Android's own `mke2fs` and `mke2fs.conf` from platform-tools, `-I 512 -O quota,project,metadata_csum,64bit`, a random UUID into `userdata.uuid`, `e2fsck -n` afterwards; `stream`: its non-zero blocks (about 130 KB at 1 GiB) for `xd-ios-file patch`; `sha256` of the whole image. Tested on the Mac: zero file + stream gives the same hash as the image |
 | `scripts/host/userdata-ios.sh` | `survey`, `fsck [FLAGS]` (`fsck_apfs -n`), `create-volume --yes` (refuses without `apfs_deletefs` to undo it, unless `XD_NO_UNDO=1`), `stage1`, `verify`, `delete-volume --yes`. Finds the volume by the device name recorded at creation and confirms the marker file `android-data/XD-VOLUME` (mounted read-only first) before writing |
 | `scripts/host/userdata-android.sh` | `selftest` (FIEMAP and a read-only dm-linear device on the existing `vendor.img` in preboot, compared with the file by SHA-256), `readonly` (stage 4), `write` (stage 5), `reset-test`, `cleanup`. Takes the phone lock unless `XD_LOCK_HELD=1` |
-| `android/patches/device/mainline/generic/0002` | `androidboot.mount_userdata=apfs_extents` in `generic_init` (`userdata_extents.cpp`): the volume scan, the checks, dm-linear device `xd-userdata` into a loop device over the APFS partition (node `/dev/block/xd-userdata` made by generic_init itself, since first-stage ueventd may be finished), the ext4 UUID check, a read-only `noload` trial mount, then `/data` as ext4 with `check,quota` in the first stage; `/cache` and `/metadata` stay tmpfs. Any failure: tmpfs, and the reason in `/dev/xd-userdata-status`. Checked: applies after 0001 to `lineage-23.2`; `userdata_extents.cpp` compiles against stub headers; not built in AOSP yet |
+| `android/patches/device/mainline/generic/0002` | `androidboot.mount_userdata=apfs_extents` in `generic_init` (`userdata_extents.cpp`): the volume scan, the checks, dm-linear device `xd-userdata` into a loop device over the APFS partition (node `/dev/block/xd-userdata` made by generic_init itself, since first-stage ueventd may be finished), the ext4 UUID check, a read-only `noload` trial mount, then `/data` as ext4 with `check,quota` in the first stage; `/cache` and `/metadata` stay tmpfs. Any failure: tmpfs, and the reason in `/dev/xd-userdata-status`. Checked: applies after 0001 to `lineage-23.2`; `userdata_extents.cpp` compiles against stub headers; not built in AOSP yet (built since: sessions 2 and 4 ran a build with it, and "The build" has the fixed version) |
 | `scripts/build/build-lineage.sh` `USERDATA=tmpfs\|apfs_extents`, `scripts/host/payload-test.sh --set-bootarg KEY=VALUE` | The mode is only a command-line switch, and Android takes the first occurrence of a key, so the payload's value is replaced, not appended. A build's payload can be switched on the Mac |
 
 **Session 0 (2026-11-29, on the phone, read-only):** a dm-linear table
@@ -476,11 +519,15 @@ deleted; 27 GB free). The build's own payload, with no override, mounted
 Wi-Fi network were all there.
 
 Files in the volume: `android-data/XD-VOLUME`, `userdata-test.img`
-(256 MiB, removed once the tests pass), `userdata.img`, `userdata.uuid`.
+(256 MiB, removed once the tests pass; it was removed on 2026-11-29, see
+"The build"), `userdata.img`, `userdata.uuid`.
 The image's UUID, hashes and the extent lists stay in `.cache/userdata`
 on the Mac. Logs (`logs/userdata-*.log`) are git-ignored.
 
 ### Sessions
+
+All six sessions are done (2026-11-29); the table is the script of each,
+as it was planned. The optional reset test in session 2 was not run.
 
 Reaching iOS from Android: `adb reboot`, then `palera1n -l` and the DFU
 button combo. Reaching Android from anywhere: the DFU combo and
@@ -493,8 +540,8 @@ persistent `/data` itself takes two more (4 and 5).
 | 1 | jailbroken iOS (**done 2026-11-29**, see above) | `userdata-ios.sh survey` (check `newfs_apfs`, `mount_apfs`, `fsck_apfs`, `apfs_deletefs`, `df` exist and read the `fsck_apfs` usage); `userdata-ios.sh fsck` (baseline; add `-l` or another flag if the usage says a live container needs it); `userdata-ios.sh create-volume --yes`; `userdata-ios.sh stage1` (test file with pattern A, then `userdata.img` and `userdata.uuid`, each compared by hash with the Mac, iOS's extents saved); `userdata-ios.sh fsck` (should match the baseline). Then the DFU combo to Android |
 | 2 | Android, the current build (**done 2026-11-29**, see above) | `userdata-android.sh readonly`: test file hash through Linux's apfs, FIEMAP checks, Linux's extents identical to iOS's for both files, pattern A through a read-only dm-linear device, `userdata.img`'s UUID and `e2fsck -n` through a read-only mapping. Then `userdata-android.sh write`: pattern 2 through dm-linear (after the full pre-check), read back through dm and through the apfs file with the page cache dropped. Optional, instead of `adb reboot`: `userdata-android.sh reset-test`, then the DFU combo while it writes (a forced reset in the middle of writing, as every DFU entry from Android is) |
 | 3 | jailbroken iOS (**done 2026-11-29**, see above) | `userdata-ios.sh verify`: the test file copied back and checked on the Mac (every block pattern 2, or 2 or 3 after the reset test; nothing else), both files' extents unchanged, `userdata.img`'s hash unchanged; `userdata-ios.sh fsck` (as the baseline); iOS itself normal (home screen, Settings > General > iPhone Storage). If a build with 0002 is ready, copy its images here as usual |
-| 4 | Android, a build with 0002 | payload with `USERDATA=apfs_extents`, or `payload-test.sh --set-bootarg androidboot.mount_userdata=apfs_extents` and `MODE=android-test`. Check `cat /dev/xd-userdata-status` (`ext4 /dev/block/xd-userdata`), `mount \| grep ' /data '`, `df -h /data` (about 16 GB). Put a marker file on `/sdcard`, change a setting, then `adb reboot` |
-| 5 | Android again (the reboot lands in stock iOS; DFU from there) | The marker and the setting are still there; `dmesg \| grep -i -E 'userdata\|ext4'` shows a clean mount. A later jailbroken iOS session: `userdata-ios.sh fsck` once more |
+| 4 | Android, a build with 0002 (**done 2026-11-29**, see above) | payload with `USERDATA=apfs_extents`, or `payload-test.sh --set-bootarg androidboot.mount_userdata=apfs_extents` and `MODE=android-test`. Check `cat /dev/xd-userdata-status` (`ext4 /dev/block/xd-userdata`), `mount \| grep ' /data '`, `df -h /data` (about 16 GB). Put a marker file on `/sdcard`, change a setting, then `adb reboot` |
+| 5 | Android again (the reboot lands in stock iOS; DFU from there) (**done 2026-11-29**, see above; the later `fsck` too, see "The build") | The marker and the setting are still there; `dmesg \| grep -i -E 'userdata\|ext4'` shows a clean mount. A later jailbroken iOS session: `userdata-ios.sh fsck` once more |
 
 Session 3 is the one independent check (Apple's own APFS driver reads the
 blocks Linux wrote, and `fsck_apfs` checks the container). Skipping it
@@ -504,3 +551,6 @@ If anything fails: `userdata-android.sh cleanup` removes the dm devices
 and the read-only mount; `userdata-ios.sh delete-volume --yes` removes the
 volume. The current build keeps `/data` on tmpfs regardless, and a
 0002 build without the `apfs_extents` switch behaves exactly like today.
+(Written before session 4. Now every build has 0002; without
+`USERDATA=apfs_extents` it keeps `/data` on tmpfs, and with it tmpfs is
+only the fallback when a check fails.)

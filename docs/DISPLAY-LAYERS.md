@@ -1,5 +1,18 @@
 # The A11 display pipe's layers (from iOS)
 
+**Status (2026-12-07):** this note is a static reading of iOS's driver,
+written on 2026-11-26. What it adds to K3e has not been tried on the
+phone, and no work on the display layers followed it. The display driver (`apple-h10p`,
+Android kernel patch 0007, last changed 2026-11-25) drives both layers on
+the phone, and Android's drm_hwcomposer uses both (`docs/GPU-DRIVER.md`
+K3e, `docs/ANDROID-BUILD.md`). Of what is read here it uses the two
+layers with their fixed order, the single commit, the opaque and
+premultiplied blend modes and the limits on base and stride. It does not
+use the scaler, YCbCr layers, the per-layer colour stages, straight
+alpha, active regions or the flips, and none of the four experiments at
+the end has been run. The list is under
+["Where the driver stands"](#where-the-driver-stands-2026-12-07).
+
 How iOS uses the layers of the A11's display pipe (`disp0`, iOS's
 `UPPipe_H10P`), read statically from the kernelcache. The goal is a
 driver (`drivers/gpu/drm/h10p`, `docs/GPU-DRIVER.md` K3) that offers
@@ -20,12 +33,63 @@ others). Register offsets are the constants passed to the stream helpers
 `0xfffffff005c6758c`). GenPipe registers are `0x50000 + 0x8000 * index +
 reg` (the index is at object `+0x38`). No phone access was used.
 
-**Where the driver stands.** The driver already drives both layers.
-Patch 0031 (Android 0007) puts GenPipe 1 on screen as a DRM overlay above
-the primary (K3e), and drm_hwcomposer uses it. `docs/ANDROID-GPU.md`
-("More display planes ... has one plane") is out of date. This note
-completes K3e and corrects two of its readings: `+0x60`/`+0x70` and
-`+0xb0`-`+0x12c` (see "Corrections to K3e").
+**Where the driver stood (2026-11-26).** The driver already drives both
+layers. Patch 0031 (Android 0007) puts GenPipe 1 on screen as a DRM overlay
+above the primary (K3e), and drm_hwcomposer uses it. `docs/ANDROID-GPU.md`
+("More display planes ... has one plane") is out of date. (Its entry was
+corrected the same day and now lists what is left.) This note completes
+K3e and corrects two of its readings: `+0x60`/`+0x70` and `+0xb0`-`+0x12c`
+(see "Corrections to K3e").
+
+## Where the driver stands (2026-12-07)
+
+The driver is `drivers/gpu/drm/h10p` in Android kernel patch 0007 (phase-1
+patches 0024-0031, 0042 and 0045 folded in). It has not changed since
+2026-11-25, so everything below that says "patch 0031" still describes
+it. On the phone, under Android, drm_hwcomposer puts content on both
+planes (2026-11-22 and 2026-11-23, `docs/ANDROID-BUILD.md`, "DRM display
+stack on the phone"), and colours are right with iBoot's pipe-wide
+ColorManager bypassed (2026-11-25, K3f).
+
+What the driver does, and where this note confirms it from iOS:
+
+| Driver | This note |
+| --- | --- |
+| Two planes: the primary on GenPipe 0, an overlay on GenPipe 1 | section 1: two layers is the hardware's limit |
+| Immutable zpos 0 and 1 | section 2: the z-order is the pipe index |
+| All plane registers, then one `0x4602c` write per atomic commit | section 8 |
+| Blend slot modes `0x30` (opaque) and `0x20` (premultiplied), bypass off with the overlay on; DRM blend modes "None" and "Pre-multiplied" | section 7 |
+| Control word `0x80000001` for 8-bit RGB | section 3 |
+| `+0xb0` = 1 on the overlay: the layer's three colour stages bypassed | section 6 |
+| `+0x5c` = `0x101` with the whole source in `+0x60`/`+0x70`: one active region | "Corrections to K3e" |
+| Linear buffers only; base and stride multiples of 64 | section 9 |
+
+What is read here and not used by the driver:
+
+- **The scaler** (section 5). Both planes refuse scaled layers
+  (`DRM_PLANE_NO_SCALING`). The overlay writes the four step registers as
+  1.0 and never writes `+0x98`/`+0x9c` or the coefficient RAM.
+- **YCbCr layers** (sections 4 and 6). Both planes offer XRGB8888,
+  ARGB8888, XBGR8888 and ABGR8888, the primary also XRGB2101010 and
+  ARGB2101010. No two-plane format, no matrix A.
+- **The per-layer degamma and matrix B** (section 6).
+- **Straight alpha**, slot mode `0x10` (section 7): the DRM "Coverage"
+  blend mode is not offered.
+- **Plane alpha** in blend slot bits 29:10 (inferred, section 7): written
+  as all ones.
+- **Active regions** beyond the single whole-source one, and the **flips
+  and rotation** of the format word (section 4).
+- **The 2048-pixel source width limit** (section 9) is not checked. The
+  driver's own code keeps it from mattering today: without scaling a
+  layer's source is as wide as its place on the 1125-pixel panel. The
+  check is needed once the scaler is used.
+- **The per-layer fetch latency counters** (section 10): the driver
+  handles the vblank and swap-done bits only.
+
+The driver's own comments still carry K3e's two readings that this note
+corrects (`+0x60`/`+0x70` as "plane 0 origin again", `+0xb0` among the
+scaler words). The values it writes there are the ones this note
+explains, so nothing on the screen depends on it.
 
 ## Summary
 
@@ -341,7 +405,8 @@ Published limits (`0xfffffff005c78d24`, `0xfffffff005c78e60`):
 can fetch at most 2048 source pixels per line. The panel is 1125 wide,
 so a full-screen layer fits. A wider buffer must be cropped. Patch 0031
 checks the stride (<= 32 KiB) but not the source width. Adding
-`src_w <= 2048` to the atomic check matches iOS.
+`src_w <= 2048` to the atomic check matches iOS. (Not added as of
+2026-12-07; see "Where the driver stands".)
 
 ## 10. Interrupts and status
 
@@ -386,6 +451,9 @@ a large or downscaled overlay starves the fetch.
 
 ## Open questions
 
+(All still open on 2026-12-07: no phone session on the display layers
+followed this note.)
+
 - `+0x00`, `+0x7c`, `+0x128`, `+0x12c`, `+0x134`, `0x6001c`: written
   (or, for `+0x134`, kept) by iOS, meaning unknown. Reading GenPipe 0 and
   1 in iBoot's state (read-only) would show their defaults.
@@ -406,6 +474,12 @@ a large or downscaled overlay starves the fetch.
 - Bit 19 of the status register.
 
 ## First driver experiments
+
+(A plan of 2026-11-26. None of the four steps has been run as of
+2026-12-07: the driver has not changed since 2026-11-25 and the test
+tool `kms-flip` not since 2026-11-22. Part of step 1 was already known
+from the reads of 2026-11-22 (K3e): GenPipe 0's steps of 1.0 and `+0xb0`
+= 1, GenPipe 1's zeros and `+0xb0` = `0x1111`.)
 
 The second layer works already (patch 0031). What iOS's code adds is
 **scaling** and **YCbCr** on a layer, and a correct blend mode for straight

@@ -1,15 +1,65 @@
 # Power on the iPhone X (Android)
 
-**Status (2026-11-26):** measured, not fixed; how iOS idles the cores is
-established (below). Left unplugged for a day with
-the display off, the phone ran warm and lost most of its charge.
+**Status (2026-12-07):** the idle draw with the display off is down from
+361 mA (2026-11-26) to 216-227 mA on the build (2026-11-29), still far
+above a sleeping iPhone's few tens of mA. The sections below are dated and
+in order; a later one overrides an earlier one. What works on the phone:
+- **Thermal protection** (2026-11-28, in the build): zones on the SMC's
+  battery and board sensors and on the A11's die sensors throttle both CPU
+  clusters and the GPU. Under a sustained dEQP load the battery holds at
+  39.5-40 C, where it used to climb to 54 C and the phone reset
+  ([Thermal protection](#thermal-protection-2026-11-28),
+  [die sensors](#the-a11s-die-sensors-2026-11-28)).
+- **The GPU off when idle** (2026-11-28, in the build): after one second
+  without a job the driver stops the GPU's firmware and the whole GFX power
+  domain goes off; the next job boots the firmware again in about 12 ms.
+  About 35 mA less ([GPU idle power](#gpu-idle-power-2026-11-28)).
+- **CPU deep idle** (2026-11-29, in the build, on from boot): idle cores
+  power down and resume through m1n1. 66 mA less with the display off
+  (282 -> 216 mA), an hour of use without a hang
+  ([CPU deep idle](#cpu-deep-idle-works-in-a-test-boot-66-ma-saved-2026-11-29)).
+- **Suspend-to-idle** (2026-11-28 and 2026-11-29): the phone suspends and
+  resumes with Wi-Fi loaded, stays associated, and wakes for a packet
+  (wake on WLAN) and for Android's alarms (the wake alarm, kernel patch
+  0025). A wake by the power button is in the code (`macsmc-input`,
+  kernel patch 0018); no test of it on the phone is recorded. Suspended
+  with deep idle on, the phone draws 206-212 mA, hardly less than awake
+  and idle
+  ([s2idle](#s2idle-on-the-phone-2026-11-28),
+  [Standby](#standby-alarms-autosuspend-the-floor-2026-11-29)). Android
+  suspends by itself only on request
+  (`persist.vendor.xdroid.autosuspend=1`, snowcastle 0019), not by default.
+  The autosuspend measurement was made by stopping `suspend_blocker` by
+  hand; no test of the property itself on the phone is recorded.
 
-**Thermal protection (2026-11-28):** thermal zones on the SMC's battery and
-SoC sensors throttle the CPU clusters and the GPU. Under a sustained dEQP
-load the battery now holds at 39.5 C, where it used to climb to 54 C and the
-phone reset ([below](#thermal-protection-2026-11-28)).
+Open:
+- The remaining 200 mA and more is outside the CPUs. The panel, its DSI
+  link and the display pipe stay powered while the screen is off; the
+  panel's cold start is not derived, so there is no patch
+  ([The panel off](#the-panel-off-with-the-screen-what-ios-does-2026-11-29)).
+- The SoC fabric and memory performance states: lowering both by hand
+  saved 17-18 mA with the display off. A kernel driver for them (a T8015
+  variant of `drivers/soc/apple/apple-pmgr-misc.c`) has been written and
+  compiled but never booted, and is not in this repository
+  ([SoC fabric and memory](#soc-fabric-and-memory-performance-states-2026-11-29)).
+- The GPU firmware's own power-off of the core 40 ms after idle, which is
+  what iOS uses: the init-data fields that configure it are not found.
+- Thermal: the battery zone's 45, 48 and 50 C trips and `soc-thermal`
+  under a GPU-bound load are not checked; `power_allocator` has no power
+  model.
+- The charger event cycle on the DCSD cable: a replug ends it, the cause is
+  not established.
 
 ## Measurements
+
+This section is the first measurement, of 2026-11-26, before any of the
+work below: left unplugged for a day with the display off, the phone ran
+warm and lost most of its charge. (Since then: the list under "What the
+16-hour idle showed" is no longer the state of the build. CPU idle
+states, system suspend and the GPU's idle power-off exist, see the status
+above and the sections it points to; the SoC and memory performance state
+registers are known but still not driven. Display off, the build now
+draws 216-227 mA.)
 
 From the battery (`/sys/class/power_supply/macsmc-battery`), display off
 (backlight 0, display pipe inactive), 20 s averages:
@@ -22,7 +72,7 @@ From the battery (`/sys/class/power_supply/macsmc-battery`), display off
 At 1.3 W the iPhone X's battery (about 10 Wh) lasts roughly 7-8 hours; a
 sleeping iPhone draws a few tens of mA.
 
-What the 16-hour idle showed:
+What the 16-hour idle showed (2026-11-26):
 - CPU load 0.17; the efficiency cores spent 99% of the time at 300 MHz
   (`cpufreq/stats/time_in_state`): frequency scaling works.
 - **No CPU idle states.** `CONFIG_CPU_IDLE` is off and there is no
@@ -30,20 +80,30 @@ What the 16-hour idle showed:
   `SYS_IMP_APL_CYC_OVRD` WFI mode to 2 with retention (`chickens.c`,
   `features_a11`, `SLEEP_CLUSTER`); whether that powers a waiting core down
   is not established. The device tree's top CPU states are commented out
-  "until CPU deep sleep is implemented".
+  "until CPU deep sleep is implemented". (Since 2026-11-29: with that
+  setting a waiting core stays powered and is only clock-gated; kernel
+  patch 0026 adds a power-down state, in the build. See "CPU deep idle".)
 - **No system suspend.** `suspend_stats` shows no attempt at all:
   mainline/generic's `suspend_blocker` service holds a wakelock, so Android
-  never writes `/sys/power/state` (s2idle is offered).
+  never writes `/sys/power/state` (s2idle is offered). (Since 2026-11-29
+  s2idle works and Android can autosuspend on request. See "Standby".)
 - **The GPU stays powered**: Fender performance state 1 with the firmware
-  running, whether or not there is work (`kernel/powervr-t8015`).
+  running, whether or not there is work (`kernel/powervr-t8015`). (Done
+  since, 2026-11-28: the driver powers it down after a second without a
+  job. See "GPU idle power".)
 - **No SoC or memory performance state** is set (PMGR has only its
   power-domain driver); on the A10 Orchard found Linux left both low, but
-  the A11's register is not known.
+  the A11's register is not known. (Since 2026-11-29 the registers are
+  known: iBoot leaves the fabric high and memory at its middle state, not
+  low, and nothing in the build changes them. See "SoC fabric and memory
+  performance states".)
 - Wake-ups: about 630 timer interrupts a second over six cores (HZ=1000,
   NO_HZ_IDLE), and scheduler IPIs from user space waking threads on other
   cores; neither is unusual for an idle Android.
 - Bluetooth's app crashes now and then (no Bluetooth hardware driver);
-  turning Bluetooth off changed nothing measurable.
+  turning Bluetooth off changed nothing measurable. (A Bluetooth driver
+  is in the build since 2026-11-26, not confirmed on the phone:
+  `docs/BLUETOOTH.md`.)
 
 With the DCSD cable plugged in, the phone's USB re-enumerated every 6-12 s
 (the host reset the connection about 6 s after adbd connected, with the
@@ -56,7 +116,12 @@ unplugged, the USB controller reads `not attached`.
 
 From Apple's open-source XNU (xnu-6153.141.1, xnu-7195.141.2, xnu-12377.1.9),
 m1n1 at our pin, Asahi's kernel and Orchard's tree; the A11-specific chip
-headers (T8015.h, H10.h) were never published:
+headers (T8015.h, H10.h) were never published. (This is the state of
+2026-11-26. Done since, 2026-11-29: m1n1 patch 0003 gives a core that
+powered down a way back into Linux, kernel patch 0026 adds the power-down
+idle state to `cpuidle-apple`, and snowcastle 0020 enables it in the
+Android kernel config. On the phone every core gates in a plain WFI with
+the field at its reset value, as read here from XNU. See "CPU deep idle".)
 - **Our cores never power down.** `SYS_IMP_APL_CYC_OVRD` bits 24-25 are
   the core's power-down permission (XNU `apple_arm64_regs.h`: 2 =
   `ok2pwrdn_force_up`, 3 = `ok2pwrdn_force_down`, bit 0 `disWfiRetn`).
@@ -161,6 +226,8 @@ serial adapter vanishing, but not everything:
   adb`) brought the gadget back.
 So the 6 s cycle of 2026-11-26 is back, and the draw is at most part of
 it. Unplugging for a few seconds ended it then; still to try here.
+(Tried the same day after a DFU boot: it ended the cycle again, see the
+last bullets below. Why is still not established on 2026-12-07.)
 - Left on that cable (display off, serial console busy for four hours),
   the phone lost charge despite being plugged in: Android shut down at low
   battery (`reboot: Power down`), and iBoot logged `Starting low-battery
@@ -223,6 +290,8 @@ the PMU thermistors iOS reads as `TPxA`/`C`/`R`/`H` (same numbers, other
 filter suffix; inferred). The die sensors have no Linux driver: Orchard's
 `apple_s8003_thermal` is for the A9's register layout, and the A11's
 (`sensor-offset-*` in the ADT) differs. That is a separate piece of work.
+(Done since, later on 2026-11-28: kernel patch 0017, see "The A11's die
+sensors".)
 
 **Measured without protection (2026-11-28, dEQP-GLES3, display off):**
 the battery rose about 1 C a minute. The board sensors sat at 63-68 C (TP4d)
@@ -295,6 +364,9 @@ GPU-bound load.
 Open: the A11's die sensors (`tempsensor,t8015`) would give a real SoC zone
 like iOS's 80 C die target, and its power model would allow the
 `power_allocator` governor instead of step_wise's equal steps.
+(The die zone is done since, later on 2026-11-28: kernel patches 0017 and
+0020, in the build, see "The A11's die sensors". The trips above and
+`power_allocator` are still open on 2026-12-07.)
 
 ## GPU idle power (2026-11-28)
 
@@ -324,7 +396,7 @@ like iOS's 80 C die target, and its power model would allow the
 
 **Why not the same way here:** our init data (the lab's, `kernel/gfx`)
 leaves the firmware's idle power-off unconfigured: 2 s of idle never re-ran
-its power-up path (GPU.md, K2c-1). A host-requested Fender state 0 under
+its power-up path (GPU-DRIVER.md, K2c-1). A host-requested Fender state 0 under
 the running firmware would power the core off without the firmware
 knowing, and its power-up path (MMU roots, init sequences) would not run
 before the next job. Finding the init-data fields that carry
@@ -385,9 +457,19 @@ the cable):**
   a job racing the idle worker is serialized by `job_lock`, and the
   worker re-checks the idle time and drops its reference after unlocking,
   which a concurrent wake's `pm_runtime_resume_and_get()` balances.
+  0062 is in the build's module since the evening of 2026-11-28; no
+  `rmmod` after an idle power-down is recorded with it, so the fix itself
+  is not confirmed on the phone.
+- On the build (2026-11-28, evening; the build's own module with
+  0060-0063 and 0070/0071): in the stress run the GPU powered down and
+  back up between jobs, 147 firmware boots (`docs/GPU-DRIVER.md` K4n),
+  and it stayed powered down through an s2idle cycle, its next job waking
+  it in 11.7 ms ("s2idle on the phone", below).
 - With the firmware's own 40 ms core power-off (iOS's way, once its
   init-data fields are found) the saving would come during use too; the
-  host's power-off costs a 12 ms boot after each idle second.
+  host's power-off costs a 12 ms boot after each idle second. (Still
+  open on 2026-12-07: those fields are not found. So while the GPU has a
+  job at least once a second, nothing of it is powered off between jobs.)
 
 ## The A11's die sensors (2026-11-28)
 
@@ -417,7 +499,7 @@ the AP) read 40 C. CTL0 reads 1 (running), CTL1 `0xea60`, status
 `0x13f00`/`0xf00`; `readSum`/`readCnt` are 0 (AvgMax not enabled by
 iBoot), so only `readBK` is used. Two ACC reads 2 s apart were identical
 to the bit, PMGR ones moved by 1-4 C; whether the ACC sensors update as
-often is to be seen under load.
+often is to be seen under load. (They do: the load test below.)
 
 **Kernel patch 0017:** `apple_t8015_thermal` (hwmon `t8015_die`, thermal
 sensors 0-6 and 7 = the hottest) and the `die-thermal` zone on sensor 7:
@@ -425,7 +507,9 @@ passive at 80 C (iOS thermalmonitord's die target) on both CPU clusters and
 the GPU, polled every 250 ms and every 100 ms while it throttles. No
 critical trip: the sensors' alarms (100, 120 C) and SOCHOT (115 C) are the
 hardware's backstop, and a burst must not power the phone off. Snowcastle
-0018 enables it and gives the HAL Light 80, Severe 95.
+0018 enables it and gives the HAL Light 80, Severe 95. (This is the first
+version. The patch as it is now averages the zone and throttles from
+75 C, and 0020 adds its own trend; both below.)
 
 **Measured with the driver as a test module (2026-11-28, no die zone
 yet):** idle 45.4-49.6 C. Six busy CPU loops (one per core) for 20 s,
@@ -455,7 +539,7 @@ alternates between states 1 and 2 instead of stepping on: it slows the
 climb but does not stop it. Kernel patch 0017 therefore now gives the
 zone an exponential average over four polls (a jump of more than 20 C
 passes at once) and throttles from 75 C. That version is built, not yet
-booted.
+booted. (Booted the same day: next paragraph.)
 
 **The averaged zone on the build (2026-11-28, kernel patches 0017-0019,
 ROBUSTNESS's GPU module, display off, battery 39.3 C):** `die-thermal` binds
@@ -482,6 +566,7 @@ averaged readings. Kernel patch 0020 has the driver report the trend
 itself (the average against the one half a second earlier; falling only
 on a 1 C drop, rising on any rise or while the die is more than 3 C over
 the trip), so step_wise keeps stepping up. Built, not yet booted.
+(Booted the same evening: "The die zone on the build, with 0020", below.)
 
 The unthrottled run shows that the ACC sensors do update (the identical
 idle reads were a quiet die),
@@ -522,6 +607,11 @@ throttles.
 
 ## System suspend: what it takes (2026-11-28)
 
+(This section is the analysis before the first suspend. Since then: s2idle
+ran on the phone the same day, next section; the wake alarm and Android's
+autosuspend followed on 2026-11-29, "Standby"; and the CPU power-down
+idle state it asks for is in the build since 2026-11-29, "CPU deep idle".)
+
 **Why Android never tries:** mainline/generic sets
 `TARGET_SUPPORTS_SUSPEND := false`, which installs mainline/common's
 `suspend_blocker` service (it holds a wakelock for ever). On the phone
@@ -535,7 +625,9 @@ so "mem" is suspend-to-idle: user space frozen, devices suspended, every
 CPU in the idle loop. Without a cpuidle driver (`CONFIG_CPU_IDLE` off) that
 loop is a plain WFI with the timers still running, so s2idle saves no more
 CPU power than today's idle; it saves the wake-ups of user space and
-whatever the device drivers turn off.
+whatever the device drivers turn off. (Since 2026-11-29 the build has a
+cpuidle driver, and s2idle takes its power-down state: 206-212 mA
+suspended against 230-238 mA without it. The timers still run in s2idle.)
 
 **What iOS does instead (certain, ApplePMGR/AppleT8015PMGR strings and the
 ADT):** suspend-to-RAM. ApplePMGR knows `SLP_S2R`, `SLP_DDR` and `AWAKE`
@@ -568,7 +660,11 @@ plan below (its resume path through IORVBAR), used by s2idle as well.
   on: kernel patch 0018.
 - Touch (`apple_z2`) and NVMe have suspend/resume; Wi-Fi (brcmfmac PCIe)
   and USB (dwc2) have theirs, untested here. USB drops during suspend.
-- No RTC driver, so Android's alarms cannot wake the phone.
+  (Tested the same day, next section: dwc2 suspends and resumes;
+  brcmfmac's suspend failed until kernel patch 0021.)
+- No RTC driver, so Android's alarms cannot wake the phone. (Corrected
+  2026-11-29: there is an RTC, but it has no alarm. Kernel patch 0025
+  adds a wake alarm. See "Standby".)
 
 **A test that cannot lose the phone:** a test module (`pw-s2wake`, not
 committed: `/Volumes/xdroid-kbuild/pw-s2wake`) arms an hrtimer when a
@@ -632,23 +728,30 @@ on, firmware loaded).
   idle (in-band, as iOS): measured with `force-discharge`, screen off,
   not associated, 285 mA with 0021 against 284 mA with 0022 (three
   alternating 60 s pairs), so no visible gain in that state; associated
-  is untested. Kernel patches 0023/0024 (wake on WLAN): Wi-Fi stays
-  associated over s2idle and a packet addressed to the phone wakes it;
-  suspended current 221-222 mA associated against 224-227 mA without
+  is untested. (Measured since, 2026-11-28: associated, 281 against
+  265 mA, `docs/WIFI.md`.) Kernel patches 0023/0024 (wake on WLAN): Wi-Fi
+  stays associated over s2idle and a packet addressed to the phone wakes
+  it; suspended current 221-222 mA associated against 224-227 mA without
   (which disconnects). 0023 keeps the PCIe power domain on over suspend
   only while Wi-Fi is armed for wake.
 - **The CPUs:** s2idle saves only 25% (237 against 315 mA) because every
   core still sits in a clock-gated WFI: without the power-down idle state
   and its IORVBAR resume path (plan item 1) the A11 never power-gates a
   core or a cluster, asleep or not. An iPhone asleep draws a few tens of
-  mA, in suspend-to-RAM.
+  mA, in suspend-to-RAM. (Done since, 2026-11-29: with the power-down
+  idle state s2idle draws 206-212 mA, about 22 mA less than without it.
+  See "CPU deep idle".)
 - **What stays on in s2idle** by 0019 (the display pipe, PMP, SMC, USB)
-  and the SoC/DRAM performance states nobody lowers (plan item 4).
+  and the SoC/DRAM performance states nobody lowers (plan item 4). (Still
+  so on 2026-12-07.)
 - **Android:** `suspend_blocker` (mainline/generic) still holds its
   wakelock, and nothing wakes the phone for alarms (no RTC driver). With
   Wi-Fi fixed (0021) and a wake source for alarms, dropping `suspend_blocker` on
   D221 would let Android autosuspend; the power button already wakes it
-  (macsmc-input) and 0018 delivers the press.
+  (macsmc-input) and 0018 delivers the press. (Done since, 2026-11-29:
+  the wake alarm is kernel patch 0025, and snowcastle 0019 stops
+  `suspend_blocker` on request. See "Standby". The power button's wake
+  is read from the code; no test of it on the phone is recorded.)
 
 ## Standby: alarms, autosuspend, the floor (2026-11-29)
 
@@ -671,6 +774,9 @@ CRCs from the phone's modules): alarmtimer took it (`alarmtimer.0.auto`),
 `wakealarm` +25 s woke an s2idle on time, and in autosuspend it woke the
 phone for Android's alarms. It stops working once s2idle freezes the tick
 (a cpuidle state with `enter_s2idle`); then the PMU's alarm is needed.
+(The cpuidle driver in the build since 2026-11-29 has no `enter_s2idle`,
+and the alarm still ends a suspend with it: "s2idle with the state on",
+below.)
 
 **Wake on WLAN works:** a ping from the Mac during s2idle woke the phone
 at once (first reply 0.3 s).
@@ -702,18 +808,29 @@ away, as designed).
 | Autosuspend, 97% in s2idle | 252 mA |
 
 So suspend now works end to end, and saves 6%: **the s2idle floor is
-about 250 mA.** In s2idle every core still idles in a clock-gated WFI
-(no power-down without the resume path below), and the domains kept on
-for s2idle (0019) include the whole display pipe and the MIPI DSI link:
-the panel is dark but not powered off (GPU-DRIVER.md: its power-off
-sequence is not derived). Those two, then the SoC/DRAM performance
-states, are where standby power is; Android's side is done (snowcastle
-0019: the audio fix, autosuspend on request, the wake alarm).
+about 250 mA.** (Later the same day, with CPU deep idle: 206-212 mA
+suspended, see "s2idle with the state on" below.) In s2idle every core
+still idles in a clock-gated WFI (no power-down without the resume path
+below), and the domains kept on for s2idle (0019) include the whole
+display pipe and the MIPI DSI link: the panel is dark but not powered
+off (GPU-DRIVER.md: its power-off sequence is not derived). Those two,
+then the SoC/DRAM performance states, are where standby power is;
+Android's side is done (snowcastle 0019: the audio fix, autosuspend on
+request, the wake alarm). Autosuspend is not the default: it needs `setprop
+persist.vendor.xdroid.autosuspend 1`, because adb over USB drops whenever
+the phone suspends. The park boot below lists `rtc_xdroid_wake` among
+what was normal; whether the build loaded it by itself is not said. No
+test of the audio switch or of the property from the build is recorded.
 
 Restored afterwards: `suspend_blocker` running, ringer normal,
 `pw-s2wake` unloaded. `rtc-xdroid-wake` stays loaded (alarmtimer holds it).
 
 ## CPU deep idle: works in a test boot, 66 mA saved (2026-11-29)
+
+(The section is in the order of that day. Its outcome: the state is in
+the build and on from boot, see "In the build" and "Booted from the
+build" at the end of this section. The figure to quote is 66 mA with the
+display off, 282 -> 216 mA.)
 
 **Step 1, the park test: first boot hung in m1n1 (2026-11-29), fixed.**
 The first boot (`x-droid.park=30`, the build of 2026-11-29) stopped
@@ -759,9 +876,12 @@ So an idle P-cluster in clock-gated WFI costs about 26 mA (10% of the
 awake floor), more than autosuspend saved (252 mA). That is the most a
 P-core power-down in idle can win while they are idle; the E-cores' share
 is unmeasured (`park=e` is unsafe, above) and comes with step 3. Steps 2-4
-are worth doing.
+are worth doing. (Later the same day, with deep idle on the other cores,
+parking the P-cluster showed no sign of a gain: "The P-cluster parked on
+top of deep idle".)
 
-**Step 2, the resume path: m1n1 patch 0003 (compiled, not booted).** A
+**Step 2, the resume path: m1n1 patch 0003 (compiled, not booted; booted
+later the same day, "Booted 2026-11-29" below).** A
 powered-down A11 core restarts at its IORVBAR, which m1n1 points at its
 own `_vectors_start` (m1n1 `smp.c`; on the A11 the system registers are
 unlocked and m1n1 writes it without the lock bit). m1n1's image is
@@ -785,14 +905,17 @@ of a kexec live there too). With the payload variable `x-droid.cpuidle=1`:
   arm64's `cpu_resume`;
 - without the variable nothing is published and every reset takes the
   old path. The build applies m1n1 patches automatically, so its m1n1
-  carries this, switched off.
+  carries this, switched off. (Since the evening of 2026-11-29
+  `build-lineage.sh` adds the variable to the payloads by default;
+  `CPUIDLE=0` leaves it out.)
 Built on the Mac: every C and assembly file compiles (`make build/*.o`
 with Homebrew LLVM); the image links on the build machine, which has
 cargo for m1n1's Rust part. Not on the A11: XNU's reset path re-applies
 far more errata bits (start.s), but m1n1 never set those on any secondary
 either, so a resumed core is exactly as a booted one.
 
-**Step 3, the idle state: kernel patch 0026 (compiled, not booted).**
+**Step 3, the idle state: kernel patch 0026 (compiled, not booted; booted
+later the same day, below).**
 `cpuidle-apple` on the A11 registers only when m1n1's table is there (so
 a build without the switch behaves as today; the A11 also leaves the
 WFI-only list, whose s2idle state would freeze the tick and stop the
@@ -818,7 +941,9 @@ hrtimer wake alarm). Its second state:
   (fixed after the first step-4 boot, below: acking the fast IPI there
   lost function-call IPIs); the timer and the software mask state stay;
 - off by default (`CPUIDLE_FLAG_OFF`): per core with
-  `echo 0 > /sys/devices/system/cpu/cpuN/cpuidle/state1/disable`.
+  `echo 0 > /sys/devices/system/cpu/cpuN/cpuidle/state1/disable`. (No
+  longer: since the evening of 2026-11-29 the state is on from boot, "In
+  the build" below.)
 
 **The first test of the path, one power-down at a time.** arm64 cannot
 offline a spin-table CPU (no `cpu_die`), so instead of hotplug:
@@ -830,7 +955,8 @@ woken by the broadcast timer's IPI.
 
 Needs `CONFIG_CPU_IDLE=y` and `CONFIG_ARM_APPLE_CPUIDLE=y`, which
 snowcastle's config does not set: the build carries the patch but does
-not compile it. A Mac test kernel with both (`android-linux-thermal` at
+not compile it. (Since the evening of 2026-11-29 snowcastle 0020 sets
+both.) A Mac test kernel with both (`android-linux-thermal` at
 0026 plus the Mac-test module hack) links; see the test plan below.
 
 **Booted 2026-11-29 (steps 2-4 of the plan below, three DFU boots).**
@@ -1061,16 +1187,19 @@ were not checked. Same boot, display off, 5-minute windows:
 **17-18 mA saved with the display off**, the phone on four cores (park
 test boot). The cost is memory bandwidth (about half on the A10); not
 measured here. A driver was written (2026-11-29, a
-T8015 variant of apple-pmgr-misc; compiles, never booted, kept as
-`.cache/pw-testboot/apple-pmgr-misc-t8015-untested.patch`) that holds both
-low when idle and raises them under load, as CLPC does (the fabric with the P-cluster's
-frequency or GPU activity, DDR with the fabric), polling both pending
-bits; until it exists, iBoot's fast setting stays.
+T8015 variant of `drivers/soc/apple/apple-pmgr-misc.c`; compiled, never
+booted, and not in this repository: it is kept outside git as
+`.cache/pw-testboot/apple-pmgr-misc-t8015-untested.patch`). It is meant
+to hold both low when idle and raise them under load, as CLPC does (the
+fabric with the P-cluster's frequency or GPU activity, DDR with the
+fabric), polling both pending bits. Until it has been booted and
+checked, iBoot's fast setting stays; that is the state on 2026-12-07.
 
 ## The panel off with the screen: what iOS does (2026-11-29)
 
-Today Android's screen-off turns the layer off (`h10p`, 0027: the pipe
-stops fetching) and the brightness to 0; the display pipe, the DSI link
+Today Android's screen-off turns the layer off (`h10p`, phase-1 patch
+0027, part of Android kernel patch 0007: the pipe stops fetching) and the
+brightness to 0; the display pipe, the DSI link
 and the panel stay powered, and the domains stay on over s2idle (0019).
 
 **iOS (pinned 16.7.16 kernelcache, `AppleSummitLCD`,
@@ -1110,7 +1239,9 @@ prepared yet. Next: read `_calculateRegisterValues` and
 `dw-mipi-dsi` knows the core's registers), and capture the init commands
 from `AppleSummitLCD` (or dump iBoot's DSI registers at probe and replay
 them). Until then the dark screen costs the panel's idle draw plus the
-pipe's, part of the 250 mA s2idle floor.
+pipe's, part of the 250 mA s2idle floor. (Still open on 2026-12-07: no
+later work on it is recorded. With CPU deep idle the suspended floor is
+206-212 mA.)
 
 ## First boots when the user is back (2026-11-29)
 
@@ -1158,11 +1289,19 @@ before it.
    s2idle; exit latency 90 us and residency 500 us measured.**
 5. **Panel off** (once the cold start is derived, above): DPMS off/on
    cycles with the console open; expected: the panel comes back with the
-   same picture, and a lower floor with the screen off.
+   same picture, and a lower floor with the screen off. **Not done: the
+   cold start is still not derived on 2026-12-07.**
 
 ## Plan, by expected gain
 
-1. **CPU idle**, in steps that each stand alone:
+(The plan was first written on 2026-11-26 and updated as items were
+done. This is what became of each item as of 2026-12-07. Open today: the
+firmware's own GPU core power-off in item 2, booting the driver of item
+4, and item 5.)
+
+1. **CPU idle**: **done 2026-11-29**, in the build and on from boot, 66 mA
+   less with the display off ("CPU deep idle"). It was planned in steps
+   that each stand alone:
    1. *Measure the gain first, with no resume code*: m1n1 parks chosen
       secondary cores in its deep sleep (`smp_stop_secondaries(true)`)
       before booting Linux, which then never sees them (kboot drops dead
@@ -1178,29 +1317,43 @@ before it.
       `STEP_KERNEL=0 STEP_INITRAMFS=0 STEP_PAYLOAD=0
       scripts/build/build-bootchain.sh` (its Rust part needs `cargo`). The
       m1n1 changes compile on the Mac; not yet run.
+      *Done 2026-11-29*: the P-cores parked, 241-242 mA against 268 mA.
+      E-cores were not parked (`park=e` is unsafe).
    2. *A resume path*: each core's IORVBAR pointing at a stub that
       re-applies m1n1's A11 setup (`init_t8015_*`, the CYC_OVRD fields,
       `ACC_CFG` branch-predictor sleep, the fast-IPI setup) and jumps to
       Linux's `cpu_resume`; best done in m1n1 (a per-CPU resume address
       next to its spin table, its reset code kept reserved), so the errata
-      bits live in one place.
+      bits live in one place. *Done 2026-11-29*: m1n1 patch 0003.
    3. *A power-down idle state* in `cpuidle-apple` for t8015:
       `cpu_pm_enter()`, then `cpu_suspend()` whose finisher toggles
       `HID10.DisHwpGups` on P-cores, sets CYC_OVRD's power-down field to 3
       (IRQ/FIQ left enabled), `dsb; wfi`, and sets it back to 2 if the core
-      did not power down. CPU0 first left out.
+      did not power down. CPU0 first left out. *Done 2026-11-29*: kernel
+      patch 0026, but simpler than planned here. The field is set to its
+      reset value (0), not 3, and `HID10.DisHwpGups` is not touched: the
+      cores gate that way on the phone. CPU0 still never powers down.
    Risks: a locked or wrong IORVBAR loses the core; a missing errata bit
    after reset can corrupt silently; spurious wakes (XNU's T8015 entry
    carries `BROKEN_FRIGGING_SLEEP`); the core's timer and AIC fast-IPI state
    after a reset. Unknown: whether an A11 core's own timer wakes it from
-   power-down, and what decides when iOS's hardware gates.
-2. **The GPU off when idle**: done (phase-1 0070/0071, about 35 mA).
-   Next: the firmware's own 40 ms core power-off, iOS's way (its
-   init-data fields).
-3. **System suspend**: works end to end (Wi-Fi D3 and WoWLAN, the wake
-   alarm 0025, snowcastle 0019), but the s2idle floor is about 250 mA:
-   the gain now comes from items 1 and 5.
+   power-down, and what decides when iOS's hardware gates. (Neither is
+   settled: 0026 treats the core's timer as lost and wakes the core
+   through the kernel's broadcast timer. The hour's soak with it showed
+   no hang.)
+2. **The GPU off when idle**: **done 2026-11-28** (phase-1 0070/0071,
+   about 35 mA, "GPU idle power"). Open: the firmware's own 40 ms core
+   power-off, iOS's way (its init-data fields are not found).
+3. **System suspend**: **works end to end since 2026-11-29** (Wi-Fi D3 and
+   WoWLAN, the wake alarm 0025, snowcastle 0019), on request only: Android
+   does not autosuspend by default. The s2idle floor was about 250 mA and
+   is 206-212 mA with item 1; the rest of the gain has to come from items
+   4 and 5.
 4. **The memory and SoC performance state**: derived and measured
-   (2026-11-29, above): 17-18 mA with both low; needs a driver.
-5. **The panel off with the screen**: the display pipe and DSI link stay
-   on while the backlight is off (the panel's power-off sequence).
+   (2026-11-29, above): 17-18 mA with both low, set by hand from a test
+   module. **Open:** a kernel driver (a T8015 variant of
+   `drivers/soc/apple/apple-pmgr-misc.c`) has been written and compiled
+   but never booted, and is not in this repository.
+5. **The panel off with the screen**: **open.** The display pipe and DSI
+   link stay on while the backlight is off (the panel's power-off
+   sequence is known, its cold start is not).

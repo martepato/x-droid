@@ -23,7 +23,7 @@ modem, and standby drains the battery far faster than iOS does.
 | GPU | OpenGL ES 3.0 through x-droid's own kernel and Mesa drivers; SurfaceFlinger and apps render on it | [below](#the-gpu) |
 | Touch | Works (OrchardLinux's driver and firmware recipe) | [docs/TOUCH.md](docs/TOUCH.md) |
 | Wi-Fi | Works: scan, connect, sleep states, wake on WLAN | [docs/WIFI.md](docs/WIFI.md) |
-| Bluetooth | In the build, not confirmed on the phone | [docs/BLUETOOTH.md](docs/BLUETOOTH.md) |
+| Bluetooth | The kernel side comes up at boot (controller found, its firmware loaded); not tested from Android | [docs/BLUETOOTH.md](docs/BLUETOOTH.md) |
 | Storage | Images are files in iOS's preboot volume; `/data` is RAM by default, or persistent in its own APFS volume (`USERDATA=apfs_extents`) | [docs/STORAGE.md](docs/STORAGE.md) |
 | Power | Thermal throttling of CPU and GPU; idle cores power down; suspend-to-idle with wake alarm and wake on WLAN, on request. Idle draw with the display off is still above 200 mA | [docs/POWER.md](docs/POWER.md) |
 | Sensors | Research only (proximity and light sit behind Apple's always-on processor) | [docs/SENSORS.md](docs/SENSORS.md) |
@@ -70,8 +70,9 @@ M1's). The work went in these steps, each proven on the phone:
    SurfaceFlinger's RenderEngine and HWUI render on the GPU instead of on
    the CPU through ANGLE and SwiftShader.
 
-Results on the phone, under Android, with the build's own images
-(2026-11-28):
+Results on the phone running the Android build, on its kernel and GPU
+module (2026-11-28). The suites run through a test build of the same Mesa
+patches on EGL's surfaceless platform, started next to Android:
 
 | Suite | Pass | Fail | Not supported |
 | --- | --- | --- | --- |
@@ -86,10 +87,15 @@ bug) and one pixmap error of the surfaceless platform.
 
 Open:
 
-- Frame rate: Settings scrolls at about 43 fps, not 60.
+- Frame rate: 60 fps is not confirmed. The last measured rate is about
+  43 fps scrolling Settings (2026-11-25). A day later, with queued renders
+  and the GPU clock raised, the median frame took 8 to 10 ms, but the rate
+  was not measured again with the clock scaling the build uses.
 - No Vulkan and no OpenGL ES 3.1.
 - No preemption between GPU contexts, no GL reset reporting.
-- The GPU's firmware is not powered off when the GPU idles.
+- Power between frames: the whole GPU (core, coprocessor and firmware) is
+  switched off after a second without work and restarts in about 12 ms, but
+  iOS's shorter power-off of the core between frames is not implemented.
 
 ## How the boot works
 
@@ -166,7 +172,7 @@ without it `/data` is RAM. Installing and booting the result is described in
 
 ## Apple's material
 
-Nothing of Apple's is in this repository: no firmware, kernelcache,
+No file of Apple's is in this repository: no firmware, kernelcache,
 device-tree dump or disassembly listing. The build downloads Apple's public
 iOS firmware archive itself, checks it against the hashes in `pins.env` and
 extracts the firmware the phone needs (GPU, touch, Wi-Fi, Bluetooth) on the
@@ -181,8 +187,11 @@ kernel driver's self-test and the lab script carry small GPU programs that
 Apple's Metal compiler produced from x-droid's own test shaders, and two
 programs captured from Apple's user-space driver, its end-of-tile store
 (12 bytes, also used by the kernel driver for every render job) and its
-clear program (22 bytes). Applications' shaders are compiled by x-droid's
-compiler.
+clear program (22 bytes). The docs also quote, as the examples their
+analysis works on, short byte sequences from Apple's precompiled GPU
+kernels and from command streams captured on iOS (a few instructions or
+state words at a time), and short error messages of the firmware.
+Applications' shaders are compiled by x-droid's compiler.
 
 ## How it is written
 

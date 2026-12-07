@@ -1,21 +1,35 @@
 # Bluetooth
 
-**Status (2026-11-26): implemented, not yet tested on the phone.** Until
-now Bluetooth did not work: Android's Bluetooth HAL is in the image and
-running, but the kernel had no `hci0` for it because the device tree had no
-node for the Bluetooth UART. `docs/POWER.md` reports that the Bluetooth app
-crashes now and then. The kernel driver (`hci_uart` + `hci_bcm`), the m1n1
-code that passes calibration and the device address, and the Android HAL
-already existed; the UART node, the Bluetooth node, one `btbcm` table entry
-and a firmware step are now added. See
-[Implemented (not yet tested on the phone)](#implemented-not-yet-tested-on-the-phone).
+**Status (2026-12-07):** in the build, not confirmed on the phone. The
+UART and Bluetooth device-tree nodes (kernel patch 0014), the `btbcm`
+address entry (0015) and the firmware step are in the build since
+2026-11-26 ([Implemented](#implemented-2026-11-26)). No test of Bluetooth
+under Android is recorded: nothing in these notes shows it turned on,
+scanning or paired, and the checks under [First test](#first-test) were
+not written up. The serial logs do show the kernel half coming up at
+every boot since 2026-11-28: the UART, `hci0`, and the Patchram loaded
+from the build's file
+([What the boot logs show](#what-the-boot-logs-show-2026-11-28)). Open:
+everything above the kernel (the HAL taking `hci0`, pairing, audio),
+whether `hci0` carries the unit's address, which module vendor this unit
+has, calibration and the regulatory table, and host wake
+([Open questions](#open-questions)).
+
+Before these patches Bluetooth could not work: Android's Bluetooth HAL is
+in the image and running, but the kernel had no `hci0` for it because the
+device tree had no node for the Bluetooth UART. `docs/POWER.md` noted on
+2026-11-26 that the Bluetooth app crashed now and then. The kernel driver
+(`hci_uart` + `hci_bcm`), the m1n1 code that passes calibration and the
+device address, and the Android HAL already existed; the UART node, the
+Bluetooth node, one `btbcm` table entry and a firmware step were added.
 
 The chip is shared with Wi-Fi (`docs/WIFI.md` covers that side). See
 [What Bluetooth shares with Wi-Fi](#what-bluetooth-shares-with-wi-fi).
 
-## Implemented (not yet tested on the phone)
+## Implemented (2026-11-26)
 
-Done on 2026-11-26; compiled on the Mac, never booted.
+Done on 2026-11-26; compiled on the Mac, never booted that day. (Booted
+since: see [What the boot logs show](#what-the-boot-logs-show-2026-11-28).)
 
 - **Kernel** (`kernel/android-patches/`, README there):
   - 0014 device tree: `serial1: serial@22e604000` in `t8015.dtsi`
@@ -76,6 +90,49 @@ Success: `BCM 'brcm/BCM.apple,d221.hcd' Patch`, the local name
 address (not 43:47:B1:00:1F:AC; the device-tree node has
 `local-bd-address`), and the HAL reporting the interface ready. Failure
 signs are under "First test" in the plan below.
+
+### What the boot logs show (2026-11-28)
+
+No session note was written for a Bluetooth test. What follows is read
+from the serial logs (`logs/`, not in git). They hold kernel and init
+messages, no logcat and nothing typed over adb.
+
+The first boot with the patches is
+`logs/console-20261128-000752-android.log` (2026-11-28, 00:07). It and
+every later boot of 2026-11-28 and 2026-11-29 that reached the kernel (25
+logs) have the same lines:
+
+- m1n1 prints `ADT: Failed to get bluetooth-taurus-calibration-bf.
+  Replaced module?`. It looks for two properties and prints such a line
+  for each one it does not find; there is none for
+  `bluetooth-taurus-calibration`, so that one was found and copied
+  (inferred from m1n1's code; `brcm,taurus-cal-blob` was not read on the
+  phone).
+- `22e604000.serial: ttySAC1 ... is a APPLE S5L`, and `hci_uart_bcm`
+  binds to the serdev child (dummy regulators for `vbat` and `vddio`).
+- `hci0: BCM: chip id 137`, `BCM: features 0x0f`, the controller's own
+  name `BCM4347B1`, then `BCM4349B1 (002.002.014) build 0000`. So
+  `btbcm`'s table does know this controller, under the name BCM4349B1,
+  not as plain "BCM" as "Linux side" below expected.
+- It therefore asks for `brcm/BCM4349B1.apple,d221.hcd` and
+  `brcm/BCM4349B1.hcd` first, which the build does not have, and then
+  loads the build's file: `BCM4349B1 'brcm/BCM.apple,d221.hcd' Patch`.
+- 1.3 to 1.5 s later: the name `BCM4357B1 Olympic Hercules-E Murata` and
+  `BCM4349B1 (002.002.014) build 1057`. Murata is the file the build
+  installs by default; the line says which Patchram loaded, not which
+  module the unit has.
+- `BCM: Using default device address (43:47:b1:00:1f:ac)`, the
+  Patchram's placeholder. That is the line `btbcm` prints for an address
+  on its invalid list (kernel patch 0015), after which `hci_bcm` takes
+  `local-bd-address` from the device tree. The address `hci0` ended up
+  with is not in the logs.
+- No `Reset failed`, no timeout and no other error from `hci0`, and no
+  BTF complaint about `rfkill` or `bluetooth`, in any of these logs.
+- Android starts `vendor.bluetooth-default` as before. Whether the HAL
+  got `hci0` is not in these logs.
+
+Against the success list above: the Patchram and the local name are
+there; the unit's address and the HAL are not confirmed.
 
 ## The hardware (from Apple's device tree)
 
@@ -178,7 +235,10 @@ also has BCM4357B1 streams for Apollo, Pegasus, Yoda and Tuborg modules.
 vendor from MobileGestalt `WifiVendor` (strings
 `MGCopyAnswer kMGQWifiVendor`, `Translating vendor %s`). On Linux, the vendor
 is read from the Wi-Fi chip's OTP by brcmfmac. Our unit's vendor is not
-known yet.
+known yet. (Still not known on 2026-12-07. On this chip brcmfmac skips
+the OTP read, because it resets the SoC, so Linux cannot tell either:
+`docs/WIFI.md`, open question 1. The build installs Murata's file unless
+`BRCM_MODULE_VENDOR=usi` is set.)
 
 Extracted with a scratch parser here (Write RAM `0xfc4c` records from a
 `BRCMcfgS` record up to Launch RAM `0xfc4e`; this is the same rule as
@@ -194,13 +254,18 @@ Both streams set the default address in their config record to bytes
 `ac 1f 00 b1 47 43`, i.e. **43:47:B1:00:1F:AC**. That follows the pattern
 of the BCM4355C0's 43:55:C0:00:1F:AC, which `btbcm` already treats as "no
 address". So the controller probably comes up with this placeholder and
-needs the address from the device tree.
+needs the address from the device tree. (It does come up with it: see
+"What the boot logs show".)
 
 **Corellium's `hcdpack` does not work for this module.** snowcastle uses it
 for the A10. Its matching key is `" <Module> MUR"`, but the 4357 names spell
 out `Murata` and add `-E`.
 
 ### How the build can get it
+
+(Done on 2026-11-26 the first way, as `scripts/host/brcm-firmware.py`,
+shared with Wi-Fi: see "Implemented". The text below is the plan it
+followed.)
 
 Apple's code: it never goes into git, and images built with it must not be
 published (as for touch, `docs/TOUCH.md`). Two ways:
@@ -238,7 +303,9 @@ published (as for touch, `docs/TOUCH.md`). Two ways:
   (`/arm-io/uartN/bluetooth`, `adt_find_arm_io_function`) and copies
   `bluetooth-taurus-calibration` into `brcm,taurus-cal-blob` of the node
   behind the DT alias `bluetooth0`. If the property is missing it prints
-  `ADT: Failed to get ... Replaced module?`.
+  `ADT: Failed to get ... Replaced module?`. (On the phone it prints that
+  only for a second property it also looks for,
+  `bluetooth-taurus-calibration-bf`: see "What the boot logs show".)
 - **Sending it to the chip.** Orchard has
   `btbcm_send_calibration()` (vendor command `0xfd97`, 230-byte blocks) and a
   regulatory sender (`0xfd98`). That is OrchardLinux/linux `69dabe638f`,
@@ -295,9 +362,13 @@ it.
   `fixup_le_adv_report_evt_type`). There is nothing for the BCM4357B1. Its
   `lmp_subver` is not in `btbcm`'s UART table, so `btbcm` calls it "BCM" and
   asks for **`brcm/BCM.apple,d221.hcd`**, then `brcm/BCM.hcd`. The board name
-  is the root `compatible[0]`.
+  is the root `compatible[0]`. (Corrected by the boot logs of 2026-11-28:
+  the table does match, under the name BCM4349B1, so the first requests
+  are for `brcm/BCM4349B1.apple,d221.hcd` and `brcm/BCM4349B1.hcd`.
+  `brcm/BCM.apple,d221.hcd` is the third name tried, and it loads.)
 
-**Missing in our tree:**
+**Missing in our tree** (when this was researched; the first two are in
+kernel patch 0014 since 2026-11-26):
 
 - **No `serial1` node in `t8015.dtsi`** (only serial0).
 - **No Bluetooth node** for any A11 board, in our tree or in Orchard's main
@@ -349,6 +420,9 @@ Bluetooth commits.
 
   Today there is no `hci0`, so the HAL never completes `initialize`. That is
   probably where the Bluetooth app's crashes come from (inferred).
+  (Written on 2026-11-26. The kernel registers `hci0` at every boot since
+  2026-11-28; whether the HAL now completes and the crashes stopped is
+  not recorded.)
 - **Permissions.** mainline/common has `hal_bluetooth_default.te`
   (`rfkill_device`) and `set_bdaddr.te`. We boot with
   `androidboot.selinux=permissive`, so policy gaps will not block the first
@@ -376,7 +450,9 @@ Bluetooth commits.
 - **The module vendor** is read once, from the Wi-Fi OTP. It selects both the
   Wi-Fi NVRAM (`-GINS-m`/`-u`) and the Bluetooth Patchram (MUR/USI). With
   Orchard's vendor patch, Bluetooth waits (deferred probe) until brcmfmac has
-  recorded it.
+  recorded it. (Not so in our build: brcmfmac does not read the BCM4357's
+  OTP, and Orchard's vendor patches are not taken. One build setting,
+  `BRCM_MODULE_VENDOR`, picks both files.)
 - **Coexistence** is inside the chip. The Wi-Fi firmware takes
   `bcom.btc.params` from the ADT's wlan node, and the BT node says `coex = 2`.
   There are no extra GPIOs.
@@ -386,21 +462,54 @@ Bluetooth commits.
 
 ## Open questions
 
+State on 2026-12-07, from "What the boot logs show": 2 is answered, 3 to
+5 are answered as far as the kernel's setup goes, 1, 6 and 7 are open.
+New and open: whether `hci0` carries the unit's address, and whether
+Android's HAL takes `hci0`.
+
 1. Murata or USI on our unit. The Wi-Fi bring-up answers it: brcmfmac's
    NVRAM choice, or Orchard's `apple,module-vendor`. On iOS it would be
    MobileGestalt `WifiVendor`, but we have no live iOS access now.
+   **Still open.** The Wi-Fi bring-up did not answer it: brcmfmac does
+   not read this chip's OTP and takes the NVRAM the build gives it
+   (`docs/WIFI.md`, open question 1). Jailbroken iOS has been reachable
+   since (`docs/STORAGE.md`, sessions 1 and 3), so the iOS check is
+   possible; it is not recorded as done.
 2. The BCM4357B1's `lmp_subver` and default address as the controller
-   reports them. The first boot will log both.
+   reports them. The first boot will log both. **Answered (2026-11-28):**
+   `btbcm` names it BCM4349B1 (002.002.014), and the default address is
+   the Patchram's placeholder, 43:47:B1:00:1F:AC.
 3. Whether `"apple,t8010-uart"` (variable oversampling) is right for the A11
-   UART. A7, A8X, A9 and A10 all use it.
-4. The pin mux for RX/CTS (211-214 assumed).
+   UART. A7, A8X, A9 and A10 all use it. **The logs fit it:** the
+   Patchram (171 KB) loads in 1.3 to 1.5 s without an error; at 115200
+   baud it would take about 15 s. No data link has been tested.
+4. The pin mux for RX/CTS (211-214 assumed). **RX is right:** the
+   controller's answers arrive. Nothing tested RTS/CTS on their own.
 5. Whether `hci_bcm` needs any of the Apple quirks
    (`set_baudrate_before_patch`, `wake_before_power_cycle`) for this chip.
+   **Not for setup:** it completes without them in every logged boot.
 6. Calibration format for the 4357 (Taurus or rx/tx) and the D22 regulatory
-   table address in BlueTool.
-7. Throughput without UART DMA (16-byte FIFO, PIO) at 3 Mbit/s.
+   table address in BlueTool. Open.
+7. Throughput without UART DMA (16-byte FIFO, PIO) at 3 Mbit/s. Open.
 
 ## Plan
+
+This is the plan as written before the implementation, kept as the
+record. State on 2026-12-07:
+
+- Step 1: done on 2026-11-26, kernel patch 0014 (without `apple,wlan`).
+- Step 2: the `btbcm` address entry is done, kernel patch 0015. The
+  `lmp_subver` entry turned out not to be needed (the table already
+  names the controller, as BCM4349B1). Orchard's vendor Patchram commits
+  are not taken; a `bcm_device_data` of its own has not been needed for
+  setup.
+- Step 3: done on 2026-11-26, `scripts/host/brcm-firmware.py`; the build
+  installs `BCM.apple,d221.hcd` and both vendors' files.
+- Steps 4 and 5: nothing was changed, as planned.
+- Step 6: not run as written. The kernel's lines of its success list are
+  in the boot logs since 2026-11-28 ("What the boot logs show"); the
+  unit's address, the HAL and pairing are not confirmed.
+- Step 7: open.
 
 1. **Device tree** (a new `kernel/android-patches/00xx-arm64-dts-apple-t8015-x-droid-bluetooth.patch`):
    - `t8015.dtsi`: add `serial1: serial@22e604000` with
@@ -469,7 +578,9 @@ Bluetooth commits.
 
 - **Wrong Patchram vendor.** It loads without an error but runs the radio
   with the other module's config. Do not hard-link one vendor's file for all
-  units.
+  units. (Stands on 2026-12-07: the build installs Murata's file unless
+  `BRCM_MODULE_VENDOR=usi` is set, Murata's is what loads on the phone, and
+  the unit's vendor is not known.)
 - **Pin mux and the A11 UART divisor are inferred.** A wrong mux can drive a
   pin that something else uses. Check the four pins' config before trusting
   the group.
@@ -478,8 +589,13 @@ Bluetooth commits.
 - **No calibration or regulatory table** gives weaker or non-compliant RF.
   It is fine for a bring-up test.
 - **No host wake** means no wake-on-Bluetooth from suspend (there is no
-  suspend yet anyway).
+  suspend yet anyway). (Since 2026-11-28 there is: suspend-to-idle works,
+  `docs/POWER.md`, and kernel patch 0019 keeps the Bluetooth UART's power
+  domain on over it. What a suspend does to a Bluetooth connection has
+  not been tested.)
 - **Kernel BTF mismatches.** The 2026-11-23 boot showed
   `failed to validate module [rfkill] BTF: -22`, and `bluetooth.ko` needs
   `rfkill.ko`. The 2026-11-26 log has no such line. Check `lsmod` for
-  `rfkill`/`bluetooth` on the first test.
+  `rfkill`/`bluetooth` on the first test. (The logs of 2026-11-28 and
+  2026-11-29 have no such line either; `bluetooth.ko`, `btbcm.ko` and
+  `hci_uart.ko` load and `hci0` gets its rfkill device.)
