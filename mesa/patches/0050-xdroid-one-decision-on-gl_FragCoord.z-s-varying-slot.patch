@@ -1,0 +1,148 @@
+From fc1aea0e625173e961f7f67630b1d7a7ea570566 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 22:48:00 +0100
+Subject: [PATCH 50/50] xdroid: one decision on gl_FragCoord.z's varying slot
+
+The varying table's z entry and the fragment program's slots must agree:
+z, when read, comes before the varyings. The driver decided from the
+shader before optimization, where st/mesa's y flip builds a vec4 of all
+four gl_FragCoord components, so z counted as read; the compiler decided
+again from each optimized variant, where only x was left. A shader with
+varyings that read gl_FragCoord.xy then read its first varying from z's
+slot (a blended discard on gl_FragCoord.x drew the quad's depth, 0.5, as
+its green). The driver's decision now goes to the compiler
+(xd_binary.frag_z) for every variant.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_draw.c | 18 ++++++++++++------
+ src/xdroid/compiler/xd_compile.c     |  2 +-
+ src/xdroid/compiler/xd_compiler.h    |  7 +++++++
+ src/xdroid/compiler/xd_isel.c        |  2 ++
+ 4 files changed, 22 insertions(+), 7 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 0c0328c..c06e225 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -73,6 +73,8 @@ struct xd_gfx_shader {
+                                          * 2 noperspective (unknown: GL vertex shaders) */
+    unsigned ntex;  /* textures sampled (fragment) */
+    bool frag_z;    /* a fragment shader with varyings reads gl_FragCoord.z */
++   bool reads_z;   /* a fragment shader reads gl_FragCoord.z (unoptimized: the
++                    * compiler takes this for every variant) */
+    bool pntc;      /* a fragment shader reads gl_PointCoord (a sprite entry) */
+    bool discards;  /* a fragment shader that discards */
+    struct xd_uniform_layout ul;  /* where its uniforms are pushed (OpenGL shaders) */
+@@ -259,6 +261,7 @@ collect_varyings(nir_shader *nir, nir_variable_mode mode, struct xd_gfx_shader *
+          }
+       }
+    }
++   sh->reads_z = z;
+    sh->frag_z = z && (sh->nvarys || sh->pntc);   /* its entry (put_varying_table) */
+    return true;
+ }
+@@ -306,10 +309,11 @@ xd_target_tile(enum pipe_format f)
+ }
+ 
+ static bool
+-xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, struct xd_bo **code, unsigned *size,
+-               unsigned *chunks)
++xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, bool reads_z, struct xd_bo **code,
++               unsigned *size, unsigned *chunks)
+ {
+-   struct xd_binary bin = {0};
++   struct xd_binary bin = {.frag_z = nir->info.stage == MESA_SHADER_FRAGMENT ?
++                                     (reads_z ? 1 : -1) : 0};
+    bool vertex = nir->info.stage == MESA_SHADER_VERTEX;
+ 
+    if (xd_trace())
+@@ -359,7 +363,7 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct
+    nir_shader *nir = nir_shader_clone(NULL, sh->gl_nir);
+ 
+    xd_gl_prepare(nir, vl, NULL);
+-   if (!xd_compile_gfx(pctx, nir, &v->code, &size, &v->chunks))
++   if (!xd_compile_gfx(pctx, nir, false, &v->code, &size, &v->chunks))
+       return NULL;
+    v->key = *vl;
+    sh->nvariants++;
+@@ -425,7 +429,8 @@ xd_gl_fs_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh,
+       nir_shader *nir = nir_shader_clone(NULL, sh->gl_fs);
+ 
+       xd_gl_prepare(nir, NULL, bk);
+-      if (!xd_compile_gfx(pctx, nir, &sh->fs_variants[i].code, &size, &sh->fs_variants[i].chunks))
++      if (!xd_compile_gfx(pctx, nir, sh->reads_z, &sh->fs_variants[i].code, &size,
++                          &sh->fs_variants[i].chunks))
+          return false;
+       sh->fs_variants[i].key = *bk;
+       sh->nfs_variants++;
+@@ -514,13 +519,14 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+    memcpy(sh->vary_comps, vary.vary_comps, sizeof(vary.vary_comps));
+    memcpy(sh->vary_kind, vary.vary_kind, sizeof(vary.vary_kind));
+    sh->frag_z = vary.frag_z;
++   sh->reads_z = vary.reads_z;
+    sh->pntc = vary.pntc;
+    sh->discards = nir->info.stage == MESA_SHADER_FRAGMENT &&
+                   (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
+    sh->ntex = ntex;
+    sh->gl_fs = gl_fs;
+    sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1 };
+-   if (!xd_compile_gfx(pctx, nir, &sh->code, &sh->size, &sh->chunks)) {
++   if (!xd_compile_gfx(pctx, nir, sh->reads_z, &sh->code, &sh->size, &sh->chunks)) {
+       ralloc_free(gl_fs);
+       FREE(sh);
+       return NULL;
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+index a480b24..55f23ba 100644
+--- a/src/xdroid/compiler/xd_compile.c
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -344,7 +344,7 @@ xd_preprocess_nir(nir_shader *nir)
+ bool
+ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
+ {
+-   struct xd_shader s = {.debug = debug};
++   struct xd_shader s = {.debug = debug, .frag_z_in = out->frag_z};
+    util_dynarray_init(&s.ins, NULL);
+    bool ok = xd_select(nir, &s);
+ 
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index 35ec28a..efd5d35 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -155,6 +155,7 @@ struct xd_shader {
+                         * flow) */
+    unsigned nr_labels;
+    unsigned scratch_halves; /* thread-private scratch for spills, in halves */
++   int frag_z_in;      /* fragment: xd_binary.frag_z */
+    bool frag_w;        /* fragment: slot 0 is w (perspective varyings) */
+    bool frag_vary;     /* fragment: there are varyings (the first read is
+                         * marked) */
+@@ -169,6 +170,12 @@ struct xd_binary {
+    unsigned size;
+    unsigned nr_halves;
+    unsigned scratch_bytes; /* per thread, for spills (0: none) */
++   /* in, fragment shaders: whether the program reads gl_FragCoord.z, as
++    * the driver's varying table has it (z's slot); 1 yes, -1 no, 0 decide
++    * from the program. A driver decides once per shader, the compiler sees
++    * each variant optimized: they disagreed (the unoptimized program
++    * builds a vec4 of all four components for the y flip). */
++   int frag_z;
+ };
+ 
+ void xd_preprocess_nir(nir_shader *nir);
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 769242f..f2d9568 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -1991,6 +1991,8 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+                          var->data.interpolation != INTERP_MODE_NOPERSPECTIVE;
+          }
+          next = s->frag_w ? 1 : 0;
++         if (s->frag_z_in)
++            z = s->frag_z_in > 0;   /* the driver's varying table */
+          if (z)
+             c.z_slot = next++;
+       }
+-- 
+2.54.0 (Apple Git-157)
+

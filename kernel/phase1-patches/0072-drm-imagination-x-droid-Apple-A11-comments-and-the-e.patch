@@ -1,0 +1,128 @@
+From 97ab03ac48b577186b0eeca51df2cfaca1fb033c Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:57:25 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: comments and the enable
+ hint brought up to date
+
+No change in behaviour but one message. The file's header and a few
+comments still described the first milestones:
+
+- the header said the ioctls that need firmware objects return
+  -EOPNOTSUPP "until they are translated". SUBMIT_JOBS has taken compute
+  and render jobs of the driver's own format since K2c; the ioctls for
+  Imagination's firmware objects stay refused;
+- "wedged" was "a job did not complete": since the firmware is restarted
+  after such a job it means that the restart or a wake failed, or that
+  the device is shut down;
+- a render was said to need powervr.apple_selftest=1: the kernel's first
+  job runs at probe without a self-test too (a clear of the driver's own
+  64x64 target);
+- PVR_APPLE_RENDER_LOAD was documented for xrgb8888 only: it is refused
+  for x2r10g10b10 alone, and with client programs.
+
+The message printed when the driver is not enabled named
+powervr.apple_enable=1 also in the out-of-tree module, whose parameter is
+powervr_t8015.apple_enable: it now prints the module's own name.
+
+Compiled (built in, and as the module); not run on the phone.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 26 ++++++++++++++++++-------
+ drivers/gpu/drm/imagination/pvr_apple.h |  4 +++-
+ drivers/gpu/drm/imagination/pvr_drv.c   |  5 ++++-
+ 3 files changed, 26 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index 437b27165..e1481faa6 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -26,10 +26,18 @@
+  * K2b: the GPU runs on powervr's page tables (the kernel VM context's root
+  * for every GPU context) and the self-test's memory is mapped through
+  * powervr's MMU code (powervr.apple_heap_tables=1: the lab's tables in the
+- * heap, as in K2a). The ioctls that need firmware objects return
+- * -EOPNOTSUPP until they are translated into Apple commands (K2c).
++ * heap, as in K2a).
++ * K2c to K4n: SUBMIT_JOBS takes compute and render jobs in this driver's
++ * own format (struct pvr_apple_compute, struct pvr_apple_render;
++ * pvr_apple_submit_jobs() below), which Mesa's xdroid driver writes. The
++ * ioctls for Imagination's firmware objects (free lists, HWRT datasets)
++ * return -EOPNOTSUPP: Apple's firmware takes none.
+  *
+- * Nothing happens unless the kernel command line has powervr.apple_enable=1.
++ * Nothing happens unless the driver is enabled: powervr.apple_enable=1 on
++ * the kernel command line when it is built in; the out-of-tree module
++ * (PVR_T8015_MODULE) is named powervr_t8015, so there it is
++ * powervr_t8015.apple_enable=1, or apple_enable=1 to insmod. The other
++ * parameters named powervr.* in this file follow the same rule.
+  * The gfx-kf test driver (xdroid_gfx_kf.enable=1) drives the same hardware:
+  * enable one of the two.
+  */
+@@ -154,7 +162,9 @@ struct pvr_apple {
+ 	bool base_job;		/* a kernel job ran: its structures are in the heap */
+ 	void *own_target;	/* that job's target without a self-test (64x64) */
+ 	dma_addr_t own_target_dma;
+-	bool wedged;		/* a job did not complete: no more jobs */
++	bool wedged;		/* no more jobs: the firmware could not be restarted
++				 * after a job that did not complete, or not woken,
++				 * or the device is shut down */
+ 	/*
+ 	 * The GPU's performance states (Fender + 0x1000, as on the A10,
+ 	 * Orchard's power-display.md): 1 is the slowest, perf_max the fastest.
+@@ -598,7 +608,8 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
+ 	int err;
+ 
+ 	if (!pvr_apple_enable) {
+-		dev_info(dev, "Apple GPU not started (boot with powervr.apple_enable=1)\n");
++		dev_info(dev, "Apple GPU not started (boot with " KBUILD_MODNAME
++			 ".apple_enable=1)\n");
+ 		return -ENODEV;
+ 	}
+ 
+@@ -2641,8 +2652,9 @@ static int pvr_apple_queue_job(struct pvr_device *pvr_dev, struct pvr_file *pvr_
+  *    vm_context_handle and the ioctl returns when it has completed; no sync
+  *    operations.
+  *
+- * A render needs the kernel's job in the heap (powervr.apple_selftest=1);
+- * neither runs while the self-test's cube does (selftest 2/3).
++ * A render needs the kernel's job in the heap (run at probe: the
++ * self-test's, or without a self-test a clear of the driver's own 64x64
++ * target); neither runs while the self-test's cube does (selftest 2/3).
+  *
+  * Return: 0, -%EINVAL for a malformed job, or the queueing or job error
+  * (-%ENODEV without a kernel job for a render, -%EBUSY while the cube runs,
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.h b/drivers/gpu/drm/imagination/pvr_apple.h
+index 5db8c6008..fe1b9f05a 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.h
++++ b/drivers/gpu/drm/imagination/pvr_apple.h
+@@ -88,7 +88,9 @@ struct pvr_apple_render {
+ 	__u64 stencil_va;		/* PVR_APPLE_RENDER_STENCIL_SEPARATE: the stencil plane */
+ };
+ 
+-/* tiles start as the target's pixels instead of the clear colour (xrgb8888) */
++/* tiles start as the target's pixels instead of the clear colour (every
++ * format but x2r10g10b10; not with PVR_APPLE_RENDER_CLIENT_PROGRAMS, where
++ * the client's background program decides what a tile starts as) */
+ #define PVR_APPLE_RENDER_LOAD		(1 << 0)
+ /* the depth buffer at depth_va: tiles load their depth from it (else
+  * depth_clear), and store it back at the end */
+diff --git a/drivers/gpu/drm/imagination/pvr_drv.c b/drivers/gpu/drm/imagination/pvr_drv.c
+index 4833623d2..dc7554d18 100644
+--- a/drivers/gpu/drm/imagination/pvr_drv.c
++++ b/drivers/gpu/drm/imagination/pvr_drv.c
+@@ -1162,7 +1162,10 @@ pvr_ioctl_submit_jobs(struct drm_device *drm_dev, void *raw_args,
+ 	int idx;
+ 	int err;
+ 
+-	/* Apple: render jobs of its own format, run synchronously (pvr_apple.c) */
++	/*
++	 * Apple: compute and render jobs of its own format, queued on a
++	 * context or run synchronously (pvr_apple.c)
++	 */
+ 	if (pvr_device_is_apple(pvr_dev))
+ 		return pvr_apple_submit_jobs(pvr_dev, pvr_file, args);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:22:10 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: stop the GPU firmware at
+ shutdown (kexec)
+
+x-droid's development loop boots new kernels with kexec. A kexec'd
+kernel boots the GPU firmware again from scratch, which needs the
+coprocessor stopped first, as a driver unbind does. powervr gets a
+shutdown hook; on the A11 it refuses new renders (the one in flight
+finishes first), stops the self-test's cube, requests Fender power state
+0, shuts RTKit down and clears the run bit.
+
+Bring-up code for x-droid, not for upstream.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 31 +++++++++++++++++++++++++
+ drivers/gpu/drm/imagination/pvr_apple.h |  2 ++
+ drivers/gpu/drm/imagination/pvr_drv.c   | 10 ++++++++
+ 3 files changed, 43 insertions(+)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index dbe5b04ef..147486413 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -1051,6 +1051,37 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
+ 	return 0;
+ }
+ 
++/**
++ * pvr_apple_shutdown() - Stop the GPU firmware for a reboot or kexec
++ * @pvr_dev: Target device.
++ *
++ * A kexec'd kernel boots the firmware again from scratch, which needs the
++ * coprocessor stopped: no new renders (the one in flight finishes first),
++ * no cube, Fender power state 0, RTKit shut down, the run bit cleared, as
++ * pvr_apple_fw_fini() and x-droid's gfx-kf restart do.
++ */
++void pvr_apple_shutdown(struct pvr_device *pvr_dev)
++{
++	struct pvr_apple *apple = pvr_dev->apple;
++
++	if (!apple)
++		return;
++	mutex_lock(&apple->job_lock);
++	apple->wedged = true;
++	mutex_unlock(&apple->job_lock);
++	if (apple->cube) {
++		kthread_stop(apple->cube);
++		apple->cube = NULL;
++	}
++	if (apple->booted) {
++		pvr_apple_request_power_state(apple, 0);
++		apple_rtkit_shutdown(apple->rtk);
++		pvr_apple_stop(apple);
++		apple->booted = false;
++	}
++	dev_info(apple->dev, "GFX firmware stopped for shutdown\n");
++}
++
+ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
+ {
+ 	struct pvr_apple *apple = pvr_dev->apple;
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.h b/drivers/gpu/drm/imagination/pvr_apple.h
+index 38645ff3a..78449d970 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.h
++++ b/drivers/gpu/drm/imagination/pvr_apple.h
+@@ -68,6 +68,7 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+ 			  struct drm_pvr_ioctl_submit_jobs_args *args);
+ int pvr_apple_context_init(struct pvr_context *ctx);
+ void pvr_apple_context_fini(struct pvr_context *ctx);
++void pvr_apple_shutdown(struct pvr_device *pvr_dev);
+ int pvr_apple_fw_init(struct pvr_device *pvr_dev);
+ void pvr_apple_fw_fini(struct pvr_device *pvr_dev);
+ void pvr_apple_device_info_init(struct pvr_device *pvr_dev);
+@@ -83,6 +84,7 @@ static inline int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_f
+ { return -ENODEV; }
+ static inline int pvr_apple_context_init(struct pvr_context *ctx) { return -ENODEV; }
+ static inline void pvr_apple_context_fini(struct pvr_context *ctx) {}
++static inline void pvr_apple_shutdown(struct pvr_device *pvr_dev) {}
+ static inline int pvr_apple_fw_init(struct pvr_device *pvr_dev) { return -ENODEV; }
+ static inline void pvr_apple_fw_fini(struct pvr_device *pvr_dev) {}
+ static inline void pvr_apple_device_info_init(struct pvr_device *pvr_dev) {}
+diff --git a/drivers/gpu/drm/imagination/pvr_drv.c b/drivers/gpu/drm/imagination/pvr_drv.c
+index 64a5b1786..2602d9f99 100644
+--- a/drivers/gpu/drm/imagination/pvr_drv.c
++++ b/drivers/gpu/drm/imagination/pvr_drv.c
+@@ -1544,9 +1544,19 @@ static const struct dev_pm_ops pvr_pm_ops = {
+ 	RUNTIME_PM_OPS(pvr_power_device_suspend, pvr_power_device_resume, pvr_power_device_idle)
+ };
+ 
++/* Apple: the GPU firmware must be stopped before a kexec'd kernel boots it again. */
++static void pvr_shutdown(struct platform_device *plat_dev)
++{
++	struct drm_device *drm_dev = platform_get_drvdata(plat_dev);
++
++	if (drm_dev && pvr_device_is_apple(to_pvr_device(drm_dev)))
++		pvr_apple_shutdown(to_pvr_device(drm_dev));
++}
++
+ static struct platform_driver pvr_driver = {
+ 	.probe = pvr_probe,
+ 	.remove = pvr_remove,
++	.shutdown = pvr_shutdown,
+ 	.driver = {
+ 		.name = PVR_DRIVER_NAME,
+ 		.pm = &pvr_pm_ops,

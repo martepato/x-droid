@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 09:54:18 +0100
+Subject: [PATCH] xdroid: register copies as iadd #0; 16-bit floats
+
+- A register copy is now iadd d, s, #0. The x2 class's register-source
+  form (42 dd 4s 00) is not a copy on the A11's GPU: every kernel with
+  such a move gave wrong results on the phone, and Apple's code only uses
+  that form as a register -> uniform store. With this, all 63 test
+  kernels match on the GPU.
+- fp16: fadd/fmul/ffma/fsat/fneg/fabs/fmin/fmax, the single-operand ops
+  and fp compare-selects and masks on 16-bit values, in the fp16 class
+  (x6) when the result and all register sources are 16-bit (Apple's half
+  code: fadd16 86, fmadd16 c6, fcmpsel16 x6); f2f16/f2f32 as an fp32 add
+  of -0.0 with mixed sizes, as Apple's compiler does; 16-bit constants as
+  8-bit float immediates. Eleven fp16 tests pass offline and on the GPU.
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/xd_isel.c | 54 ++++++++++++++++++++++++-----------
+ src/xdroid/compiler/xd_pack.c | 47 +++++++++++++++++++-----------
+ 2 files changed, 69 insertions(+), 32 deletions(-)
+
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index ed648c5..3c59d19 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "xd_compiler.h"
++#include "util/half_float.h"
+ 
+ enum val_kind {
+    VAL_NONE,
+@@ -187,9 +188,11 @@ static unsigned emit_select(struct isel *c, struct val *cond, struct val *x, str
+ static int
+ fp8_of(struct val *v)
+ {
+-   if (v->kind != VAL_CONST || v->bits != 32)
++   if (v->kind != VAL_CONST || (v->bits != 32 && v->bits != 16))
+       return -1;
+    union { float f; uint32_t u; } x = {.u = (uint32_t)v->value};
++   if (v->bits == 16) /* the same 8-bit immediates in fp16 (fmul16 x, 0.5) */
++      x.f = _mesa_half_to_float((uint16_t)v->value);
+    for (unsigned e8 = 0; e8 < 256; ++e8) {
+       unsigned e = (e8 >> 4) & 7, m = e8 & 0xf;
+       float y = e == 0 ? (m / 16.0f) * 0.25f : (1.0f + m / 16.0f) * (float)(1 << e) / 8.0f;
+@@ -240,9 +243,9 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
+          t.src[0].neg = v->neg;
+          t.src[0].abs = v->abs;
+          t.src[1] = xd_imm(0x80, 32); /* -0.0 */
+-         set_cached(c, v, push_def(c, &t, 32));
++         set_cached(c, v, push_def(c, &t, v->bits));
+       }
+-      return xd_ssa(v->moved, 32);
++      return xd_ssa(v->moved, v->bits);
+    }
+    case VAL_EXTENDED: {
+       /* (x extended to 64 bits) << shift: 0 + that, with the 64-bit add
+@@ -407,7 +410,9 @@ static unsigned
+ emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y, unsigned bits,
+             nir_instr *user)
+ {
+-   if (bits != 32) {
++   /* 16-bit results only from fp compare-selects (fcmpsel16) */
++   bool fp_cmp = cond->kind == VAL_CMP && !cached(c, cond) && is_fp_cmp(cond->cmp->op);
++   if (bits != 32 && !(bits == 16 && fp_cmp)) {
+       fail(c, user, "select size");
+       return 0;
+    }
+@@ -416,7 +421,7 @@ emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y, unsi
+       unsigned sbits = nir_src_bit_size(cmp->src[0].src);
+       struct val *a = get(c, &cmp->src[0], user), *b = get(c, &cmp->src[1], user);
+       bool swap = cond->neg;
+-      if (sbits != 32) {
++      if (sbits != 32 && !(sbits == 16 && is_fp_cmp(cmp->op))) {
+          fail(c, &cmp->instr, "comparison size");
+          return 0;
+       }
+@@ -785,9 +790,9 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+    case nir_op_umax:
+    case nir_op_fmin:
+    case nir_op_fmax: {
+-      if (bits != 32)
+-         break;
+       bool fp = alu->op == nir_op_fmin || alu->op == nir_op_fmax;
++      if (bits != 32 && !(fp && bits == 16))
++         break;
+       struct val *b = get(c, &alu->src[1], user);
+       /* fp: ltn 7 / gtn f selectors; integer: slt 5, sgt 6, ult 1, ugt 2 */
+       static const uint8_t ccs[] = {
+@@ -796,10 +801,10 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+       };
+       xd_ref A = reg_of(c, srcv, user);
+       xd_ref B = reg_of(c, b, user);
+-      struct val va = ssa_val(0, 32), vb = va;
++      struct val va = ssa_val(0, bits), vb = va;
+       va.index = A.index; va.offset = A.offset;
+       vb.index = B.index; vb.offset = B.offset;
+-      set_ssa(c, def, emit_cmpsel(c, fp, ccs[alu->op], A, B, &va, &vb, 32, user));
++      set_ssa(c, def, emit_cmpsel(c, fp, ccs[alu->op], A, B, &va, &vb, bits, user));
+       return;
+    }
+ 
+@@ -822,7 +827,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+    case nir_op_fmul:
+    case nir_op_ffma:
+    case nir_op_fsat: {
+-      if (bits != 32)
++      if (bits != 32 && bits != 16)
+          break;
+       enum xd_op op = alu->op == nir_op_fmul ? XD_OP_FMUL
+                       : alu->op == nir_op_ffma ? XD_OP_FFMA : XD_OP_FADD;
+@@ -845,13 +850,29 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+             t.src[i] = fp_operand(c, get(c, &alu->src[order[i]], user), i >= 1, user);
+          t.nr_srcs = n;
+       }
+-      set_ssa(c, def, push_def(c, &t, 32));
++      set_ssa(c, def, push_def(c, &t, bits));
++      return;
++   }
++
++   /* fp32 <-> fp16: an fp32 add of -0.0 with the sizes of each side, as
++    * Apple's compiler does (f2h: fadd32 r0l, r0, -0); rounding to nearest
++    * even */
++   case nir_op_f2f16:
++   case nir_op_f2f16_rtne:
++   case nir_op_f2f32: {
++      unsigned to = alu->op == nir_op_f2f32 ? 32 : 16;
++      if (sbits != (to == 32 ? 16 : 32))
++         break;
++      struct xd_ins t = {.op = XD_OP_FADD, .nr_srcs = 2};
++      t.src[0] = fp_operand(c, srcv, false, user);
++      t.src[1] = xd_imm(0x80, 32); /* -0.0 */
++      set_ssa(c, def, push_def(c, &t, to));
+       return;
+    }
+ 
+    case nir_op_fneg:
+    case nir_op_fabs:
+-      if (bits != 32)
++      if (bits != 32 && bits != 16)
+          break;
+       if (srcv->kind == VAL_SSA || srcv->kind == VAL_FMOD) {
+          *dstv = *srcv;
+@@ -871,7 +892,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+          t.src[0].neg = alu->op == nir_op_fneg;
+          t.src[0].abs = alu->op == nir_op_fabs;
+          t.src[1] = xd_imm(0x80, 32); /* -0.0 */
+-         set_ssa(c, def, push_def(c, &t, 32));
++         set_ssa(c, def, push_def(c, &t, bits));
+       }
+       return;
+ 
+@@ -880,7 +901,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+    case nir_op_ffloor:
+    case nir_op_flog2:
+    case nir_op_fexp2: {
+-      if (bits != 32)
++      if (bits != 32 && bits != 16)
+          break;
+       static const uint8_t fops[] = {
+          [nir_op_ffloor] = 0x0, [nir_op_frcp] = 0x8, [nir_op_frsq] = 0x9,
+@@ -888,7 +909,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+       };
+       struct xd_ins t = {.op = XD_OP_FOP, .nr_srcs = 1, .fop = fops[alu->op]};
+       t.src[0] = reg_of(c, srcv, user);
+-      set_ssa(c, def, push_def(c, &t, 32));
++      set_ssa(c, def, push_def(c, &t, bits));
+       return;
+    }
+ 
+@@ -1081,7 +1102,8 @@ emit_cond_mask(struct isel *c, struct val *cond, enum xd_mask_kind kind, unsigne
+ {
+    struct xd_ins t = {.op = XD_OP_MASK, .mask_kind = kind, .n = n, .nr_srcs = 2};
+    if (cond->kind == VAL_CMP && !cached(c, cond) &&
+-       nir_src_bit_size(cond->cmp->src[0].src) == 32) {
++       (nir_src_bit_size(cond->cmp->src[0].src) == 32 ||
++        (nir_src_bit_size(cond->cmp->src[0].src) == 16 && is_fp_cmp(cond->cmp->op)))) {
+       nir_alu_instr *cmp = cond->cmp;
+       struct val *a = get(c, &cmp->src[0], user), *b = get(c, &cmp->src[1], user);
+       if (is_fp_cmp(cmp->op)) {
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index 05ad9aa..2834b1e 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -55,6 +55,21 @@ reg32(xd_ref r)
+    return r.kind == XD_REF_REG && r.bits >= 32;
+ }
+ 
++/* The fp class: fp16 (x6) when the result and every register source are
++ * 16-bit, as Apple's half code (fadd16 86 02 c1 c0 00 00); otherwise fp32
++ * (xa), which also takes 16-bit sources and writes 16-bit results with
++ * conversion (f2h: fadd32 r0l, r0, -0 = 8a 02 c0 00 04 20). */
++static unsigned
++fp_class(const struct xd_ins *I, bool has_dst)
++{
++   if (has_dst && I->dst.bits != 16)
++      return 0xa;
++   for (unsigned i = 0; i < I->nr_srcs; ++i)
++      if (I->src[i].kind == XD_REF_REG && I->src[i].bits != 16)
++         return 0xa;
++   return 0x6;
++}
++
+ /* fp modifier bits for one source: abs, neg, 32-bit register */
+ static unsigned
+ fmods(xd_ref r)
+@@ -126,7 +141,7 @@ pack_mask(struct util_dynarray *out, struct xd_ins *I)
+       unsigned bhi;
+       unsigned a = src_small(I->src[0]);
+       unsigned b = src_byte(I->src[1], &bhi);
+-      raw = ((((I->cc & 3) << 2) | 2) << 4) | 0xa | (I->inv ? 0x400 : 0) |
++      raw = ((((I->cc & 3) << 2) | 2) << 4) | fp_class(I, false) | (I->inv ? 0x400 : 0) |
+             ((uint64_t)a << 16) | ((uint64_t)b << 24) |
+             ((uint64_t)(fmods(I->src[0]) | (fmods(I->src[1]) << 3) | (I->mask_kind << 6))
+              << 32) |
+@@ -178,7 +193,7 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+          unsigned sel = I->op == XD_OP_FADD ? 0x8 : I->op == XD_OP_FMUL ? 0x4 : 0xc;
+          unsigned a = src_small(I->src[0]);
+          unsigned b = src_byte(I->src[1], &hi);
+-         uint64_t raw = header((sel << 4) | 0xa, I->dst, true) |
++         uint64_t raw = header((sel << 4) | fp_class(I, true), I->dst, true) |
+                         ((uint64_t)a << 16) | ((uint64_t)b << 24);
+          raw |= (uint64_t)(fmods(I->src[0]) | (fmods(I->src[1]) << 3) |
+                            (I->sat ? 0x40 : 0))
+@@ -269,8 +284,10 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+          unsigned b = src_byte(I->src[1], &bhi);
+          unsigned x = src_byte(I->src[2], &xhi);
+          unsigned y = src_byte(I->src[3], &yhi);
+-         check(I->dst.bits == 32);
+-         uint64_t raw = header(fp ? ((I->cc & 0xf) << 4) | 0xa : 0x1e, I->dst, true) |
++         /* header bit 8: 32-bit result and X/Y; fp16 when all are 16-bit */
++         check(I->dst.bits == 32 || (fp && I->dst.bits == 16));
++         uint64_t raw = header(fp ? ((I->cc & 0xf) << 4) | fp_class(I, true) : 0x1e, I->dst,
++                               true) |
+                         ((uint64_t)a << 16) | ((uint64_t)b << 24);
+          unsigned b4 = fp ? fmods(I->src[0]) | (fmods(I->src[1]) << 3)
+                           : 1 | (reg32(I->src[0]) ? 2 : 0) | (reg32(I->src[1]) ? 4 : 0) |
+@@ -325,19 +342,17 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+       /* the 4/6-byte x2 class: opcode bit 6 = 32-bit destination, the
+        * destination in byte 1 */
+       case XD_OP_MOV: {
++         /* A register copy is iadd d, s, #0 (6 bytes, any size up to 64
++          * bits in one instruction, bit-exact). The x2 class's register-
++          * source form (42 dd 4s 00) is not a copy on the GPU (the phone,
++          * 2026-11-23): Apple's code only uses it with byte 3 bit 4, a
++          * register -> uniform store, and never copies registers. */
+          check(I->dst.kind == XD_REF_REG && I->dst.index < XD_NUM_HALVES);
+-         check(I->src[0].kind == XD_REF_REG);
+-         /* 64-bit: two 32-bit moves */
+-         unsigned parts = I->dst.bits == 64 ? 2 : 1;
+-         for (unsigned p = 0; p < parts; ++p) {
+-            xd_ref d = I->dst, a = I->src[0];
+-            d.index += 2 * p;
+-            a.index += 2 * p;
+-            check(d.index < XD_NUM_HALVES && a.index < XD_NUM_HALVES);
+-            uint64_t raw = (I->dst.bits >= 32 ? 0x42 : 0x02) | ((uint64_t)d.index << 8) |
+-                           ((uint64_t)src_small(a) << 16);
+-            put(out, raw, 4);
+-         }
++         check(I->src[0].kind == XD_REF_REG && !I->src[0].neg && !I->src[0].abs);
++         uint64_t raw = header(0x0e, I->dst, false) |
++                        ((uint64_t)src_small(I->src[0]) << 16) | (0ull << 24);
++         raw |= (uint64_t)(isize(I->dst) | (isize(I->src[0]) << 2)) << 32;
++         put(out, raw, 6);
+          break;
+       }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

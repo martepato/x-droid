@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 17:16:42 +0100
+Subject: [PATCH] soc: apple: x-droid gfx-kf test: patch the kept firmware
+ image
+
+Add the lab commands fwpoke (32-bit words into the image that restart
+loads) and fwreset (back to the original). With an undefined instruction
+planted at a checkpoint, a restart tells from the firmware's crash log
+whether it reached that point, which locates where the GPU firmware's
+main task stops; its tasks and queues live outside the window, so RAM
+snapshots cannot show it.
+
+Test code for x-droid's GPU bring-up, not for upstream.
+---
+ drivers/soc/apple/xdroid-gfx-kf.c | 28 ++++++++++++++++++++++++++--
+ 1 file changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/soc/apple/xdroid-gfx-kf.c b/drivers/soc/apple/xdroid-gfx-kf.c
+index e4213ae..5bfe25d 100644
+--- a/drivers/soc/apple/xdroid-gfx-kf.c
++++ b/drivers/soc/apple/xdroid-gfx-kf.c
+@@ -44,6 +44,9 @@
+  *              send ENDPOINT MESSAGE           a raw RTKit message
+  *              fender STATE                    Fender power request
+  *              restart                         firmware from a fresh image
++ *              fwpoke OFFSET VALUE...          32-bit words into the kept image
++ *                                              (used from the next restart)
++ *              fwreset                         kept image back to the original
+  *
+  * restart keeps the heap and the window from WIN_HOST up (where the host's
+  * init page and descriptors go, as on the A10) and rebuilds everything
+@@ -119,7 +122,8 @@ struct gfx_kf {
+ 	size_t win_next;
+ 	void *heap;
+ 	dma_addr_t heap_dma;
+-	const void *fw_image;
++	void *fw_image;		/* what restart loads; fwpoke patches it */
++	const void *fw_orig;
+ 	size_t fw_size;
+ 	struct mutex lock;	/* lab commands */
+ 	struct debugfs_blob_wrapper win_blob, heap_blob;
+@@ -358,6 +362,25 @@ static int gfx_kf_command(struct gfx_kf *kf, char *line)
+ 		return gfx_kf_fender_power(kf, val[1]);
+ 	if (!strcmp(argv[0], "restart") && argc == 1)
+ 		return gfx_kf_restart(kf);
++	if (!strcmp(argv[0], "fwpoke") && argc >= 3 && !bad) {
++		u32 *dst = kf->fw_image + val[1];
++
++		if (!IS_ALIGNED(val[1], 4) || val[1] > kf->fw_size ||
++		    4ull * (argc - 2) > kf->fw_size - val[1])
++			return -EINVAL;
++		for (i = 2; i < argc; i++) {
++			if (val[i] > U32_MAX)
++				return -EINVAL;
++			dst[i - 2] = val[i];
++		}
++		dev_info(kf->dev, "gfx-kf: image patched at %#llx (%d words)\n", val[1], argc - 2);
++		return 0;
++	}
++	if (!strcmp(argv[0], "fwreset") && argc == 1) {
++		memcpy(kf->fw_image, kf->fw_orig, kf->fw_size);
++		dev_info(kf->dev, "gfx-kf: image reset to the original\n");
++		return 0;
++	}
+ 	return -EINVAL;
+ }
+ 
+@@ -494,8 +517,9 @@ static int gfx_kf_probe(struct platform_device *pdev)
+ 	dev_info(dev, "gfx-kf: %s (%zu bytes) in window %pad\n", fw_name, fw->size, &kf->win_dma);
+ 	kf->fw_size = fw->size;
+ 	kf->fw_image = devm_kmemdup(dev, fw->data, fw->size, GFP_KERNEL);
++	kf->fw_orig = devm_kmemdup(dev, fw->data, fw->size, GFP_KERNEL);
+ 	release_firmware(fw);
+-	if (!kf->fw_image)
++	if (!kf->fw_image || !kf->fw_orig)
+ 		return -ENOMEM;
+ 
+ 	kf->heap = dmam_alloc_coherent(dev, HEAP_SIZE, &kf->heap_dma, GFP_KERNEL);
+-- 
+2.54.0 (Apple Git-157)
+

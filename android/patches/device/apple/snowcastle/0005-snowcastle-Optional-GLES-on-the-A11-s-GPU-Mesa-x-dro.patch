@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 10:53:10 +0100
+Subject: [PATCH] snowcastle: Optional GLES on the A11's GPU (Mesa, x-droid's
+ driver)
+
+SNOWCASTLE_GPU=xdroid replaces ANGLE on SwiftShader with Mesa's GLES 2
+on x-droid's GPU driver for the A11 (D221): mainline/common's Mesa with
+x-droid's gallium driver as the only one (BOARD_MESA3D_GALLIUM_DRIVERS
+:= xdroid; x-droid's build script applies its patches to external/mesa)
+and ro.hardware.egl=mesa. Mesa opens the GPU's render node (the display
+driver has none) and imports minigbm's buffers from the display card as
+dma-bufs. It needs the GPU driver (powervr-t8015, patch 0004) and the
+DRM display (SNOWCASTLE_DISPLAY=drm, patch 0003).
+
+ro.opengles.version is GLES 2.0 (the driver's). SurfaceFlinger's
+RenderEngine (skiaglthreaded) and HWUI (skiagl) are set to GL: with
+SwiftShader's Vulkan still installed they could pick Vulkan, which
+runs on the CPU.
+
+The default stays angle, so other devices are unchanged.
+---
+ BoardConfig.mk |  7 +++++++
+ device.mk      | 21 +++++++++++++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/BoardConfig.mk b/BoardConfig.mk
+index 9f9a5d6..bb16bbe 100644
+--- a/BoardConfig.mk
++++ b/BoardConfig.mk
+@@ -16,6 +16,13 @@ ifeq ($(TARGET_GRAPHICS_ALLOCATOR_HAL),minigbm-upstream)
+ $(call soong_config_set,minigbm_upstream,platform,generic)
+ endif
+ 
++# Mesa's gallium driver for the A11's GPU, x-droid's (its patches on
++# external/mesa come from x-droid's build script), no Vulkan driver
++ifeq ($(SNOWCASTLE_GPU),xdroid)
++BOARD_MESA3D_GALLIUM_DRIVERS := xdroid
++BOARD_MESA3D_VULKAN_DRIVERS :=
++endif
++
+ # A/B
+ AB_OTA_UPDATER := false
+ 
+diff --git a/device.mk b/device.mk
+index 0ead3e8..3094c98 100644
+--- a/device.mk
++++ b/device.mk
+@@ -12,8 +12,14 @@ SNOWCASTLE_USE_GENERIC_INIT ?= false
+ # for every device. drm: minigbm and drm_hwcomposer on a KMS driver with
+ # atomic modesetting and page flips (x-droid's A11 display driver).
+ SNOWCASTLE_DISPLAY ?= framebuffer
++# angle: ANGLE's GLES on SwiftShader, for every device. xdroid: Mesa's
++# GLES 2 on x-droid's GPU driver for the A11 (D221 only): it needs the GPU
++# driver (powervr-t8015) loaded and SNOWCASTLE_DISPLAY=drm, whose buffers
++# the GPU renders into. Vulkan stays SwiftShader's either way.
++SNOWCASTLE_GPU ?= angle
+ $(warning Using $(SNOWCASTLE_PARTITION_SCHEME) partition scheme)
+ $(warning Using $(SNOWCASTLE_DISPLAY) display)
++$(warning Using $(SNOWCASTLE_GPU) GPU)
+ 
+ ifeq ($(SNOWCASTLE_PARTITION_SCHEME),apfs)
+ SNOWCASTLE_USE_GENERIC_INIT := true
+@@ -30,12 +36,27 @@ TARGET_GRAPHICS_COMPOSER_HAL := drm_hwcomposer
+ else
+ TARGET_USES_FRAMEBUFFER_DISPLAY := true
+ endif
++ifeq ($(SNOWCASTLE_GPU),xdroid)
++# mainline/common's Mesa: external/mesa with BOARD_MESA3D_GALLIUM_DRIVERS
++# (BoardConfig.mk), ro.hardware.egl=mesa
++TARGET_GRAPHICS_EGL := mesa
++endif
+ include device/mainline/common/optional/options.mk
+ $(call inherit-product, device/mainline/common/mainline_common.mk)
+ 
+ # APEX
+ OVERRIDE_PRODUCT_COMPRESSED_APEX := false
+ 
++# GPU (x-droid's driver for the A11): GLES 2.0, and SurfaceFlinger's
++# RenderEngine and HWUI on GL. With SwiftShader's Vulkan installed they
++# would pick Vulkan, which runs on the CPU.
++ifeq ($(SNOWCASTLE_GPU),xdroid)
++PRODUCT_VENDOR_PROPERTIES += \
++    ro.opengles.version=131072 \
++    debug.renderengine.backend=skiaglthreaded \
++    debug.hwui.renderer=skiagl
++endif
++
+ # Bluetooth
+ PRODUCT_PACKAGES += \
+     hcdpack \

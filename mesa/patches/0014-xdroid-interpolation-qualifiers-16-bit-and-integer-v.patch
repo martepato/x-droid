@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:13:31 +0100
+Subject: [PATCH] xdroid: interpolation qualifiers, 16-bit and integer varyings
+
+- Varying reads by interpolation: 51 perspective, 11 noperspective, 91
+  flat (one component per read, as Apple's code; its destination field
+  is the destination - 4 halves, so flat reads stay at half 4 and up).
+- Long-form flags: 10 on the first read of a pipeline with varyings, 02
+  centroid, 01 per-sample.
+- Apple's slot layout: w only with perspective varyings.
+- 16-bit varyings: widened to fp32 in the vertex program, read into
+  halves in the fragment program. Integer varyings: flat 32-bit.
+- The allocator honours a lowest allowed half per value; copy
+  coalescing leaves such values alone.
+
+53 pipelines match Apple's programs under emulation; the 76 compute
+tests still pass.
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/xd_compiler.h | 10 ++--
+ src/xdroid/compiler/xd_isel.c     | 79 ++++++++++++++++++++++++-------
+ src/xdroid/compiler/xd_opt.c      |  3 ++
+ src/xdroid/compiler/xd_pack.c     | 22 +++++++--
+ src/xdroid/compiler/xd_ra.c       |  2 +-
+ 5 files changed, 90 insertions(+), 26 deletions(-)
+
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index ef8da39..4c853f1 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -82,8 +82,9 @@ enum xd_op {
+    /* graphics I/O (docs/G10-ISA.md "Graphics I/O") */
+    XD_OP_PRELOAD,  /* dst arrives in its (fixed) register: vertex_id r5 (no code) */
+    XD_OP_ST_VAR,   /* vertex output: src[0] (32-bit) to slot; last */
+-   XD_OP_LD_VAR,   /* varying slots slot..slot+count-1 -> dst (32-bit each);
+-                    * mode 1: linear (z), else perspective */
++   XD_OP_LD_VAR,   /* varying slots slot..slot+count-1 -> dst (32- or 16-bit
++                    * components: format); mode 0 perspective (51), 1 linear
++                    * (11, z), 2 flat (91); tt = centroid 02 / sample 01 */
+    XD_OP_WAIT_PIX, /* raw 4 bytes in label */
+    XD_OP_ST_TILE,  /* the colour from r0 to the tile (src[0]: 128 bits fp32, 64 fp16) */
+    XD_OP_SAMPLE_MASK, /* discard: src[0] (r0l, 16-bit) = keep (1) or not (0) */
+@@ -143,13 +144,16 @@ struct xd_shader {
+    unsigned nr_ssa;
+    uint8_t *ssa_bits;  /* size of each SSA value */
+    int16_t *ssa_fixed; /* its register (first half) if fixed, else -1 */
++   uint8_t *ssa_min;   /* its lowest allowed half (flat varying reads: 4) */
+    uint32_t *ssa_reg;  /* after allocation: its first half */
+    unsigned max_half;  /* registers used, in halves */
+    unsigned reserved;  /* halves 0..reserved-1 not allocated (r0: the
+                         * execution-mask counter in shaders with control
+                         * flow) */
+    unsigned nr_labels;
+-   bool frag_w;        /* fragment: slot 0 is w (there are varyings) */
++   bool frag_w;        /* fragment: slot 0 is w (perspective varyings) */
++   bool frag_vary;     /* fragment: there are varyings (the first read is
++                        * marked) */
+    FILE *debug;
+ };
+ 
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 7e02f92..a62f9dc 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -71,7 +71,10 @@ struct isel {
+     * fragment colour's components, vertex_id */
+    mesa_shader_stage stage;
+    uint8_t io_slot[VARYING_SLOT_MAX], io_count[VARYING_SLOT_MAX];
+-   struct val vary[VARYING_SLOT_MAX]; /* a fragment input read into registers */
++   uint8_t io_mode[VARYING_SLOT_MAX], io_flags[VARYING_SLOT_MAX]; /* LD_VAR mode, tt */
++   /* a fragment input read into registers: whole (32/16-bit components), or
++    * per component (flat) */
++   struct val vary[VARYING_SLOT_MAX][2], vary_c[VARYING_SLOT_MAX][4];
+    struct val *color[4];
+    int vertex_id;
+    int keep; /* discard: the keep variable (0 or Apple's 0x2400), -1 without */
+@@ -145,6 +148,8 @@ new_ssa(struct isel *c, unsigned bits)
+    s->ssa_bits[i] = reg_bits(bits);
+    s->ssa_fixed = realloc(s->ssa_fixed, s->nr_ssa * sizeof(int16_t));
+    s->ssa_fixed[i] = -1;
++   s->ssa_min = realloc(s->ssa_min, s->nr_ssa);
++   s->ssa_min[i] = 0;
+    return i;
+ }
+ 
+@@ -288,7 +293,8 @@ reg_of(struct isel *c, struct val *v, nir_instr *user)
+       if (!cached(c, v)) {
+          if (v->sr == 2) {
+             /* z: a varying slot of its own, read without perspective */
+-            struct xd_ins t = {.op = XD_OP_LD_VAR, .count = 1, .slot = c->z_slot, .mode = 1};
++            struct xd_ins t = {.op = XD_OP_LD_VAR, .count = 1, .slot = c->z_slot, .mode = 1,
++                               .format = 32};
+             set_cached(c, v, push_def(c, &t, 32));
+          } else if (v->sr < 2) {
+             struct xd_ins g = {.op = XD_OP_GET_SR, .sr = 80 + v->sr};
+@@ -1056,7 +1062,7 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
+       unsigned comp = nir_intrinsic_component(intr);
+       struct val *v = get_val(c, val_of(c, intr->src[0].ssa, 0), user);
+       unsigned obits = nir_src_bit_size(intr->src[0]);
+-      if ((obits != 32 && !(obits == 16 && c->stage == MESA_SHADER_FRAGMENT)) ||
++      if ((obits != 32 && obits != 16) ||
+           !nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1])) {
+          fail(c, user, "output layout");
+          return;
+@@ -1071,33 +1077,59 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
+       }
+       struct xd_ins t = {.op = XD_OP_ST_VAR, .nr_srcs = 1,
+                          .slot = c->io_slot[sem.location] + comp};
+-      t.src[0] = reg_of(c, v, user);
++      if (obits == 16) {
++         /* half varyings travel as 32-bit floats, as Apple's (rounded to
++          * fp16 and widened) */
++         struct xd_ins w = {.op = XD_OP_FADD, .nr_srcs = 2};
++         w.src[0] = fp_operand(c, v, false, user);
++         w.src[1] = xd_imm(0x80, 32);
++         t.src[0] = xd_ssa(push_def(c, &w, 32), 32);
++      } else {
++         t.src[0] = reg_of(c, v, user);
++      }
+       push(c, &t);
+       return;
+    }
+ 
+    case nir_intrinsic_load_input: {
+       nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+-      if (c->stage != MESA_SHADER_FRAGMENT || intr->def.bit_size != 32 ||
++      unsigned bits = intr->def.bit_size;
++      if (c->stage != MESA_SHADER_FRAGMENT || (bits != 32 && bits != 16) ||
+           intr->def.num_components != 1 || !nir_src_is_const(intr->src[0]) ||
+           nir_src_as_uint(intr->src[0])) {
+          fail(c, user, "input");
+          return;
+       }
+-      /* the whole varying in one instruction (up to 4 components), as
+-       * Apple's code; reused in this region and the ones nested in it */
+-      unsigned loc = sem.location, n = c->io_count[loc];
++      unsigned loc = sem.location, n = c->io_count[loc], comp = nir_intrinsic_component(intr);
+       if (n < 1 || n > 4) {
+          fail(c, user, "input size");
+          return;
+       }
+-      struct val *v = &c->vary[loc];
++      unsigned mode = c->io_mode[loc];
++      if (mode == 2) {
++         /* flat: one component per read, as Apple's code (91) */
++         struct val *v = &c->vary_c[loc][comp];
++         if (!cached(c, v)) {
++            struct xd_ins t = {.op = XD_OP_LD_VAR, .count = 1, .slot = c->io_slot[loc] + comp,
++                               .mode = 2, .format = bits};
++            unsigned d = push_def(c, &t, bits);
++            c->s->ssa_min[d] = 4; /* the field is the destination - 4 halves */
++            set_cached(c, v, d);
++         }
++         *val_of(c, &intr->def, 0) = ssa_val(v->moved, bits);
++         return;
++      }
++      /* the whole varying in one instruction (up to 4 components), as
++       * Apple's code; 16-bit components (half varyings) are read converted;
++       * reused in this region and the ones nested in it */
++      struct val *v = &c->vary[loc][bits == 16];
+       if (!cached(c, v)) {
+-         struct xd_ins t = {.op = XD_OP_LD_VAR, .count = n, .slot = c->io_slot[loc]};
+-         set_cached(c, v, push_def(c, &t, 32 * n));
++         struct xd_ins t = {.op = XD_OP_LD_VAR, .count = n, .slot = c->io_slot[loc],
++                            .mode = mode, .tt = c->io_flags[loc], .format = bits};
++         set_cached(c, v, push_def(c, &t, bits * n));
+       }
+-      struct val r = ssa_val(v->moved, 32);
+-      r.offset = 2 * nir_intrinsic_component(intr);
++      struct val r = ssa_val(v->moved, bits);
++      r.offset = (bits / 16) * comp;
+       *val_of(c, &intr->def, 0) = r;
+       return;
+    }
+@@ -1741,9 +1773,16 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+                   z |= nir_def_components_read(&nir_instr_as_intrinsic(instr)->def) & 4;
+             }
+          }
+-         s->frag_w = false;
+-         nir_foreach_variable_with_modes(var, nir, nir_var_shader_in)
+-            s->frag_w |= var->data.location >= VARYING_SLOT_VAR0;
++         /* w: only with perspective varyings (flat or noperspective alone:
++          * the varyings start at slot 0, Apple's flatonly/noperonly) */
++         s->frag_w = s->frag_vary = false;
++         nir_foreach_variable_with_modes(var, nir, nir_var_shader_in) {
++            if (var->data.location < VARYING_SLOT_VAR0)
++               continue;
++            s->frag_vary = true;
++            s->frag_w |= var->data.interpolation != INTERP_MODE_FLAT &&
++                         var->data.interpolation != INTERP_MODE_NOPERSPECTIVE;
++         }
+          next = s->frag_w ? 1 : 0;
+          if (z)
+             c.z_slot = next++;
+@@ -1753,7 +1792,13 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+             if (var->data.location == (int)loc) {
+                c.io_slot[loc] = next;
+                c.io_count[loc] = glsl_get_components(var->type);
+-               c.vary[loc] = (struct val){.kind = VAL_NONE, .moved = -1};
++               c.io_mode[loc] = var->data.interpolation == INTERP_MODE_FLAT ? 2
++                                : var->data.interpolation == INTERP_MODE_NOPERSPECTIVE ? 1 : 0;
++               c.io_flags[loc] = var->data.sample ? 0x01 : var->data.centroid ? 0x02 : 0;
++               for (unsigned k = 0; k < 2; ++k)
++                  c.vary[loc][k] = (struct val){.kind = VAL_NONE, .moved = -1};
++               for (unsigned k = 0; k < 4; ++k)
++                  c.vary_c[loc][k] = (struct val){.kind = VAL_NONE, .moved = -1};
+                next += c.io_count[loc];
+             }
+          }
+diff --git a/src/xdroid/compiler/xd_opt.c b/src/xdroid/compiler/xd_opt.c
+index 98d1d35..0fc54fe 100644
+--- a/src/xdroid/compiler/xd_opt.c
++++ b/src/xdroid/compiler/xd_opt.c
+@@ -166,6 +166,9 @@ xd_coalesce(struct xd_shader *s)
+        * a vector); it may read x itself */
+       if (!ok || d < 0 || ins[d].dst.offset != 0 || ins[d].dst.bits != I->dst.bits)
+          continue;
++      /* a value with a lowest allowed half (flat varying reads) keeps it */
++      if (s->ssa_min[v])
++         continue;
+       ins[d].dst.index = x;
+       ins[d].dst.offset = xo;
+       defs[x]++;
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index df846fa..4bd8874 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -251,15 +251,27 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+           * 32-bit components), byte 2 = count << 6 (4 = 0) | slot; with a w
+           * slot the first read in the program is the 8-byte form, as
+           * Apple's (51 02 01 80 00 00 10 00; without w: 11 12 40 00) */
++         /* the first read of a pipeline with varyings, and centroid or
++          * per-sample reads, in the long form: byte 6 = 10 (first) | 02
++          * centroid | 01 sample (Apple: 51 02 01 80 00 00 12 00) */
+          check(I->dst.kind == XD_REF_REG && I->dst.index < 64 && I->slot < 64 &&
+                I->count >= 1 && I->count <= 4);
+-         uint64_t raw = (I->mode == 1 ? 0x11 : 0x51) | 0x200 |
+-                        ((uint64_t)(I->dst.index & 0x3f) << 10) |
++         static const uint8_t ops[] = {0x51, 0x11, 0x91};
++         /* flat reads (91) name their destination 4 halves lower: r2 is 0
++          * (Apple's flatfirst: 91 1a 41 00 writes r5) */
++         unsigned dh = I->dst.index;
++         if (I->mode == 2) {
++            check(dh >= 4);
++            dh -= 4;
++         }
++         uint64_t raw = ops[I->mode] | (I->format == 16 ? 0 : 0x200) |
++                        ((uint64_t)(dh & 0x3f) << 10) |
+                         ((uint64_t)(((I->count & 3) << 6) | I->slot) << 16);
+-         if (first_var && s->frag_w) {
+-            raw |= (0x80ull << 24) | (0x10ull << 48);
++         unsigned flags = I->tt | (first_var && s->frag_vary ? 0x10 : 0);
++         first_var = false;
++         if (flags) {
++            raw |= (0x80ull << 24) | ((uint64_t)flags << 48);
+             put(out, raw, 8);
+-            first_var = false;
+          } else {
+             put(out, raw, 4);
+          }
+diff --git a/src/xdroid/compiler/xd_ra.c b/src/xdroid/compiler/xd_ra.c
+index 37e1e2b..7bb9582 100644
+--- a/src/xdroid/compiler/xd_ra.c
++++ b/src/xdroid/compiler/xd_ra.c
+@@ -242,7 +242,7 @@ xd_allocate(struct xd_shader *s)
+             continue;
+          }
+          unsigned limit = iv[v].low ? XD_LOW_HALVES : XD_NUM_HALVES;
+-         unsigned first = ALIGN_POT(s->reserved, align);
++         unsigned first = ALIGN_POT(MAX2(s->reserved, s->ssa_min[v]), align);
+          unsigned start = pass == 1 && !iv[v].low ? XD_LOW_HALVES : first;
+          unsigned found = ~0u;
+          /* a half is free if its owner's interval ended before this one
+-- 
+2.54.0 (Apple Git-157)
+

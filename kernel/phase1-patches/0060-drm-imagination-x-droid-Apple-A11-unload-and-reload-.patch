@@ -1,0 +1,210 @@
+From 7cc339f9b10a22905cccdb6d3edc6be00959a073 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:20:18 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: unload and reload the
+ module
+
+rmmod of the standalone module oopsed at pvr_power_device_idle+0x24
+(NULL pointer at 0x8, Comm rmmod): after pvr_apple_fw_fini() dropped
+the runtime PM reference taken at init, the device cleanup ran devm's
+pm_runtime_disable_action(), whose pm_runtime_dont_use_autosuspend()
+calls rpm_idle() and the driver's idle callback, which read the
+Imagination firmware's power state through fw_dev.fwif_sysdata, NULL
+on the A11. The idle callback now answers "idle" for the Apple
+firmware without touching it: pvr_apple.c holds a reference while it
+needs the GPU.
+
+The firmware is stopped the same way on every path (restart, shutdown
+and kexec, removal): Fender power state 0 first (with the core on, a
+cut GFX domain wedges the Fender until the next reboot), RTKit shut
+down or, when the firmware does not answer, re-initialized by hand,
+then the run bit cleared. Removal stops it under job_lock and marks the
+GPU wedged, and logs it.
+
+The Apple variant offers no sysfs unbind: unbinding under open clients
+freed the Apple state (devm) their contexts and VMs reach when they
+close. rmmod waits for the last client, since every open file, mapping
+and exported buffer holds the module.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 81 +++++++++++++++++--------
+ drivers/gpu/drm/imagination/pvr_drv.c   | 10 +++
+ drivers/gpu/drm/imagination/pvr_power.c | 11 ++++
+ 3 files changed, 76 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index b2797fae5..9d9587f3e 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -1433,6 +1433,37 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
+ 	return 0;
+ }
+ 
++/*
++ * Stop the firmware and power the GPU core down, the one way every path
++ * does it (a restart, shutdown and kexec, driver removal):
++ *  - Fender power state 0 first. A hung firmware still acknowledges it, and
++ *    the Fender must be in state 0 before the GFX domain can go off: cut
++ *    with the core on, it wedged until the next reboot (GPU.md, lab
++ *    session 6);
++ *  - RTKit shut down. A hung firmware may not answer: then RTKit is reset
++ *    by hand (apple_rtkit_shutdown() re-initializes it only when the
++ *    firmware acknowledged), as x-droid's gfx-kf restart does;
++ *  - the run bit cleared.
++ * After it, booted is clear: no GPU register access (an SError once the
++ * core is off). Called under job_lock, or with nothing else running.
++ */
++static void pvr_apple_fw_stop(struct pvr_apple *apple, int *perr, int *serr)
++{
++	int p, s = -EIO;
++
++	apple->booted = false;
++	p = pvr_apple_request_power_state(apple, 0);
++	if (apple_rtkit_is_running(apple->rtk) && !apple_rtkit_is_crashed(apple->rtk))
++		s = apple_rtkit_shutdown(apple->rtk);
++	if (s)
++		apple_rtkit_reinit(apple->rtk);
++	pvr_apple_stop(apple);
++	if (perr)
++		*perr = p;
++	if (serr)
++		*serr = s;
++}
++
+ /*
+  * After a job that did not complete: restart the GPU firmware as a kexec
+  * does, without one. Stop it as pvr_apple_shutdown() does (Fender power
+@@ -1461,7 +1492,7 @@ static int pvr_apple_restart(struct pvr_apple *apple)
+ 	dev_warn(apple->dev, "restarting the GFX firmware\n");
+ 	apple->base_job = false;
+ 	if (apple->booted) {
+-		int perr, serr = -EIO;
++		int perr, serr;
+ 
+ 		/* the MMU's fault record (GPU.md: pending, status, info), while the GPU is powered */
+ 		dev_warn(apple->dev, "GPU MMU fault: pending %#x, status %#x, info %#010x%08x\n",
+@@ -1469,19 +1500,7 @@ static int pvr_apple_restart(struct pvr_apple *apple)
+ 			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_STATUS),
+ 			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_INFO + 4),
+ 			 pvr_cr_read32(pvr_dev, GPU_MMU_FAULT_INFO));
+-		apple->booted = false;
+-		perr = pvr_apple_request_power_state(apple, 0);
+-		/*
+-		 * A hung firmware may not answer RTKit's shutdown: then RTKit is
+-		 * reset by hand (apple_rtkit_shutdown() re-initializes it only
+-		 * when the firmware acknowledged), as x-droid's gfx-kf restart
+-		 * does.
+-		 */
+-		if (apple_rtkit_is_running(apple->rtk) && !apple_rtkit_is_crashed(apple->rtk))
+-			serr = apple_rtkit_shutdown(apple->rtk);
+-		if (serr)
+-			apple_rtkit_reinit(apple->rtk);
+-		pvr_apple_stop(apple);
++		pvr_apple_fw_stop(apple, &perr, &serr);
+ 		dev_warn(apple->dev, "GFX firmware stopped: Fender state 0 %d, RTKit shutdown %d\n",
+ 			 perr, serr);
+ 	}
+@@ -1586,19 +1605,25 @@ void pvr_apple_shutdown(struct pvr_device *pvr_dev)
+ 	}
+ 	mutex_lock(&apple->job_lock);
+ 	apple->wedged = true;
+-	if (apple->booted) {
+-		apple->booted = false;
+-		pvr_apple_request_power_state(apple, 0);
+-		apple_rtkit_shutdown(apple->rtk);
+-		pvr_apple_stop(apple);
+-	}
++	if (apple->booted)
++		pvr_apple_fw_stop(apple, NULL, NULL);
+ 	mutex_unlock(&apple->job_lock);
+ 	dev_info(apple->dev, "GFX firmware stopped for shutdown\n");
+ }
+ 
++/*
++ * The driver goes away (rmmod; sysfs unbind is not offered, see pvr_drv.c):
++ * no client is left, since every open file, mapping and exported buffer
++ * holds the module. The firmware is stopped as for a kexec, so the next
++ * probe (the module loaded again) boots it from a clean image, and the
++ * runtime PM reference taken at init is dropped. The devm resources (RTKit,
++ * window, heap, devfreq) go after this, in the device's unbind cleanup.
++ */
+ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
+ {
+ 	struct pvr_apple *apple = pvr_dev->apple;
++	int perr = 0, serr = 0;
++	bool was_booted;
+ 
+ 	if (apple->cube) {
+ 		kthread_stop(apple->cube);
+@@ -1609,16 +1634,20 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
+ 		drm_sched_fini(&apple->sched);
+ 		apple->sched_ready = false;
+ 	}
++	mutex_lock(&apple->job_lock);
++	apple->wedged = true;		/* nothing reaches the firmware any more */
++	apple->base_job = false;
++	was_booted = apple->booted;
++	if (was_booted)
++		pvr_apple_fw_stop(apple, &perr, &serr);
++	mutex_unlock(&apple->job_lock);
++	if (was_booted)
++		dev_info(apple->dev, "GFX firmware stopped: Fender state 0 %d, RTKit shutdown %d\n",
++			 perr, serr);
+ 	if (apple->initialized) {
+ 		pm_runtime_put_noidle(apple->dev);
+ 		apple->initialized = false;
+ 	}
+-	if (apple->booted) {
+-		pvr_apple_request_power_state(apple, 0);
+-		apple_rtkit_shutdown(apple->rtk);
+-		pvr_apple_stop(apple);
+-		apple->booted = false;
+-	}
+ 	/* the GPU is stopped: its mappings can go */
+ 	pvr_apple_unmap_runs(apple);
+ }
+diff --git a/drivers/gpu/drm/imagination/pvr_drv.c b/drivers/gpu/drm/imagination/pvr_drv.c
+index a56450224..9a562efbf 100644
+--- a/drivers/gpu/drm/imagination/pvr_drv.c
++++ b/drivers/gpu/drm/imagination/pvr_drv.c
+@@ -1585,6 +1585,16 @@ static struct platform_driver pvr_driver = {
+ 		.name = PVR_PLATFORM_DRIVER_NAME,
+ 		.pm = &pvr_pm_ops,
+ 		.of_match_table = dt_match,
++#if IS_ENABLED(CONFIG_DRM_POWERVR_APPLE)
++		/*
++		 * Apple: no unbind through sysfs. Unbinding under open clients
++		 * frees the Apple state (devm) that their contexts and VMs still
++		 * reach when they close. rmmod waits for the last client (every
++		 * open file, mapping and exported buffer holds the module), then
++		 * unbinds and stops the firmware (pvr_apple_fw_fini()).
++		 */
++		.suppress_bind_attrs = true,
++#endif
+ 	},
+ };
+ module_platform_driver(pvr_driver);
+diff --git a/drivers/gpu/drm/imagination/pvr_power.c b/drivers/gpu/drm/imagination/pvr_power.c
+index 146818a35..fbb63ac96 100644
+--- a/drivers/gpu/drm/imagination/pvr_power.c
++++ b/drivers/gpu/drm/imagination/pvr_power.c
+@@ -442,6 +442,17 @@ pvr_power_device_idle(struct device *dev)
+ 	struct drm_device *drm_dev = platform_get_drvdata(plat_dev);
+ 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+ 
++	/*
++	 * Apple's firmware has no Imagination power state (fw_dev.fwif_sysdata
++	 * stays NULL): pvr_apple.c holds a runtime PM reference while it needs
++	 * the GPU, so with none left the device is idle. This is reached at
++	 * unbind, when devm's pm_runtime_disable_action() turns autosuspend off
++	 * after pvr_apple_fw_fini() dropped that reference: reading the NULL
++	 * sysdata here made rmmod oops.
++	 */
++	if (pvr_device_is_apple(pvr_dev))
++		return 0;
++
+ 	return pvr_power_is_idle(pvr_dev) ? 0 : -EBUSY;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

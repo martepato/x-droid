@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 24 Nov 2026 01:30:09 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: render jobs with scissor
+ and depth-bias tables
+
+The render command grows to 96 bytes: scissor_va and dbias_va, used with
+PVR_APPLE_RENDER_SCISSOR and PVR_APPLE_RENDER_DEPTH_BIAS. Each names a
+table of PVR_APPLE_RENDER_TABLE_SIZE (8 KiB) in the client's stream,
+16-byte aligned, which the job's ISP_SCISSOR_BASE (0x15108) and
+ISP_DBIAS_BASE (0x15100) then point at instead of the driver's zeroed
+tables. A draw's ISPDBSC word picks its entries, and ISPCTL's scenable
+and dbenable bits turn them on (Rogue's PPP; a scissor entry is the two
+IPF scissor words, xmin << 16 | xmax and ymin << 16 | ymax, maxima
+exclusive as Mesa's PowerVR driver writes them). 64- and 80-byte
+commands keep working.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 13 +++++++++++--
+ drivers/gpu/drm/imagination/pvr_apple.h | 10 ++++++++++
+ drivers/soc/apple/xdroid-gfx-render.c   |  4 ++--
+ drivers/soc/apple/xdroid-gfx-render.h   |  2 ++
+ 4 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index eea788f71..8587aa280 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -1143,7 +1143,8 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
+ 
+ /* ---- client jobs: renders (K2c-3) and compute jobs ---- */
+ 
+-static_assert(sizeof(struct pvr_apple_render) == 80);
++static_assert(sizeof(struct pvr_apple_render) == 96);
++static_assert(offsetof(struct pvr_apple_render, scissor_va) == 80);
+ static_assert(offsetof(struct pvr_apple_render, depth_va) == 64);
+ 
+ /* Check a render job's command stream; fill the target it describes. */
+@@ -1168,7 +1169,12 @@ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_a
+ 	if (r->magic != PVR_APPLE_RENDER_MAGIC || r->format >= GFX_FMT_COUNT || r->_reserved ||
+ 	    r->stencil_clear > 0xff ||
+ 	    (r->flags & ~(PVR_APPLE_RENDER_LOAD | depth | stencil | PVR_APPLE_RENDER_DEPTH_16 |
+-			  PVR_APPLE_RENDER_TWIDDLED)) ||
++			  PVR_APPLE_RENDER_TWIDDLED | PVR_APPLE_RENDER_SCISSOR |
++			  PVR_APPLE_RENDER_DEPTH_BIAS)) ||
++	    ((r->flags & PVR_APPLE_RENDER_SCISSOR) && (r->scissor_va % 16 ||
++	      !pvr_find_heap_containing(pvr_dev, r->scissor_va, PVR_APPLE_RENDER_TABLE_SIZE))) ||
++	    ((r->flags & PVR_APPLE_RENDER_DEPTH_BIAS) && (r->dbias_va % 16 ||
++	      !pvr_find_heap_containing(pvr_dev, r->dbias_va, PVR_APPLE_RENDER_TABLE_SIZE))) ||
+ 	    (twiddled && (r->format == GFX_FMT_X2R10G10B10 || r->stride_px)) ||
+ 	    ((r->flags & PVR_APPLE_RENDER_DEPTH_16) &&
+ 	     ((r->flags & stencil) || !(r->flags & depth) || r->depth_clear > 0xffff)) ||
+@@ -1191,6 +1197,8 @@ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_a
+ 	t->format = r->format;
+ 	t->load = !!(r->flags & PVR_APPLE_RENDER_LOAD);
+ 	t->twiddled = twiddled;
++	t->scissor_va = r->flags & PVR_APPLE_RENDER_SCISSOR ? r->scissor_va : 0;
++	t->dbias_va = r->flags & PVR_APPLE_RENDER_DEPTH_BIAS ? r->dbias_va : 0;
+ 	t->depth_va = r->flags & (depth | stencil) ? r->depth_va : 0;
+ 	t->depth_clear = r->depth_clear;
+ 	t->depth_load = !!(r->flags & PVR_APPLE_RENDER_DEPTH_LOAD);
+@@ -1619,6 +1627,7 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+ 	if (job.type != DRM_PVR_JOB_TYPE_GEOMETRY || job.flags ||
+ 	    job.hwrt.set_handle || job.hwrt.data_index ||
+ 	    (job.cmd_stream_len != sizeof(r) &&
++	     job.cmd_stream_len != offsetof(struct pvr_apple_render, scissor_va) &&
+ 	     job.cmd_stream_len != offsetof(struct pvr_apple_render, depth_va)))
+ 		return -EINVAL;
+ 	memset(&r, 0, sizeof(r));
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.h b/drivers/gpu/drm/imagination/pvr_apple.h
+index 946bf0057..bb7dcb1b0 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.h
++++ b/drivers/gpu/drm/imagination/pvr_apple.h
+@@ -64,6 +64,9 @@ struct pvr_apple_render {
+ 	__u64 depth_va;			/* depth buffer: 32-bit float, 32x32 tiles */
+ 	__u32 depth_clear;		/* the depth tiles start at, IEEE single bits */
+ 	__u32 stencil_clear;		/* the stencil tiles start at (0-255) */
++	/* from here on optional too: a 96-byte command */
++	__u64 scissor_va;		/* PVR_APPLE_RENDER_SCISSOR: the scissor table */
++	__u64 dbias_va;			/* PVR_APPLE_RENDER_DEPTH_BIAS: the depth-bias table */
+ };
+ 
+ /* tiles start as the target's pixels instead of the clear colour (xrgb8888) */
+@@ -82,6 +85,13 @@ struct pvr_apple_render {
+ /* the target is a twiddled texture level (stride_px 0): width x height
+  * pixels in the A11's twiddle order over their powers of two */
+ #define PVR_APPLE_RENDER_TWIDDLED	(1 << 6)
++/* the draws' scissor rectangles (ISP_SCISSOR_BASE, Rogue's IPF scissor
++ * words: xmin << 16 | xmax, ymin << 16 | ymax, the maxima exclusive; a
++ * draw's ISPDBSC word indexes them) and depth biases (ISP_DBIAS_BASE) in
++ * tables of PVR_APPLE_RENDER_TABLE_SIZE bytes in the client's VM */
++#define PVR_APPLE_RENDER_SCISSOR	(1 << 7)
++#define PVR_APPLE_RENDER_DEPTH_BIAS	(1 << 8)
++#define PVR_APPLE_RENDER_TABLE_SIZE	8192
+ /*
+  * The depth buffer's size: 32x32 tiles of 4 KiB in Morton order, the y bit
+  * first (measured: the kernel's 1125x2436 store ends in tile 6234, the
+diff --git a/drivers/soc/apple/xdroid-gfx-render.c b/drivers/soc/apple/xdroid-gfx-render.c
+index 7d7a71231..4f4068b7e 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.c
++++ b/drivers/soc/apple/xdroid-gfx-render.c
+@@ -760,8 +760,8 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
+ 	blk_b[1] = 0x22;			/* 0x15368/0x15370: background */
+ 	blk_b[2] = (t->load ? LOAD_PROG : 0x100) | 1 << 2;
+ 	blk_b[3] = 0x88;			/* 0x10018 */
+-	blk_b[4] = data_va(11);			/* 0x15108 scissor base */
+-	blk_b[5] = data_va(12);			/* 0x15100 depth-bias base */
++	blk_b[4] = t->scissor_va ? t->scissor_va : data_va(11);	/* 0x15108 scissor base */
++	blk_b[5] = t->dbias_va ? t->dbias_va : data_va(12);	/* 0x15100 depth-bias base */
+ 	blk_b[16] = data_va(MTILE_PAGE);	/* 0x16040: the PM's macro-tile array */
+ 	blk_b[17] = rgn;			/* 0x16048 ISP_RGN */
+ 	blk_b[18] = 0x10280;			/* 0x10038 tile_config (process empty tiles) */
+diff --git a/drivers/soc/apple/xdroid-gfx-render.h b/drivers/soc/apple/xdroid-gfx-render.h
+index d74446edd..88dbdbac7 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.h
++++ b/drivers/soc/apple/xdroid-gfx-render.h
+@@ -39,6 +39,8 @@ struct gfx_target {
+ 	u32 stencil_clear;	/* the tiles' stencil without a load */
+ 	u32 stencil_load, stencil_store;	/* 1: loaded / stored */
+ 	u32 twiddled;		/* 1: a twiddled texture level (stride_px unused) */
++	u64 scissor_va;		/* 0, or the client's scissor table */
++	u64 dbias_va;		/* 0, or the client's depth-bias table */
+ };
+ 
+ #define GFX_FMT_X2R10G10B10	0	/* B in bits 0-9 (BGR10A2): iBoot's scanout */
+-- 
+2.54.0 (Apple Git-157)
+

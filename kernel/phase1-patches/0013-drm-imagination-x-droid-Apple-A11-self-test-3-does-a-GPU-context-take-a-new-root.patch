@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 13:53:12 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: self-test 3, does a GPU
+ context take a new root?
+
+K2c (userspace jobs) needs per-client page tables, so it has to know how
+the A11's firmware takes a changed page-table root after init. From the
+firmware: the root array at T+0x914c is loaded into the GPU MMU (context
+number -> 0x17030, root >> 12 -> 0x17038, fw 0x19abe) only on its GPU
+power-up path (fw 0x1c290); its TLB invalidation (0x7ff -> 0x18030, poll
+bit 0 of 0x18038, fw 0x16288) also acknowledges changed generation words
+(T+0x9148); its own page-table walker (fw 0x19e20) rereads the array.
+Whether the power-up path runs between jobs is not clear from the code.
+
+powervr.apple_selftest=3 measures it: after the cube's frame 0, a second
+VM context (VM B) maps the same memory except that the framebuffer's GPU
+address points at a scratch buffer. The GPU is switched to VM B with
+increasing means until a frame lands in the scratch buffer: the root array
+alone, the root array after 2 s idle, plus generation bumps, plus the GPU
+MMU's root registers and a TLB invalidation written from the host as the
+firmware does it. Context 0's hardware root is logged before and after
+each frame. Then back to the kernel VM context the same way (the scratch
+buffer must stay empty), and the cube keeps turning.
+
+The cube frame becomes a helper shared by the thread and the probe.
+
+Bring-up code for x-droid, not for upstream.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 215 +++++++++++++++++++++---
+ 1 file changed, 190 insertions(+), 25 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index dc862f239..8693366df 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -116,9 +116,11 @@ struct pvr_apple {
+ 
+ 	/* the self-test's GPU mappings in the kernel VM context, for unmapping */
+ 	struct pvr_apple_run {
+-		u64 va, size;
++		u64 va, pa, size;
++		u32 flags;
+ 	} runs[32];
+ 	unsigned int nruns;
++	u32 next_frame;		/* the cube thread's first frame */
+ };
+ 
+ static bool pvr_apple_enable;
+@@ -128,7 +130,7 @@ MODULE_PARM_DESC(apple_enable, "Apple A11: start the GPU firmware at probe (x-dr
+ static unsigned int pvr_apple_selftest;
+ module_param_named(apple_selftest, pvr_apple_selftest, uint, 0400);
+ MODULE_PARM_DESC(apple_selftest,
+-		 "Apple A11 bring-up: after firmware init, 1 = clear the screen, 2 = endless rotating cube");
++		 "Apple A11 bring-up: after firmware init, 1 = clear the screen, 2 = endless rotating cube, 3 = GPU VM switch probe, then the cube");
+ 
+ static bool pvr_apple_heap_tables;
+ module_param_named(apple_heap_tables, pvr_apple_heap_tables, bool, 0400);
+@@ -459,34 +461,44 @@ static int pvr_apple_fb_target(struct pvr_apple *apple, struct gfx_target *t, si
+  * The endless cube: frame k (one degree further each frame) resubmitted
+  * without restarting the firmware, paced to 60 frames a second.
+  */
++/* cube frame k (k >= 1): tiler, then 3D, each waited for until retired */
++static int pvr_apple_cube_frame(struct pvr_apple *apple, u32 k, s64 *ta_us, s64 *d3_us)
++{
++	const struct gfx_target *t = &apple->target;
++	u32 mvp[16];
++	int err;
++
++	gfx_cube_mvp(k % 360, t->width, t->height, mvp);
++	gfx_frame_ta(apple->heap, k, mvp);
++	err = pvr_apple_doorbell(apple);
++	if (!err)
++		err = pvr_apple_wait_word(apple, GFX_TA_DONE_OFF, GFX_TA_DONE_VAL, ta_us);
++	if (!err)
++		err = pvr_apple_wait_retired(apple);
++	if (!err) {
++		gfx_frame_3d(apple->heap, k);
++		err = pvr_apple_doorbell(apple);
++	}
++	if (!err)
++		err = pvr_apple_wait_word(apple, GFX_3D_DONE_OFF, gfx_frame_3d_done(k), d3_us);
++	if (!err)
++		err = pvr_apple_wait_retired(apple);
++	return err;
++}
++
+ static int pvr_apple_cube_thread(void *data)
+ {
+ 	struct pvr_apple *apple = data;
+-	const struct gfx_target *t = &apple->target;
+ 	ktime_t next = ktime_get(), mark = next;
+ 	s64 ta_us = 0, d3_us = 0;
+-	u32 k, mvp[16];
++	u32 k;
+ 	int err = 0;
+ 
+-	for (k = 1; !kthread_should_stop(); k++) {
+-		gfx_cube_mvp(k % 360, t->width, t->height, mvp);
+-		gfx_frame_ta(apple->heap, k, mvp);
+-		err = pvr_apple_doorbell(apple);
+-		if (!err)
+-			err = pvr_apple_wait_word(apple, GFX_TA_DONE_OFF, GFX_TA_DONE_VAL, &ta_us);
+-		if (!err)
+-			err = pvr_apple_wait_retired(apple);
+-		if (!err) {
+-			gfx_frame_3d(apple->heap, k);
+-			err = pvr_apple_doorbell(apple);
+-		}
+-		if (!err)
+-			err = pvr_apple_wait_word(apple, GFX_3D_DONE_OFF, gfx_frame_3d_done(k), &d3_us);
+-		if (!err)
+-			err = pvr_apple_wait_retired(apple);
++	for (k = apple->next_frame; !kthread_should_stop(); k++) {
++		err = pvr_apple_cube_frame(apple, k, &ta_us, &d3_us);
+ 		if (err)
+ 			break;
+-		if (k % 3600 == 0) {
++		if (k % 3600 == 0) {	/* about a minute */
+ 			dev_info(apple->dev,
+ 				 "self-test: cube frame %u, %lld frames/s (last: tiler %lld us, 3D %lld us), %d completion messages, %u in flight\n",
+ 				 k, 3600LL * USEC_PER_SEC / ktime_us_delta(ktime_get(), mark), ta_us,
+@@ -508,6 +520,154 @@ static int pvr_apple_cube_thread(void *data)
+ 	return err;
+ }
+ 
++/* GPU MMU registers the firmware programs the roots with (fw 0x19abe) */
++#define GPU_MMU_CTX		0x17030		/* context number */
++#define GPU_MMU_ROOT		0x17038		/* that context's root >> 12 */
++/* and invalidates the TLB with (fw 0x16288): 0x7ff, then bit 0 of the status */
++#define GPU_MMU_INVAL		0x18030
++#define GPU_MMU_INVAL_DONE	0x18038
++
++static u64 pvr_apple_hw_root(struct pvr_apple *apple, u32 ctx)
++{
++	pvr_cr_write32(apple->pvr_dev, GPU_MMU_CTX, ctx);
++	return (u64)pvr_cr_read32(apple->pvr_dev, GPU_MMU_ROOT) << 12;
++}
++
++/*
++ * Switch every GPU context to the page tables at root, in steps:
++ * 1 = the root array T+0x914c only (the firmware loads it into the GPU MMU
++ * on its power-up path), 2 = also bump every context's generation (Orchard's
++ * A10: the firmware invalidates the TLB on a change), 3 = also write the GPU
++ * MMU's root registers and invalidate its TLB from the host, the way the
++ * firmware does. The GPU must be idle.
++ */
++static void pvr_apple_switch_root(struct pvr_apple *apple, u64 root, int level)
++{
++	u32 gens, k, v;
++
++	gfx_layout_set_gpu_root(apple->heap, root);
++	if (level >= 2) {
++		gens = READ_ONCE(*(u32 *)(apple->heap + GFX_HEAP_T + 0x9148)) - GFX_FW_VA_HEAP;
++		for (k = 0; k < GFX_CONTEXTS; k++) {
++			u32 *gen = (u32 *)(apple->heap + gens + 4 * k);
++
++			WRITE_ONCE(*gen, READ_ONCE(*gen) + 0x400000);
++		}
++	}
++	wmb();
++	if (level >= 3) {
++		for (k = 0; k < GFX_CONTEXTS; k++) {
++			pvr_cr_write32(apple->pvr_dev, GPU_MMU_CTX, k);
++			pvr_cr_write32(apple->pvr_dev, GPU_MMU_ROOT, (u32)(root >> 12));
++		}
++		pvr_cr_write32(apple->pvr_dev, GPU_MMU_INVAL, 0x7ff);
++		if (readl_poll_timeout(apple->pvr_dev->regs + GPU_MMU_INVAL_DONE, v, v & 1, 10, 10000))
++			dev_warn(apple->dev, "vm probe: TLB invalidation not acknowledged (%#x)\n", v);
++	}
++}
++
++/*
++ * Self-test 3: does a GPU context take a changed page-table root after
++ * init, and how? VM B is a second VM context with the self-test's mappings,
++ * except that the framebuffer's GPU address points at a scratch buffer: a
++ * frame that lands in the scratch buffer ran on VM B. The steps of
++ * pvr_apple_switch_root() are tried in order until one works; the GPU MMU's
++ * root register (context 0) is logged before and after each frame. Then
++ * back to the kernel VM context the same way, checked the same way.
++ */
++static void pvr_apple_vm_probe(struct pvr_apple *apple, u32 *k)
++{
++	struct pvr_device *pvr_dev = apple->pvr_dev;
++	dma_addr_t root_a = pvr_vm_get_page_table_root_addr(pvr_dev->kernel_vm_ctx), root_b;
++	static const char *const steps[] = { "", "roots", "roots after 2 s idle",
++					     "roots + generations", "roots + generations + MMU registers" };
++	static const int levels[] = { 0, 1, 1, 2, 3 };
++	struct pvr_vm_context *vm_b;
++	u64 fb_size = 0, before;
++	dma_addr_t scratch_dma;
++	unsigned int i, step, worked = 0;
++	s64 ta_us, d3_us;
++	u32 *scratch;
++	int err = 0;
++
++	for (i = 0; i < apple->nruns; i++)
++		if (apple->runs[i].va == GFX_FB_VA)
++			fb_size = apple->runs[i].size;
++	if (!fb_size) {
++		dev_err(apple->dev, "vm probe: no framebuffer mapping\n");
++		return;
++	}
++	scratch = dma_alloc_coherent(apple->dev, fb_size, &scratch_dma, GFP_KERNEL);
++	if (!scratch) {
++		dev_err(apple->dev, "vm probe: no scratch buffer\n");
++		return;
++	}
++	vm_b = pvr_vm_create_context(pvr_dev, false);
++	if (IS_ERR(vm_b)) {
++		dma_free_coherent(apple->dev, fb_size, scratch, scratch_dma);
++		return;
++	}
++	for (i = 0; i < apple->nruns && !err; i++) {
++		const struct pvr_apple_run *run = &apple->runs[i];
++
++		err = pvr_vm_map_contig(vm_b, run->va, run->va == GFX_FB_VA ? scratch_dma : run->pa,
++					run->size,
++					run->flags & GFX_MAP_PM ? DRM_PVR_BO_PM_FW_PROTECT : 0);
++	}
++	root_b = pvr_vm_get_page_table_root_addr(vm_b);
++	dev_info(apple->dev, "vm probe: VM A (kernel) root %pad, VM B root %pad, hw root %#llx, mapping %d\n",
++		 &root_a, &root_b, pvr_apple_hw_root(apple, 0), err);
++
++	for (step = 1; !err && step < ARRAY_SIZE(steps) && !worked; step++) {
++		memset(scratch, 0, fb_size);
++		wmb();
++		pvr_apple_switch_root(apple, root_b, levels[step]);
++		if (step == 2)
++			msleep(2000);
++		before = pvr_apple_hw_root(apple, 0);
++		err = pvr_apple_cube_frame(apple, (*k)++, &ta_us, &d3_us);
++		rmb();
++		worked = READ_ONCE(scratch[0]) != 0;
++		dev_info(apple->dev,
++			 "vm probe: %s: frame %d, scratch %08x -> %s (hw root %#llx before the frame, %#llx after)\n",
++			 steps[step], err, READ_ONCE(scratch[0]), worked ? "ran on VM B" : "still VM A",
++			 before, pvr_apple_hw_root(apple, 0));
++	}
++	if (err) {
++		/* a frame did not complete: the GPU may still use VM B and the scratch buffer */
++		dev_err(apple->dev, "vm probe: stopped (%d); VM B and its scratch buffer stay allocated\n",
++			err);
++		return;
++	}
++	if (!worked) {
++		/* VM B never took: the GPU still runs on A */
++		pvr_apple_switch_root(apple, root_a, 1);
++		goto out_free;
++	}
++
++	/* back to VM A the same way: the scratch buffer must stay empty */
++	memset(scratch, 0, fb_size);
++	wmb();
++	pvr_apple_switch_root(apple, root_a, levels[step - 1]);
++	if (step - 1 == 2)
++		msleep(2000);
++	err = pvr_apple_cube_frame(apple, (*k)++, &ta_us, &d3_us);
++	rmb();
++	dev_info(apple->dev, "vm probe: back to VM A with \"%s\": frame %d, scratch %08x -> %s (hw root %#llx)\n",
++		 steps[step - 1], err, READ_ONCE(scratch[0]),
++		 READ_ONCE(scratch[0]) ? "STILL VM B" : "on VM A", pvr_apple_hw_root(apple, 0));
++	if (err || READ_ONCE(scratch[0])) {
++		/* the GPU may still use VM B and the scratch buffer: keep both */
++		dev_err(apple->dev, "vm probe: VM B and its scratch buffer stay allocated\n");
++		return;
++	}
++out_free:
++	for (i = 0; i < apple->nruns; i++)
++		pvr_vm_unmap_contig(vm_b, apple->runs[i].va, apple->runs[i].size);
++	pvr_vm_context_put(vm_b);
++	dma_free_coherent(apple->dev, fb_size, scratch, scratch_dma);
++}
++
+ /*
+  * The first job after the init message, already in work ring 0: tiler, then
+  * (only after the tiler retired) the 3D command, as x-droid's gfx-kf
+@@ -536,11 +696,14 @@ static int pvr_apple_selftest_run(struct pvr_apple *apple, const struct gfx_targ
+ 	if (err)
+ 		return err;
+ 
+-	if (pvr_apple_selftest == 2) {
++	if (pvr_apple_selftest >= 2) {
+ 		dev_info(apple->dev,
+ 			 "self-test: cube frame 0: tiler %lld us, 3D %lld us; turning at 60 frames/s\n",
+ 			 ta_us, d3_us);
+ 		apple->target = *t;
++		apple->next_frame = 1;
++		if (pvr_apple_selftest == 3 && !pvr_apple_heap_tables)
++			pvr_apple_vm_probe(apple, &apple->next_frame);
+ 		apple->cube = kthread_run(pvr_apple_cube_thread, apple, "pvr-apple-cube");
+ 		if (IS_ERR(apple->cube)) {
+ 			err = PTR_ERR(apple->cube);
+@@ -578,7 +741,9 @@ static int pvr_apple_map_run(void *priv, u64 va, u64 pa, u64 size, u32 flags)
+ 	if (err)
+ 		return err;
+ 	apple->runs[apple->nruns].va = va;
++	apple->runs[apple->nruns].pa = pa;
+ 	apple->runs[apple->nruns].size = size;
++	apple->runs[apple->nruns].flags = flags;
+ 	apple->nruns++;
+ 	return 0;
+ }
+@@ -647,16 +812,16 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
+ 		dev_info(apple->dev, "GPU page-table root: the kernel VM context's at %pad\n", &root);
+ 	}
+ 
+-	if (pvr_apple_selftest == 1 || pvr_apple_selftest == 2) {
++	if (pvr_apple_selftest >= 1 && pvr_apple_selftest <= 3) {
+ 		err = pvr_apple_fb_target(apple, &t, &fb_size);
+ 		if (err) {
+ 			dev_err(apple->dev, "self-test: no usable simple-framebuffer: %d\n", err);
+ 		} else {
+ 			selftest = true;
+ 			dev_info(apple->dev, "self-test: %s %ux%u at %#llx (stride %u px)\n",
+-				 pvr_apple_selftest == 2 ? "cube on" : "clearing", t.width,
++				 pvr_apple_selftest >= 2 ? "cube on" : "clearing", t.width,
+ 				 t.height, t.fb_pa, t.stride_px);
+-			if (pvr_apple_selftest == 2) {
++			if (pvr_apple_selftest >= 2) {
+ 				gfx_cube_mvp(0, t.width, t.height, mvp);
+ 				gfx_job_cube(apple->heap, apple->heap_dma, &t, cube_rgba, mvp);
+ 			} else {

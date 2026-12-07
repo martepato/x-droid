@@ -1,0 +1,178 @@
+From b1cd670a04fb745203c895258361ba0794028182 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 02:12:04 +0100
+Subject: [PATCH 60/61] xdroid: compiler: fewer spills with many samples and
+ partial writes
+
+Skia's shaders ran out of registers in two ways (197 of its GMs failed
+to compile):
+
+- A value written half by half before its first read (a vec4 put
+  together component by component) counted as written twice, which
+  made its live interval cover the whole enclosing loop. A write now
+  makes the interval "multi" only when the value was read before, or
+  the same halves were written before.
+- With more than four samples the texture coordinates' copies were
+  shared and coalesced away from the sample, keeping every coordinate
+  live in r0-r31 at once. With ntex > 4 the copies are marked keep and
+  are not shared, so each sits right before its sample.
+
+XD_RA_DEBUG=1 prints the values live where allocation fails, and
+which instruction forced each into the low registers; xd_op_name()
+names the ops for it.
+
+27 Skia fragment shaders still need spills.
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/xd_compiler.h |  1 +
+ src/xdroid/compiler/xd_isel.c     |  7 +++++
+ src/xdroid/compiler/xd_print.c    |  6 ++++
+ src/xdroid/compiler/xd_ra.c       | 48 +++++++++++++++++++++++++++++--
+ 4 files changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index 457918e..cbc6a80 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -205,6 +205,7 @@ bool xd_pack(struct xd_shader *s, struct util_dynarray *out);
+ 
+ /* xd_print.c */
+ void xd_print(struct xd_shader *s, FILE *fp);
++const char *xd_op_name(enum xd_op op);
+ 
+ static inline xd_ref
+ xd_ssa(unsigned index, unsigned bits)
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 421a2f2..3a8ef36 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -1722,6 +1722,7 @@ tex_reg16(struct isel *c, struct val *v, bool to_fp16, nir_instr *user)
+       xd_ref x = reg_of(c, v, user);
+       x.bits = 16;
+       m.src[0] = x;
++      m.keep = c->ntex > 4;
+    }
+    m.dst = xd_ssa_part(r, 16, 0);
+    push(c, &m);
+@@ -1741,6 +1742,10 @@ tex_put(struct isel *c, unsigned vec, unsigned part, unsigned bits, struct val *
+       m.op = XD_OP_MOV;
+       m.src[0] = reg_of(c, v, user);
+    }
++   /* many samples: the coordinates' copies stay right before the sample
++    * (the coalescer otherwise had the computation write the low-register
++    * vector, which then lived from there on: dEQP and Skia spilled) */
++   m.keep = c->ntex > 4;
+    m.dst = xd_ssa_part(vec, bits, part);
+    push(c, &m);
+ }
+@@ -1828,6 +1833,8 @@ select_tex(struct isel *c, nir_tex_instr *tex)
+                v->offset == c0->offset + 2 * i;
+    }
+    unsigned cv = 0, cvoff = 0;
++   if (c->ntex > 4)
++      shared = false; /* a vector of its own, short-lived in r0-r31 (tex_put) */
+    if (shared) {
+       cv = c0->index;
+       cvoff = c0->offset;
+diff --git a/src/xdroid/compiler/xd_print.c b/src/xdroid/compiler/xd_print.c
+index d18fd04..26226ea 100644
+--- a/src/xdroid/compiler/xd_print.c
++++ b/src/xdroid/compiler/xd_print.c
+@@ -22,6 +22,12 @@ static const char *const names[] = {
+    [XD_OP_WAIT] = "wait",     [XD_OP_STOP] = "stop",
+ };
+ 
++const char *
++xd_op_name(enum xd_op op)
++{
++   return op < sizeof(names) / sizeof(names[0]) && names[op] ? names[op] : "?";
++}
++
+ static void
+ ref(FILE *fp, xd_ref r)
+ {
+diff --git a/src/xdroid/compiler/xd_ra.c b/src/xdroid/compiler/xd_ra.c
+index 8f41627..91d947e 100644
+--- a/src/xdroid/compiler/xd_ra.c
++++ b/src/xdroid/compiler/xd_ra.c
+@@ -105,8 +105,10 @@ high_ok(const struct xd_ins *I)
+ 
+ struct interval {
+    int start, end;
+-   bool multi; /* written more than once */
++   bool multi; /* written more than once (a part written again, or after a read) */
+    bool low;   /* touched by an instruction without extension bits */
++   bool read;  /* read so far (building the intervals) */
++   uint32_t written; /* halves written so far (building the intervals) */
+ };
+ 
+ /* Does putting v at halves h..h+need-1 collide with a pinned value whose
+@@ -163,14 +165,21 @@ try_allocate(struct xd_shader *s, struct interval **ivp, unsigned *max_half_out)
+          if (I->src[i].kind == XD_REF_SSA) {
+             iv[I->src[i].index].end = idx;
+             iv[I->src[i].index].low |= !hi;
++            iv[I->src[i].index].read = true;
+          }
+       if (I->dst.kind == XD_REF_SSA) {
+          struct interval *v = &iv[I->dst.index];
++         /* the halves this write covers: a vector put together part by part
++          * before its first read is one definition (texture coordinates; a
++          * loop extended each to the whole loop, and they filled r0-r31) */
++         const unsigned h0 = I->dst.offset, hn = halves(I->dst.bits);
++         const uint32_t parts = h0 + hn >= 32 ? ~0u : ((1u << hn) - 1) << h0;
+          v->low |= !hi;
+          if (v->start < 0)
+             v->start = idx;
+-         else
++         else if (v->read || (v->written & parts))
+             v->multi = true;
++         v->written |= parts;
+          if (v->end < idx)
+             v->end = idx;
+       }
+@@ -447,6 +456,41 @@ xd_allocate(struct xd_shader *s)
+       }
+       /* spill the value live where allocation failed that lives longest */
+       int p = iv[failed].start, best = -1;
++      if (round == 0 && getenv("XD_RA_DEBUG")) {
++         /* what is live where the first allocation failed (finding pressure) */
++         unsigned tot = 0, low = 0, n = 0;
++         for (unsigned w = 0; w < s->nr_ssa; ++w) {
++            if (iv[w].start < 0 || iv[w].start > p || iv[w].end < p)
++               continue;
++            const struct xd_ins *def = NULL;
++            xd_foreach_ins(s, I)
++               if (I->dst.kind == XD_REF_SSA && I->dst.index == w) {
++                  def = I;
++                  break;
++               }
++            const struct xd_ins *lowuse = NULL;
++            if (iv[w].low)
++               xd_foreach_ins(s, I) {
++                  bool touches = I->dst.kind == XD_REF_SSA && I->dst.index == w;
++                  for (unsigned i = 0; i < I->nr_srcs; ++i)
++                     touches |= I->src[i].kind == XD_REF_SSA && I->src[i].index == w;
++                  if (touches && !high_ok(I)) {
++                     lowuse = I;
++                     break;
++                  }
++               }
++            if (lowuse && n < 400)
++               fprintf(stderr, "xd-ra: %%%u low because of %s\n", w, xd_op_name(lowuse->op));
++            tot += halves(s->ssa_bits[w]);
++            low += iv[w].low ? halves(s->ssa_bits[w]) : 0;
++            if (n++ < 400)
++               fprintf(stderr, "xd-ra: %%%u %u bits%s%s [%d, %d] def %s\n", w, s->ssa_bits[w],
++                       iv[w].low ? " low" : "", spillable(s, w, temp) ? "" : " fixed",
++                       iv[w].start, iv[w].end, def ? xd_op_name(def->op) : "?");
++         }
++         fprintf(stderr, "xd-ra: at %d: %u values, %u halves live (%u must be low)\n", p, n,
++                 tot, low);
++      }
+       temp = realloc(temp, s->nr_ssa);
+       for (unsigned w = 0; w < s->nr_ssa; ++w) {
+          if (iv[w].start < 0 || iv[w].start > p || iv[w].end < p || !spillable(s, w, temp))
+-- 
+2.54.0 (Apple Git-157)
+

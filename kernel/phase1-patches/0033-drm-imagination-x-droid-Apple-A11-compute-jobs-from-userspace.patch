@@ -1,0 +1,432 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 18:41:27 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: compute jobs from
+ userspace
+
+SUBMIT_JOBS takes a job of type DRM_PVR_JOB_TYPE_COMPUTE whose command
+stream is a struct pvr_apple_compute (magic XDC1, the VM, the client's
+CDM control stream): the GPU switches to the client's VM, its TLB is
+invalidated, the kernel's compute command on work ring 2 runs the
+client's stream (gfx_compute_submit()), and the job completes with the
+command's completion record and the firmware's retirement event, as a
+render does. Synchronous without a context; queued on a compute
+context's entity (CREATE_CONTEXT now also makes Apple compute contexts)
+with sync operations and fences otherwise, on the same device-wide
+scheduler as renders. The compute queue and command are set up at
+firmware init, independent of the self-test. A job that does not
+complete logs what the firmware wrote (stamps, op 41's words, ring and
+event indices, the GPU MMU's fault registers).
+
+The A11 has no PDS: the PDS code/data heap moves to 0x17_0000_0000 as
+the state data heap, the base of the state programs' indirect uniform
+loads (GPU+0x11874), so a client's state program can load its uniforms
+as the lab's did.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c   | 201 +++++++++++++++++-----
+ drivers/gpu/drm/imagination/pvr_apple.h   |  30 +++-
+ drivers/gpu/drm/imagination/pvr_context.c |   5 +-
+ 3 files changed, 188 insertions(+), 48 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index 087b180ba..a004be1da 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -130,6 +130,7 @@ struct pvr_apple {
+ 	} runs[32];
+ 	unsigned int nruns;
+ 	u32 next_frame;		/* the next frame's ring entry (frame 0: the init's job) */
++	u32 next_compute;	/* the next compute run (ring 2 entry, scheduling entry) */
+ 
+ 	/* the driver's pages every client VM maps (a client job's mappings, no scanout) */
+ 	struct pvr_apple_run reserved[32];
+@@ -142,7 +143,7 @@ struct pvr_apple {
+ 	u64 fence_ctx;
+ 	u64 fence_seqno;
+ 
+-	struct mutex job_lock;	/* the job in the heap, the rings, next_frame */
++	struct mutex job_lock;	/* the jobs in the heap, the rings, next_frame/compute */
+ 	bool base_job;		/* a kernel job ran: its structures are in the heap */
+ 	bool wedged;		/* a job did not complete: no more jobs */
+ };
+@@ -1027,6 +1028,9 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
+ 			}
+ 		}
+ 	}
++	/* the compute queue and command (work ring 2), for client compute jobs */
++	gfx_compute_init(apple->heap, GFX_COMPUTE_BASE, GFX_RING2_ENT);
++	apple->next_compute = 0;
+ 	wmb();
+ 
+ 	err = apple_rtkit_send_message(apple->rtk, EP_AGX_INIT, msg, NULL, false);
+@@ -1109,25 +1113,8 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
+ 	pvr_apple_unmap_runs(apple);
+ }
+ 
+-/**
+- * pvr_apple_submit_jobs() - SUBMIT_JOBS on the A11: one render, synchronously
+- * @pvr_dev: Target device.
+- * @pvr_file: The client.
+- * @args: The ioctl's arguments.
+- *
+- * Milestone K2c-3: one job of type DRM_PVR_JOB_TYPE_GEOMETRY whose command
+- * stream is a &struct pvr_apple_render. The GPU switches to the client's VM,
+- * the kernel's TA and 3D commands are set up for the client's stream,
+- * target and colour (gfx_client_frame()) and run; the ioctl returns when the
+- * firmware has retired both. Needs the kernel's job in the heap (boot with
+- * powervr.apple_selftest=1) and no running cube (selftest 2/3). No contexts,
+- * sync operations or fences yet (K2c-4).
+- *
+- * Return: 0 when the render has completed; -%EINVAL for a malformed job,
+- * -%ENODEV without a kernel job, -%EBUSY while the self-test's cube runs,
+- * -%EIO after an earlier job failed, -%ETIMEDOUT if the firmware did not
+- * complete it (no further jobs then), or a VM switch error.
+- */
++/* ---- client jobs: renders (K2c-3) and compute jobs ---- */
++
+ static_assert(sizeof(struct pvr_apple_render) == 64);
+ 
+ /* Check a render job's command stream; fill the target it describes. */
+@@ -1197,12 +1184,97 @@ static int pvr_apple_render(struct pvr_apple *apple, struct pvr_vm_context *vm_c
+ 	return err;
+ }
+ 
++/*
++ * One client compute job, start to end: switch the GPU to the client's VM,
++ * invalidate its TLB, queue the compute command on work ring 2 for the
++ * client's CDM stream (gfx_compute_submit()), ring the doorbell, wait for
++ * the command's completion record, then for the firmware's retirement
++ * event. A job that does not complete stops all further jobs.
++ */
++static_assert(sizeof(struct pvr_apple_compute) == 32);
++
++static int pvr_apple_compute_check(struct pvr_device *pvr_dev, const struct pvr_apple_compute *c)
++{
++	if (c->magic != PVR_APPLE_COMPUTE_MAGIC || c->flags || c->_reserved0 || c->_reserved1 ||
++	    c->stream_va % 16 || !pvr_find_heap_containing(pvr_dev, c->stream_va, 16))
++		return -EINVAL;
++	return 0;
++}
++
++/*
++ * After a compute job that did not complete: what the firmware wrote. The
++ * stamps (0x11111111 started, 0x44444444 after compute done, 0x22222222
++ * finalized, the completion record), op 41's words (its zero words, the
++ * counter, the launch records), ring 2's and the event ring's indices, the
++ * in-flight count and the GPU MMU's fault registers.
++ */
++static void pvr_apple_compute_dump(struct pvr_apple *apple)
++{
++	const u32 S = GFX_COMPUTE_BASE, cmd = S + 0x4000, stamp = S + 0xd000, misc = S + 0x10000;
++	const u32 *h = apple->heap;
++
++	dev_err(apple->dev, "compute: stamps %08x %08x %08x %08x %08x, cmd +0x274 %08x +0x2bc %08x\n",
++		h[(stamp + 0xc) / 4], h[stamp / 4], h[(stamp + 4) / 4], h[(stamp + 8) / 4],
++		h[(stamp + 0x10) / 4], h[(cmd + 0x274) / 4], h[(cmd + 0x2bc) / 4]);
++	dev_err(apple->dev, "compute: counter %08x %08x, zero words %08x %08x %08x %08x, launch %*ph\n",
++		h[misc / 4], h[(misc + 4) / 4], h[(misc + 0x10) / 4], h[(misc + 0x14) / 4],
++		h[(misc + 0x18) / 4], h[(misc + 0x1c) / 4], 0x30, apple->heap + misc + 0x100);
++	dev_err(apple->dev, "compute: ring 2 idx %*ph, events %08x/%08x, in flight %08x\n",
++		0x28, apple->heap + GFX_RING_IDX(2), h[(GFX_EVENT_IDX + 0x20) / 4],
++		h[GFX_EVENT_IDX / 4], h[HEAP_X_INFLIGHT / 4]);
++	dev_err(apple->dev, "compute: cmd %*ph, ctx %08x fence %08x %08x\n", 0x20, apple->heap + cmd,
++		h[(S + 0x8000) / 4], h[(S + 0xe000) / 4], h[(S + 0xe008) / 4]);
++	dev_err(apple->dev, "compute: GPU MMU fault %08x status %08x info %08x va>>8 %08x\n",
++		pvr_cr_read32(apple->pvr_dev, 0x17018), pvr_cr_read32(apple->pvr_dev, 0x17028),
++		pvr_cr_read32(apple->pvr_dev, 0x17040), pvr_cr_read32(apple->pvr_dev, 0x17044));
++}
++
++static int pvr_apple_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx,
++			     u64 stream_va)
++{
++	struct pvr_device *pvr_dev = apple->pvr_dev;
++	s64 us = 0;
++	u32 k;
++	int err;
++
++	mutex_lock(&apple->job_lock);
++	if (apple->wedged)
++		err = -EIO;
++	else if (apple->cube)
++		err = -EBUSY;
++	else
++		err = pvr_apple_switch_vm(pvr_dev, vm_ctx);
++	if (!err)
++		err = pvr_apple_tlb_inval(apple);
++	if (!err) {
++		k = apple->next_compute++;
++		gfx_compute_submit(apple->heap, GFX_COMPUTE_BASE, GFX_RING2_ENT, k, stream_va);
++		err = pvr_apple_doorbell(apple);
++		if (!err)
++			err = pvr_apple_wait_word(apple, GFX_COMPUTE_DONE_OFF(GFX_COMPUTE_BASE),
++						  gfx_compute_done(k), &us);
++		if (!err)
++			err = pvr_apple_wait_retired(apple);
++		if (err) {
++			apple->wedged = true;
++			dev_err(apple->dev, "client compute job (run %u, stream %#llx) did not complete: %d\n",
++				k, stream_va, err);
++			pvr_apple_compute_dump(apple);
++		} else {
++			dev_dbg(apple->dev, "client compute job (run %u): %lld us\n", k, us);
++		}
++	}
++	mutex_unlock(&apple->job_lock);
++	return err;
++}
++
+ /* ---- the scheduler for client contexts (K2c-4) ---- */
+ 
+ struct pvr_apple_job {
+ 	struct drm_sched_job base;
+ 	struct pvr_apple *apple;
+ 	struct pvr_vm_context *vm_ctx;		/* referenced: the context may go first */
++	bool compute;				/* a compute job: stream_va only */
+ 	struct gfx_target t;
+ 	u32 rgba[4];
+ 	u64 stream_va, target_va;
+@@ -1215,7 +1287,7 @@ static const char *pvr_apple_fence_driver_name(struct dma_fence *fence)
+ 
+ static const char *pvr_apple_fence_timeline_name(struct dma_fence *fence)
+ {
+-	return "apple-render";
++	return "apple-gpu";
+ }
+ 
+ static const struct dma_fence_ops pvr_apple_fence_ops = {
+@@ -1243,7 +1315,9 @@ static struct dma_fence *pvr_apple_run_job(struct drm_sched_job *sched_job)
+ 		       ++apple->fence_seqno);
+ 
+ 	err = sched_job->s_fence->finished.error;	/* a failed dependency, a killed entity */
+-	if (!err)
++	if (!err && job->compute)
++		err = pvr_apple_compute(apple, job->vm_ctx, job->stream_va);
++	else if (!err)
+ 		err = pvr_apple_render(apple, job->vm_ctx, &job->t, job->rgba, job->stream_va,
+ 				       job->target_va);
+ 	if (err)
+@@ -1295,7 +1369,7 @@ static int pvr_apple_sched_init(struct pvr_apple *apple)
+ 	return err;
+ }
+ 
+-/* A render context: one entity on the Apple scheduler. */
++/* A render or compute context: one entity on the Apple scheduler. */
+ int pvr_apple_context_init(struct pvr_context *ctx)
+ {
+ 	struct pvr_apple *apple = ctx->pvr_dev->apple;
+@@ -1327,10 +1401,14 @@ void pvr_apple_context_fini(struct pvr_context *ctx)
+ 	ctx->apple_entity = NULL;
+ }
+ 
+-/* A render job on a client context: dependencies and signals from its sync operations. */
+-static int pvr_apple_queue_render(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+-				  const struct drm_pvr_job *args, const struct pvr_apple_render *r,
+-				  const struct gfx_target *t)
++/*
++ * A job on a client context (a render on a render context, a compute job on
++ * a compute context): dependencies and signals from its sync operations.
++ * r and t for a render, c for a compute job.
++ */
++static int pvr_apple_queue_job(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
++			       const struct drm_pvr_job *args, const struct pvr_apple_render *r,
++			       const struct gfx_target *t, const struct pvr_apple_compute *c)
+ {
+ 	struct drm_pvr_sync_op *sync_ops = NULL;
+ 	struct pvr_apple_job *job;
+@@ -1341,7 +1419,8 @@ static int pvr_apple_queue_render(struct pvr_device *pvr_dev, struct pvr_file *p
+ 	ctx = pvr_context_lookup(pvr_file, args->context_handle);
+ 	if (!ctx)
+ 		return -EINVAL;
+-	if (!ctx->apple_entity) {
++	if (!ctx->apple_entity ||
++	    ctx->type != (c ? DRM_PVR_CTX_TYPE_COMPUTE : DRM_PVR_CTX_TYPE_RENDER)) {
+ 		err = -EINVAL;
+ 		goto out_put_ctx;
+ 	}
+@@ -1358,10 +1437,15 @@ static int pvr_apple_queue_render(struct pvr_device *pvr_dev, struct pvr_file *p
+ 	}
+ 	job->apple = pvr_dev->apple;
+ 	job->vm_ctx = pvr_vm_context_get(ctx->vm_ctx);
+-	job->t = *t;
+-	memcpy(job->rgba, r->clear_rgba, sizeof(job->rgba));
+-	job->stream_va = r->stream_va;
+-	job->target_va = r->target_va;
++	if (c) {
++		job->compute = true;
++		job->stream_va = c->stream_va;
++	} else {
++		job->t = *t;
++		memcpy(job->rgba, r->clear_rgba, sizeof(job->rgba));
++		job->stream_va = r->stream_va;
++		job->target_va = r->target_va;
++	}
+ 
+ 	err = drm_sched_job_init(&job->base, ctx->apple_entity, 1, NULL,
+ 				 from_pvr_file(pvr_file)->client_id);
+@@ -1405,30 +1489,34 @@ static int pvr_apple_queue_render(struct pvr_device *pvr_dev, struct pvr_file *p
+  * @pvr_file: The client.
+  * @args: The ioctl's arguments.
+  *
+- * One job of type DRM_PVR_JOB_TYPE_GEOMETRY (no flags, no HWRT dataset) whose
+- * command stream is a &struct pvr_apple_render:
++ * One job of type DRM_PVR_JOB_TYPE_COMPUTE (no flags) whose command stream is
++ * a &struct pvr_apple_compute, or of type DRM_PVR_JOB_TYPE_GEOMETRY (no
++ * flags, no HWRT dataset) whose command stream is a &struct pvr_apple_render:
+  *
+- *  - with a context handle (K2c-4): the render is queued on the context's
+- *    entity and the ioctl returns at once; the job waits for the sync
+- *    operations' WAIT fences and its finished fence goes to their SIGNAL
+- *    syncobjs (binary or timeline). The VM is the context's (the render's
++ *  - with a context handle (K2c-4; a render context for a render, a compute
++ *    context for a compute job): the job is queued on the context's entity
++ *    and the ioctl returns at once; the job waits for the sync operations'
++ *    WAIT fences and its finished fence goes to their SIGNAL syncobjs
++ *    (binary or timeline). The VM is the context's (the job's
+  *    vm_context_handle must be 0);
+- *  - without one (K2c-3): the render runs synchronously in the VM named by
++ *  - without one (K2c-3): the job runs synchronously in the VM named by
+  *    vm_context_handle and the ioctl returns when it has completed; no sync
+  *    operations.
+  *
+- * Needs the kernel's job in the heap (powervr.apple_selftest=1) and no
+- * running cube (selftest 2/3).
++ * A render needs the kernel's job in the heap (powervr.apple_selftest=1);
++ * neither runs while the self-test's cube does (selftest 2/3).
+  *
+- * Return: 0, -%EINVAL for a malformed job, or the queueing or render error
+- * (-%ENODEV without a kernel job, -%EBUSY while the cube runs, -%EIO after
+- * an earlier render failed, -%ETIMEDOUT if the firmware did not complete it).
++ * Return: 0, -%EINVAL for a malformed job, or the queueing or job error
++ * (-%ENODEV without a kernel job for a render, -%EBUSY while the cube runs,
++ * -%EIO after an earlier job failed, -%ETIMEDOUT if the firmware did not
++ * complete it).
+  */
+ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+ 			  struct drm_pvr_ioctl_submit_jobs_args *args)
+ {
+ 	struct pvr_apple *apple = pvr_dev->apple;
+ 	struct pvr_vm_context *vm_ctx;
++	struct pvr_apple_compute c;
+ 	struct pvr_apple_render r;
+ 	struct drm_pvr_job job;
+ 	struct gfx_target t;
+@@ -1440,6 +1528,29 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+ 				    args->jobs.stride);
+ 	if (err)
+ 		return err;
++	if (job.type == DRM_PVR_JOB_TYPE_COMPUTE) {
++		if (job.flags || job.hwrt.set_handle || job.hwrt.data_index ||
++		    job.cmd_stream_len != sizeof(c))
++			return -EINVAL;
++		if (copy_from_user(&c, u64_to_user_ptr(job.cmd_stream), sizeof(c)))
++			return -EFAULT;
++		err = pvr_apple_compute_check(pvr_dev, &c);
++		if (err)
++			return err;
++		if (job.context_handle) {
++			if (c.vm_context_handle)
++				return -EINVAL;
++			return pvr_apple_queue_job(pvr_dev, pvr_file, &job, NULL, NULL, &c);
++		}
++		if (job.sync_ops.count)
++			return -EINVAL;
++		vm_ctx = pvr_vm_context_lookup(pvr_file, c.vm_context_handle);
++		if (!vm_ctx)
++			return -EINVAL;
++		err = pvr_apple_compute(apple, vm_ctx, c.stream_va);
++		pvr_vm_context_put(vm_ctx);
++		return err;
++	}
+ 	if (job.type != DRM_PVR_JOB_TYPE_GEOMETRY || job.flags ||
+ 	    job.hwrt.set_handle || job.hwrt.data_index || job.cmd_stream_len != sizeof(r))
+ 		return -EINVAL;
+@@ -1452,7 +1563,7 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+ 	if (job.context_handle) {
+ 		if (r.vm_context_handle)
+ 			return -EINVAL;
+-		return pvr_apple_queue_render(pvr_dev, pvr_file, &job, &r, &t);
++		return pvr_apple_queue_job(pvr_dev, pvr_file, &job, &r, &t, NULL);
+ 	}
+ 
+ 	if (job.sync_ops.count)
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.h b/drivers/gpu/drm/imagination/pvr_apple.h
+index 3c5d6d924..7238a609e 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.h
++++ b/drivers/gpu/drm/imagination/pvr_apple.h
+@@ -18,6 +18,11 @@ extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_apple;
+  * at 0x16_..., the scanout buffer at 0x18_...) and below 2^38 (the A10's
+  * limit for data addresses; kept until the A11's is known). Shader code
+  * must lie in the 4 GiB from the USC base 0x11_0000_0000 (P+0x10).
++ *
++ * The A11 has no PDS: the PDS code/data heap is the state data heap
++ * instead, at the base of the state programs' indirect uniform loads
++ * (0x17_0000_0000, which the firmware writes to GPU+0x11874; a load names
++ * a 32-bit word offset from it, docs/GPU.md session 13).
+  */
+ #define PVR_APPLE_GENERAL_HEAP_BASE		0x2000000000ull
+ #define PVR_APPLE_GENERAL_HEAP_SIZE		0x1000000000ull		/* 64 GiB */
+@@ -29,7 +34,7 @@ extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_apple;
+ #define PVR_APPLE_VISTEST_HEAP_SIZE		0x200000ull		/* 2 MiB */
+ #define PVR_APPLE_TRANSFER_FRAG_HEAP_BASE	0x3200000000ull
+ #define PVR_APPLE_TRANSFER_FRAG_HEAP_SIZE	0x400000000ull		/* 16 GiB */
+-#define PVR_APPLE_PDSCODEDATA_HEAP_BASE		0x3600000000ull
++#define PVR_APPLE_PDSCODEDATA_HEAP_BASE		0x1700000000ull	/* state data */
+ #define PVR_APPLE_PDSCODEDATA_HEAP_SIZE		0x100000000ull		/* 4 GiB */
+ 
+ /*
+@@ -55,6 +60,29 @@ struct pvr_apple_render {
+ 	__u64 _reserved;		/* 0 */
+ };
+ 
++/*
++ * The command stream of an Apple compute job (version 1): SUBMIT_JOBS with
++ * one job of type DRM_PVR_JOB_TYPE_COMPUTE, no flags, and this as its
++ * command stream. The kernel runs a compute command on the CDM that reads
++ * the client's CDM control stream (launch words pointing at the client's
++ * state programs in its USC heap, barriers, the terminate 0x80000000) at
++ * stream_va; everything the stream names is the client's. The lab always
++ * mapped the rest of the stream's 2 MiB (the CDM read on past the stream
++ * while its read pointer was set wrongly; whether it reads past the
++ * terminate otherwise is unchecked), so a client keeps mapped memory after
++ * the stream (pvr-compute: 64 KiB).
++ */
++#define PVR_APPLE_COMPUTE_MAGIC	0x31434458	/* "XDC1" */
++
++struct pvr_apple_compute {
++	__u32 magic;			/* PVR_APPLE_COMPUTE_MAGIC */
++	__u32 vm_context_handle;	/* the VM the stream is in; 0 with a context */
++	__u64 stream_va;		/* the CDM control stream, 16-byte aligned */
++	__u32 flags;			/* 0 */
++	__u32 _reserved0;		/* 0 */
++	__u64 _reserved1;		/* 0 */
++};
++
+ struct pvr_vm_context;
+ struct pvr_context;
+ struct pvr_file;
+diff --git a/drivers/gpu/drm/imagination/pvr_context.c b/drivers/gpu/drm/imagination/pvr_context.c
+index 0e2cfcb12..2306aa0c0 100644
+--- a/drivers/gpu/drm/imagination/pvr_context.c
++++ b/drivers/gpu/drm/imagination/pvr_context.c
+@@ -285,7 +285,7 @@ static void pvr_context_kill_queues(struct pvr_context *ctx)
+  *  * A negative error code on failure.
+  */
+ /*
+- * Apple A11: a render context without Imagination firmware objects or
++ * Apple A11: a render or compute context without Imagination firmware objects or
+  * queues; its jobs go to the Apple scheduler through its entity
+  * (pvr_apple.c). The static context state and call stack are Imagination
+  * firmware concepts and must not be given.
+@@ -297,7 +297,8 @@ static int pvr_context_create_apple(struct pvr_file *pvr_file,
+ 	struct pvr_context *ctx;
+ 	int err;
+ 
+-	if (args->type != DRM_PVR_CTX_TYPE_RENDER || args->static_context_state ||
++	if ((args->type != DRM_PVR_CTX_TYPE_RENDER && args->type != DRM_PVR_CTX_TYPE_COMPUTE) ||
++	    args->static_context_state ||
+ 	    args->static_context_state_len || args->callstack_addr)
+ 		return -EINVAL;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

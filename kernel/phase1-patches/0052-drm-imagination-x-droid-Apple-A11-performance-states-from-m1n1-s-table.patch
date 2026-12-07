@@ -1,0 +1,205 @@
+From 1a3a77bd690c47c73cc2f03766336b17c601c537 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 00:01:06 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: performance states from
+ m1n1's table
+
+The driver powered the GPU on in Fender performance state 1 and never
+left it: the slowest state (Fender + 0x1000 is the performance state,
+1 to N slowest to fastest, as Orchard found on the A10). The states and
+their frequencies come from the Apple device tree's sgx perf-states,
+which m1n1 copies into the GPU node's operating-points-v2 table
+(kboot_gpu.c, dt_set_gpu_pstates()) when the device tree has one.
+
+The driver now reads that table at probe and logs it. apple_perf_state
+(default 1, as before) picks the state the firmware is started in, up to
+the highest in the table, and may be written at runtime: the change is
+requested between jobs, under job_lock. Without a table only state 1 is
+allowed.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 125 +++++++++++++++++++++++-
+ 1 file changed, 122 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index ec51d2182..493fc7243 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -150,6 +150,16 @@ struct pvr_apple {
+ 	void *own_target;	/* that job's target without a self-test (64x64) */
+ 	dma_addr_t own_target_dma;
+ 	bool wedged;		/* a job did not complete: no more jobs */
++	/*
++	 * The GPU's performance states (Fender + 0x1000, as on the A10,
++	 * Orchard's power-display.md): 1 is the slowest, perf_max the fastest.
++	 * m1n1 fills the GPU node's operating-points-v2 table from the Apple
++	 * device tree's sgx perf-states (kboot_gpu.c), opp-level being the
++	 * state; without a table only state 1 is known.
++	 */
++	u32 perf_max;
++	u32 perf_mhz[16];
++	u32 perf_state;		/* the state requested, while booted */
+ };
+ 
+ static bool pvr_apple_enable;
+@@ -170,6 +180,42 @@ module_param_named(apple_job_timeout_ms, pvr_apple_job_timeout_ms, uint, 0644);
+ MODULE_PARM_DESC(apple_job_timeout_ms,
+ 		 "Apple A11: milliseconds a GPU job may run before the firmware is restarted (default 5000)");
+ 
++/*
++ * The performance state to run the GPU in (0 or 1: the slowest, as before),
++ * up to the highest state of the GPU's table. Writable at runtime: the
++ * firmware takes a change between jobs.
++ */
++static unsigned int pvr_apple_perf_state = 1;
++static struct pvr_apple *pvr_apple_the_gpu;	/* one GPU, for the parameter */
++static DEFINE_MUTEX(pvr_apple_perf_lock);
++static int pvr_apple_set_perf_state(struct pvr_apple *apple, u32 state);
++
++static int pvr_apple_perf_state_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int state;
++	int err = kstrtouint(val, 0, &state);
++
++	if (err)
++		return err;
++	mutex_lock(&pvr_apple_perf_lock);
++	if (pvr_apple_the_gpu && state > max(pvr_apple_the_gpu->perf_max, 1u))
++		err = -ERANGE;
++	else if (pvr_apple_the_gpu)
++		err = pvr_apple_set_perf_state(pvr_apple_the_gpu, state);
++	if (!err)
++		pvr_apple_perf_state = state;
++	mutex_unlock(&pvr_apple_perf_lock);
++	return err;
++}
++
++static const struct kernel_param_ops pvr_apple_perf_state_ops = {
++	.set = pvr_apple_perf_state_set,
++	.get = param_get_uint,
++};
++module_param_cb(apple_perf_state, &pvr_apple_perf_state_ops, &pvr_apple_perf_state, 0644);
++MODULE_PARM_DESC(apple_perf_state,
++		 "Apple A11: GPU performance state, 1 (slowest, default) up to the highest in the GPU's table (from m1n1)");
++
+ static bool pvr_apple_heap_tables;
+ module_param_named(apple_heap_tables, pvr_apple_heap_tables, bool, 0400);
+ MODULE_PARM_DESC(apple_heap_tables,
+@@ -283,6 +329,66 @@ static int pvr_apple_request_power_state(struct pvr_apple *apple, u32 state)
+ 	return err;
+ }
+ 
++static void pvr_apple_forget_action(void *data)
++{
++	mutex_lock(&pvr_apple_perf_lock);
++	if (pvr_apple_the_gpu == data)
++		pvr_apple_the_gpu = NULL;
++	mutex_unlock(&pvr_apple_perf_lock);
++}
++
++/* The table m1n1 filled from the Apple device tree (see struct pvr_apple). */
++static void pvr_apple_read_perf_states(struct pvr_apple *apple)
++{
++	struct device_node *opps = of_parse_phandle(apple->dev->of_node, "operating-points-v2", 0);
++	struct device_node *opp;
++	u32 n = 0;
++
++	if (opps) {
++		for_each_available_child_of_node(opps, opp) {
++			u32 level;
++			u64 hz;
++
++			if (of_property_read_u32(opp, "opp-level", &level) || !level ||
++			    level >= ARRAY_SIZE(apple->perf_mhz) ||
++			    of_property_read_u64(opp, "opp-hz", &hz))
++				continue;
++			apple->perf_mhz[level] = div_u64(hz, 1000000);
++			apple->perf_max = max(apple->perf_max, level);
++			n++;
++		}
++		of_node_put(opps);
++	}
++	if (!n) {
++		dev_info(apple->dev, "no performance-state table (m1n1 fills it from the Apple device tree): state 1 only\n");
++		return;
++	}
++	dev_info(apple->dev, "%u performance states from m1n1, state 1 at %u MHz, state %u at %u MHz\n",
++		 n, apple->perf_mhz[1], apple->perf_max, apple->perf_mhz[apple->perf_max]);
++}
++
++/*
++ * Request a performance state (0 meaning 1) while the firmware runs,
++ * between jobs. Caller holds pvr_apple_perf_lock.
++ */
++static int pvr_apple_set_perf_state(struct pvr_apple *apple, u32 state)
++{
++	int err = 0;
++
++	state = max(state, 1u);
++	mutex_lock(&apple->job_lock);
++	if (apple->booted && state != apple->perf_state) {
++		err = pvr_apple_request_power_state(apple, state);
++		if (!err) {
++			apple->perf_state = state;
++			dev_info(apple->dev, "performance state %u (%u MHz)\n", state,
++				 apple->perf_mhz[state]);
++		}
++	}
++	mutex_unlock(&apple->job_lock);
++	return err;
++}
++
+ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
+ {
+ 	struct device *dev = from_pvr_device(pvr_dev)->dev;
+@@ -322,6 +428,7 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
+ 	apple->fender = devm_platform_ioremap_resource_byname(pdev, "fender");
+ 	if (IS_ERR(apple->fender))
+ 		return PTR_ERR(apple->fender);
++	pvr_apple_read_perf_states(apple);
+ 
+ 	/* The firmware addresses host memory physically through its own MMU. */
+ 	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
+@@ -362,12 +469,19 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
+ 	if (IS_ERR(apple->rtk))
+ 		return dev_err_probe(dev, PTR_ERR(apple->rtk), "RTKit init failed\n");
+ 
+-	return devm_add_action(dev, pvr_apple_stop_action, apple);
++	err = devm_add_action(dev, pvr_apple_stop_action, apple);
++	if (err)
++		return err;
++	mutex_lock(&pvr_apple_perf_lock);
++	pvr_apple_the_gpu = apple;
++	mutex_unlock(&pvr_apple_perf_lock);
++	return devm_add_action_or_reset(dev, pvr_apple_forget_action, apple);
+ }
+ 
+ static int pvr_apple_power_on(struct pvr_device *pvr_dev)
+ {
+ 	struct pvr_apple *apple = pvr_dev->apple;
++	u32 state;
+ 	int err;
+ 
+ 	if (apple->booted)
+@@ -385,12 +499,17 @@ static int pvr_apple_power_on(struct pvr_device *pvr_dev)
+ 	err = apple_rtkit_start_ep(apple->rtk, EP_AGX_INIT);
+ 	if (!err)
+ 		err = apple_rtkit_start_ep(apple->rtk, EP_AGX_DOORBELL);
++	/* the state asked for, if the table has it (0 and 1: the slowest) */
++	state = pvr_apple_perf_state;
++	if (state < 1 || state > max(apple->perf_max, 1u))
++		state = 1;
+ 	if (!err)
+-		err = pvr_apple_request_power_state(apple, 1);
++		err = pvr_apple_request_power_state(apple, state);
+ 	if (err)
+ 		goto err_shutdown;
+ 
+-	dev_info(apple->dev, "GFX firmware running, Fender power state 1\n");
++	dev_info(apple->dev, "GFX firmware running, Fender power state %u\n", state);
++	apple->perf_state = state;
+ 	apple->booted = true;
+ 	return 0;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 23:05:14 +0100
+Subject: [PATCH] xdroid: 16-bit depth stored as 16-bit unorm
+
+Z16 depth buffers were stored as 32-bit float like every depth format.
+The render job can now keep 16-bit unorm depth (x-droid kernel patch
+0038): a Z16 resource is half the size, clears to an integer depth, and
+sends XD_RENDER_DEPTH_16. Its 2 KiB tiles in the same Morton order put a
+2x4 group of tiles (64x128 pixels, as iOS's Depth16Unorm pages) in each
+16 KiB page, at the Morton index with the x bit first of the group:
+only the touched pages are mapped, 5.9 MB at full screen.
+
+With XD_DEPTH_PAD the trace also compares the pages the store wrote with
+the pages the buffer maps, and gives the 16-bit values' range.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_device.c | 27 ++++++++++++++------
+ src/gallium/drivers/xdroid/xd_device.h | 16 ++++++++++--
+ src/gallium/drivers/xdroid/xd_draw.c   | 35 ++++++++++++++++++++++----
+ src/gallium/drivers/xdroid/xd_screen.c | 15 +++++++----
+ src/gallium/drivers/xdroid/xd_screen.h |  3 ++-
+ 5 files changed, 75 insertions(+), 21 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_device.c b/src/gallium/drivers/xdroid/xd_device.c
+index d4d01d5..3126acf 100644
+--- a/src/gallium/drivers/xdroid/xd_device.c
++++ b/src/gallium/drivers/xdroid/xd_device.c
+@@ -200,24 +200,32 @@ morton_y(unsigned x, unsigned y)
+    return m;
+ }
+ 
++uint64_t
++xd_zs_depth_page(unsigned x, unsigned y, bool depth16)
++{
++   /* the tile's Morton index, its low bits (y, x, y for 16-bit: 2x4 tiles;
++    * y, x for 32-bit: 2x2) inside the page */
++   return (morton_y(x / 32, y / 32) >> (depth16 ? 3 : 2)) * XD_PAGE;
++}
++
+ /*
+  * The render job stores depth as 32x32 tiles of 4 KiB in Morton order (y
+  * bit first) over a power of two square, the stencil plane likewise at
+- * 1 KiB per tile (x-droid kernel patches 0036, 0037). A 16 KiB GPU page
+- * then holds a 2x2 group of depth tiles (a 4x4 group of stencil tiles),
+- * at the group's own Morton index. iOS maps only the pages its image
++ * 1 KiB per tile (x-droid kernel patches 0036, 0037), 16-bit depth at
++ * 2 KiB (patch 0038). A 16 KiB GPU page then holds a 2x2 group of depth
++ * tiles (2 wide, 4 high for 16-bit; a 4x4 group of stencil tiles). iOS maps only the pages its image
+  * touches (its Depth32Float textures hold whole page groups row by row,
+  * 0xaf8000 bytes at 1125x2436, inside a GPU span of the Morton square):
+  * so does this, the pages in row order in one buffer, each mapped at its
+  * Morton place in a reserved span; the rest of the span stays unmapped.
+  */
+ struct xd_bo *
+-xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil)
++xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil, bool depth16)
+ {
+    const unsigned tx = (w + 31) / 32, ty = (h + 31) / 32;
+-   const unsigned dgw = (tx + 1) / 2, dgh = (ty + 1) / 2;   /* depth pages */
++   const unsigned dgw = (tx + 1) / 2, dgh = depth16 ? (ty + 3) / 4 : (ty + 1) / 2;
+    const unsigned sgw = (tx + 3) / 4, sgh = (ty + 3) / 4;   /* stencil pages */
+-   const uint64_t dspan = (morton_y(dgw - 1, dgh - 1) + 1) * XD_PAGE;
++   const uint64_t dspan = xd_zs_depth_page(32 * tx - 1, 32 * ty - 1, depth16) + XD_PAGE;
+    const uint64_t sspan = stencil ? (morton_y(sgw - 1, sgh - 1) + 1) * XD_PAGE : 0;
+    const unsigned n = dgw * dgh + (stencil ? sgw * sgh : 0);
+    struct xd_bo *bo = calloc(1, sizeof(*bo));
+@@ -227,7 +235,8 @@ xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil)
+    };
+    struct drm_pvr_ioctl_get_bo_mmap_offset_args mo = {0};
+ 
+-   assert(dspan == ((XD_DEPTH_SIZE(w, h) + XD_PAGE - 1) & ~(uint64_t)(XD_PAGE - 1)));
++   assert(dspan == (((depth16 ? XD_DEPTH16_SIZE(w, h) : XD_DEPTH_SIZE(w, h)) + XD_PAGE - 1) &
++                    ~(uint64_t)(XD_PAGE - 1)));
+    if (!bo)
+       return NULL;
+    bo->heap = XD_HEAP_GENERAL;
+@@ -257,7 +266,9 @@ xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil)
+       unsigned k = s ? i - dgw * dgh : i, gw = s ? sgw : dgw;
+       struct drm_pvr_ioctl_vm_map_args m = {
+          .vm_context_handle = dev->vm,
+-         .device_addr = bo->va + (s ? dspan : 0) + morton_y(k % gw, k / gw) * XD_PAGE,
++         .device_addr = bo->va + (s ? dspan + morton_y(k % gw, k / gw) * XD_PAGE
++                                    : xd_zs_depth_page(k % gw * 64, k / gw * (depth16 ? 128 : 64),
++                                                       depth16)),
+          .handle = bo->handle,
+          .offset = (uint64_t)i * XD_PAGE,
+          .size = XD_PAGE,
+diff --git a/src/gallium/drivers/xdroid/xd_device.h b/src/gallium/drivers/xdroid/xd_device.h
+index 8c8a799..4c6c697 100644
+--- a/src/gallium/drivers/xdroid/xd_device.h
++++ b/src/gallium/drivers/xdroid/xd_device.h
+@@ -66,7 +66,7 @@ struct xd_apple_render {
+    uint32_t _reserved;
+    /* x-droid kernel patch 0036: sent only with the depth flags */
+    uint64_t depth_va;      /* 32-bit float depth, 32x32 tiles */
+-   uint32_t depth_clear;   /* IEEE single bits */
++   uint32_t depth_clear;   /* IEEE single bits (XD_RENDER_DEPTH_16: 0-0xffff) */
+    uint32_t stencil_clear; /* 0-255 (patch 0037) */
+ };
+ 
+@@ -77,6 +77,9 @@ struct xd_apple_render {
+ /* the stencil plane after the depth plane (x-droid kernel patch 0037) */
+ #define XD_RENDER_STENCIL_LOAD  (1u << 3)
+ #define XD_RENDER_STENCIL_STORE (1u << 4)
++/* the depth buffer holds 16-bit unorm depth, no stencil plane (x-droid
++ * kernel patch 0038): the same tiles at 2 KiB, XD_DEPTH16_SIZE */
++#define XD_RENDER_DEPTH_16 (1u << 5)
+ /* its size: 32x32 tiles of 4 KiB in Morton order, the y bit first (as the
+  * render job stores them, measured), up to the last tile's index */
+ static inline uint64_t
+@@ -90,6 +93,12 @@ XD_DEPTH_SIZE(unsigned w, unsigned h)
+    return (m + 1) * 4096;
+ }
+ 
++static inline uint64_t
++XD_DEPTH16_SIZE(unsigned w, unsigned h)
++{
++   return XD_DEPTH_SIZE(w, h) / 2;
++}
++
+ /* the stencil plane: after the depth plane at the next 16 KiB, a byte per
+  * pixel (the depth tiles at 1 KiB) */
+ static inline uint64_t
+@@ -149,6 +158,9 @@ int xd_submit_compute(struct xd_device *dev, uint64_t stream_va);
+ int xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r);
+ /* a depth (and stencil) buffer for a w x h render: the render job's tile
+  * layout, with only the pages the image touches backed (as iOS's) */
+-struct xd_bo *xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil);
++struct xd_bo *xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil,
++                             bool depth16);
++/* the offset in the depth plane of the 16 KiB page holding pixel (x, y) */
++uint64_t xd_zs_depth_page(unsigned x, unsigned y, bool depth16);
+ 
+ #endif
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index d0e9482..1624c83 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -613,7 +613,8 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
+       struct xd_resource *z = xd_resource(ctx->zs);
+ 
+       z->depth_valid = false;     /* the next pass starts at this depth */
+-      z->depth_clear = fui(depth);
++      z->depth_clear = z->depth16 ? (uint32_t)(CLAMP(depth, 0.0, 1.0) * 65535.0 + 0.5)
++                                  : fui(depth);
+    }
+    if ((buffers & PIPE_CLEAR_STENCIL) && ctx->zs && xd_resource(ctx->zs)->stencil) {
+       xd_resource(ctx->zs)->stencil_valid = false;
+@@ -1065,6 +1066,8 @@ xd_draw_flush(struct xd_context *ctx)
+          r.flags |= XD_RENDER_DEPTH_STORE | (zs->depth_valid ? XD_RENDER_DEPTH_LOAD : 0);
+          r.depth_va = zs->bo->va;
+          r.depth_clear = zs->depth_clear;
++         if (zs->depth16)
++            r.flags |= XD_RENDER_DEPTH_16;
+          if (zs->stencil) {
+             r.flags |= XD_RENDER_STENCIL_STORE | (zs->stencil_valid ? XD_RENDER_STENCIL_LOAD : 0);
+             r.stencil_clear = zs->stencil_clear;
+@@ -1094,16 +1097,38 @@ xd_draw_flush(struct xd_context *ctx)
+          zs->stencil_valid = true;
+       if (zs && getenv("XD_DEPTH_PAD")) {   /* how far the store wrote */
+          const uint32_t *m = zs->bo->map;
+-         uint64_t n = XD_DEPTH_SIZE(zs->base.width0, zs->base.height0) *
+-                      atoi(getenv("XD_DEPTH_PAD")) / 4, last = 0, count = 0;
++         const uint64_t dsize = zs->depth16 ? XD_DEPTH16_SIZE(W, H) : XD_DEPTH_SIZE(W, H);
++         uint64_t n = dsize * atoi(getenv("XD_DEPTH_PAD")) / 4, last = 0, count = 0;
++         uint64_t stray = 0, missed = 0;
++         uint32_t lo = ~0u, hi = 0;
+          for (uint64_t i = 0; i < n; ++i)
+             if (m[i] != 0xabababab) {
+                last = i;
+                count++;
++               if (zs->depth16) {   /* the 16-bit values' range */
++                  lo = MIN3(lo, m[i] & 0xffff, m[i] >> 16);
++                  hi = MAX3(hi, m[i] & 0xffff, m[i] >> 16);
++               }
+             }
++         /* the pages written against the pages xd_bo_create_zs maps */
++         uint8_t *want = calloc(n * 4 / XD_PAGE + 1, 1);
++         for (unsigned y = 0; want && y < H; y += 32)
++            for (unsigned x = 0; x < W; x += 32)
++               want[xd_zs_depth_page(x, y, zs->depth16) / XD_PAGE] = 1;
++         for (uint64_t p = 0; want && p < n * 4 / XD_PAGE; ++p) {
++            bool any = false;
++            for (uint64_t i = p * XD_PAGE / 4; i < (p + 1) * XD_PAGE / 4 && !any; ++i)
++               any = m[i] != 0xabababab;
++            stray += any && !want[p];
++            missed += !any && want[p];
++         }
++         free(want);
+          fprintf(stderr, "xdroid: depth store: %" PRIu64 " words written, the last at byte %#"
+-                 PRIx64 " (expected size %#" PRIx64 ", buffer %#" PRIx64 ")\n", count,
+-                 4 * last + 4, XD_DEPTH_SIZE(W, H), zs->bo->size);
++                 PRIx64 " (expected size %#" PRIx64 ", buffer %#" PRIx64 "); pages written "
++                 "outside the mapped set %" PRIu64 ", mapped but not written %" PRIu64 "\n",
++                 count, 4 * last + 4, dsize, zs->bo->size, stray, missed);
++         if (zs->depth16)
++            fprintf(stderr, "xdroid: depth16 values %#x to %#x\n", lo, hi);
+          if (zs->stencil) {   /* the stencil plane's bytes */
+             const uint8_t *b = (const uint8_t *)zs->bo->map;
+             uint64_t s0 = XD_STENCIL_OFFSET(W, H), s1 = n * 4, sl = 0, sc = 0;
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 98e5404..62f30be 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -44,7 +44,8 @@ xd_get_device_vendor(struct pipe_screen *pscreen)
+ /*
+  * Depth buffers: the depth test runs in the tile; the render job loads it
+  * from and stores it to the depth resource (32-bit float tiles, x-droid
+- * kernel patch 0036), so depth survives from one pass to the next.
++ * kernel patch 0036; Z16 as 16-bit unorm, patch 0038), so depth survives
++ * from one pass to the next.
+  */
+ static bool
+ xd_format_depth(enum pipe_format f)
+@@ -89,8 +90,11 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
+       size = (uint64_t)templ->width0 * templ->height0 * 4;
+    } else if (xd_format_depth(templ->format)) {
+       /* the render job loads and stores depth as 32-bit floats in iOS's
+-       * tiled layout (x-droid kernel patch 0036), whatever the format */
+-      size = XD_DEPTH_SIZE(templ->width0, templ->height0);
++       * tiled layout (x-droid kernel patch 0036), Z16 as 16-bit unorm
++       * (patch 0038) */
++      res->depth16 = templ->format == PIPE_FORMAT_Z16_UNORM;
++      size = res->depth16 ? XD_DEPTH16_SIZE(templ->width0, templ->height0)
++                          : XD_DEPTH_SIZE(templ->width0, templ->height0);
+       if (util_format_has_stencil(util_format_description(templ->format))) {
+          res->stencil = true;
+          size = XD_STENCIL_OFFSET(templ->width0, templ->height0) +
+@@ -98,7 +102,7 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
+       }
+       if (getenv("XD_DEPTH_PAD"))     /* finding faults: more room, marked */
+          size *= atoi(getenv("XD_DEPTH_PAD"));
+-      res->depth_clear = 0x3f800000;
++      res->depth_clear = res->depth16 ? 0xffff : 0x3f800000;
+    } else if (templ->target != PIPE_BUFFER) {
+       res->stride = ALIGN_POT(templ->width0, 4) * 4;
+       size = (uint64_t)res->stride * templ->height0;
+@@ -106,7 +110,8 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
+    /* depth (and stencil): the tile layout's pages only (XD_DEPTH_PAD, for
+     * finding faults: a whole marked buffer instead) */
+    if (xd_format_depth(templ->format) && !getenv("XD_DEPTH_PAD"))
+-      res->bo = xd_bo_create_zs(&screen->dev, templ->width0, templ->height0, res->stencil);
++      res->bo = xd_bo_create_zs(&screen->dev, templ->width0, templ->height0, res->stencil,
++                                res->depth16);
+    else
+       res->bo = xd_bo_create(&screen->dev, size, XD_HEAP_GENERAL);
+    if (!res->bo) {
+diff --git a/src/gallium/drivers/xdroid/xd_screen.h b/src/gallium/drivers/xdroid/xd_screen.h
+index 78bf891..7ec08b7 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.h
++++ b/src/gallium/drivers/xdroid/xd_screen.h
+@@ -28,7 +28,8 @@ struct xd_resource {
+    bool twiddled;   /* sampled textures: RGBA8 texels in Morton order, y bit first */
+    /* depth buffers (32-bit float, 32x32 tiles, whatever the format): */
+    bool depth_valid;     /* the memory holds depth a pass stored */
+-   uint32_t depth_clear; /* else the depth a pass starts at (IEEE single) */
++   uint32_t depth_clear; /* else the depth a pass starts at (IEEE single; depth16: 0-0xffff) */
++   bool depth16;         /* Z16: 16-bit unorm tiles (half the size) */
+    bool stencil;         /* a stencil plane follows (Z24S8 and the like) */
+    bool stencil_valid;
+    uint8_t stencil_clear;
+-- 
+2.54.0 (Apple Git-157)
+

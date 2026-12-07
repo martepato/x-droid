@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x-droid <noreply@anthropic.com>
+Date: Sat, 14 Nov 2026 20:48:44 +0000
+Subject: [PATCH] snowcastle: Add iPhone X (D22/D221), fix up for newer kernels
+
+* generate_firmware: handle D22/D221 like D21, so the PMP firmware is
+  extracted from the kernelcache instead of bailing out as unsupported.
+* generate_firmware: hKernelFWExtractor takes the output directory first
+  since its commit 90ec84a ("change usage to allow multiple kernels to
+  be specified at once"); the old argument order extracts nothing.
+* kernel: HoolockLinux 7.2 renamed the DA2XXX RTC/backlight drivers to
+  APPLE_PMIC. Without RTC_DRV_APPLE_PMIC nothing selects
+  MFD_SIMPLE_MFD_SPMI either, so the SPMI PMIC of A11 devices never
+  probes its RTC and nvmem children, and NVMEM_SIMPLE_MFD is dropped.
+* kernel: enable OrchardLinux's iPhone X touchscreen and OLED brightness
+  drivers, and x-droid's KMS driver for the A11 display pipe.
+---
+ BoardConfig.mk                    |  1 +
+ configs/kernel/x-droid.config     | 21 +++++++++++++++++++++
+ configs/scripts/generate_firmware | 11 ++++++++++-
+ 3 files changed, 32 insertions(+), 1 deletion(-)
+ create mode 100644 configs/kernel/x-droid.config
+
+diff --git a/BoardConfig.mk b/BoardConfig.mk
+index d1c2d1f..38cbdc3 100644
+--- a/BoardConfig.mk
++++ b/BoardConfig.mk
+@@ -77,6 +77,7 @@ TARGET_KERNEL_CONFIG_EXT := \
+     $(DEVICE_PATH)/configs/kernel/apple.config \
+     $(DEVICE_PATH)/configs/kernel/staging.config \
+     $(DEVICE_PATH)/configs/kernel/Pauli1Go-additions.config \
++    $(DEVICE_PATH)/configs/kernel/x-droid.config \
+     kernel/mainline/configs/fragments/android-base-pre/common.config \
+     kernel/mainline/configs/fragments/android-base-pre/arm64.config \
+     kernel/configs/b/android-6.12/android-base.config \
+diff --git a/configs/kernel/x-droid.config b/configs/kernel/x-droid.config
+new file mode 100644
+index 0000000..2940a80
+--- /dev/null
++++ b/configs/kernel/x-droid.config
+@@ -0,0 +1,21 @@
++# Additions for kernels based on HoolockLinux 7.2 or later (OrchardLinux).
++
++# The DA2XXX names in apple.config were renamed to APPLE_PMIC in 7.2.
++# PMIC RTC. Also selects MFD_SIMPLE_MFD_SPMI, which the SPMI PMIC node of
++# A11 devices needs to probe its children (RTC, nvmem).
++CONFIG_RTC_DRV_APPLE_PMIC=y
++CONFIG_BACKLIGHT_APPLE_PMIC=y
++
++# apple.config asks for this already, but it depends on the simple MFD
++# drivers that only the line above pulls in, so it was silently dropped.
++CONFIG_NVMEM_SIMPLE_MFD=y
++
++# iPhone X (OrchardLinux drivers). The touchscreen is a module so that it
++# probes after the firmware directory is mounted: it uploads its firmware
++# (apple/d221-touch-<variant>.bin) to the controller at probe time.
++CONFIG_TOUCHSCREEN_APPLE_HIDSPI=m
++CONFIG_BACKLIGHT_APPLE_DSI=y
++
++# x-droid's KMS driver for the A11 display pipe (kernel/android-patches
++# 0007): replaces simpledrm; Android's framebuffer path runs on its fbdev.
++CONFIG_DRM_APPLE_H10P=y
+diff --git a/configs/scripts/generate_firmware b/configs/scripts/generate_firmware
+index c09afc9..458d287 100644
+--- a/configs/scripts/generate_firmware
++++ b/configs/scripts/generate_firmware
+@@ -86,6 +86,14 @@ function initialize() {
+             APFS_ROOT_VOL=0
+             APFS_PREBOOT_VOL=5
+             ;;
++        "D22"|"D221")
++            # iPhone X. Only the kernelcache is needed so far (PMP firmware).
++            # The preboot volume index is only used with the normal partition
++            # scheme and is not verified on this device.
++            APFS_DEVICE=/dev/block/nvme0n1p1
++            APFS_ROOT_VOL=0
++            APFS_PREBOOT_VOL=5
++            ;;
+         "J172")
+             APFS_DEVICE=/dev/block/nvme0n1p1
+             APFS_ROOT_VOL=0
+@@ -149,7 +157,8 @@ function extract_smartio() {
+ }
+ 
+ function do_hKernelFWExtractor() {
+-    hKernelFWExtractor $TMP_DIR/kernelcache.payload $FW_GEN_DIR
++    # Usage: hKernelFWExtractor <output directory> <input kernel>...
++    hKernelFWExtractor $FW_GEN_DIR $TMP_DIR/kernelcache.payload
+ }
+ 
+ function do_makez2fw() {
+-- 
+2.43.0
+

@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:31:02 +0100
+Subject: [PATCH] egl/dri2: sRGB configs for pbuffers
+
+dri2_add_pbuffer_configs_for_visuals() kept only configs whose color
+format is in dri2_pbuffer_visuals, all linear, so the driver's sRGB
+configs were dropped and an EGL_GL_COLORSPACE_SRGB_KHR pbuffer silently
+got the linear config (dri2_get_dri_config()'s fallback): the default
+framebuffer reported GL_LINEAR and wrote linear values (dEQP-EGL's
+wide_color.pbuffer_8888/888_colorspace_srgb). Match a config by its
+linear format, as platform_android.c and platform_wayland.c do, so the
+sRGB one lands in its linear config's sRGB slot.
+
+Generated-by: LLM
+---
+ src/egl/drivers/dri2/egl_dri2.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/egl/drivers/dri2/egl_dri2.c b/src/egl/drivers/dri2/egl_dri2.c
+index 464cb49..f559d36 100644
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -69,6 +69,7 @@
+ #include "pipe/p_screen.h"
+ #include "util/bitscan.h"
+ #include "util/driconf.h"
++#include "util/format/u_format.h"
+ #include "util/libsync.h"
+ #include "util/os_file.h"
+ #include "util/u_atomic.h"
+@@ -466,6 +467,12 @@ dri2_add_config(_EGLDisplay *disp, const struct dri_config *dri_config,
+ static int
+ dri2_pbuffer_visual_index(enum pipe_format format)
+ {
++   /* An sRGB config belongs to its linear visual: dri2_add_config() puts it
++    * in that EGL config's sRGB slot, which EGL_GL_COLORSPACE_SRGB_KHR picks
++    * (as platform_android.c and platform_wayland.c match by the linear
++    * format). Without this, pbuffers never got an sRGB config and an sRGB
++    * pbuffer silently fell back to the linear one. */
++   format = util_format_linear(format);
+    for (unsigned i = 0; i < ARRAY_SIZE(dri2_pbuffer_visuals); i++) {
+       if (dri2_pbuffer_visuals[i] == format)
+          return i;
+-- 
+2.54.0 (Apple Git-157)
+

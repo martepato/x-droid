@@ -1,1 +1,1 @@
-earlycon console=tty0 console=ttySAC0,115200 loglevel=7
+earlycon console=tty0 console=ttySAC0,115200 loglevel=7 pd_ignore_unused xdroid_gfx_kf.enable=1

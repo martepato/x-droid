@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 23:12:11 +0100
+Subject: [PATCH 74/74] xdroid: primitive restart, split on the CPU
+
+OpenGL ES 3.0 restarts strips and fans at the fixed index (all ones).
+Until the hardware's restart is known, an indexed draw with restart goes
+through Mesa's util_draw_vbo_without_prim_restart, which reads the index
+list and issues the pieces between restart indices as ordinary draws.
+
+Caps: primitive_restart, primitive_restart_fixed_index, every primitive
+mode with restart.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_draw.c   | 9 +++++++++
+ src/gallium/drivers/xdroid/xd_screen.c | 5 ++++-
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 93d7281..8a8ded1 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -48,6 +48,7 @@
+ #include "util/log.h"
+ #include "util/u_helpers.h"
+ #include "util/u_inlines.h"
++#include "util/u_prim_restart.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+ #include "util/format/u_format.h"
+@@ -854,6 +855,14 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+               num_draws ? draws[0].count : 0);
+    if (!ctx->vs || !ctx->fs || !ctx->target)
+       return;
++   /* primitive restart (GLES 3: the fixed index): the index list split on
++    * the CPU into draws without it, until the hardware's is known
++    * (docs/MESA-G10.md "OpenGL ES 3.0") */
++   if (info->primitive_restart && info->index_size && !indirect) {
++      for (unsigned i = 0; i < num_draws; ++i)
++         util_draw_vbo_without_prim_restart(pctx, info, drawid_offset + i, NULL, &draws[i]);
++      return;
++   }
+    /*
+     * The tiler's parameter memory (48 MiB) holds a pass's vertices and tile
+     * lists; past it the tiler stalls (the render job sets up no partial
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 6673751..267c6c5 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -312,7 +312,10 @@ xd_init_caps(struct xd_screen *screen)
+                                 BITFIELD_BIT(MESA_PRIM_TRIANGLES) |
+                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP) |
+                                 BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN);
+-   caps->supported_prim_modes_with_restart = 0;
++   /* primitive restart: split on the CPU (xd_draw.c) */
++   caps->supported_prim_modes_with_restart = caps->supported_prim_modes;
++   caps->primitive_restart = true;
++   caps->primitive_restart_fixed_index = true;
+    caps->max_vertex_buffers = 16;
+    /* instancing: a draw per instance (xd_draw.c) */
+    caps->vs_instanceid = true;
+-- 
+2.54.0 (Apple Git-157)
+

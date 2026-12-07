@@ -1,0 +1,179 @@
+From 153195b81934acc568f829d3345caac9aefd6f16 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:32:07 +0100
+Subject: [PATCH 19/19] arm64: dts: apple: t8015: x-droid: keep the domains
+ without suspend support on over s2idle
+
+At system suspend genpd powers off every power domain whose devices are
+all suspended, and it counts devices without runtime PM, or without any
+PM callbacks, as suspended. On the A11 that would cut the SMC (power
+button wake, battery), the PMP, the display pipe (whose state iBoot set
+up and the driver cannot rebuild), the serial console, Bluetooth's UART,
+i2c3 and the USB device controller, none of which can come back from
+that. They are on all the time today; marked always-on they stay on over
+s2idle too. (The GPU, ps_gfx, handles system sleep itself.)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/apple/t8015-pmgr.dtsi | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/apple/t8015-pmgr.dtsi b/arch/arm64/boot/dts/apple/t8015-pmgr.dtsi
+index ebff42081..d727163cb 100644
+--- a/arch/arm64/boot/dts/apple/t8015-pmgr.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015-pmgr.dtsi
+@@ -236,6 +236,7 @@ ps_i2c3: power-controller@801c0 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "i2c3";
++		apple,always-on; /* x-droid: kept on over s2idle, no suspend support */
+ 		power-domains = <&ps_sio_p>;
+ 	};
+ 
+@@ -281,6 +282,7 @@ ps_uart0: power-controller@801e8 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "uart0";
++		apple,always-on; /* x-droid: kept on over s2idle, serial console */
+ 		power-domains = <&ps_sio_p>;
+ 	};
+ 
+@@ -290,6 +292,7 @@ ps_uart1: power-controller@801f0 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "uart1";
++		apple,always-on; /* x-droid: kept on over s2idle, Bluetooth */
+ 		power-domains = <&ps_sio_p>;
+ 	};
+ 
+@@ -360,6 +363,7 @@ ps_usb: power-controller@80270 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "usb";
++		apple,always-on; /* x-droid: kept on over s2idle, USB device (adb) */
+ 	};
+ 
+ 	ps_usbctlreg: power-controller@80278 {
+@@ -368,6 +372,7 @@ ps_usbctlreg: power-controller@80278 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "usbctlreg";
++		apple,always-on; /* x-droid: kept on over s2idle, USB device (adb) */
+ 		power-domains = <&ps_usb>;
+ 	};
+ 
+@@ -395,6 +400,7 @@ ps_rtmux: power-controller@802b0 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "rtmux";
++		apple,always-on; /* x-droid: kept on over s2idle, display pipe */
+ 	};
+ 
+ 	ps_media: power-controller@802f0 {
+@@ -420,6 +426,7 @@ ps_disp0_fe: power-controller@802b8 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "disp0_fe";
++		apple,always-on; /* x-droid: kept on over s2idle, display pipe: its state cannot be rebuilt (iBoot set it up) */
+ 		power-domains = <&ps_rtmux>;
+ 	};
+ 
+@@ -429,6 +436,7 @@ ps_disp0_be: power-controller@802c0 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "disp0_be";
++		apple,always-on; /* x-droid: kept on over s2idle, display pipe */
+ 		power-domains = <&ps_disp0_fe>;
+ 	};
+ 
+@@ -565,6 +573,7 @@ ps_usb2dev: power-controller@80298 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "usb2dev";
++		apple,always-on; /* x-droid: kept on over s2idle, USB device (adb) */
+ 		power-domains = <&ps_usbctlreg>;
+ 	};
+ 
+@@ -592,6 +601,7 @@ ps_mipi_dsi: power-controller@802d8 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "mipi_dsi";
++		apple,always-on; /* x-droid: kept on over s2idle, display panel link and backlight */
+ 		power-domains = <&ps_rtmux>;
+ 	};
+ 
+@@ -654,6 +664,7 @@ ps_pmp: power-controller@80308 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "pmp";
++		apple,always-on; /* x-droid: kept on over s2idle, the PMP coprocessor: no suspend support */
+ 	};
+ 
+ 	ps_pms_sram: power-controller@80310 {
+@@ -662,6 +673,7 @@ ps_pms_sram: power-controller@80310 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "pms_sram";
++		apple,always-on; /* x-droid: kept on over s2idle, the PMP */
+ 	};
+ 
+ 	ps_pcie: power-controller@80318 {
+@@ -761,6 +773,7 @@ ps_disp0_ppp: power-controller@80840 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "disp0_ppp";
++		apple,always-on; /* x-droid: kept on over s2idle, display pipe */
+ 	};
+ 
+ 	ps_disp0_hilo: power-controller@80848 {
+@@ -769,6 +782,7 @@ ps_disp0_hilo: power-controller@80848 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "disp0_hilo";
++		apple,always-on; /* x-droid: kept on over s2idle, display pipe */
+ 	};
+ 
+ 	ps_isp_rsts0: power-controller@84000 {
+@@ -900,6 +914,7 @@ ps_aop_cpu: power-controller@80020 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "aop_cpu";
++		apple,always-on; /* x-droid: kept on over s2idle, the AOP */
+ 	};
+ 
+ 	ps_aop_filter: power-controller@80000 {
+@@ -908,6 +923,7 @@ ps_aop_filter: power-controller@80000 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "aop_filter";
++		apple,always-on; /* x-droid: kept on over s2idle, the AOP */
+ 	};
+ 
+ 	ps_spmi: power-controller@80058 {
+@@ -925,6 +941,7 @@ ps_smc_i2cm1: power-controller@800a8 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "smc_i2cm1";
++		apple,always-on; /* x-droid: kept on over s2idle, the SMC */
+ 	};
+ 
+ 	ps_smc_fabric: power-controller@80030 {
+@@ -933,6 +950,7 @@ ps_smc_fabric: power-controller@80030 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "smc_fabric";
++		apple,always-on; /* x-droid: kept on over s2idle, the SMC */
+ 	};
+ 
+ 	ps_smc_cpu: power-controller@80140 {
+@@ -941,6 +959,7 @@ ps_smc_cpu: power-controller@80140 {
+ 		#power-domain-cells = <0>;
+ 		#reset-cells = <0>;
+ 		label = "smc_cpu";
++		apple,always-on; /* x-droid: kept on over s2idle, the SMC: power button, battery, sensors; no suspend support */
+ 		power-domains = <&ps_smc_fabric &ps_smc_i2cm1>;
+ 	};
+ };
+-- 
+2.54.0 (Apple Git-157)
+

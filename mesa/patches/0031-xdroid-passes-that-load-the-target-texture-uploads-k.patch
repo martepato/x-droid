@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 21:33:56 +0100
+Subject: [PATCH] xdroid: passes that load the target; texture uploads keep the
+ pass
+
+A render pass that does not start with a clear asks the kernel to start
+its tiles from the target's pixels (XD_RENDER_LOAD, x-droid kernel patch
+0035; an older kernel refuses it and the pass clears as before). Mapping
+a texture flushes only when the recorded pass samples it or renders into
+it, so uploads of other textures no longer end the pass and its tile
+depth.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.c |  9 ++++----
+ src/gallium/drivers/xdroid/xd_context.h |  2 ++
+ src/gallium/drivers/xdroid/xd_device.h  |  7 +++++-
+ src/gallium/drivers/xdroid/xd_draw.c    | 30 +++++++++++++++++++++++--
+ 4 files changed, 41 insertions(+), 7 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+index 456da04..24c0648 100644
+--- a/src/gallium/drivers/xdroid/xd_context.c
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -136,14 +136,15 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
+ 
+    if (level || box->z || box->depth > 1 || !res->bo->map)
+       return NULL; /* imported buffers are not CPU-mapped */
++   /* a recorded pass that samples a texture, or renders into a target,
++    * runs first; other uploads leave the pass (and its tile depth) alone */
+    if (res->twiddled) {
+-      /* the GPU may still read it in a recorded pass */
+-      if (usage & PIPE_MAP_WRITE)
++      if ((usage & PIPE_MAP_WRITE) && xd_draw_uses(xd_context(pctx), pres))
+          xd_draw_flush(xd_context(pctx));
+       return xd_twiddled_map(res, usage, box, out);
+    }
+-   /* the GPU writes render targets during a render: finish the pass first */
+-   xd_draw_flush(xd_context(pctx));
++   if (xd_draw_uses(xd_context(pctx), pres))
++      xd_draw_flush(xd_context(pctx));
+    t = CALLOC_STRUCT(pipe_transfer);
+    if (!t)
+       return NULL;
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index b45b382..a3279ad 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -80,5 +80,7 @@ void xd_draw_init(struct xd_context *ctx);
+ void xd_draw_fini(struct xd_context *ctx);
+ /* submit the recorded pass (draws and clear) as one render job */
+ void xd_draw_flush(struct xd_context *ctx);
++/* whether the recorded pass reads or renders into a resource */
++bool xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres);
+ 
+ #endif
+diff --git a/src/gallium/drivers/xdroid/xd_device.h b/src/gallium/drivers/xdroid/xd_device.h
+index b71ebc8..aa95017 100644
+--- a/src/gallium/drivers/xdroid/xd_device.h
++++ b/src/gallium/drivers/xdroid/xd_device.h
+@@ -62,9 +62,14 @@ struct xd_apple_render {
+    uint32_t stride_px;     /* a multiple of 4 */
+    uint32_t format;        /* 0: x2r10g10b10, 1: BGRA8 */
+    uint32_t clear_rgba[4]; /* IEEE single bits */
+-   uint64_t _reserved;
++   uint32_t flags;         /* XD_RENDER_* */
++   uint32_t _reserved;
+ };
+ 
++/* tiles start as the target's pixels instead of the clear colour (BGRA8;
++ * x-droid kernel patch 0035) */
++#define XD_RENDER_LOAD (1u << 0)
++
+ struct xd_device {
+    int fd;
+    uint32_t vm;
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index ed1a459..e818280 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -1000,13 +1000,26 @@ xd_draw_flush(struct xd_context *ctx)
+          .format = 1,
+       };
+ 
++      /* a pass that does not start with a clear continues the target's
++       * image (several passes per frame, readbacks between draws) */
+       if (ctx->clear)
+          memcpy(r.clear_rgba, ctx->clear_rgba, sizeof(r.clear_rgba));
++      else
++         r.flags = XD_RENDER_LOAD;
+       if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace"))
+          fprintf(stderr, "xdroid: render pass: %u draws into %ux%u at %#" PRIx64
+-                 ", stream %#" PRIx64 ", USC %#" PRIx64 "\n",
+-                 ndraws, W, H, rt->bo->va, stream->va, usc->va);
++                 ", stream %#" PRIx64 ", USC %#" PRIx64 "%s\n",
++                 ndraws, W, H, rt->bo->va, stream->va, usc->va,
++                 r.flags & XD_RENDER_LOAD ? ", loading the target" : ", cleared");
+       err = xd_submit_render(dev, &r);
++      if (err == -EINVAL && r.flags) {
++         static bool warned;
++         if (!warned)
++            mesa_logw("xdroid: the kernel cannot load the target (patch 0035): clearing instead");
++         warned = true;
++         r.flags = 0;
++         err = xd_submit_render(dev, &r);
++      }
+       if (err)
+          mesa_loge("xdroid: render job failed: %d", err);
+    }
+@@ -1022,6 +1035,19 @@ out:
+    ctx->clear = false;
+ }
+ 
++/* whether the recorded pass uses a texture or index buffer, or renders into it */
++bool
++xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres)
++{
++   if (pres == ctx->target && (ctx->draws.size || ctx->clear))
++      return true;
++   util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
++      if (dr->tex == pres || dr->ib == pres)
++         return true;
++   }
++   return false;
++}
++
+ void
+ xd_draw_init(struct xd_context *ctx)
+ {
+-- 
+2.54.0 (Apple Git-157)
+

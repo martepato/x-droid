@@ -5,9 +5,18 @@
 #
 # Runs on Linux only (Debian/Ubuntu, x86_64 or arm64). The work directory must
 # be on a case-sensitive filesystem, so it must NOT live inside a macOS folder.
-# Run as root once with STEP_DEPS=1 to install packages, or install them yourself.
+# Run as root once with STEP_DEPS=1: it installs the apt packages and Rust
+# (through rustup). Without it the script checks for them and lists what is
+# missing.
 
 set -euo pipefail
+
+# Checked before anything else so that macOS gets a clear answer.
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "ERROR: this script only runs on the Linux build machine." >&2
+  echo "       On the Mac, copy the out/ folder over from there and use scripts/host/boot.sh." >&2
+  exit 1
+fi
 
 # ----------------------------------------------------------------------------
 # Settings
@@ -29,7 +38,9 @@ BOARD="d221"                                   # apple,d221 = iPhone X (GSM)
 DTB_GLOB="t8015-*.dtb"                         # m1n1 picks the matching one
 # Kernel command line. The last console= becomes /dev/console, so userspace
 # output lands on the serial line (DCSD cable); kernel messages go to both.
-BOOTARGS="earlycon console=tty0 console=ttySAC0,115200 loglevel=7"
+# Can be set from the environment, e.g. with pd_ignore_unused added for the
+# GPU experiments (docs/GPU.md).
+BOOTARGS="${BOOTARGS-earlycon console=tty0 console=ttySAC0,115200 loglevel=7}"
 # ----------------------------------------------------------------------------
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -38,6 +49,8 @@ SRC_DIR="$WORK_DIR/src"
 KBUILD_DIR="$WORK_DIR/build/linux"
 # shellcheck source=../../pins.env
 . "$REPO_DIR/pins.env"
+# shellcheck source=common.sh
+. "$REPO_DIR/scripts/build/common.sh"
 
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -57,11 +70,25 @@ fetch_at() { # <name> <repo> <commit> [recursive]
     echo "$1 already at $commit"
     return
   fi
+  # Already fetched, with our patches on top (apply_series): leave it, the
+  # kernel step re-applies the series when needed.
+  if [ "$(cut -d' ' -f1 "$dir/.git/x-droid-series" 2>/dev/null || true)" = "$commit" ] \
+     && git -C "$dir" cat-file -e "$commit^{commit}" 2>/dev/null; then
+    echo "$1 already at $commit (+ x-droid patches)"
+    return
+  fi
   mkdir -p "$dir"
   git -C "$dir" init -q
   git -C "$dir" remote remove origin 2>/dev/null || true
   git -C "$dir" remote add origin "$repo"
-  git -C "$dir" fetch -q --depth 1 origin "$commit"
+  # Retried: a large fetch now and then arrives damaged or is cut off.
+  local try
+  for try in 1 2 3; do
+    git -C "$dir" fetch -q --depth 1 origin "$commit" && break
+    [ "$try" = 3 ] && die "cannot fetch $commit from $repo"
+    echo "fetch failed, retrying ($try/3)"
+    sleep $(( try * 5 ))
+  done
   git -C "$dir" checkout -q --detach FETCH_HEAD
   if [ -n "$recursive" ]; then
     git -C "$dir" submodule update -q --init --recursive --depth 1
@@ -69,16 +96,95 @@ fetch_at() { # <name> <repo> <commit> [recursive]
   echo "$1 checked out at $commit"
 }
 
+# Puts <patch dir>/*.patch on top of <base commit> with git am. Skipped when
+# the same series is already applied to the same base (stamp in .git).
+apply_series() { # <git dir> <base commit> <patch dir>
+  local dir="$1" base="$2" pdir="$3" want stamp
+  stamp="$(git -C "$dir" rev-parse --absolute-git-dir)/x-droid-series"
+  if ! ls "$pdir"/*.patch >/dev/null 2>&1; then
+    if [ "$(git -C "$dir" rev-parse HEAD)" != "$base" ]; then
+      git -C "$dir" checkout -q --detach "$base"
+    fi
+    rm -f "$stamp"
+    return
+  fi
+  want="$base $(cat "$pdir"/*.patch | sha256sum | cut -d' ' -f1)"
+  if [ "$(cat "$stamp" 2>/dev/null || true)" = "$want $(git -C "$dir" rev-parse HEAD)" ]; then
+    echo "$(basename "$dir"): patches already applied"
+    return
+  fi
+  [ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ] \
+    || die "$dir has uncommitted changes; commit or discard them first"
+  git -C "$dir" checkout -q --detach "$base"
+  git -C "$dir" -c user.name="x-droid build" -c user.email="x-droid@localhost" \
+    am -q "$pdir"/*.patch \
+    || { git -C "$dir" am --abort; die "patches in $pdir do not apply to $base"; }
+  echo "$want $(git -C "$dir" rev-parse HEAD)" > "$stamp"
+  echo "$(basename "$dir"): applied $(ls "$pdir"/*.patch | wc -l) patch(es) on ${base:0:12}"
+}
+
+# rustup installs into ~/.cargo/bin, which a root or non-login shell often
+# does not have on PATH.
+[ -d "$HOME/.cargo/bin" ] && PATH="$HOME/.cargo/bin:$PATH"
+
+RUST_TARGET="aarch64-unknown-none-softfloat"   # m1n1's Rust part
+CARGO_MIN="1.78"                               # first cargo that reads Cargo.lock v4
+
+# True when cargo is new enough and the bare-metal target is installed.
+rust_ok() {
+  local v
+  v="$(cargo --version 2>/dev/null | awk '{print $2}')" || return 1
+  [ -n "$v" ] || return 1
+  [ "$(printf '%s\n%s\n' "$CARGO_MIN" "$v" | sort -V | head -n1)" = "$CARGO_MIN" ] || return 1
+  [ -d "$(rustc --print sysroot 2>/dev/null)/lib/rustlib/$RUST_TARGET" ]
+}
+
 if [ "$STEP_DEPS" = 1 ]; then
   log "Installing build dependencies"
+  export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends \
     build-essential git curl ca-certificates unzip bc bison flex cpio lz4 \
-    clang lld llvm libssl-dev libelf-dev libncurses-dev device-tree-compiler \
-    gcc-aarch64-linux-gnu
-  echo "Rust is also required for m1n1: install rustup, then run"
-  echo "  rustup target add aarch64-unknown-none-softfloat"
+    libssl-dev libelf-dev libncurses-dev device-tree-compiler \
+    gcc-aarch64-linux-gnu python3 kmod
+  install_llvm18
+  # Rust comes from rustup, not apt: the distribution's cargo is too old for
+  # m1n1's lock file (Ubuntu 22.04 ships 1.75) and has no bare-metal target.
+  if ! rust_ok; then
+    if ! command -v rustup >/dev/null 2>&1; then
+      curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal --default-toolchain stable
+      PATH="$HOME/.cargo/bin:$PATH"
+    fi
+    rustup toolchain install stable --profile minimal
+    rustup default stable
+    rustup target add "$RUST_TARGET"
+  fi
 fi
+
+# Fail now with the full list of what is missing, not halfway into a build.
+want git "apt: git"
+want curl "apt: curl"
+want unzip "apt: unzip"
+want make "apt: build-essential"
+want gcc "apt: build-essential"
+if [ "$STEP_M1N1" = 1 ]; then
+  [ "$(uname -m)" = aarch64 ] || want aarch64-linux-gnu-gcc "apt: gcc-aarch64-linux-gnu"
+  rust_ok || missing="$missing\n  cargo >= $CARGO_MIN with target $RUST_TARGET  (rustup, not apt's cargo)"
+fi
+if [ "$STEP_KERNEL" = 1 ]; then
+  want_llvm
+  want bc "apt: bc"
+  want bison "apt: bison"
+  want flex "apt: flex"
+  want python3 "apt: python3"
+  want_file /usr/include/openssl/ssl.h "openssl headers  (apt: libssl-dev)"
+  want_file /usr/include/libelf.h "libelf headers  (apt: libelf-dev)"
+fi
+if [ "$STEP_PAYLOAD" = 1 ]; then
+  want cpio "apt: cpio"
+fi
+report_missing
 
 if [ "$STEP_FETCH" = 1 ]; then
   log "Fetching sources at pinned commits"
@@ -88,6 +194,8 @@ if [ "$STEP_FETCH" = 1 ]; then
 fi
 
 if [ "$STEP_M1N1" = 1 ]; then
+  log "Applying m1n1-patches"
+  apply_series "$SRC_DIR/m1n1" "$M1N1_COMMIT" "$REPO_DIR/m1n1-patches"
   log "Building m1n1"
   # CHAINLOADING=1 is what the Hoolock pongoOS guide asks for.
   make -C "$SRC_DIR/m1n1" -j"$JOBS" CHAINLOADING=1
@@ -95,14 +203,19 @@ if [ "$STEP_M1N1" = 1 ]; then
 fi
 
 if [ "$STEP_KERNEL" = 1 ]; then
+  log "Applying kernel/phase1-patches"
+  apply_series "$SRC_DIR/linux" "$LINUX_COMMIT" "$REPO_DIR/kernel/phase1-patches"
+
   log "Configuring kernel"
   mkdir -p "$KBUILD_DIR"
-  kmake() { make -C "$SRC_DIR/linux" O="$KBUILD_DIR" LLVM=1 ARCH=arm64 "$@"; }
+  # LLVM=<dir>/ makes the kernel use exactly this toolchain, whatever "clang"
+  # on PATH happens to be.
+  kmake() { make -C "$SRC_DIR/linux" O="$KBUILD_DIR" LLVM="$LLVM_PATH/bin/" ARCH=arm64 "$@"; }
   # Upstream example config + our fragment. Written to a temp file first and
   # only swapped in when it differs, so an unchanged config does not trigger a
   # full rebuild.
   ( cd "$SRC_DIR/linux" && KCONFIG_CONFIG="$KBUILD_DIR/.config.new" \
-      ARCH=arm64 LLVM=1 scripts/kconfig/merge_config.sh -m -O "$KBUILD_DIR" \
+      ARCH=arm64 LLVM="$LLVM_PATH/bin/" scripts/kconfig/merge_config.sh -m -O "$KBUILD_DIR" \
       "$SRC_DIR/docs/config_16k" "$REPO_DIR/kernel/$BOARD.config" >/dev/null )
   kmake -s KCONFIG_CONFIG="$KBUILD_DIR/.config.new" olddefconfig
   if cmp -s "$KBUILD_DIR/.config.new" "$KBUILD_DIR/.config"; then
@@ -144,48 +257,13 @@ if [ "$STEP_PAYLOAD" = 1 ]; then
   # m1n1 scans what follows its own image: "name=value\n" variables, device
   # trees (FDT magic), a gzip'd kernel, then a gzip'd initramfs. It reads the
   # board name from Apple's device tree and uses the FDT whose root compatible
-  # is "apple,<board>".
-  payload="$OUT_DIR/m1n1-linux-$BOARD.bin"
-
-  # Optional local firmware: anything under firmware/ (except its README) is
-  # appended to the ramdisk as a second cpio archive rooted at /lib/firmware.
-  # The kernel unpacks concatenated archives in order, so upstream's ramdisk
-  # stays untouched and ours only adds files.
-  initramfs="$OUT_DIR/initramfs.gz"
-  rm -f "$OUT_DIR/initramfs-fw.gz"
-  fw_files="$(cd "$REPO_DIR/firmware" 2>/dev/null && find . -type f ! -name README.md | sort)"
-  if [ -n "$fw_files" ]; then
-    stage="$(mktemp -d)"
-    mkdir -p "$stage/lib/firmware"
-    ( cd "$REPO_DIR/firmware" && printf '%s\n' "$fw_files" | cpio -pdm --quiet "$stage/lib/firmware" )
-    find "$stage" -type d -exec chmod 755 {} +
-    find "$stage" -type f -exec chmod 644 {} +
-    ( cd "$stage" && find . -mindepth 1 | sort | cpio -o -H newc -R 0:0 --quiet ) > "$stage.cpio"
-    { gzip -dc "$OUT_DIR/initramfs.gz"; cat "$stage.cpio"; } | gzip -9 > "$OUT_DIR/initramfs-fw.gz"
-    rm -rf "$stage" "$stage.cpio"
-    initramfs="$OUT_DIR/initramfs-fw.gz"
-    echo "ramdisk includes local firmware:"; printf '  %s\n' $fw_files
-  fi
-
-  assemble() { # <initramfs> <output>
-    {
-      cat "$OUT_DIR/m1n1.bin"
-      printf 'chosen.bootargs=%s\n' "$BOOTARGS"
-      cat "$OUT_DIR"/dtbs/*.dtb
-      cat "$OUT_DIR/Image.gz"
-      cat "$1"
-    } > "$2"
-  }
-  assemble "$initramfs" "$payload"
-  # With local firmware present, also keep a payload without it as a fallback
-  # (boot.sh MODE="linux-nofw").
-  nofw="$OUT_DIR/m1n1-linux-$BOARD-nofw.bin"
-  rm -f "$nofw"
-  [ -n "$fw_files" ] && assemble "$OUT_DIR/initramfs.gz" "$nofw"
-  printf '%s\n' "$BOOTARGS" > "$OUT_DIR/bootargs.txt"
-
-  ( cd "$OUT_DIR" && sha256sum Pongo.bin m1n1.bin Image.gz initramfs.gz \
-      dtbs/*.dtb m1n1-linux-"$BOARD"*.bin > SHA256SUMS )
+  # is "apple,<board>". Our additions (the GPU tools from tools/regread and
+  # anything in firmware/) go into a second cpio archive after upstream's
+  # ramdisk. The same script runs on the Mac when only those change.
+  python3 "$REPO_DIR/scripts/host/build-payload.py" --board "$BOARD" \
+    --bootargs "$BOOTARGS" \
+    --clang "$LLVM_PATH/bin/clang" --ld-lld "$LLVM_PATH/bin/ld.lld" \
+    || die "assembling the payload failed"
   log "Done"
   ls -l "$OUT_DIR"
 fi

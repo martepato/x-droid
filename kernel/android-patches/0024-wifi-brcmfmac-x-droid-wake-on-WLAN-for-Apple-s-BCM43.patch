@@ -1,0 +1,424 @@
+From 699bbd2c99458c759792f7b78140d3014d16b3ca Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 00:39:04 +0100
+Subject: [PATCH 24/24] wifi: brcmfmac: x-droid: wake on WLAN for Apple's
+ BCM4357
+
+Apple's BCM4357 firmware has no wowl iovar, so brcmfmac advertised no
+WoWLAN, Android set no triggers, and cfg80211 disconnected at every
+suspend: Wi-Fi was down after each resume until the screen came on.
+Apple's driver never uses wowl either: over sleep it keeps the chip
+associated in power save, with ARP/ND offload, keepalives and packet
+filters, and the chip wakes the host with the packets that pass.
+
+Do the same with WoWLAN "any":
+- advertise WIPHY_WOWLAN_ANY when the bus can do it (the in-band deep
+  sleep BCM4357) and enable it by default; "iw phy <phy> wowlan
+  disable" turns it off;
+- on suspend: PM_MAX, the existing keepalive, and a packet filter that
+  forwards only unicast frames (pkt_filter_add/enable, pkt_filter_mode
+  1); all restored on resume;
+- the PCIe device stays in D0 (pci_save_state() keeps the PCI core from
+  putting it in D3) and is marked as a wakeup device, which keeps the
+  PCIe domain on (previous patch). MSIs cannot be armed as wake
+  interrupts (enable_irq_wake() fails on PCI-MSI), so the interrupt is
+  requested with IRQF_NO_SUSPEND: while the system sleeps the interrupt
+  thread answers in-band deep sleep handshakes itself and calls
+  pm_wakeup_dev_event() for anything else (received packets, TX status,
+  events, ioctl responses), which it leaves on the rings, interrupt
+  masked, for resume to process;
+- the always-enabled hard handler returns at once while the device is
+  in D3 (registers out of reach).
+
+The host-wake GPIO of the ADT's wlan node (AP GPIO 16) is not used: it
+belongs to the chip's time sync, per iOS's AppleBCMWLANTimeSyncEngine.
+
+On the phone (associated, 5 GHz): the link survives s2idle; a ping from
+another host wakes the phone within 0.13-0.37 s and is answered; idle
+suspends last the full timer when no unicast traffic arrives; suspended
+current 221-222 mA with wake on WLAN against 224-227 mA without (which
+disconnects). Without WoWLAN the D3 path is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../broadcom/brcm80211/brcmfmac/bus.h         |   3 +
+ .../broadcom/brcm80211/brcmfmac/cfg80211.c    | 100 +++++++++++++++++-
+ .../broadcom/brcm80211/brcmfmac/cfg80211.h    |   2 +
+ .../broadcom/brcm80211/brcmfmac/msgbuf.c      |  52 +++++++++
+ .../broadcom/brcm80211/brcmfmac/msgbuf.h      |   1 +
+ .../broadcom/brcm80211/brcmfmac/pcie.c        |  55 +++++++++-
+ 6 files changed, 209 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+index 61fdc3501..a36f0def0 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+@@ -168,6 +168,8 @@ struct brcmf_bus_stats {
+  * @fwvid: firmware vendor-support identifier of the device.
+  * @always_use_fws_queue: bus wants use queue also when fwsignal is inactive.
+  * @wowl_supported: is wowl supported by bus driver.
++ * @wowl_any: the bus can keep the device running over system suspend and
++ *	wake the host on its interrupts, for firmware without the wowl iovar.
+  * @ops: callbacks for this bus instance.
+  * @msgbuf: msgbuf protocol parameters provided by bus layer.
+  * @list: member used to add this bus instance to linked list.
+@@ -189,6 +191,7 @@ struct brcmf_bus {
+ 	enum brcmf_fwvendor fwvid;
+ 	bool always_use_fws_queue;
+ 	bool wowl_supported;
++	bool wowl_any;
+ 	bool removing;		/* device removal in progress; quiesce async work */
+ 	struct mutex bus_reset_lock;
+ 
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index 46d20be78..8d43366a8 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -4174,6 +4174,8 @@ static void brcmf_report_wowl_wakeind(struct wiphy *wiphy, struct brcmf_if *ifp)
+ 
+ #endif /* CONFIG_PM */
+ 
++static void brcmf_wowl_any_filter(struct brcmf_if *ifp, bool on);
++
+ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
+ {
+ 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
+@@ -4182,7 +4184,15 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
+-	if (cfg->wowl.active) {
++	if (cfg->wowl.active && cfg->wowl.any) {
++		brcmf_fil_iovar_int_set(ifp, "pkt_filter_mode",
++					cfg->wowl.pre_filter_mode);
++		brcmf_wowl_any_filter(ifp, false);
++		brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, cfg->wowl.pre_pmmode);
++		brcmf_bus_wowl_config(cfg->pub->bus_if, false);
++		cfg->wowl.active = false;
++		cfg->wowl.any = false;
++	} else if (cfg->wowl.active) {
+ 		brcmf_report_wowl_wakeind(wiphy, ifp);
+ 		brcmf_fil_iovar_int_set(ifp, "wowl_clear", 0);
+ 		brcmf_config_wowl_pattern(ifp, "clr", NULL, 0, NULL, 0);
+@@ -4258,6 +4268,63 @@ static void brcmf_configure_wowl(struct brcmf_cfg80211_info *cfg,
+ 	cfg->wowl.active = true;
+ }
+ 
++#define BRCMF_WOWL_ANY_FILTER_ID	100
++
++/* while asleep, pass only unicast frames (DA bit 0 clear) to the host */
++static void brcmf_wowl_any_filter(struct brcmf_if *ifp, bool on)
++{
++	/* struct brcmf_pkt_filter_le with a 1-byte mask and pattern */
++	u8 add[offsetof(struct brcmf_pkt_filter_le, u.pattern.mask_and_pattern) + 2] = {};
++	struct brcmf_pkt_filter_le *f = (struct brcmf_pkt_filter_le *)add;
++	struct brcmf_pkt_filter_enable_le en = {};
++
++	en.id = cpu_to_le32(BRCMF_WOWL_ANY_FILTER_ID);
++	if (on) {
++		f->id = cpu_to_le32(BRCMF_WOWL_ANY_FILTER_ID);
++		f->type = 0;		/* pattern match */
++		f->negate_match = 0;
++		f->u.pattern.offset = 0;
++		f->u.pattern.size_bytes = cpu_to_le32(1);
++		f->u.pattern.mask_and_pattern[0] = 0x01;	/* mask */
++		add[sizeof(add) - 1] = 0x00;			/* pattern */
++		brcmf_fil_iovar_data_set(ifp, "pkt_filter_add", add,
++					 sizeof(add));
++		en.enable = cpu_to_le32(1);
++		brcmf_fil_iovar_data_set(ifp, "pkt_filter_enable", &en,
++					 sizeof(en));
++	} else {
++		brcmf_fil_iovar_data_set(ifp, "pkt_filter_enable", &en,
++					 sizeof(en));
++		brcmf_fil_iovar_int_set(ifp, "pkt_filter_delete",
++					BRCMF_WOWL_ANY_FILTER_ID);
++	}
++}
++
++/*
++ * Firmware without the wowl iovar (Apple's BCM4357 firmware, whose driver
++ * keeps the chip associated in power save over sleep, with ARP and ND
++ * offload and packet filters, and lets it wake the host with the packets
++ * that pass): stay associated, in PM_MAX, forward only unicast frames, and
++ * let the bus keep the device running and wake the system for them.
++ */
++static void brcmf_configure_wowl_any(struct brcmf_cfg80211_info *cfg,
++				     struct brcmf_if *ifp)
++{
++	brcmf_dbg(TRACE, "Suspend, wowl any\n");
++
++	brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &cfg->wowl.pre_pmmode);
++	brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, PM_MAX);
++	if (brcmf_fil_iovar_int_get(ifp, "pkt_filter_mode",
++				    &cfg->wowl.pre_filter_mode))
++		cfg->wowl.pre_filter_mode = 0;
++	brcmf_wowl_any_filter(ifp, true);
++	/* forward what matches an enabled filter, drop the rest */
++	brcmf_fil_iovar_int_set(ifp, "pkt_filter_mode", 1);
++	brcmf_bus_wowl_config(cfg->pub->bus_if, true);
++	cfg->wowl.any = true;
++	cfg->wowl.active = true;
++}
++
+ static int brcmf_keepalive_start(struct brcmf_if *ifp, unsigned int interval)
+ {
+ 	struct brcmf_mkeep_alive_pkt_le kalive = {0};
+@@ -4321,7 +4388,10 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
+ 
+ 	} else {
+ 		/* Configure WOWL parameters */
+-		brcmf_configure_wowl(cfg, ifp, wowl);
++		if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL))
++			brcmf_configure_wowl(cfg, ifp, wowl);
++		else
++			brcmf_configure_wowl_any(cfg, ifp);
+ 
+ 		/* Prevent disassociation due to inactivity with keep-alive */
+ 		brcmf_keepalive_start(ifp, 30);
+@@ -7669,6 +7739,30 @@ static void brcmf_wiphy_wowl_params(struct wiphy *wiphy, struct brcmf_if *ifp)
+ #endif
+ }
+ 
++static void brcmf_wiphy_wowl_any_params(struct wiphy *wiphy)
++{
++#ifdef CONFIG_PM
++	static const struct wiphy_wowlan_support brcmf_wowlan_any = {
++		.flags = WIPHY_WOWLAN_ANY,
++	};
++
++	/* freed by brcmf_free_wiphy() like the one above */
++	wiphy->wowlan = kmemdup(&brcmf_wowlan_any, sizeof(brcmf_wowlan_any),
++				GFP_KERNEL);
++	if (!wiphy->wowlan)
++		return;
++	/*
++	 * Enabled by default, as Apple's driver always keeps the chip
++	 * associated over sleep (cfg80211 frees it; "iw phy <phy> wowlan
++	 * disable" turns it off): Android sets no triggers, and without them
++	 * cfg80211 disconnects at every suspend.
++	 */
++	wiphy->wowlan_config = kzalloc_obj(*wiphy->wowlan_config);
++	if (wiphy->wowlan_config)
++		wiphy->wowlan_config->any = true;
++#endif
++}
++
+ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
+@@ -7756,6 +7850,8 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
+ 
+ 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL))
+ 		brcmf_wiphy_wowl_params(wiphy, ifp);
++	else if (drvr->bus_if->wowl_any)
++		brcmf_wiphy_wowl_any_params(wiphy);
+ 	err = brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_BANDLIST, &bandlist,
+ 				     sizeof(bandlist));
+ 	if (err) {
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+index 63e534523..0d996ca3b 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -323,6 +323,8 @@ struct brcmf_cfg80211_vif_event {
+  */
+ struct brcmf_cfg80211_wowl {
+ 	bool active;
++	bool any;
++	u32 pre_filter_mode;
+ 	u32 pre_pmmode;
+ 	struct cfg80211_wowlan_nd_match *nd;
+ 	struct cfg80211_wowlan_nd_info *nd_info;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+index 43bc3a15b..85738f189 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -1559,6 +1559,58 @@ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
+ }
+ 
+ 
++/**
++ * brcmf_proto_msgbuf_rx_wake_pending() - triage completions while suspended.
++ *
++ * @dev: bus device.
++ *
++ * For wake on WLAN with the device kept running: handle the mailbox data on
++ * the control complete ring (deep sleep handshakes, which must not wake the
++ * system), and report whether anything else waits (received packets, TX
++ * status, events), which is left for after resume.
++ *
++ * Return: true if the system should wake up.
++ */
++bool brcmf_proto_msgbuf_rx_wake_pending(struct device *dev)
++{
++	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
++	struct brcmf_pub *drvr = bus_if->drvr;
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	struct brcmf_commonring *commonring;
++	struct msgbuf_common_hdr *msg;
++	u16 count, i;
++	void *buf;
++
++	if (brcmf_commonring_get_read_ptr(
++			msgbuf->commonrings[BRCMF_D2H_MSGRING_RX_COMPLETE], &count) ||
++	    brcmf_commonring_get_read_ptr(
++			msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE], &count))
++		return true;
++
++	commonring = msgbuf->commonrings[BRCMF_D2H_MSGRING_CONTROL_COMPLETE];
++	for (;;) {
++		buf = brcmf_commonring_get_read_ptr(commonring, &count);
++		if (!buf)
++			return false;
++		for (i = 0; i < count; i++) {
++			msg = buf + msgbuf->rx_dataoffset +
++			      i * brcmf_commonring_len_item(commonring);
++			if (msg->msgtype != MSGBUF_TYPE_D2H_MAILBOX_DATA)
++				break;
++			brcmf_msgbuf_process_msgtype(msgbuf,
++						     buf + msgbuf->rx_dataoffset +
++						     i * brcmf_commonring_len_item(commonring));
++		}
++		if (i)
++			brcmf_commonring_read_complete(commonring, i);
++		if (i < count)
++			return true;
++		if (commonring->r_ptr != 0)
++			return false;
++	}
++}
++
++
+ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
+ {
+ 	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+index 49e745083..2c86ce19e 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+@@ -30,6 +30,7 @@ struct msgbuf_buf_addr {
+ 
+ int brcmf_proto_msgbuf_rx_trigger(struct device *dev);
+ int brcmf_msgbuf_tx_mb_data(struct brcmf_pub *drvr, u32 mb_data);
++bool brcmf_proto_msgbuf_rx_wake_pending(struct device *dev);
+ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid);
+ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr);
+ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index c01f0cc76..6ec67d6ba 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -382,6 +382,8 @@ struct brcmf_pciedev_info {
+ 	ktime_t ds_since;		/* entered the current state */
+ 	bool irq_allocated;
+ 	bool wowl_enabled;
++	bool wowl_d0;		/* suspended in D0, interrupt signals wake */
++	bool in_d3;		/* suspended in D3: registers out of reach */
+ 	u8 dma_idx_sz;
+ 	void *idxbuf;
+ 	u32 idxbuf_sz;
+@@ -1121,6 +1123,9 @@ static irqreturn_t brcmf_pcie_quick_check_isr(int irq, void *arg)
+ {
+ 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
+ 
++	/* the interrupt stays enabled over suspend (IRQF_NO_SUSPEND) */
++	if (READ_ONCE(devinfo->in_d3))
++		return IRQ_NONE;
+ 	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint)) {
+ 		brcmf_pcie_intr_disable(devinfo);
+ 		brcmf_dbg(PCIE, "Enter\n");
+@@ -1143,7 +1148,19 @@ static irqreturn_t brcmf_pcie_isr_thread(int irq, void *arg)
+ 				       status);
+ 		if (status & devinfo->reginfo->int_fn0)
+ 			brcmf_pcie_handle_mb_data(devinfo);
+-		if (status & devinfo->reginfo->int_d2h_db) {
++		if (status & devinfo->reginfo->int_d2h_db &&
++		    READ_ONCE(devinfo->wowl_d0)) {
++			/*
++			 * Wake on WLAN, system asleep: answer deep sleep
++			 * handshakes here, wake the system for anything else
++			 * and leave it (and the interrupt masked) for resume.
++			 */
++			if (brcmf_proto_msgbuf_rx_wake_pending(&devinfo->pdev->dev)) {
++				pm_wakeup_dev_event(&devinfo->pdev->dev, 0, true);
++				devinfo->in_irq = false;
++				return IRQ_HANDLED;
++			}
++		} else if (status & devinfo->reginfo->int_d2h_db) {
+ 			if (devinfo->state == BRCMFMAC_PCIE_STATE_UP)
+ 				brcmf_proto_msgbuf_rx_trigger(
+ 							&devinfo->pdev->dev);
+@@ -1168,7 +1185,8 @@ static int brcmf_pcie_request_irq(struct brcmf_pciedev_info *devinfo)
+ 
+ 	pci_enable_msi(pdev);
+ 	if (request_threaded_irq(pdev->irq, brcmf_pcie_quick_check_isr,
+-				 brcmf_pcie_isr_thread, IRQF_SHARED,
++				 brcmf_pcie_isr_thread,
++				 IRQF_SHARED | IRQF_NO_SUSPEND,
+ 				 "brcmf_pcie_intr", devinfo)) {
+ 		pci_disable_msi(pdev);
+ 		brcmf_err(bus, "Failed to request IRQ %d\n", pdev->irq);
+@@ -1957,6 +1975,8 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
+ 		devinfo->ds_users = 0;
+ 		devinfo->ds_req_pending = false;
+ 		devinfo->inband_ds = true;
++		bus->wowl_any = true;
++		device_set_wakeup_capable(&devinfo->pdev->dev, true);
+ 		brcmf_dbg(PCIE, "in-band deep sleep, host capabilities 0x%x\n",
+ 			  host_cap);
+ 	}
+@@ -2975,6 +2995,25 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 	devinfo = bus->bus_priv.pcie->devinfo;
+ 
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
++
++	if (bus->wowl_any && devinfo->wowl_enabled) {
++		/*
++		 * Wake on WLAN without the firmware's wowl support: the device
++		 * stays in D0 and keeps running (in-band deep sleep included).
++		 * Its interrupt is never disabled over suspend (MSIs cannot be
++		 * armed as wake interrupts); while suspended the interrupt
++		 * thread answers deep sleep handshakes and wakes the system
++		 * for anything else. Saving the state here keeps the PCI
++		 * core from putting the device in D3, and being on the wakeup
++		 * path keeps the PCIe controller's power domain on (if the
++		 * domain allows it), which a running device needs.
++		 */
++		pci_save_state(devinfo->pdev);
++		device_wakeup_enable(dev);
++		WRITE_ONCE(devinfo->wowl_d0, true);
++		return 0;
++	}
++
+ 	brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
+ 
+ 	/* out of deep sleep first: D3_INFORM is not a device wake request */
+@@ -3005,6 +3044,7 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 		spin_unlock_irqrestore(&devinfo->ds_lock, flags);
+ 	}
+ 
++	WRITE_ONCE(devinfo->in_d3, true);
+ 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+ 
+ 	return 0;
+@@ -3061,6 +3101,17 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	bus = dev_get_drvdata(dev);
+ 	devinfo = bus->bus_priv.pcie->devinfo;
+ 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
++	WRITE_ONCE(devinfo->in_d3, false);
++
++	if (devinfo->wowl_d0) {
++		WRITE_ONCE(devinfo->wowl_d0, false);
++		device_wakeup_disable(dev);
++		/* what woke the system is still on the rings, interrupt masked */
++		brcmf_proto_msgbuf_rx_trigger(dev);
++		brcmf_pcie_intr_enable(devinfo);
++		brcmf_pcie_fwcon_timer(devinfo, true);
++		return 0;
++	}
+ 
+ 	/* Check if device is still up and running, if so we are ready */
+ 	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {
+-- 
+2.54.0 (Apple Git-157)
+

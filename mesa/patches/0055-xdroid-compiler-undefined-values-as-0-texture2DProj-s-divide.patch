@@ -1,0 +1,47 @@
+From b65522ef8d1223e8c59f2b0136c81fc76ea42049 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 00:40:00 +0100
+Subject: [PATCH] xdroid: compiler: undefined values as 0, texture2DProj's
+ divide
+
+- A phi of an undefined value (a vector written component by component
+  in a loop: dEQP's 36 dynamic subscript writes) became a register read
+  before any write, which the allocator refused ("value used but never
+  written"). Undefined values are now 0 (nir_lower_undef_to_zero).
+- texture2DProj: the selection took no projector and sampled the
+  undivided coordinates. nir_lower_tex divides it out in the shader
+  (33 of dEQP's random texture shaders and texture functions).
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/xd_compile.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+index f37fa5a..5d3563a 100644
+--- a/src/xdroid/compiler/xd_compile.c
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -340,6 +340,9 @@ xd_preprocess_nir(nir_shader *nir)
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+    NIR_PASS(_, nir, nir_lower_system_values);
++   /* texture2DProj: the projector divided out in the shader (the selection
++    * took no projector, and sampled the undivided coordinates) */
++   NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_txp = ~0u });
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_base_global_id,
+             nir_metadata_control_flow, NULL);
+ 
+@@ -396,6 +399,10 @@ xd_preprocess_nir(nir_shader *nir)
+       NIR_PASS(_, nir, nir_opt_dce);
+    }
+ 
++   /* undefined values as 0: a phi of one (a vector written component by
++    * component in a loop, dEQP's dynamic subscript writes) became a
++    * register read before any write */
++   NIR_PASS(_, nir, nir_lower_undef_to_zero);
+    /* phis to registers (copied in and out by the instruction selection) */
+    NIR_PASS(_, nir, nir_lower_phis_to_scalar, NULL, NULL);
+    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
+-- 
+2.54.0 (Apple Git-157)
+

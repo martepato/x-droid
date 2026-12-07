@@ -1,0 +1,482 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x-droid <x-droid@localhost>
+Date: Sun, 29 Nov 2026 01:35:56 +0100
+Subject: [PATCH] generic_init: mount_userdata=apfs_extents, /data on an image
+ in APFS without writing APFS
+
+androidboot.mount_userdata=apfs_extents puts /data on an ext4 image
+file, android-data/userdata.img (the directory can be changed with
+androidboot.userdata_apfs_dir), in any volume of the APFS container.
+The image is created fully allocated and formatted by the other OS
+(iOS on the iPhone X); Linux never writes APFS.
+
+At every boot the volumes are mounted read-only until the image is found.
+Its extents are read with FIEMAP and checked: no holes, no unknown,
+delayed, encoded or unwritten extents, 4 KiB aligned, inside the block
+device, not overlapping, covering the whole file, not compressed, fully
+allocated. The volume is unmounted again, and a dm-linear device
+"xd-userdata" is built over exactly those ranges. dm cannot claim the
+APFS partition itself while APFS is mounted from it (the table load
+fails with EBUSY; the Android images stay loop-mounted from the
+container), so the table points into a loop device (direct I/O) over the
+whole partition, used only through the dm device. Its ext4 superblock
+must carry the UUID in userdata.uuid next to the image, and a read-only
+trial mount (noload) must work. Only then is /data mounted from it
+(ext4, check, quota, first stage); /cache and /metadata stay tmpfs.
+
+Linux then writes only blocks the file already owns, so APFS's metadata
+never changes. If the file was deleted, moved or rewritten by the other
+OS, the checks fail and /data falls back to tmpfs as with
+mount_userdata=tmpfs. The outcome is in /dev/xd-userdata-status.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ services/generic_init/Android.bp           |   1 +
+ services/generic_init/mount_handler.cpp    |  55 ++++
+ services/generic_init/userdata_extents.cpp | 281 +++++++++++++++++++++
+ services/generic_init/userdata_extents.h   |  25 ++
+ 4 files changed, 362 insertions(+)
+ create mode 100644 services/generic_init/userdata_extents.cpp
+ create mode 100644 services/generic_init/userdata_extents.h
+
+diff --git a/services/generic_init/Android.bp b/services/generic_init/Android.bp
+index 2ac3834..89031f7 100644
+--- a/services/generic_init/Android.bp
++++ b/services/generic_init/Android.bp
+@@ -37,6 +37,7 @@ cc_defaults {
+         "mount_handler.cpp",
+         "mount_helpers.cpp",
+         "shims.cpp",
++        "userdata_extents.cpp",
+     ],
+ 
+     static_libs: [
+diff --git a/services/generic_init/mount_handler.cpp b/services/generic_init/mount_handler.cpp
+index 8abfea6..130b500 100644
+--- a/services/generic_init/mount_handler.cpp
++++ b/services/generic_init/mount_handler.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "mount_handler.h"
+ #include "mount_helpers.h"
++#include "userdata_extents.h"
+ #include "util.h"
+ 
+ #include <android-base/file.h>
+@@ -60,6 +61,7 @@ using std::chrono_literals::operator""s;
+ namespace {
+ 
+ std::string config_android_dir;
++std::string config_userdata_apfs_dir = "android-data";
+ 
+ enum class ImageType {
+     UNKNOWN = 0,
+@@ -171,6 +173,7 @@ constexpr char kAndroidDirParam[] = "android_dir";
+ constexpr char kMountFirmwareParam[] = "mount_firmware";
+ constexpr char kMountSystemParam[] = "mount_system";
+ constexpr char kMountUserdataParam[] = "mount_userdata";
++constexpr char kUserdataApfsDirParam[] = "userdata_apfs_dir";
+ 
+ enum class MountFirmwareParam {
+     ALL_POSSIBLE_DIRS = 0,
+@@ -192,6 +195,7 @@ enum class MountUserdataParam {
+     IMAGES = 1,
+     BIND_MOUNT_DIR = 2,
+     TMPFS = 3,
++    APFS_EXTENTS = 4,
+ };
+ 
+ const std::unordered_map<std::string, MountFirmwareParam> kStringToMountFirmwareParamMap = {
+@@ -216,6 +220,7 @@ const std::unordered_map<std::string, MountUserdataParam> kStringToMountUserdata
+     {"imgs", MountUserdataParam::IMAGES},
+     {"bind_mount_dir", MountUserdataParam::BIND_MOUNT_DIR},
+     {"tmpfs", MountUserdataParam::TMPFS},
++    {"apfs_extents", MountUserdataParam::APFS_EXTENTS},
+ };
+ 
+ MountFirmwareParam param_mount_firmware = MountFirmwareParam::ALL_POSSIBLE_DIRS;
+@@ -298,6 +303,11 @@ void ParseConfig(void) {
+         }
+     }
+     fs_mgr_get_boot_config(kAndroidDirParam, &config_android_dir);
++    // fs_mgr_get_boot_config() clears its output when the key is absent,
++    // so only a given, non-empty value replaces the default.
++    if (std::string dir; fs_mgr_get_boot_config(kUserdataApfsDirParam, &dir) && !dir.empty()) {
++        config_userdata_apfs_dir = dir;
++    }
+ 
+     ret = fs_mgr_get_boot_config(kMountFirmwareParam, &tmp);
+     if (ret) {
+@@ -956,6 +966,51 @@ void OnPostBlockDevices(bool is_recovery_mode) {
+         }
+     }
+ 
++    if (!is_recovery_mode && param_mount_userdata == MountUserdataParam::APFS_EXTENTS) {
++        // /data on an ext4 image inside an APFS volume, mapped through
++        // dm-linear (userdata_extents.cpp); APFS itself is never written.
++        // Anything unexpected falls back to tmpfs, as with mount_userdata=tmpfs.
++        std::string apfs_dev, data_dev, why = "no APFS block device";
++        if (block_device_for_android_dir && block_device_for_android_dir->fs_type == "apfs") {
++            apfs_dev = block_device_for_android_dir->devpath;
++        } else {
++            for (const auto& [path, info] : *block_devices) {
++                if (info->fs_type == "apfs") apfs_dev = path;
++            }
++        }
++        // dm cannot claim the APFS partition while APFS is mounted from it,
++        // so the table points into a loop device over the whole partition.
++        std::string loop_dev = apfs_dev.empty() ? "" : SetupLoopDevice(apfs_dev, true);
++        if (!apfs_dev.empty() && loop_dev.empty()) why = "no loop device over " + apfs_dev;
++        bool mapped = !loop_dev.empty() &&
++                      UserdataExtents::Map(apfs_dev, loop_dev, config_userdata_apfs_dir,
++                                           kTryMountTarget, &data_dev, &why);
++        if (!mapped && !loop_dev.empty()) LoopControl().Detach(loop_dev);
++        for (const auto& entry : fstab_userdata_on_tmpfs) {
++            if (mapped && entry.mount_point == "/data") {
++                FstabEntry data = {
++                    .blk_device = data_dev,
++                    .mount_point = "/data",
++                    .fs_type = "ext4",
++                    .flags = MS_NOATIME | MS_NOSUID | MS_NODEV,
++                };
++                data.fs_mgr_flags.check = true;
++                data.fs_mgr_flags.quota = true;
++                data.fs_mgr_flags.first_stage_mount = true;
++                fstab.push_back(std::move(data));
++            } else {
++                fstab.push_back(entry);
++            }
++        }
++        std::string status = mapped ? "ext4 " + data_dev : "tmpfs fallback: " + why;
++        if (mapped) {
++            LOG(INFO) << "userdata: " << status;
++        } else {
++            LOG(ERROR) << "userdata: " << status;
++        }
++        android::base::WriteStringToFile(status + "\n", "/dev/xd-userdata-status");
++    }
++
+     if (!is_recovery_mode && param_mount_userdata == MountUserdataParam::TMPFS) {
+         for (const auto& entry : fstab_userdata_on_tmpfs) {
+             fstab.push_back(std::move(entry));
+diff --git a/services/generic_init/userdata_extents.cpp b/services/generic_init/userdata_extents.cpp
+new file mode 100644
+index 0000000..3429e0f
+--- /dev/null
++++ b/services/generic_init/userdata_extents.cpp
+@@ -0,0 +1,281 @@
++/*
++ * SPDX-FileCopyrightText: The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++// androidboot.mount_userdata=apfs_extents: /data on an ext4 image file that
++// lives in an APFS volume, without ever writing APFS.
++//
++// The image is created (fully allocated) and formatted from the other OS.
++// At every boot the volume is mounted read-only, the image's physical
++// extents are read with FIEMAP and checked, and a device-mapper linear
++// device is built over exactly those ranges of the APFS block device. The
++// APFS volume is unmounted again; Linux only ever writes blocks the file
++// already owns, so APFS's metadata never changes. If any check fails, the
++// caller falls back to tmpfs.
++
++#include "userdata_extents.h"
++
++#include <android-base/file.h>
++#include <android-base/logging.h>
++#include <android-base/strings.h>
++#include <android-base/unique_fd.h>
++#include <fcntl.h>
++#include <libdm/dm.h>
++#include <linux/fiemap.h>
++#include <linux/fs.h>
++#include <sys/ioctl.h>
++#include <sys/mount.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cstring>
++#include <vector>
++
++namespace UserdataExtents {
++
++using android::base::ReadFileToString;
++using android::base::Trim;
++using android::base::unique_fd;
++using android::dm::DeviceMapper;
++using android::dm::DmTable;
++using android::dm::DmTargetLinear;
++
++namespace {
++
++constexpr uint64_t kBlock = 4096;
++constexpr uint64_t kMinImage = 64ull << 20;
++constexpr int kMaxVolumes = 20;
++
++struct Extent {
++    uint64_t logical, physical, length;
++};
++
++bool ParseUuid(const std::string& text, uint8_t out[16]) {
++    std::string hex;
++    for (char c : Trim(text)) {
++        if (c == '-') continue;
++        if (!isxdigit(static_cast<unsigned char>(c))) return false;
++        hex += c;
++    }
++    if (hex.size() != 32) return false;
++    for (int i = 0; i < 16; i++) out[i] = std::stoi(hex.substr(2 * i, 2), nullptr, 16);
++    return true;
++}
++
++bool ReadExtents(int fd, uint64_t size, uint64_t dev_size, std::vector<Extent>* out,
++                 std::string* why) {
++    constexpr unsigned kPer = 256;
++    std::vector<uint8_t> buf(sizeof(struct fiemap) + kPer * sizeof(struct fiemap_extent));
++    auto* fm = reinterpret_cast<struct fiemap*>(buf.data());
++    uint64_t expect = 0;
++    bool last = false;
++    while (!last && expect < size) {
++        memset(fm, 0, sizeof(*fm));
++        fm->fm_start = expect;
++        fm->fm_length = size - expect;
++        fm->fm_flags = FIEMAP_FLAG_SYNC;
++        fm->fm_extent_count = kPer;
++        if (ioctl(fd, FS_IOC_FIEMAP, fm)) {
++            *why = std::string("FS_IOC_FIEMAP: ") + strerror(errno);
++            return false;
++        }
++        if (fm->fm_mapped_extents == 0) break;
++        for (unsigned i = 0; i < fm->fm_mapped_extents; i++) {
++            const auto& x = fm->fm_extents[i];
++            if (x.fe_flags & ~(FIEMAP_EXTENT_LAST | FIEMAP_EXTENT_MERGED)) {
++                *why = "extent flags " + std::to_string(x.fe_flags);
++                return false;
++            }
++            if (x.fe_logical != expect) {
++                *why = "hole at " + std::to_string(expect);
++                return false;
++            }
++            if ((x.fe_logical | x.fe_physical | x.fe_length) % kBlock || x.fe_length == 0 ||
++                x.fe_physical == 0) {
++                *why = "unaligned or empty extent at " + std::to_string(x.fe_logical);
++                return false;
++            }
++            if (x.fe_physical + x.fe_length > dev_size || x.fe_physical + x.fe_length < x.fe_physical) {
++                *why = "extent past the end of the device at " + std::to_string(x.fe_logical);
++                return false;
++            }
++            if (!out->empty() && out->back().logical + out->back().length == x.fe_logical &&
++                out->back().physical + out->back().length == x.fe_physical) {
++                out->back().length += x.fe_length;
++            } else {
++                out->push_back({x.fe_logical, x.fe_physical, x.fe_length});
++            }
++            expect = x.fe_logical + x.fe_length;
++            if (x.fe_flags & FIEMAP_EXTENT_LAST) last = true;
++        }
++    }
++    if (expect != size || !last) {
++        *why = "extents cover " + std::to_string(expect) + " of " + std::to_string(size) + " bytes";
++        return false;
++    }
++    std::vector<Extent> s = *out;
++    std::sort(s.begin(), s.end(), [](const Extent& a, const Extent& b) { return a.physical < b.physical; });
++    for (size_t i = 1; i < s.size(); i++) {
++        if (s[i - 1].physical + s[i - 1].length > s[i].physical) {
++            *why = "extents overlap on disk";
++            return false;
++        }
++    }
++    return true;
++}
++
++// Everything that needs the APFS volume mounted. Returns the extents of the
++// image and the expected ext4 UUID.
++bool InspectVolume(const std::string& dir, uint64_t dev_size, std::vector<Extent>* extents,
++                   uint8_t uuid[16], std::string* why) {
++    std::string text;
++    if (!ReadFileToString(dir + "/userdata.uuid", &text) || !ParseUuid(text, uuid)) {
++        *why = "no valid userdata.uuid";
++        return false;
++    }
++    std::string img = dir + "/userdata.img";
++    unique_fd fd(TEMP_FAILURE_RETRY(open(img.c_str(), O_RDONLY | O_CLOEXEC)));
++    if (fd < 0) {
++        *why = "cannot open userdata.img";
++        return false;
++    }
++    struct stat st;
++    if (fstat(fd.get(), &st) || !S_ISREG(st.st_mode)) {
++        *why = "userdata.img is not a regular file";
++        return false;
++    }
++    uint64_t size = st.st_size;
++    if (size % kBlock || size < kMinImage) {
++        *why = "userdata.img size " + std::to_string(size);
++        return false;
++    }
++    if (static_cast<uint64_t>(st.st_blocks) * 512 < size) {
++        *why = "userdata.img is not fully allocated";
++        return false;
++    }
++#ifdef STATX_ATTR_COMPRESSED
++    struct statx sx;
++    if (statx(fd.get(), "", AT_EMPTY_PATH, STATX_BASIC_STATS, &sx) == 0 &&
++        (sx.stx_attributes_mask & STATX_ATTR_COMPRESSED) &&
++        (sx.stx_attributes & STATX_ATTR_COMPRESSED)) {
++        *why = "userdata.img is compressed";
++        return false;
++    }
++#endif
++    return ReadExtents(fd.get(), size, dev_size, extents, why);
++}
++
++bool CheckExt4(const std::string& dev, const uint8_t uuid[16], std::string* why) {
++    unique_fd fd(TEMP_FAILURE_RETRY(open(dev.c_str(), O_RDONLY | O_CLOEXEC)));
++    uint8_t sb[1024];
++    if (fd < 0 || TEMP_FAILURE_RETRY(pread(fd.get(), sb, sizeof(sb), 1024)) != sizeof(sb)) {
++        *why = "cannot read the superblock";
++        return false;
++    }
++    if ((sb[0x38] | sb[0x39] << 8) != 0xef53) {
++        *why = "no ext4 superblock";
++        return false;
++    }
++    if (memcmp(sb + 0x68, uuid, 16)) {
++        *why = "ext4 UUID is not the one in userdata.uuid";
++        return false;
++    }
++    return true;
++}
++
++}  // namespace
++
++static uint64_t DeviceSize(const std::string& dev) {
++    uint64_t size = 0;
++    unique_fd fd(TEMP_FAILURE_RETRY(open(dev.c_str(), O_RDONLY | O_CLOEXEC)));
++    if (fd < 0 || ioctl(fd.get(), BLKGETSIZE64, &size)) return 0;
++    return size;
++}
++
++bool Map(const std::string& apfs_dev, const std::string& table_dev, const std::string& dir_name,
++         const std::string& try_target, std::string* data_dev, std::string* why) {
++    uint64_t dev_size = DeviceSize(apfs_dev);
++    if (dev_size == 0 || DeviceSize(table_dev) != dev_size) {
++        *why = "cannot get the size of " + apfs_dev + ", or " + table_dev + " differs";
++        return false;
++    }
++
++    // Find the volume and read the image's extents, read-only.
++    std::vector<Extent> extents;
++    uint8_t uuid[16];
++    bool found = false;
++    for (int vol = 0; vol < kMaxVolumes && !found; vol++) {
++        std::string opts = "vol=" + std::to_string(vol);
++        if (mount(apfs_dev.c_str(), try_target.c_str(), "apfs",
++                  MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC, opts.c_str())) {
++            if (errno == ENODEV) break;
++            continue;
++        }
++        std::string dir = try_target + "/" + dir_name;
++        if (access((dir + "/userdata.img").c_str(), F_OK) == 0) {
++            found = true;
++            LOG(INFO) << "userdata image in APFS volume " << vol;
++            if (!InspectVolume(dir, dev_size, &extents, uuid, why)) extents.clear();
++        }
++        if (umount(try_target.c_str())) {
++            PLOG(ERROR) << "Failed to umount " << try_target;
++            *why = "cannot unmount the APFS volume";
++            return false;
++        }
++    }
++    if (!found) {
++        *why = "no APFS volume with " + dir_name + "/userdata.img";
++        return false;
++    }
++    if (extents.empty()) return false;
++
++    // dm-linear over exactly those ranges.
++    DmTable table;
++    for (const auto& e : extents) {
++        table.AddTarget(std::make_unique<DmTargetLinear>(e.logical / 512, e.length / 512, table_dev,
++                                                         e.physical / 512));
++    }
++    auto& dm = DeviceMapper::Instance();
++    if (!dm.CreateDevice(kDmName, table)) {
++        *why = "cannot create the dm device";
++        return false;
++    }
++    dev_t dev;
++    if (!dm.GetDeviceNumber(kDmName, &dev)) {
++        dm.DeleteDevice(kDmName);
++        *why = "cannot get the dm device's number";
++        return false;
++    }
++    // First-stage ueventd may be done; make our own node (second stage's
++    // ueventd adds /dev/block/dm-N and /dev/block/mapper/<name> later).
++    unlink(kDevNode);
++    if (mknod(kDevNode, S_IFBLK | 0600, dev)) {
++        dm.DeleteDevice(kDmName);
++        *why = std::string("mknod: ") + strerror(errno);
++        return false;
++    }
++    auto undo = [&](const std::string& reason) {
++        unlink(kDevNode);
++        dm.DeleteDevice(kDmName);
++        *why = reason;
++        return false;
++    };
++    if (!CheckExt4(kDevNode, uuid, why)) return undo(*why);
++    // A read-only trial mount without journal replay: if the kernel cannot
++    // mount it, fall back now rather than fail the boot in MountPartitions.
++    if (mount(kDevNode, try_target.c_str(), "ext4", MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC,
++              "noload")) {
++        return undo(std::string("trial mount: ") + strerror(errno));
++    }
++    umount(try_target.c_str());
++
++    LOG(INFO) << "userdata: " << extents.size() << " extent(s), "
++              << table.num_sectors() * 512 << " bytes, mapped as " << kDmName;
++    *data_dev = kDevNode;
++    return true;
++}
++
++}  // namespace UserdataExtents
+diff --git a/services/generic_init/userdata_extents.h b/services/generic_init/userdata_extents.h
+new file mode 100644
+index 0000000..fd8a979
+--- /dev/null
++++ b/services/generic_init/userdata_extents.h
+@@ -0,0 +1,25 @@
++/*
++ * SPDX-FileCopyrightText: The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#pragma once
++
++#include <string>
++
++namespace UserdataExtents {
++
++constexpr char kDmName[] = "xd-userdata";
++constexpr char kDevNode[] = "/dev/block/xd-userdata";
++
++// Finds <dir_name>/userdata.img in a volume of the APFS container on
++// apfs_dev (mounted read-only at try_target and unmounted again), checks it
++// and maps its extents through dm-linear into table_dev: a loop device over
++// all of apfs_dev, because dm cannot claim apfs_dev itself while APFS is
++// mounted from it (EBUSY). On success *data_dev is the block device holding
++// the ext4 file system; on failure nothing is left mapped and *why says what
++// failed.
++bool Map(const std::string& apfs_dev, const std::string& table_dev, const std::string& dir_name,
++         const std::string& try_target, std::string* data_dev, std::string* why);
++
++}  // namespace UserdataExtents
+-- 
+2.54.0 (Apple Git-157)
+

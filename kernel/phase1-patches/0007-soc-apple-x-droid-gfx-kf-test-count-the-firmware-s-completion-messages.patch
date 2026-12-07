@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 12:44:21 +0100
+Subject: [PATCH] soc: apple: x-droid gfx-kf test: count the firmware's
+ completion messages
+
+The GPU firmware sends 0x0042000000000000 on the init endpoint after every
+completed command: with the self-test's cube that is 120 messages a second.
+Logged one by one at info level they kept the 115200-baud serial console
+busy all the time and starved userspace. Count them (reported with the
+cube's status line every minute) and log other messages rate-limited.
+
+Also clear the cube's background to white instead of near-black, so the
+whole panel, the area beside the notch included, is easy to check.
+
+Test code for x-droid's GPU bring-up, not for upstream.
+---
+ drivers/soc/apple/xdroid-gfx-kf-core.c | 25 ++++++++++++++++++++-----
+ 1 file changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/soc/apple/xdroid-gfx-kf-core.c b/drivers/soc/apple/xdroid-gfx-kf-core.c
+index c476b83..18a6407 100644
+--- a/drivers/soc/apple/xdroid-gfx-kf-core.c
++++ b/drivers/soc/apple/xdroid-gfx-kf-core.c
+@@ -118,6 +118,8 @@
+ /* GPU endpoints of the A10 firmware (pvr_apple.c) */
+ #define EP_AGX_INIT		0x20
+ #define EP_AGX_DOORBELL		0x21
++/* what the firmware sends on EP_AGX_INIT after each completed command */
++#define MSG_AGX_DONE		0x0042000000000000ULL
+ 
+ #define WINDOW_SIZE		SZ_1M
+ #define FW_RUNTIME		0x8f000	/* image + firmware runtime data */
+@@ -155,6 +157,7 @@ struct gfx_kf {
+ 	struct dentry *dbg;
+ 	struct gfx_target target;	/* self-test */
+ 	struct task_struct *cube;
++	atomic_t done_msgs;		/* MSG_AGX_DONE received */
+ };
+ 
+ static void gfx_kf_dump(struct gfx_kf *kf, const char *when)
+@@ -198,7 +201,16 @@ static void gfx_kf_recv_message(void *cookie, u8 endpoint, u64 message)
+ {
+ 	struct gfx_kf *kf = cookie;
+ 
+-	dev_info(kf->dev, "gfx-kf: endpoint %#x message %#018llx\n", endpoint, message);
++	/*
++	 * One per completed command: two per animation frame, 120 a second.
++	 * Logged one by one they saturated the 115200-baud serial console and
++	 * starved userspace; count them instead.
++	 */
++	if (endpoint == EP_AGX_INIT && message == MSG_AGX_DONE) {
++		atomic_inc(&kf->done_msgs);
++		return;
++	}
++	dev_info_ratelimited(kf->dev, "gfx-kf: endpoint %#x message %#018llx\n", endpoint, message);
+ }
+ 
+ static void gfx_kf_crashed(void *cookie, const void *crashlog, size_t size)
+@@ -573,8 +585,10 @@ static int gfx_kf_cube_thread(void *data)
+ 		WRITE_ONCE(*(u32 *)(kf->heap + GFX_EVENT_IDX),
+ 			   READ_ONCE(*(u32 *)(kf->heap + GFX_EVENT_IDX + 0x20)));
+ 		if (k % 3600 == 0) {
+-			dev_info(kf->dev, "gfx-kf: cube frame %u, %lld frames/s (last: tiler %lld us, 3D %lld us)\n",
+-				 k, 3600LL * USEC_PER_SEC / ktime_us_delta(ktime_get(), mark), ta_us, d3_us);
++			dev_info(kf->dev, "gfx-kf: cube frame %u, %lld frames/s (last: tiler %lld us, 3D %lld us), "
++				 "%d completion messages\n", k,
++				 3600LL * USEC_PER_SEC / ktime_us_delta(ktime_get(), mark), ta_us, d3_us,
++				 atomic_read(&kf->done_msgs));
+ 			mark = ktime_get();
+ 		}
+ 		next = ktime_add_us(next, 16667);
+@@ -604,8 +618,9 @@ static int gfx_kf_selftest(struct gfx_kf *kf)
+ {
+ 	const u32 rgba[4] = { gfx_f32_ratio(6, 10), gfx_f32_ratio(2, 10),
+ 			      gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
+-	const u32 cube_rgba[4] = { gfx_f32_ratio(1, 10), gfx_f32_ratio(1, 10),
+-				   gfx_f32_ratio(15, 100), gfx_f32_ratio(1, 1) };
++	/* white: the panel's edges and the area beside the notch are easy to check */
++	const u32 cube_rgba[4] = { gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1),
++				   gfx_f32_ratio(1, 1), gfx_f32_ratio(1, 1) };
+ 	const u32 want = 0xe66337ff;
+ 	struct gfx_target t;
+ 	u32 mvp[16];
+-- 
+2.54.0 (Apple Git-157)
+

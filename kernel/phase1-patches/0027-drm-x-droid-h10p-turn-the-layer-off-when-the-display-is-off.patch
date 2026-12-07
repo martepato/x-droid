@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 17:55:45 +0100
+Subject: [PATCH] drm: x-droid: h10p: turn the layer off when the display is
+ off
+
+Disabling the CRTC (Android's screen off, fbdev blank) used to put
+iBoot's surface back, cleared to black: the pipe kept reading 11 MB per
+frame (about 650 MB/s at 60 Hz) to show black. It now turns the layer off
+the way iOS's GenPipe programs a layer that has no surface in a swap (fw
+0xfffffff005c6c8f8): its control word (disp0 + 0x50004) committed as 0.
+Every commit writes iBoot's control word (read at probe, 0x80000001)
+together with format, stride and base, so the next buffer turns the layer
+back on.
+
+The panel, its supplies and the DSI link stay on: iOS switches the panel
+off by cutting its supplies, reset and DSI PHY (AppleSummitLCD's
+_lcdEnable), which only iBoot sets up again, and never sends the DCS
+sleep commands, so nothing here guesses at them.
+
+At shutdown and removal (and so before a kexec) the layer goes back to
+iBoot's surface, cleared to black, in iBoot's format, so the next kernel
+adopts the pipe as iBoot left it.
+
+Bring-up code for x-droid, not for upstream.
+---
+ drivers/gpu/drm/h10p/h10p_drv.c | 55 ++++++++++++++++++++++++++++-----
+ 1 file changed, 47 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
+index 279037e39..003a08a08 100644
+--- a/drivers/gpu/drm/h10p/h10p_drv.c
++++ b/drivers/gpu/drm/h10p/h10p_drv.c
+@@ -49,8 +49,16 @@
+  * CPU drawing (fbdev, DIRTYFB) reaches the display the same way. Buffers
+  * imported from other drivers stay write-combined.
+  *
+- * Disabling the CRTC scans out iBoot's surface again, cleared to black, in
+- * iBoot's format: the layer and the link are never switched off.
++ * Disabling the CRTC (Android's screen off) turns the layer off: its control
++ * word (+0x04) committed as 0, which is how iOS's GenPipe programs a layer
++ * that has no surface in a swap (fw 0xfffffff005c6c8f8). The pipe then
++ * stops reading the scanout buffer (about 650 MB/s at 60 Hz). Enabling it
++ * commits iBoot's control word again with the next buffer. The panel, its
++ * supplies and the DSI link stay on: iOS switches the panel off by cutting
++ * its supplies, reset and DSI PHY (AppleSummitLCD), which only iBoot sets up
++ * again; it never uses the DCS sleep commands. At shutdown (and so before
++ * a kexec) the layer goes back to iBoot's surface, cleared to black, in
++ * iBoot's format, so the next kernel adopts the pipe as iBoot left it.
+  *
+  * The display DART is not used: iBoot leaves it in bypass and buffers are
+  * plain DMA allocations inside the pipe's 32-bit window above DRAM's base
+@@ -147,6 +155,8 @@ struct h10p {
+ 	u32 boot_base;
+ 	u32 boot_stride;
+ 	u32 boot_format;
++	u32 layer_ctrl;		/* iBoot's layer control word, restored on enable */
++	bool layer_off;
+ 	u32 width;
+ 	u32 height;
+ 	u32 saved_enable;
+@@ -293,6 +303,7 @@ static u32 h10p_commit(struct h10p *h, u32 format, u32 base, u32 stride,
+ 		armed = true;
+ 
+ 	spin_lock_irqsave(&h->drm.event_lock, flags);
++	writel(h->layer_ctrl, h->regs + H10P_LAYER_CTRL);
+ 	writel(format, h->regs + H10P_LAYER_FORMAT);
+ 	writel(stride, h->regs + H10P_LAYER_STRIDE);
+ 	writel(base, h->regs + H10P_LAYER_BASE);
+@@ -312,27 +323,52 @@ static u32 h10p_commit(struct h10p *h, u32 format, u32 base, u32 stride,
+ 
+ 	h->cur_base = base;
+ 	h->cur_format = format;
++	h->layer_off = false;
+ 	return tag;
+ }
+ 
++static void h10p_wait_tag(struct h10p *h, const char *what, u32 tag)
++{
++	u32 done;
++
++	if (readl_poll_timeout(h->regs + H10P_SWAP_DONE, done, ((done >> 8) & 0xf) == tag,
++			       1000, H10P_COMMIT_WAIT_US))
++		dev_warn(h->drm.dev, "%s swap %u not reported\n", what, tag);
++}
++
++/* Turn the layer off, as iOS's GenPipe does for a swap without a surface. */
++static void h10p_layer_off(struct h10p *h)
++{
++	unsigned long flags;
++	u32 tag;
++
++	if (h->layer_off)
++		return;
++	spin_lock_irqsave(&h->drm.event_lock, flags);
++	writel(0, h->regs + H10P_LAYER_CTRL);
++	tag = h->tag = (h->tag + 1) & 0xf;
++	writel(H10P_SWAP_GO | tag << 8, h->regs + H10P_SWAP_COMMIT);
++	spin_unlock_irqrestore(&h->drm.event_lock, flags);
++	h10p_wait_tag(h, "layer off", tag);
++	h->layer_off = true;
++}
++
+ /* Show iBoot's surface again, cleared to black, in iBoot's format. */
+ static void h10p_park(struct h10p *h)
+ {
+-	u32 tag, done;
++	u32 tag;
+ 
+ 	if (!h->boot_black) {
+ 		memset_io(h->boot_va, 0, h->boot_size);
+ 		wmb();	/* publish the write-combined stores before the swap */
+ 		h->boot_black = true;
+ 	}
+-	if (h->cur_base == h->boot_base && h->cur_format == h->boot_format &&
++	if (!h->layer_off && h->cur_base == h->boot_base && h->cur_format == h->boot_format &&
+ 	    readl(h->regs + H10P_LAYER_BASE) == h->boot_base)
+ 		return;
+ 
+ 	tag = h10p_commit(h, h->boot_format, h->boot_base, h->boot_stride, NULL);
+-	if (readl_poll_timeout(h->regs + H10P_SWAP_DONE, done, ((done >> 8) & 0xf) == tag,
+-			       1000, H10P_COMMIT_WAIT_US))
+-		dev_warn(h->drm.dev, "park swap %u not reported\n", tag);
++	h10p_wait_tag(h, "park", tag);
+ }
+ 
+ static int h10p_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
+@@ -470,7 +506,7 @@ static void h10p_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_co
+ 
+ 	drm_crtc_vblank_off(crtc);
+ 	h->next_dirty = false;
+-	h10p_park(h);
++	h10p_layer_off(h);
+ 
+ 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+ 	if (crtc->state->event && !crtc->state->active) {
+@@ -712,6 +748,7 @@ static int h10p_adopt(struct h10p *h)
+ 	h->cur_format = h->boot_format;
+ 	h->tag = h10p_done_tag(h);
+ 	h->saved_enable = readl(h->regs + H10P_IRQ_ENABLE);
++	h->layer_ctrl = readl(h->regs + H10P_LAYER_CTRL);
+ 	h->boot_va = devm_ioremap_wc(dev, surface, h->boot_size);
+ 	if (!h->boot_va)
+ 		return -ENOMEM;
+@@ -898,6 +935,7 @@ static void h10p_remove(struct platform_device *pdev)
+ 
+ 	drm_dev_unplug(&h->drm);
+ 	drm_atomic_helper_shutdown(&h->drm);
++	h10p_park(h);
+ 	timer_delete_sync(&h->flip_timer);
+ 	writel(h->saved_enable, h->regs + H10P_IRQ_ENABLE);
+ }
+@@ -908,6 +946,7 @@ static void h10p_shutdown(struct platform_device *pdev)
+ 	struct h10p *h = platform_get_drvdata(pdev);
+ 
+ 	drm_atomic_helper_shutdown(&h->drm);
++	h10p_park(h);
+ 	writel(h->saved_enable, h->regs + H10P_IRQ_ENABLE);
+ }
+ 

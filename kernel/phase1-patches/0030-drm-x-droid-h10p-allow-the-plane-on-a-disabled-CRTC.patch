@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 23:06:01 +0100
+Subject: [PATCH] drm: x-droid: h10p: allow the plane on a disabled CRTC
+
+drm_hwcomposer turns the display off (Android's screen off) with a
+commit that sets ACTIVE 0, clears the CRTC's mode and detaches the
+connector, but leaves the plane bound to the CRTC with its framebuffer.
+drm_atomic_helper_check_plane_state() rejected that ("Cannot update plane
+of a disabled CRTC", -EINVAL): SurfaceFlinger's setPowerMode(Off) failed
+and the layer stayed on. Allow it (the plane is then invisible), and do
+not require the primary plane on an enabled CRTC that is inactive.
+---
+ drivers/gpu/drm/h10p/h10p_drv.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
+index 4dcff76b7..5d0030130 100644
+--- a/drivers/gpu/drm/h10p/h10p_drv.c
++++ b/drivers/gpu/drm/h10p/h10p_drv.c
+@@ -396,8 +396,13 @@ static int h10p_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_co
+ 
+ 	if (new_state->crtc)
+ 		crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
++	/*
++	 * A plane may stay attached to a disabled CRTC: drm_hwcomposer turns
++	 * the display off (Android's screen off) with ACTIVE 0 and no mode on
++	 * the CRTC only, leaving the plane as it was. It is then invisible.
++	 */
+ 	ret = drm_atomic_helper_check_plane_state(new_state, crtc_state, DRM_PLANE_NO_SCALING,
+-						  DRM_PLANE_NO_SCALING, false, false);
++						  DRM_PLANE_NO_SCALING, false, true);
+ 	if (ret || !new_state->visible)
+ 		return ret;
+ 
+@@ -492,6 +497,9 @@ static int h10p_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commi
+ 		return 0;
+ 	if (crtc_state->mode.hdisplay != h->width || crtc_state->mode.vdisplay != h->height)
+ 		return -EINVAL;
++	/* Enabled but inactive (DPMS off): the layer is off, no plane needed. */
++	if (!crtc_state->active)
++		return 0;
+ 
+ 	return drm_atomic_helper_check_crtc_primary_plane(crtc_state);
+ }
+-- 
+2.54.0 (Apple Git-157)
+

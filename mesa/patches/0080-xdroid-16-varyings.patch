@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 21:38:57 +0100
+Subject: [PATCH] xdroid: 16 varyings
+
+OpenGL ES 3.0 asks for 15 varying vectors; the driver took 8. Sixteen
+vec4 make vertex slots up to 4 + 64 + a point size and fragment slots
+up to w, z, 64 and the sprite's two, past the 6-bit slot fields the
+varying instructions had. Apple's compiler, on pipelines with 6 to 20
+vec4 varyings, shows the rest of both encodings and one instruction
+more:
+
+- The vertex output's byte 3 holds the register's bits 7:6 and the
+  slot's bit 6 (01 81 40 82: the position from r80; 01 81 40 84: slot
+  64). The varying read's long form does the same in byte 7 (51 62 01 80
+  00 00 00 04: r38 from slot 65); Apple takes the long form for these
+  even without flags. Both instructions can now use r32 and up, so the
+  allocator no longer keeps all outputs in r0-r31 (16 vec4 did not fit).
+- Past 32 output slots Apple stores the outputs in slot order with
+  08 00 before the first store to slot 32 and to 64. The compiler now
+  sorts the trailing stores by slot and puts the same 08 00 there.
+
+The driver takes 16 varyings (17 vertex outputs, 16 fragment inputs);
+the varying table, three copies of up to 20 words, gets a 0x180-byte
+block per draw. The pass budget now counts vertex output words, not
+vertices, so a pass of 69-word vertices stays inside the tiler's
+parameter memory.
+
+b2b32 (a bool in a struct varying) is a select of ~0 and 0.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.h |  4 +-
+ src/gallium/drivers/xdroid/xd_draw.c    | 25 +++++++-----
+ src/gallium/drivers/xdroid/xd_gl.h      |  2 +-
+ src/gallium/drivers/xdroid/xd_screen.c  |  9 +++--
+ src/xdroid/compiler/xd_compiler.h       |  2 +
+ src/xdroid/compiler/xd_isel.c           | 54 ++++++++++++++++++++++++-
+ src/xdroid/compiler/xd_opt.c            |  2 +-
+ src/xdroid/compiler/xd_pack.c           | 27 +++++++++----
+ src/xdroid/compiler/xd_print.c          |  2 +-
+ src/xdroid/compiler/xd_ra.c             |  2 +
+ 10 files changed, 102 insertions(+), 27 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index 0cb585c..c2eaabe 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -16,7 +16,7 @@
+ #define XD_CB0_MAX     4096 /* a stage's uniforms (GLES 2: 128 vec4 vertex, 16 fragment) */
+ #define XD_ULOAD_WORDS 32  /* one uniform load (count 32 = 0) */
+ #define XD_RENAME_COPY_MAX (8 << 20) /* larger buffers rewritten mid-pass end the pass */
+-#define XD_MAX_VARYINGS 8  /* the varying table: 3 copies of 3 + 8 words (xd_draw.c USC_PER_DRAW) */
++#define XD_MAX_VARYINGS 16 /* the varying table: 3 copies of 4 + 16 words (xd_draw.c USC_PER_DRAW) */
+ 
+ struct xd_cb {
+    uint8_t data[XD_CB0_MAX];
+@@ -74,7 +74,7 @@ struct xd_context {
+    bool clear;
+    uint32_t clear_rgba[4];
+    struct util_dynarray draws;      /* struct xd_draw */
+-   unsigned pass_vertices;          /* the recorded draws' vertices (XD_PASS_VERTICES) */
++   uint64_t pass_vertices;          /* the recorded draws' vertex output words (XD_PASS_WORDS) */
+    struct util_dynarray pass_bufs;  /* struct pipe_resource *: buffers the draws read */
+    struct util_dynarray pass_writes; /* struct pipe_resource *: buffers they write
+                                       * (transform feedback), also in pass_bufs */
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index aba2a22..23133ca 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -136,9 +136,10 @@ struct xd_draw {
+ };
+ 
+ /* iOS's sampler for the lab's textures (nearest, clamp) */
+-/* vertices per render pass (xd_draw_vbo): at about 64 bytes of parameter
+- * memory each with their tile lists, well inside the tiler's 48 MiB */
+-#define XD_PASS_VERTICES (256 * 1024)
++/* vertex output words per render pass (xd_draw_vbo; a vertex counts at
++ * least 16, the 64 bytes of parameter memory the budget was set for with
++ * their tile lists): 256 Ki such vertices, well inside the tiler's 48 MiB */
++#define XD_PASS_WORDS (256 * 1024 * 16)
+ 
+ #define XD_SAMPLER_NEAREST_CLAMP 0x00c00780000e0000ull
+ 
+@@ -961,14 +962,17 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+     * lists; past it the tiler stalls (the render job sets up no partial
+     * renders): Skia's longpathdash GM, 1025 draws and 4.7 million vertices
+     * in one pass, hung the GPU. A pass ends before a draw would take it past
+-    * XD_PASS_VERTICES; the next one loads the target, depth and stencil.
++    * XD_PASS_WORDS of vertex outputs (position, the varyings, a point
++    * size: 16 vec4 varyings make a vertex 69 words); the next one loads the
++    * target, depth and stencil.
+     */
+-   unsigned nverts = 0;
++   uint64_t nwords = 0;
+    for (unsigned i = 0; i < num_draws; ++i)
+-      nverts += draws[i].count;
+-   if (ctx->draws.size && ctx->pass_vertices + nverts > XD_PASS_VERTICES)
++      nwords += draws[i].count;
++   nwords *= MAX2(16, 5 + (ctx->fs ? ctx->fs->nvary : 0));
++   if (ctx->draws.size && ctx->pass_vertices + nwords > XD_PASS_WORDS)
+       xd_draw_flush(ctx);
+-   ctx->pass_vertices += nverts;
++   ctx->pass_vertices += nwords;
+    /*
+     * The primitive (Rogue's VDM topology in the index list, bits 8-11, and
+     * ISPA's object type, bits 28-31, as Mesa's PowerVR driver sets them:
+@@ -1397,8 +1401,8 @@ put64(uint8_t *p, uint64_t v)
+    memcpy(p, &v, 8);
+ }
+ 
+-#define USC_PER_DRAW   0x140 /* vertex state program, fragment state program, varying block
+-                               * (3 copies of up to 1 + w + z + 8 words) */
++#define USC_PER_DRAW   0x180 /* vertex state program, fragment state program, varying block
++                               * (3 copies of up to 1 + w + z + 16 + sprite words) */
+ #define PPP_PER_DRAW   0x800 /* PPP chunks (0x100), vertex (0x100) and fragment (0x200) constants,
+                               * texture states (0x500, 24 bytes each) and samplers (0x680,
+                               * 8 bytes each) */
+@@ -1678,6 +1682,7 @@ xd_draw_flush(struct xd_context *ctx)
+        * entries (iOS's 2 with one varying; a fixed 2 fails with eight) */
+       const bool table = nv || dr->fs->pntc || dr->fs->frag_z || dr->fs->reads_w;
+       unsigned vt_words = table ? put_varying_table(u + 0x80, dr->fs) : 0;
++      assert(0x80 + 3 * 4 * vt_words <= USC_PER_DRAW);
+       uint32_t vt = varying + (dr->flat_last ? 2 * 4 * vt_words : 0);
+       if (xd_trace() && nv) {
+          fprintf(stderr, "xdroid: varying table at %#x (copy at %#x), %u words, counts %#x:",
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+index 1120555..c2e800b 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.h
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -12,7 +12,7 @@
+ 
+ struct nir_shader;
+ 
+-#define XD_GL_MAX_VARYINGS 8
++#define XD_GL_MAX_VARYINGS 16
+ /* constant buffers per stage: 0 the default uniform block, 1-12 uniform
+  * buffers (OpenGL ES 3.0's minimum of 12 blocks per stage) */
+ #define XD_MAX_UBOS 13
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index b2cb4db..565cbd9 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -381,7 +381,10 @@ xd_init_caps(struct xd_screen *screen)
+    /* core Mesa's buffer for current vertex attributes (glVertexAttrib*,
+     * vbo_exec): 0 mapped an empty buffer (dEQP's state reset asserted) */
+    caps->gl_begin_end_buffer_size = 512 * 1024;
+-   caps->max_varyings = 8;
++   /* 16 vec4: vertex slots up to 4 + 64 + a point size, fragment slots up
++    * to w, z, 64 and the sprite's 2, inside the varying instructions' 7-bit
++    * slots and the varying table's 7-bit fields */
++   caps->max_varyings = XD_MAX_VARYINGS;
+    caps->accelerated = 1;
+    caps->uma = true;
+    caps->max_line_width = 1;
+@@ -429,8 +432,8 @@ xd_init_caps(struct xd_screen *screen)
+       g->max_instructions = g->max_alu_instructions = 16384;
+       g->max_tex_instructions = g->max_tex_indirections = st ? 16384 : 0;
+       g->max_control_flow_depth = 32;
+-      g->max_inputs = st ? 8 : 16;
+-      g->max_outputs = st ? 1 : 9;
++      g->max_inputs = st ? XD_MAX_VARYINGS : 16;
++      g->max_outputs = st ? 1 : 1 + XD_MAX_VARYINGS;
+       g->max_const_buffer0_size = 4096;
+       g->max_const_buffers = XD_MAX_UBOS;   /* the uniforms and 12 uniform buffers */
+       g->indirect_const_addr = true;        /* indexed uniforms come from memory (xd_gl.c) */
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index cbc6a80..21e98dd 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -82,6 +82,8 @@ enum xd_op {
+    /* graphics I/O (docs/G10-ISA.md "Graphics I/O") */
+    XD_OP_PRELOAD,  /* dst arrives in its (fixed) register: vertex_id r5 (no code) */
+    XD_OP_ST_VAR,   /* vertex output: src[0] (32-bit) to slot; last */
++   XD_OP_ST_VAR_FENCE, /* 08 00, before the first output to slot 32 and to 64
++                        * (Apple's, between the outputs sorted by slot) */
+    XD_OP_LD_VAR,   /* varying slots slot..slot+count-1 -> dst (32- or 16-bit
+                     * components: format); mode 0 perspective (51), 1 linear
+                     * (11, z), 2 flat (91); tt = centroid 02 / sample 01 */
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 7978137..e267017 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -635,9 +635,11 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+       return;
+    }
+    case nir_op_b2f32:
+-   case nir_op_b2i32: {
++   case nir_op_b2i32:
++   case nir_op_b2b32: { /* a 32-bit boolean: 0 or ~0 (a bool in a struct varying) */
+       bool f = alu->op == nir_op_b2f32;
+-      struct val one = {.kind = VAL_CONST, .bits = 32, .value = f ? 0x3f800000 : 1,
++      struct val one = {.kind = VAL_CONST, .bits = 32,
++                        .value = f ? 0x3f800000 : alu->op == nir_op_b2b32 ? 0xffffffff : 1,
+                         .moved = -1};
+       struct val zero = {.kind = VAL_CONST, .bits = 32, .value = 0, .moved = -1};
+       set_ssa(c, def, emit_select(c, srcv, &one, &zero, 32, user));
+@@ -2249,6 +2251,54 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+       if (last)
+          last->last = true;
+    }
++   if (c.stage == MESA_SHADER_VERTEX && !c.failed) {
++      /* past 32 output slots, Apple's programs store the outputs in slot
++       * order and put 08 00 before the first store to slot 32 and to 64
++       * (its compiler's output for 8 to 20 vec4 varyings, 2026-11-27). The
++       * stores are the program's last instructions (outputs lowered to
++       * temporaries): sorted, they move after the rest, before allocation */
++      struct xd_ins *ins = util_dynarray_begin(&s->ins);
++      const unsigned n = util_dynarray_num_elements(&s->ins, struct xd_ins);
++      unsigned nst = 0, last_cf = 0, first_st = n;
++      bool past32 = false;
++      for (unsigned i = 0; i < n; ++i) {
++         if (ins[i].op == XD_OP_MASK || ins[i].op == XD_OP_JMP_ANY ||
++             ins[i].op == XD_OP_JMP_NONE || ins[i].op == XD_OP_LABEL)
++            last_cf = i + 1;
++         if (ins[i].op == XD_OP_ST_VAR) {
++            first_st = MIN2(first_st, i);
++            past32 |= ins[i].slot >= 32;
++            nst++;
++         }
++      }
++      if (past32 && first_st < last_cf) {
++         fail(&c, NULL, "vertex outputs past slot 31 inside control flow");
++      } else if (past32) {
++         struct xd_ins *st = malloc(nst * sizeof(*st));
++         unsigned j = 0, k = 0;
++         for (unsigned i = 0; i < n; ++i) {
++            if (ins[i].op == XD_OP_ST_VAR)
++               st[k++] = ins[i];
++            else
++               ins[j++] = ins[i];
++         }
++         for (unsigned a = 1; a < nst; ++a)        /* insertion sort by slot */
++            for (unsigned b = a; b > 0 && st[b - 1].slot > st[b].slot; --b) {
++               struct xd_ins t = st[b];
++               st[b] = st[b - 1];
++               st[b - 1] = t;
++            }
++         s->ins.size = j * sizeof(struct xd_ins);
++         for (unsigned a = 0; a < nst; ++a) {
++            if (a && st[a - 1].slot / 32 != st[a].slot / 32) {
++               struct xd_ins f = {.op = XD_OP_ST_VAR_FENCE};
++               util_dynarray_append(&s->ins, struct xd_ins, f);
++            }
++            util_dynarray_append(&s->ins, struct xd_ins, st[a]);
++         }
++         free(st);
++      }
++   }
+    if (c.stage == MESA_SHADER_VERTEX) {
+       /* bit 7 on the last output */
+       struct xd_ins *last = NULL;
+diff --git a/src/xdroid/compiler/xd_opt.c b/src/xdroid/compiler/xd_opt.c
+index f097215..87f988c 100644
+--- a/src/xdroid/compiler/xd_opt.c
++++ b/src/xdroid/compiler/xd_opt.c
+@@ -28,7 +28,7 @@ is_cf(const struct xd_ins *I)
+     * must not start before it */
+    return I->op == XD_OP_MASK || I->op == XD_OP_JMP_ANY || I->op == XD_OP_JMP_NONE ||
+           I->op == XD_OP_LABEL || I->op == XD_OP_WAIT_PIX || I->op == XD_OP_SAMPLE_MASK ||
+-          I->op == XD_OP_ST_TILE || I->op == XD_OP_LD_TILE;
++          I->op == XD_OP_ST_TILE || I->op == XD_OP_LD_TILE || I->op == XD_OP_ST_VAR_FENCE;
+ }
+ 
+ static bool
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index bb96019..724a1c3 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -251,11 +251,15 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+ 
+       case XD_OP_ST_VAR: {
+          /* 01 RR SS 80: the register (32-bit), slot | 0x40, bit 7 of byte 0
+-          * on the last output (Apple: 81 09 45 80) */
++          * on the last output (Apple: 81 09 45 80); byte 3: the register's
++          * bits 7:6 (bits 24-25) and the slot's bit 6 (bit 26), as Apple's
++          * 20 vec4 outputs: the position from r80 is 01 81 40 82, slot 64
++          * 01 81 40 84 */
+          xd_ref r = I->src[0];
+-         check(r.kind == XD_REF_REG && r.index < 64 && r.bits == 32 && I->slot < 64);
++         check(r.kind == XD_REF_REG && r.index < XD_NUM_HALVES && r.bits == 32 && I->slot < 128);
+          put(out, (I->last ? 0x81 : 0x01) | 0x100 | ((uint64_t)(r.index & 0x3f) << 10) |
+-                     ((uint64_t)(0x40 | I->slot) << 16) | (0x80ull << 24), 4);
++                     ((uint64_t)(0x40 | (I->slot & 0x3f)) << 16) | (0x80ull << 24) |
++                     ((uint64_t)(r.index >> 6) << 24) | ((uint64_t)(I->slot >> 6) << 26), 4);
+          break;
+       }
+ 
+@@ -267,7 +271,7 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+          /* the first read of a pipeline with varyings, and centroid or
+           * per-sample reads, in the long form: byte 6 = 10 (first) | 02
+           * centroid | 01 sample (Apple: 51 02 01 80 00 00 12 00) */
+-         check(I->dst.kind == XD_REF_REG && I->dst.index < 64 && I->slot < 64 &&
++         check(I->dst.kind == XD_REF_REG && I->dst.index < XD_NUM_HALVES && I->slot < 128 &&
+                I->count >= 1 && I->count <= 4);
+          static const uint8_t ops[] = {0x51, 0x11, 0x91};
+          /* a flat read (91) writes three 32-bit registers from its
+@@ -277,11 +281,16 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+          check(I->mode != 2 || I->dst.bits == 96);
+          uint64_t raw = ops[I->mode] | (I->format == 16 ? 0 : 0x200) |
+                         ((uint64_t)(dh & 0x3f) << 10) |
+-                        ((uint64_t)(((I->count & 3) << 6) | I->slot) << 16);
++                        ((uint64_t)(((I->count & 3) << 6) | (I->slot & 0x3f)) << 16);
+          unsigned flags = I->tt | (first_var && s->frag_vary && !samples ? 0x10 : 0);
+          first_var = false;
+-         if (flags) {
+-            raw |= (0x80ull << 24) | ((uint64_t)flags << 48);
++         /* registers from r32 and slots from 64: the long form, byte 7 =
++          * the destination's bits 7:6 (bits 56-57) and the slot's bit 6
++          * (bit 58), as Apple's 20 vec4 varyings: r72 from slot 1 is 51 42
++          * 01 80 00 00 10 02, r38 from slot 65 51 62 01 80 00 00 00 04 */
++         if (flags || I->slot >= 64 || dh >= 64) {
++            raw |= (0x80ull << 24) | ((uint64_t)flags << 48) | ((uint64_t)(dh >> 6) << 56) |
++                   ((uint64_t)(I->slot >> 6) << 58);
+             put(out, raw, 8);
+          } else {
+             put(out, raw, 4);
+@@ -612,6 +621,10 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+       case XD_OP_STOP:
+          put(out, 0x0108, 2);
+          break;
++
++      case XD_OP_ST_VAR_FENCE:
++         put(out, 0x0008, 2);
++         break;
+       }
+    }
+ 
+diff --git a/src/xdroid/compiler/xd_print.c b/src/xdroid/compiler/xd_print.c
+index 26226ea..4517ac3 100644
+--- a/src/xdroid/compiler/xd_print.c
++++ b/src/xdroid/compiler/xd_print.c
+@@ -15,7 +15,7 @@ static const char *const names[] = {
+    [XD_OP_BFEIL] = "bfeil",   [XD_OP_ASR] = "asr",         [XD_OP_CONVERT] = "convert",
+    [XD_OP_MOV] = "mov",       [XD_OP_MASK] = "mask",       [XD_OP_JMP_ANY] = "jmp_any",
+    [XD_OP_JMP_NONE] = "jmp_none", [XD_OP_LABEL] = "label",
+-   [XD_OP_PRELOAD] = "preload", [XD_OP_ST_VAR] = "st_var", [XD_OP_LD_VAR] = "ld_var",
++   [XD_OP_PRELOAD] = "preload", [XD_OP_ST_VAR] = "st_var", [XD_OP_ST_VAR_FENCE] = "st_var_fence", [XD_OP_LD_VAR] = "ld_var",
+    [XD_OP_WAIT_PIX] = "wait_pix", [XD_OP_ST_TILE] = "st_tile", [XD_OP_LD_TILE] = "ld_tile",
+    [XD_OP_SAMPLE_MASK] = "sample_mask", [XD_OP_TEX] = "tex", [XD_OP_IMAD] = "imad",
+    [XD_OP_GET_SR] = "get_sr", [XD_OP_LOAD] = "load",       [XD_OP_STORE] = "store",
+diff --git a/src/xdroid/compiler/xd_ra.c b/src/xdroid/compiler/xd_ra.c
+index 5324af7..5f97a6e 100644
+--- a/src/xdroid/compiler/xd_ra.c
++++ b/src/xdroid/compiler/xd_ra.c
+@@ -95,6 +95,8 @@ high_ok(const struct xd_ins *I)
+    case XD_OP_MOV:
+    case XD_OP_LOAD:
+    case XD_OP_STORE:
++   case XD_OP_ST_VAR:   /* their extension bits: register bits 7:6 */
++   case XD_OP_LD_VAR:
+       return true;
+    case XD_OP_IADD:
+       return !I->b_sext;
+-- 
+2.54.0 (Apple Git-157)
+

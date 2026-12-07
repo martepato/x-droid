@@ -1,0 +1,103 @@
+From 829bbd3d09baaeae2c04b3015729b76ef840d73e Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 19:02:11 +0100
+Subject: [PATCH] thermal: apple_t8015: x-droid: a trend step_wise can follow
+
+On the phone (the build with 0017, 2026-11-28) the averaged die zone
+crossed its 75 C trip within half a second of three busy CPU loops, but
+step_wise only alternated the CPU clusters between cooling states 1 and
+2, poll after poll, while the die climbed from 75 to 90 C in 7 s (the
+test stopped there). step_wise steps up on a rising trend and down on a
+falling one, and its trend is this poll's temperature against the last:
+the averaged readings still dip often enough to flip it.
+
+The driver now gives the trend: the average against the one five polls
+earlier (half a second while throttling), falling only on a clear drop
+of more than 1 C, rising on any rise above 0.25 C or while the die
+stays more than 3 C above the trip. step_wise then keeps throttling
+harder until the die is back near the trip, and backs off as it falls.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/thermal/apple_t8015_thermal.c | 43 ++++++++++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/thermal/apple_t8015_thermal.c b/drivers/thermal/apple_t8015_thermal.c
+index fe21619df..185bded1b 100644
+--- a/drivers/thermal/apple_t8015_thermal.c
++++ b/drivers/thermal/apple_t8015_thermal.c
+@@ -50,11 +50,15 @@ static const char *const t8015_labels[T8015_SENSORS + 1] = {
+ 
+ struct t8015_thermal;
+ 
++#define T8015_TREND_POLLS	5	/* the trend: against the average this many polls ago */
++
+ struct t8015_sensor {
+ 	struct t8015_thermal *priv;
+ 	unsigned int id;
+ 	int avg;		/* mC, for the thermal zone */
+ 	bool started;
++	int hist[T8015_TREND_POLLS];	/* the last averages, oldest at pos */
++	unsigned int pos;
+ };
+ 
+ struct t8015_thermal {
+@@ -90,17 +94,54 @@ static int t8015_get_temp(struct thermal_zone_device *tz, int *temp)
+ 
+ 	/* the zone's polls are serialized: no lock for the average */
+ 	if (!s->started || now > s->avg + 20000) {
+-		s->avg = now;	/* first read, or a jump no average should hide */
++		int i;
++
++		/* first read, or a jump no average should hide */
++		if (!s->started)
++			for (i = 0; i < T8015_TREND_POLLS; i++)
++				s->hist[i] = now;
++		s->avg = now;
+ 		s->started = true;
+ 	} else {
+ 		s->avg += (now - s->avg) / 4;
+ 	}
++	s->hist[s->pos] = s->avg;
++	s->pos = (s->pos + 1) % T8015_TREND_POLLS;
+ 	*temp = s->avg;
+ 	return 0;
+ }
+ 
++/*
++ * The trend step_wise acts on. Its own (this poll against the last) still
++ * flipped with the averaged readings: under a sustained load on the phone
++ * it went back and forth between cooling states 1 and 2 every poll while
++ * the die climbed from 75 to 90 C. Here the average is compared with the
++ * one T8015_TREND_POLLS polls ago (half a second while throttling):
++ * dropping only on a clear fall (1 C), and rising on any rise or while the
++ * die stays more than 3 C above the trip, so that step_wise keeps
++ * throttling harder until the die comes back to its trip.
++ */
++static int t8015_get_trend(struct thermal_zone_device *tz, const struct thermal_trip *trip,
++			   enum thermal_trend *trend)
++{
++	struct t8015_sensor *s = thermal_zone_device_priv(tz);
++	int then = s->hist[s->pos];	/* the oldest */
++	int d = s->avg - then;
++
++	if (!s->started)
++		return -EAGAIN;
++	if (d < -1000)
++		*trend = THERMAL_TREND_DROPPING;
++	else if (d > 250 || s->avg > trip->temperature + 3000)
++		*trend = THERMAL_TREND_RAISING;
++	else
++		*trend = THERMAL_TREND_STABLE;
++	return 0;
++}
++
+ static const struct thermal_zone_device_ops t8015_thermal_ops = {
+ 	.get_temp = t8015_get_temp,
++	.get_trend = t8015_get_trend,
+ };
+ 
+ static umode_t t8015_hwmon_visible(const void *data, enum hwmon_sensor_types type, u32 attr,
+-- 
+2.54.0 (Apple Git-157)
+

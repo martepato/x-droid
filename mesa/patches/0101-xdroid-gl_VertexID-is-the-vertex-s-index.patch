@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 03:25:24 +0100
+Subject: [PATCH 101/110] xdroid: gl_VertexID is the vertex's index
+
+The shader's load_vertex_id read the hardware's invocation index; it is
+now the pulled vertex (the index buffer's value plus the base vertex, or
+the first vertex plus the invocation), as GL defines gl_VertexID.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_gl.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index 32ce08b..427d5cc 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -409,6 +409,14 @@ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+    const struct xd_vertex_layout *vl = data;
+ 
++   /* gl_VertexID: the vertex's index (the index buffer's value, or the
++    * first vertex + the invocation), not the hardware's invocation index
++    * (the load_vertex_id pulled_vertex adds comes before, unvisited) */
++   if (intr->intrinsic == nir_intrinsic_load_vertex_id) {
++      b->cursor = nir_before_instr(&intr->instr);
++      nir_def_replace(&intr->def, pulled_vertex(b, vl->index_size));
++      return true;
++   }
+    if (intr->intrinsic != nir_intrinsic_load_input)
+       return false;
+    unsigned a = nir_intrinsic_base(intr), comp = nir_intrinsic_component(intr);
+-- 
+2.54.0 (Apple Git-157)
+

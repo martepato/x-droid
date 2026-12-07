@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 18:40:26 +0100
+Subject: [PATCH 5/6] HACK: fs: Keep PID 1's old fs state instead of moving it to
+ nullfs
+
+The "fs,kthread: start all kthreads in nullfs" series makes
+validate_fs_switch() point userspace_init_fs at nullfs once PID 1
+unshares its fs_struct (unshare(CLONE_FS) or unshare(CLONE_NEWNS)).
+
+Android's init does that in SetupMountNamespaces(), after it has
+started its property service thread. That thread shares
+userspace_init_fs via CLONE_FS, so it lands in nullfs too. From then
+on libselinux cannot open /sys/fs/selinux/access, selinux_check_access()
+fails with ENOENT (only EINVAL is forgiven in permissive mode), and
+every property set is refused with "SELinux permission check failed",
+including init's own. ueventd's ro.cold_boot_done is refused as well,
+so boot hangs at wait_for_coldboot_done.
+
+Keep the warning, drop the reset: the stale state stays usable, as on
+kernels before the series. This also keeps usermodehelper calls
+(kernel.modprobe) and coredump pipes working after init's unshare.
+---
+ fs/fs_struct.c | 16 ++++++++++------
+ 1 file changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/fs/fs_struct.c b/fs/fs_struct.c
+index 34699f3..2f1da60 100644
+--- a/fs/fs_struct.c
++++ b/fs/fs_struct.c
+@@ -178,10 +178,16 @@ EXPORT_SYMBOL_GPL(unshare_fs_struct);
+  * state into an implicitly pinned directory somewhere. Calling random
+  * binaries in the old rootfs via usermodehelpers.
+  *
+- * Be aggressive about this: We simply reject operating on stale
+- * fs_struct state by reverting to nullfs. Every kworker that does
+- * lookups after this point will fail. Every usermodehelper call will
+- * fail. Tough luck but let's be kind and emit a warning to userspace.
++ * Upstream reverts userspace_init_fs to nullfs at this point, so that
++ * every kworker lookup and every usermodehelper call after it fails.
++ * That also moves every other thread of PID 1 that still shares the
++ * struct via CLONE_FS into nullfs. Android's init does exactly this: its
++ * property service thread is started before SetupMountNamespaces()
++ * calls unshare(CLONE_NEWNS), loses its root, and from then on every
++ * SELinux check (open of /sys/fs/selinux/access) fails, so no property
++ * can be set and boot stops at wait_for_coldboot_done.
++ *
++ * Keep the old behaviour (use the stale state) and only warn.
+  */
+ static inline void validate_fs_switch(struct fs_struct *old_fs)
+ {
+@@ -193,8 +199,6 @@ static inline void validate_fs_switch(struct fs_struct *old_fs)
+ 	if (old_fs != userspace_init_fs)
+ 		return;
+ 	pr_warn("VFS: Pid 1 stopped sharing filesystem state\n");
+-	set_fs_root(userspace_init_fs, &init_fs.root);
+-	set_fs_pwd(userspace_init_fs, &init_fs.root);
+ }
+ 
+ struct fs_struct *switch_fs_struct(struct fs_struct *new_fs)
+-- 
+2.54.0 (Apple Git-157)
+

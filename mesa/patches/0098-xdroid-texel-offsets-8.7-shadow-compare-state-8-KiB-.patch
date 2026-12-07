@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 03:21:35 +0100
+Subject: [PATCH 098/110] xdroid: texel offsets -8..7, shadow compare state, 8
+ KiB of uniforms
+
+The sample's constant offset has 4 bits per coordinate: report ES 3.0's
+-8..7. Depth comparisons are supported (texture_shadow_map), so the
+compare mode and function are queryable sampler state. 8 KiB of default
+uniforms: st/mesa reserves 9 vec4 of the vertex shader's, which left
+4 KiB below ES 3.0's 256 vectors.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_screen.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index d4f39ff..a4dc788 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -469,6 +469,11 @@ xd_init_caps(struct xd_screen *screen)
+    caps->glsl_feature_level_compatibility = 120;
+    caps->essl_feature_level = 100;
+    caps->max_texture_2d_size = 4096;
++   /* the sample's constant offset: 4 bits per coordinate (xd_isel.c) */
++   caps->min_texel_offset = -8;
++   caps->max_texel_offset = 7;
++   /* depth comparisons in the sample (GL_TEXTURE_COMPARE_MODE) */
++   caps->texture_shadow_map = true;
+    caps->max_texture_cube_levels = 13;
+    /* OpenGL ES 3.0's minimums (the image state's fields allow more) */
+    caps->max_texture_3d_levels = util_logbase2(XD_MAX_3D_SIZE) + 1;
+@@ -542,7 +547,10 @@ xd_init_caps(struct xd_screen *screen)
+       g->max_control_flow_depth = 32;
+       g->max_inputs = st ? XD_MAX_VARYINGS : 16;
+       g->max_outputs = st ? (screen->dev.client_programs ? XD_MAX_RTS : 1) : 1 + XD_MAX_VARYINGS;
+-      g->max_const_buffer0_size = 4096;
++      /* 8 KiB: st/mesa reserves 9 vec4 of the vertex shader's for clip
++       * planes and the point size, which 4 KiB left below ES 3.0's 256;
++       * uniforms past the push bytes come from memory (xd_gl.c) */
++      g->max_const_buffer0_size = 8192;
+       g->max_const_buffers = XD_MAX_UBOS;   /* the uniforms and 12 uniform buffers */
+       g->indirect_const_addr = true;        /* indexed uniforms come from memory (xd_gl.c) */
+       g->max_temps = 128;
+-- 
+2.54.0 (Apple Git-157)
+

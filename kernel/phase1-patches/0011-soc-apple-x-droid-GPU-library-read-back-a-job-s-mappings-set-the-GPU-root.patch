@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 13:37:39 +0100
+Subject: [PATCH] soc: apple: x-droid: GPU library: read back a job's mappings,
+ set the GPU root
+
+Two additions from x-droid's kernel/gfx (checked on the host by
+tools/gfx-layout-test), for drivers that map the GPU's memory through
+their own page tables instead of the lab's tables in the heap:
+
+ - gfx_job_mappings() walks the page tables a job wrote under
+   GFX_HEAP_GPU_ROOT and hands every contiguous run (GPU address,
+   physical address, size, parameter-manager flag) to a callback, so the
+   translations stay exactly the ones proven on the phone;
+ - gfx_layout_set_gpu_root() points every GPU context at another
+   page-table root.
+
+Test code for x-droid's GPU bring-up, not for upstream.
+---
+ drivers/soc/apple/xdroid-gfx-exports.c |  2 +
+ drivers/soc/apple/xdroid-gfx-layout.c  | 12 +++++
+ drivers/soc/apple/xdroid-gfx-layout.h  |  6 +++
+ drivers/soc/apple/xdroid-gfx-render.c  | 66 ++++++++++++++++++++++++++
+ drivers/soc/apple/xdroid-gfx-render.h  | 13 +++++
+ 5 files changed, 99 insertions(+)
+
+diff --git a/drivers/soc/apple/xdroid-gfx-exports.c b/drivers/soc/apple/xdroid-gfx-exports.c
+index c8974ac43..caa0ed04c 100644
+--- a/drivers/soc/apple/xdroid-gfx-exports.c
++++ b/drivers/soc/apple/xdroid-gfx-exports.c
+@@ -13,6 +13,7 @@
+ #include "xdroid-gfx-render.h"
+ 
+ EXPORT_SYMBOL_GPL(gfx_layout_init);
++EXPORT_SYMBOL_GPL(gfx_layout_set_gpu_root);
+ EXPORT_SYMBOL_GPL(gfx_f32_ratio);
+ EXPORT_SYMBOL_GPL(gfx_job_clear);
+ EXPORT_SYMBOL_GPL(gfx_job_cube);
+@@ -20,6 +21,7 @@ EXPORT_SYMBOL_GPL(gfx_cube_mvp);
+ EXPORT_SYMBOL_GPL(gfx_frame_ta);
+ EXPORT_SYMBOL_GPL(gfx_frame_3d);
+ EXPORT_SYMBOL_GPL(gfx_frame_3d_done);
++EXPORT_SYMBOL_GPL(gfx_job_mappings);
+ 
+ MODULE_DESCRIPTION("x-droid: Apple A11 GPU init data and render jobs");
+ MODULE_LICENSE("Dual MIT/GPL");
+diff --git a/drivers/soc/apple/xdroid-gfx-layout.c b/drivers/soc/apple/xdroid-gfx-layout.c
+index 22ec7e4d2..be3e8ca4e 100644
+--- a/drivers/soc/apple/xdroid-gfx-layout.c
++++ b/drivers/soc/apple/xdroid-gfx-layout.c
+@@ -193,3 +193,15 @@ u64 gfx_layout_init(u8 *win, u8 *heap, u64 win_pa, u64 heap_pa)
+ 
+ 	return GFX_MSG_INIT | (win_pa + GFX_WIN_INIT);
+ }
++
++void gfx_layout_set_gpu_root(u8 *heap, u64 root_pa)
++{
++	/* T+0x914c: firmware VA of the roots, one u64 physical address per context */
++	u32 roots = (heap[GFX_HEAP_T + 0x914c] | heap[GFX_HEAP_T + 0x914d] << 8 |
++		     heap[GFX_HEAP_T + 0x914e] << 16 | (u32)heap[GFX_HEAP_T + 0x914f] << 24) -
++		    GFX_FW_VA_HEAP;
++	int k;
++
++	for (k = 0; k < GFX_CONTEXTS; k++)
++		put64(heap, roots + 8 * k, root_pa);
++}
+diff --git a/drivers/soc/apple/xdroid-gfx-layout.h b/drivers/soc/apple/xdroid-gfx-layout.h
+index 08fc42513..7b1a71b14 100644
+--- a/drivers/soc/apple/xdroid-gfx-layout.h
++++ b/drivers/soc/apple/xdroid-gfx-layout.h
+@@ -78,4 +78,10 @@ static inline u32 gfx_fw_va(u32 heap_off)
+  */
+ u64 gfx_layout_init(u8 *win, u8 *heap, u64 win_pa, u64 heap_pa);
+ 
++/*
++ * After gfx_layout_init: give every GPU context the page-table root at
++ * root_pa (a driver's own tables) instead of the heap's at GFX_HEAP_GPU_ROOT.
++ */
++void gfx_layout_set_gpu_root(u8 *heap, u64 root_pa);
++
+ #endif
+diff --git a/drivers/soc/apple/xdroid-gfx-render.c b/drivers/soc/apple/xdroid-gfx-render.c
+index b746ef70b..a7a3cd03d 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.c
++++ b/drivers/soc/apple/xdroid-gfx-render.c
+@@ -8,8 +8,10 @@
+ #include "xdroid-gfx-render.h"
+ 
+ #ifdef __KERNEL__
++#include <linux/errno.h>
+ #include <linux/string.h>
+ #else
++#include <errno.h>
+ #include <string.h>
+ #endif
+ 
+@@ -237,6 +239,70 @@ static void gpu_map(u8 *heap, u64 heap_pa, u64 va, u32 heap_off, u32 l1, u32 l2,
+ 	put64(heap, l2 + 8 * i2, (heap_pa + heap_off) | leaf);
+ }
+ 
++static u32 get32(const u8 *buf, u32 off)
++{
++	return buf[off] | buf[off + 1] << 8 | buf[off + 2] << 16 | (u32)buf[off + 3] << 24;
++}
++
++static u64 get64(const u8 *buf, u32 off)
++{
++	return get32(buf, off) | (u64)get32(buf, off + 4) << 32;
++}
++
++#define PTE_PA		0xffffffc000ULL		/* L2 entry: page PA, bits 39..14 */
++#define L1E_PA		0xfffffffc00ULL		/* L1 entry: L2 table PA, 1 KiB aligned */
++
++int gfx_job_mappings(const u8 *heap, u64 heap_pa, u32 heap_size,
++		     int (*map)(void *priv, u64 va, u64 pa, u64 size, u32 flags), void *priv)
++{
++	u64 run_va = 0, run_pa = 0, run_size = 0;
++	u32 run_flags = 0, i0, i1, i2;
++	int err;
++
++	for (i0 = 0; i0 < 1024; i0++) {
++		u32 e0 = get32(heap, GFX_HEAP_GPU_ROOT + 4 * i0);
++		u64 l1 = (u64)(e0 >> 4) << 12;
++
++		if (!(e0 & 1))
++			continue;
++		if ((e0 & 0xf) != 1 || l1 < heap_pa || l1 - heap_pa + 0x1000 > heap_size)
++			return -EINVAL;
++		for (i1 = 0; i1 < 512; i1++) {
++			u64 e1 = get64(heap, (u32)(l1 - heap_pa) + 8 * i1), l2 = e1 & L1E_PA;
++
++			if (!(e1 & 1))
++				continue;
++			if ((e1 & ~L1E_PA) != 3 || l2 < heap_pa || l2 - heap_pa + 0x400 > heap_size)
++				return -EINVAL;
++			for (i2 = 0; i2 < 128; i2++) {
++				u64 e2 = get64(heap, (u32)(l2 - heap_pa) + 8 * i2);
++				u64 va = (u64)i0 << 30 | (u64)i1 << 21 | (u64)i2 << 14, pa = e2 & PTE_PA;
++				u32 flags = e2 >> 62 & 1 ? GFX_MAP_PM : 0;
++
++				if (!(e2 & 1))
++					continue;
++				if (e2 & ~(PTE_PA | 1 | 1ULL << 62))
++					return -EINVAL;
++				if (run_size && va == run_va + run_size && pa == run_pa + run_size &&
++				    flags == run_flags) {
++					run_size += GFX_GPU_PAGE;
++					continue;
++				}
++				if (run_size) {
++					err = map(priv, run_va, run_pa, run_size, run_flags);
++					if (err)
++						return err;
++				}
++				run_va = va;
++				run_pa = pa;
++				run_size = GFX_GPU_PAGE;
++				run_flags = flags;
++			}
++		}
++	}
++	return run_size ? map(priv, run_va, run_pa, run_size, run_flags) : 0;
++}
++
+ /* the region size the tiler and ISP agree on, from the tiles per macrotile */
+ static void mtile_dims(const struct gfx_target *t, u32 *tx, u32 *ty, u32 *mx, u32 *my)
+ {
+diff --git a/drivers/soc/apple/xdroid-gfx-render.h b/drivers/soc/apple/xdroid-gfx-render.h
+index 9ff5bc433..346386388 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.h
++++ b/drivers/soc/apple/xdroid-gfx-render.h
+@@ -54,6 +54,19 @@ void gfx_job_cube(u8 *heap, u64 heap_pa, const struct gfx_target *t, const u32 r
+ /* the cube's matrix for a rotation of deg degrees (about y and x), fixed point */
+ void gfx_cube_mvp(u32 deg, u32 width, u32 height, u32 mvp[16]);
+ 
++/*
++ * The job's GPU mappings, read back from the page tables it wrote under
++ * GFX_HEAP_GPU_ROOT (the lab's tables), for a driver that maps them
++ * through its own page tables instead: map() gets every run of 16 KiB pages
++ * contiguous in both GPU and physical address with the same flags, in
++ * address order (heap_size: the heap bytes the tables may lie in). Returns
++ * 0, the first error map() returns, or -EINVAL for a table outside the heap
++ * or an entry the lab never writes.
++ */
++#define GFX_MAP_PM	1	/* parameter-manager page (PTE bit 62) */
++int gfx_job_mappings(const u8 *heap, u64 heap_pa, u32 heap_size,
++		     int (*map)(void *priv, u64 va, u64 pa, u64 size, u32 flags), void *priv);
++
+ /* animation frame k >= 1 after gfx_job_cube (see xdroid-gfx-render.c) */
+ void gfx_frame_ta(u8 *heap, u32 k, const u32 mvp[16]);
+ void gfx_frame_3d(u8 *heap, u32 k);

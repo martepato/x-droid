@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:10:47 +0100
+Subject: [PATCH] xdroid: report 4 subpixel bits
+
+GL_SUBPIXEL_BITS read 0, below GLES 2's minimum of 4. The rasterizer
+takes vertex positions in 1/16 pixels, as Mesa's PowerVR driver reports
+for Rogue (subPixelPrecisionBits 4).
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_screen.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 02673e6..ae38ef9 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -301,6 +301,9 @@ xd_init_caps(struct xd_screen *screen)
+    caps->max_texture_cube_levels = 13;
+    caps->max_render_targets = 1;
+    caps->max_viewports = 1;
++   /* the rasterizer's vertex positions in 1/16 pixels (Rogue's, as Mesa's
++    * PowerVR driver reports subPixelPrecisionBits; GLES 2 needs 4) */
++   caps->rasterizer_subpixel_bits = 4;
+    caps->max_vertex_attrib_stride = 2048;
+    caps->max_varyings = 8;
+    caps->accelerated = 1;
+-- 
+2.54.0 (Apple Git-157)
+

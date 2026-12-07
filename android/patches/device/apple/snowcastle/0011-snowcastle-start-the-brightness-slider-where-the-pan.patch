@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 16:49:00 +0100
+Subject: [PATCH] snowcastle: start the brightness slider where the panel
+ responds (D221)
+
+With the backlight working (0010) the slider's lowest 30 % changed
+nothing visible. Android's slider is perceptual, and the lights HAL
+scales its 8-bit value to the panel's 11-bit DCS brightness (0-2047):
+the lowest 30 % came out as about 8 to 64, a range the OLED panel shows
+no difference in. The D221 overlay now sets the slider's range to
+0.031-1.0 (about 64-2047) and its default to 0.36, close to the 740
+iBoot leaves.
+---
+ .../SnowcastleD221FrameworkOverlay/res/values/config.xml    | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml
+index 3778843..63c3275 100644
+--- a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml
++++ b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml
+@@ -21,4 +21,10 @@
+     <string name="config_mainBuiltInDisplayCutoutRectApproximation" translatable="false">
+         M -330,0 L -330,90 L 330,90 L 330,0 Z
+     </string>
++    <!-- The OLED panel's brightness is an 11-bit DCS value (apple_dsi_bl);
++         below about 64 of 2047 it shows no difference, which with Android's
++         perceptual slider was its lowest 30 %. The slider starts there. -->
++    <item name="config_screenBrightnessSettingMinimumFloat" format="float" type="dimen">0.031</item>
++    <item name="config_screenBrightnessSettingMaximumFloat" format="float" type="dimen">1.0</item>
++    <item name="config_screenBrightnessSettingDefaultFloat" format="float" type="dimen">0.36</item>
+ </resources>

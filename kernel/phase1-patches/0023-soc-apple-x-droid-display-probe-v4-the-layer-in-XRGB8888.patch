@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 16:12:34 +0100
+Subject: [PATCH] soc: apple: x-droid: display probe v4: the layer in XRGB8888
+
+iOS builds the GenPipe format word (disp0 + 0x5001c, fw
+0xfffffff005c6ae60) from its pixel descriptor (table at fw
+0xfffffff004f86e30): for 'BGRA' (DRM XRGB8888; type 3 = RGB, class 2,
+4 bytes per pixel, no component reorder) bits 25:24 = 1 (fw
+0xfffffff005c6ac78), 27:26 = 1 (fw 0xfffffff005c6ad24), bits 22 and 21
+set for RGB, bit 23 (two planes) clear, and the low bits (component
+order 0xe4, 0x8001) as iBoot left them: 0x057c8001. The same rules
+give iBoot's own two-plane 'b3a8' surface (0x03dc8001) except bit 21.
+
+With xdroid_disp_probe.fmt=1 the probe shows a test pattern in
+XRGB8888 (top byte 0): bands red, green, blue and white from top to
+bottom and a yellow line along the top edge, three seconds with
+0x057c8001 and three with 0x055c8001 (bit 22 only, as iBoot sets it),
+committed as a swap, then restores iBoot's format and base.
+
+Bring-up code for x-droid, not for upstream.
+---
+ drivers/soc/apple/xdroid-disp-probe.c | 75 +++++++++++++++++++++++++++
+ 1 file changed, 75 insertions(+)
+
+diff --git a/drivers/soc/apple/xdroid-disp-probe.c b/drivers/soc/apple/xdroid-disp-probe.c
+index af0300f90..c8a0c3a20 100644
+--- a/drivers/soc/apple/xdroid-disp-probe.c
++++ b/drivers/soc/apple/xdroid-disp-probe.c
+@@ -38,6 +38,18 @@
+  *     (fw 0xfffffff005c77e18). Logs the run mode 0x46020 (iOS expects 0x41
+  *     or 0x42), the frame counter 0x46038, the base right after the write
+  *     and after the commit took, and how long that took.
++ *  6. probe v4, xdroid_disp_probe.fmt=1: the layer in XRGB8888. iOS builds
++ *     the GenPipe format word (0x5001c, fw 0xfffffff005c6ae60) from its
++ *     pixel descriptor (table at fw 0xfffffff004f86e30: 'BGRA' is type 3
++ *     = RGB, class 2, 4 bytes per pixel, no component reorder): bits 25:24
++ *     = 1 (fw 0xfffffff005c6ac78), 27:26 = 1 (0xfffffff005c6ad24), bits 22
++ *     and 21 set for RGB, bit 23 (two planes) clear, the low bits iBoot's
++ *     0x1c8001: 0x057c8001. A first run with 0x051c8001 (bits 22:21
++ *     clear) showed red for violet. Shows a test pattern in XRGB8888 (top
++ *     byte 0): bands red, green, blue, white from top to bottom and a
++ *     yellow line along the top edge, three seconds with 0x057c8001 and
++ *     three with 0x055c8001 (bit 22 only, as iBoot sets it for its
++ *     surface), then restores iBoot's format and base.
+  *
+  * Everything is logged with the prefix "disp0".
+  */
+@@ -73,10 +85,19 @@
+ #define DISP_SWAP_DONE		0x46030		/* bits 11:8: the last applied tag */
+ #define DISP_FRAME		0x46038		/* counts frames */
+ 
++/* the layer format (probe v4) */
++#define DISP_LAYER_FORMAT	0x5001c
++#define DISP_FMT_XRGB8888	0x057c8001	/* iOS's word for 'BGRA' */
++#define DISP_FMT_BIT21		BIT(21)
++
+ static bool enable;
+ module_param(enable, bool, 0444);
+ MODULE_PARM_DESC(enable, "probe the A11 display pipe's interrupt status at boot");
+ 
++static bool fmt;
++module_param(fmt, bool, 0444);
++MODULE_PARM_DESC(fmt, "also show the layer in XRGB8888 (two format words, three seconds each)");
++
+ static bool flip;
+ module_param(flip, bool, 0444);
+ MODULE_PARM_DESC(flip, "also try a first page flip (a green band for three seconds)");
+@@ -167,6 +188,58 @@ static u32 disp_probe_commit(struct disp_probe *d, const char *what, u32 base)
+ 	return readl(d->regs + DISP_LAYER_BASE);
+ }
+ 
++/* Commit format and base together (the commit takes all pending layer state). */
++static void disp_probe_commit_fmt(struct disp_probe *d, const char *what, u32 format, u32 base)
++{
++	writel(format, d->regs + DISP_LAYER_FORMAT);
++	disp_probe_commit(d, what, base);
++	dev_info(d->dev, "disp0: %s: format reads %#x\n", what, readl(d->regs + DISP_LAYER_FORMAT));
++}
++
++/* Probe v4: the layer in XRGB8888, two format words, three seconds each. */
++static void disp_probe_fmt(struct disp_probe *d)
++{
++	u32 base0 = readl(d->regs + DISP_LAYER_BASE), stride = readl(d->regs + DISP_LAYER_STRIDE);
++	u32 fmt0 = readl(d->regs + DISP_LAYER_FORMAT);
++	u32 rows = readl(d->regs + DISP_LAYER_SIZE) & 0xffff, x, y, v;
++	u64 size;
++	dma_addr_t pa;
++	u32 *buf;
++
++	if (!rows || rows > 4096 || stride < 64 || stride > 16384)
++		return;
++	size = ALIGN((u64)stride * rows, SZ_16K);
++	if (dma_set_mask_and_coherent(d->dev, DMA_BIT_MASK(36)))
++		return;
++	buf = dma_alloc_coherent(d->dev, size, &pa, GFP_KERNEL);
++	if (!buf || pa < DISP_DRAM_BASE || pa - DISP_DRAM_BASE + size > SZ_4G) {
++		dev_err(d->dev, "disp0: fmt: no usable buffer\n");
++		if (buf)
++			dma_free_coherent(d->dev, size, buf, pa);
++		return;
++	}
++	/* bands red, green, blue, white; a yellow line along the top edge */
++	for (y = 0; y < rows; y++) {
++		static const u32 band[4] = { 0x00ff0000, 0x0000ff00, 0x000000ff, 0x00ffffff };
++
++		v = y < 24 ? 0x00ffff00 : band[min(y * 4 / rows, 3u)];
++		for (x = 0; x < stride / 4; x++)
++			buf[y * (stride / 4) + x] = v;
++	}
++	wmb();
++
++	dev_info(d->dev, "disp0: fmt: iBoot's format %#x, buffer %pad\n", fmt0, &pa);
++	disp_probe_commit_fmt(d, "fmt 0x057c8001", DISP_FMT_XRGB8888, (u32)(pa - DISP_DRAM_BASE));
++	msleep(3000);
++	disp_probe_commit_fmt(d, "fmt 0x055c8001", DISP_FMT_XRGB8888 & ~DISP_FMT_BIT21,
++			      (u32)(pa - DISP_DRAM_BASE));
++	msleep(3000);
++	disp_probe_commit_fmt(d, "fmt back", fmt0, base0);
++	msleep(100);
++	if (readl(d->regs + DISP_LAYER_BASE) == base0)
++		dma_free_coherent(d->dev, size, buf, pa);
++}
++
+ /* The first page flip: a copy of the scanout with a green band, three seconds. */
+ static void disp_probe_flip(struct disp_probe *d)
+ {
+@@ -303,6 +376,8 @@ static int disp_probe_probe(struct platform_device *pdev)
+ 
+ 	if (flip)
+ 		disp_probe_flip(d);
++	if (fmt)
++		disp_probe_fmt(d);
+ 	return 0;
+ }
+ 

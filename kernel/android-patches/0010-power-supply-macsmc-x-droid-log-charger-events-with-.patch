@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 19:09:50 +0100
+Subject: [PATCH] power: supply: macsmc: x-droid: log charger events with the
+ SMC's keys
+
+On the iPhone X a DCSD serial cable (a weak USB supply) sometimes puts
+the SMC into a cycle: three charger events every 6 s, for as long as
+the cable stays plugged in, while CHIS (charger online) stays 1 and the
+battery keeps charging at 200-500 mA. Unplugging and replugging the
+cable ends it. Each event makes a power_supply "change" uevent for both
+supplies, and before Android's generic_init stopped counting those they
+kept first-stage ueventd from ever reaching its 5 s quiet period.
+
+Which event ID the SMC sends, and why, is not known. Log every 0x71...
+event with CHIS, CHNC (the no-charge flags), AC-i and AC-n (input
+current and voltage) and B0AC (battery current), read from a work item
+rather than the notifier, at most 20 lines a minute.
+---
+ drivers/power/supply/macsmc-power.c | 39 +++++++++++++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/drivers/power/supply/macsmc-power.c b/drivers/power/supply/macsmc-power.c
+index ada65541e..ff7e73a1c 100644
+--- a/drivers/power/supply/macsmc-power.c
++++ b/drivers/power/supply/macsmc-power.c
+@@ -19,6 +19,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
++#include <linux/ratelimit.h>
+ #include <linux/reboot.h>
+ #include <linux/workqueue.h>
+ 
+@@ -102,6 +103,8 @@ struct macsmc_power {
+ 
+ 	struct notifier_block nb;
+ 	struct work_struct critical_work;
++	struct work_struct event_log_work;
++	unsigned long last_event;
+ 	bool emergency_shutdown_triggered;
+ 	bool orderly_shutdown_triggered;
+ };
+@@ -622,10 +625,43 @@ static void macsmc_power_critical_work(struct work_struct *wrk)
+ 	}
+ }
+ 
++/*
++ * Charger events are rare (plug, unplug, full), but a weak USB supply can
++ * make the SMC repeat them every few seconds. Log each one with the keys
++ * that describe the charger, read outside the notifier, so such a cycle
++ * shows what the SMC reports. Rate limited.
++ */
++static void macsmc_power_event_log_work(struct work_struct *wrk)
++{
++	struct macsmc_power *power = container_of(wrk, struct macsmc_power, event_log_work);
++	static DEFINE_RATELIMIT_STATE(rs, 60 * HZ, 20);
++	u64 chnc = 0;
++	u32 chis = 0;
++	u16 aci = 0, acn = 0;
++	s16 amps = 0;
++	int r1, r2, r3, r4, r5;
++
++	if (!__ratelimit(&rs))
++		return;
++	r1 = apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &chis);
++	r2 = apple_smc_read_u64(power->smc, SMC_KEY(CHNC), &chnc);
++	r3 = apple_smc_read_u16(power->smc, SMC_KEY(AC-i), &aci);
++	r4 = apple_smc_read_u16(power->smc, SMC_KEY(AC-n), &acn);
++	r5 = apple_smc_read_s16(power->smc, SMC_KEY(B0AC), &amps);
++	dev_info(power->dev,
++		 "charger event 0x%08lx: CHIS=%x(%d) CHNC=%llx(%d) AC-i=%u(%d) AC-n=%u(%d) B0AC=%d(%d)\n",
++		 READ_ONCE(power->last_event), chis, r1, chnc, r2, aci, r3, acn, r4, amps, r5);
++}
++
+ static int macsmc_power_event(struct notifier_block *nb, unsigned long event, void *data)
+ {
+ 	struct macsmc_power *power = container_of(nb, struct macsmc_power, nb);
+ 
++	if ((event & 0xff000000) == 0x71000000) {
++		WRITE_ONCE(power->last_event, event);
++		schedule_work(&power->event_log_work);
++	}
++
+ 	/*
+ 	 * SMC Event IDs are correlated to physical events (e.g. charger
+ 	 * connect/disconnect) but the exact meaning of each ID is predicted.
+@@ -679,6 +715,9 @@ static int macsmc_power_probe(struct platform_device *pdev)
+ 	dev_set_drvdata(dev, power);
+ 
+ 	INIT_WORK(&power->critical_work, macsmc_power_critical_work);
++	ret = devm_work_autocancel(dev, &power->event_log_work, macsmc_power_event_log_work);
++	if (ret)
++		return ret;
+ 	ret = devm_work_autocancel(dev, &power->critical_work, macsmc_power_critical_work);
+ 	if (ret)
+ 		return ret;
+-- 
+2.54.0 (Apple Git-157)
+

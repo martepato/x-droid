@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 14:05:45 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: user VM contexts, A11
+ heaps, VM switch
+
+Milestone K2c-2 of x-droid's driver plan:
+
+ - CREATE_VM_CONTEXT works on the A11: a user VM gets powervr's page
+   tables but no Imagination firmware memory context (Apple's firmware
+   has none), as in OrchardLinux's A10 variant.
+ - Heaps placed for the A11 (DEV_QUERY heap info, and the range check for
+   VM_MAP): clear of the kernel's GPU addresses (VA 0, the shader page at
+   0x11_0000_0000, data pages at 0x15_..., tiler heap at 0x16_...,
+   scanout buffer at 0x18_...), below 2^38 (the A10's data-address limit,
+   kept until the A11's is known), the USC code heap inside the 4 GiB from
+   the USC base 0x11_0000_0000. No static data areas (they are
+   Imagination firmware regions).
+ - pvr_apple_switch_vm(): one GPU VM at a time in all 32 contexts, with
+   the writes self-test 3 found necessary and sufficient on the phone
+   (root array, generations, the GPU MMU's root registers, TLB
+   invalidation). A VM context that goes away while active hands the GPU
+   back to the kernel VM context.
+
+CREATE_CONTEXT, free lists, HWRT datasets and SUBMIT_JOBS are still
+refused (K2c-3).
+
+Bring-up code for x-droid, not for upstream.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 57 ++++++++++++++++++++--
+ drivers/gpu/drm/imagination/pvr_apple.h | 27 +++++++++++
+ drivers/gpu/drm/imagination/pvr_drv.c   |  4 --
+ drivers/gpu/drm/imagination/pvr_vm.c    | 63 +++++++++++++++++++++++--
+ 4 files changed, 140 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index 8693366df..152310acf 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -106,6 +106,9 @@ struct pvr_apple {
+ 	void *heap;
+ 	dma_addr_t heap_dma;
+ 
++	struct mutex vm_lock;	/* vm_root and the GPU MMU's roots */
++	dma_addr_t vm_root;	/* the page tables every GPU context runs on */
++
+ 	bool booted;		/* firmware running, Fender state 1 */
+ 	bool initialized;	/* init data taken; holds a runtime PM reference */
+ 	atomic_t done_msgs;	/* MSG_AGX_DONE received */
+@@ -267,6 +270,9 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
+ 	apple->dev = dev;
+ 	atomic_set(&apple->done_msgs, 0);
+ 	pvr_dev->apple = apple;
++	err = devm_mutex_init(dev, &apple->vm_lock);
++	if (err)
++		return err;
+ 
+ 	/* Mapped without claiming it: the mailbox claims its part (+0x8000). */
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "iop");
+@@ -541,9 +547,10 @@ static u64 pvr_apple_hw_root(struct pvr_apple *apple, u32 ctx)
+  * MMU's root registers and invalidate its TLB from the host, the way the
+  * firmware does. The GPU must be idle.
+  */
+-static void pvr_apple_switch_root(struct pvr_apple *apple, u64 root, int level)
++static int pvr_apple_switch_root(struct pvr_apple *apple, u64 root, int level)
+ {
+ 	u32 gens, k, v;
++	int err = 0;
+ 
+ 	gfx_layout_set_gpu_root(apple->heap, root);
+ 	if (level >= 2) {
+@@ -561,9 +568,52 @@ static void pvr_apple_switch_root(struct pvr_apple *apple, u64 root, int level)
+ 			pvr_cr_write32(apple->pvr_dev, GPU_MMU_ROOT, (u32)(root >> 12));
+ 		}
+ 		pvr_cr_write32(apple->pvr_dev, GPU_MMU_INVAL, 0x7ff);
+-		if (readl_poll_timeout(apple->pvr_dev->regs + GPU_MMU_INVAL_DONE, v, v & 1, 10, 10000))
+-			dev_warn(apple->dev, "vm probe: TLB invalidation not acknowledged (%#x)\n", v);
++		err = readl_poll_timeout(apple->pvr_dev->regs + GPU_MMU_INVAL_DONE, v, v & 1, 10,
++					 10000);
++		if (err)
++			dev_warn(apple->dev, "GPU TLB invalidation not acknowledged (%#x)\n", v);
+ 	}
++	return err;
++}
++
++/**
++ * pvr_apple_switch_vm() - Run every GPU context on @vm_ctx's page tables
++ * @pvr_dev: Target device.
++ * @vm_ctx: VM context to switch to.
++ *
++ * One GPU VM at a time (OrchardLinux's rule 6). The GPU MMU takes a new root
++ * only from its registers (measured with self-test 3: neither the root array
++ * nor generation bumps nor idle time make the firmware reload it), so this
++ * writes the root array, the generations, the registers of all 32 contexts
++ * and invalidates the TLB. The caller makes sure no job is in flight.
++ *
++ * Return: 0, or -%ETIMEDOUT if the TLB invalidation was not acknowledged.
++ */
++int pvr_apple_switch_vm(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx)
++{
++	struct pvr_apple *apple = pvr_dev->apple;
++	dma_addr_t root = pvr_vm_get_page_table_root_addr(vm_ctx);
++	int err = 0;
++
++	mutex_lock(&apple->vm_lock);
++	if (root != apple->vm_root) {
++		err = pvr_apple_switch_root(apple, root, 3);
++		apple->vm_root = root;
++	}
++	mutex_unlock(&apple->vm_lock);
++	return err;
++}
++
++/* A VM context goes away: the GPU must not keep its page tables. */
++void pvr_apple_vm_fini(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx)
++{
++	struct pvr_apple *apple = pvr_dev->apple;
++
++	if (!apple || !apple->initialized || !pvr_dev->kernel_vm_ctx ||
++	    vm_ctx == pvr_dev->kernel_vm_ctx ||
++	    pvr_vm_get_page_table_root_addr(vm_ctx) != READ_ONCE(apple->vm_root))
++		return;
++	pvr_apple_switch_vm(pvr_dev, pvr_dev->kernel_vm_ctx);
+ }
+ 
+ /*
+@@ -809,6 +859,7 @@ int pvr_apple_fw_init(struct pvr_device *pvr_dev)
+ 		dma_addr_t root = pvr_vm_get_page_table_root_addr(pvr_dev->kernel_vm_ctx);
+ 
+ 		gfx_layout_set_gpu_root(apple->heap, root);
++		apple->vm_root = root;
+ 		dev_info(apple->dev, "GPU page-table root: the kernel VM context's at %pad\n", &root);
+ 	}
+ 
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.h b/drivers/gpu/drm/imagination/pvr_apple.h
+index 4c0388b58..67858ea4b 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.h
++++ b/drivers/gpu/drm/imagination/pvr_apple.h
+@@ -11,11 +11,38 @@ struct pvr_power_sequence_ops;
+ 
+ extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_apple;
+ 
++/*
++ * Userspace heaps on the A11, clear of the kernel's GPU addresses (VA 0,
++ * the shader page at 0x11_0000_0000, data pages at 0x15_..., the tiler heap
++ * at 0x16_..., the scanout buffer at 0x18_...) and below 2^38 (the A10's
++ * limit for data addresses; kept until the A11's is known). Shader code
++ * must lie in the 4 GiB from the USC base 0x11_0000_0000 (P+0x10).
++ */
++#define PVR_APPLE_GENERAL_HEAP_BASE		0x2000000000ull
++#define PVR_APPLE_GENERAL_HEAP_SIZE		0x1000000000ull		/* 64 GiB */
++#define PVR_APPLE_USCCODE_HEAP_BASE		0x1180000000ull
++#define PVR_APPLE_USCCODE_HEAP_SIZE		0x80000000ull		/* 2 GiB */
++#define PVR_APPLE_RGNHDR_HEAP_BASE		0x3100000000ull
++#define PVR_APPLE_RGNHDR_HEAP_SIZE		0x10000000ull		/* 256 MiB */
++#define PVR_APPLE_VISTEST_HEAP_BASE		0x3110000000ull
++#define PVR_APPLE_VISTEST_HEAP_SIZE		0x200000ull		/* 2 MiB */
++#define PVR_APPLE_TRANSFER_FRAG_HEAP_BASE	0x3200000000ull
++#define PVR_APPLE_TRANSFER_FRAG_HEAP_SIZE	0x400000000ull		/* 16 GiB */
++#define PVR_APPLE_PDSCODEDATA_HEAP_BASE		0x3600000000ull
++#define PVR_APPLE_PDSCODEDATA_HEAP_SIZE		0x100000000ull		/* 4 GiB */
++
++struct pvr_vm_context;
++
+ #if IS_ENABLED(CONFIG_DRM_POWERVR_APPLE)
++int pvr_apple_switch_vm(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx);
++void pvr_apple_vm_fini(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx);
+ int pvr_apple_fw_init(struct pvr_device *pvr_dev);
+ void pvr_apple_fw_fini(struct pvr_device *pvr_dev);
+ void pvr_apple_device_info_init(struct pvr_device *pvr_dev);
+ #else
++static inline int pvr_apple_switch_vm(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx)
++{ return -ENODEV; }
++static inline void pvr_apple_vm_fini(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx) {}
+ static inline int pvr_apple_fw_init(struct pvr_device *pvr_dev) { return -ENODEV; }
+ static inline void pvr_apple_fw_fini(struct pvr_device *pvr_dev) {}
+ static inline void pvr_apple_device_info_init(struct pvr_device *pvr_dev) {}
+diff --git a/drivers/gpu/drm/imagination/pvr_drv.c b/drivers/gpu/drm/imagination/pvr_drv.c
+index 8b9d62992..da43211ab 100644
+--- a/drivers/gpu/drm/imagination/pvr_drv.c
++++ b/drivers/gpu/drm/imagination/pvr_drv.c
+@@ -932,10 +932,6 @@ pvr_ioctl_create_vm_context(struct drm_device *drm_dev, void *raw_args,
+ 	int idx;
+ 	int err;
+ 
+-	/* Apple's firmware takes no Imagination firmware objects (pvr_apple.c). */
+-	if (pvr_device_is_apple(to_pvr_device(drm_dev)))
+-		return -EOPNOTSUPP;
+-
+ 	if (!drm_dev_enter(drm_dev, &idx))
+ 		return -EIO;
+ 
+diff --git a/drivers/gpu/drm/imagination/pvr_vm.c b/drivers/gpu/drm/imagination/pvr_vm.c
+index 4f6750bae..e31cee69d 100644
+--- a/drivers/gpu/drm/imagination/pvr_vm.c
++++ b/drivers/gpu/drm/imagination/pvr_vm.c
+@@ -3,6 +3,8 @@
+ 
+ #include "pvr_vm.h"
+ 
++#include "pvr_apple.h"
++
+ #include "pvr_device.h"
+ #include "pvr_drv.h"
+ #include "pvr_gem.h"
+@@ -660,7 +662,8 @@ pvr_vm_create_context(struct pvr_device *pvr_dev, bool is_userspace_context)
+ 	if (err)
+ 		goto err_free;
+ 
+-	if (is_userspace_context) {
++	/* Apple's firmware has no Imagination memory-context object (pvr_apple.c) */
++	if (is_userspace_context && !pvr_device_is_apple(pvr_dev)) {
+ 		err = pvr_fw_object_create(pvr_dev, sizeof(struct rogue_fwif_fwmemcontext),
+ 					   PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
+ 					   fw_mem_context_init, vm_ctx, &vm_ctx->fw_mem_ctx_obj);
+@@ -705,6 +708,10 @@ pvr_vm_context_release(struct kref *ref_count)
+ 	if (vm_ctx->fw_mem_ctx_obj)
+ 		pvr_fw_object_destroy(vm_ctx->fw_mem_ctx_obj);
+ 
++	/* Apple: the GPU must not keep running on these page tables */
++	if (pvr_device_is_apple(vm_ctx->pvr_dev))
++		pvr_apple_vm_fini(vm_ctx->pvr_dev, vm_ctx);
++
+ 	pvr_vm_unmap_all(vm_ctx);
+ 
+ 	pvr_mmu_context_destroy(vm_ctx->mmu_ctx);
+@@ -1071,6 +1078,47 @@ static const struct drm_pvr_heap pvr_heaps[] = {
+ 	},
+ };
+ 
++/* Apple A11: the same heaps, placed for the A11 (see pvr_apple.h) */
++static const struct drm_pvr_heap pvr_apple_heaps[] = {
++	[DRM_PVR_HEAP_GENERAL] = {
++		.base = PVR_APPLE_GENERAL_HEAP_BASE,
++		.size = PVR_APPLE_GENERAL_HEAP_SIZE,
++		.page_size_log2 = PVR_DEVICE_PAGE_SHIFT,
++	},
++	[DRM_PVR_HEAP_PDS_CODE_DATA] = {
++		.base = PVR_APPLE_PDSCODEDATA_HEAP_BASE,
++		.size = PVR_APPLE_PDSCODEDATA_HEAP_SIZE,
++		.page_size_log2 = PVR_DEVICE_PAGE_SHIFT,
++	},
++	[DRM_PVR_HEAP_USC_CODE] = {
++		.base = PVR_APPLE_USCCODE_HEAP_BASE,
++		.size = PVR_APPLE_USCCODE_HEAP_SIZE,
++		.page_size_log2 = PVR_DEVICE_PAGE_SHIFT,
++	},
++	[DRM_PVR_HEAP_RGNHDR] = {
++		.base = PVR_APPLE_RGNHDR_HEAP_BASE,
++		.size = PVR_APPLE_RGNHDR_HEAP_SIZE,
++		.page_size_log2 = PVR_DEVICE_PAGE_SHIFT,
++	},
++	[DRM_PVR_HEAP_VIS_TEST] = {
++		.base = PVR_APPLE_VISTEST_HEAP_BASE,
++		.size = PVR_APPLE_VISTEST_HEAP_SIZE,
++		.page_size_log2 = PVR_DEVICE_PAGE_SHIFT,
++	},
++	[DRM_PVR_HEAP_TRANSFER_FRAG] = {
++		.base = PVR_APPLE_TRANSFER_FRAG_HEAP_BASE,
++		.size = PVR_APPLE_TRANSFER_FRAG_HEAP_SIZE,
++		.page_size_log2 = PVR_DEVICE_PAGE_SHIFT,
++	},
++};
++
++static_assert(ARRAY_SIZE(pvr_apple_heaps) == ARRAY_SIZE(pvr_heaps));
++
++static const struct drm_pvr_heap *pvr_device_heaps(const struct pvr_device *pvr_dev)
++{
++	return pvr_device_is_apple(pvr_dev) ? pvr_apple_heaps : pvr_heaps;
++}
++
+ int
+ pvr_static_data_areas_get(const struct pvr_device *pvr_dev,
+ 			  struct drm_pvr_ioctl_dev_query_args *args)
+@@ -1087,6 +1135,13 @@ pvr_static_data_areas_get(const struct pvr_device *pvr_dev,
+ 	if (err < 0)
+ 		return err;
+ 
++	/* Imagination firmware areas: none with Apple's firmware */
++	if (pvr_device_is_apple(pvr_dev)) {
++		query.static_data_areas.count = 0;
++		query.static_data_areas.stride = sizeof(struct drm_pvr_static_data_area);
++		goto copy_out;
++	}
++
+ 	if (!query.static_data_areas.array) {
+ 		query.static_data_areas.count = ARRAY_SIZE(static_data_areas);
+ 		query.static_data_areas.stride = sizeof(struct drm_pvr_static_data_area);
+@@ -1139,7 +1194,7 @@ pvr_heap_info_get(const struct pvr_device *pvr_dev,
+ 	/* Region header heap is only present if BRN63142 is present. */
+ 	dest = query.heaps.array;
+ 	for (size_t i = 0; i < query.heaps.count; i++) {
+-		struct drm_pvr_heap heap = pvr_heaps[i];
++		struct drm_pvr_heap heap = pvr_device_heaps(pvr_dev)[i];
+ 
+ 		if (i == DRM_PVR_HEAP_RGNHDR && !PVR_HAS_QUIRK(pvr_dev, 63142))
+ 			heap.size = 0;
+@@ -1210,8 +1265,8 @@ pvr_find_heap_containing(struct pvr_device *pvr_dev, u64 start, u64 size)
+ 			continue;
+ 		}
+ 
+-		if (pvr_heap_contains_range(&pvr_heaps[heap_id], start, end))
+-			return &pvr_heaps[heap_id];
++		if (pvr_heap_contains_range(&pvr_device_heaps(pvr_dev)[heap_id], start, end))
++			return &pvr_device_heaps(pvr_dev)[heap_id];
+ 	}
+ 
+ 	return NULL;

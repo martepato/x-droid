@@ -1,0 +1,59 @@
+From 25ceb2146d9e1a0072f1618aa850b8c654c7ed92 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 00:39:04 +0100
+Subject: [PATCH 23/24] pmdomain: apple: x-droid: apple,active-wakeup, kept on
+ for wake on WLAN
+
+At system suspend genpd powers off a domain once all its devices are
+suspended. On the phone the PCIe domain (ps_pcie) goes off in every
+s2idle (its genpd idle-state usage counts up). With Wi-Fi in D3 that is
+harmless, but wake on WLAN keeps the BCM4357 running in D0 so that its
+interrupts can end the system sleep, and a running device below a
+powered-off root complex reset the phone (twice, on 2026-11-28).
+
+genpd already handles this case: a device armed for wakeup marks its
+ancestors as being on the wakeup path, and a domain with
+GENPD_FLAG_ACTIVE_WAKEUP stays on for them. Set that flag for domains
+with "apple,active-wakeup", and give it to ps_pcie. Without a wakeup
+device the domain still goes off as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/apple/t8015-pmgr.dtsi | 2 ++
+ drivers/pmdomain/apple/pmgr-pwrstate.c    | 7 +++++++
+ 2 files changed, 9 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/apple/t8015-pmgr.dtsi b/arch/arm64/boot/dts/apple/t8015-pmgr.dtsi
+index d727163cb..c9f63eb48 100644
+--- a/arch/arm64/boot/dts/apple/t8015-pmgr.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015-pmgr.dtsi
+@@ -684,6 +684,8 @@ ps_pcie: power-controller@80318 {
+ 		label = "pcie";
+ 		power-domains = <&ps_pcie_direct>;
+ 		apple,manual-pm;
++		/* x-droid: stays on over s2idle for Wi-Fi's wake on WLAN */
++		apple,active-wakeup;
+ 	};
+ 
+ 	ps_pcie_aux: clock-controller@80320 {
+diff --git a/drivers/pmdomain/apple/pmgr-pwrstate.c b/drivers/pmdomain/apple/pmgr-pwrstate.c
+index 65dc32d30..d4ce512f1 100644
+--- a/drivers/pmdomain/apple/pmgr-pwrstate.c
++++ b/drivers/pmdomain/apple/pmgr-pwrstate.c
+@@ -321,6 +321,13 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
+ 
+ 	active = apple_pmgr_ps_is_active(ps);
+ 	ps->manual_pm = of_property_read_bool(node, "apple,manual-pm");
++	/*
++	 * x-droid: keep the domain on over system suspend while a device
++	 * below it is armed to wake the system (genpd's wakeup path), e.g. a
++	 * PCIe device that keeps running to wake it.
++	 */
++	if (!clock_only && of_property_read_bool(node, "apple,active-wakeup"))
++		ps->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
+ 	if (!clock_only && of_property_read_bool(node, "apple,always-on")) {
+ 		ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
+ 		if (!active) {
+-- 
+2.54.0 (Apple Git-157)
+

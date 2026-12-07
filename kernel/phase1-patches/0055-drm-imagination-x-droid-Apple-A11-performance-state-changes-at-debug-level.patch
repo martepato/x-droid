@@ -1,0 +1,33 @@
+From 766f4e8afcb06cd3e47c2bedf89eaede6ed6d318 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 18:11:04 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: performance state
+ changes at debug level
+
+With the clock scaled by devfreq (patch 0054) the state changes many
+times a second under load; logged at info level, each change went to
+the serial console and flooded it during Android's boot. They are debug
+messages now; the table at probe and the scaling's start stay at info.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index f788d9033..245d61183 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -398,8 +398,9 @@ static int pvr_apple_set_perf_state(struct pvr_apple *apple, u32 state)
+ 		err = pvr_apple_request_power_state(apple, state);
+ 		if (!err) {
+ 			apple->perf_state = state;
+-			dev_info(apple->dev, "performance state %u (%u MHz)\n", state,
+-				 apple->perf_mhz[state]);
++			/* devfreq changes it many times a second: debug only */
++			dev_dbg(apple->dev, "performance state %u (%u MHz)\n", state,
++				apple->perf_mhz[state]);
+ 		}
+ 	}
+ 	mutex_unlock(&apple->job_lock);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 23:42:13 +0100
+Subject: [PATCH] Bluetooth: btbcm: x-droid: Treat the BCM4357B1 default
+ address as invalid
+
+The Patchram streams Apple ships for the BCM4357B1 Hercules modules
+(the iPhone X; Murata and USI, embedded in iOS's /usr/sbin/BlueTool)
+set the device address in their config record to 43:47:B1:00:1F:AC,
+the same pattern as the BCM4355C0's 43:55:C0:00:1F:AC. The unit's real
+address comes from the device tree: m1n1 writes local-bd-address from
+the ADT's /chosen/mac-address-bluetooth0. hci_bcm only uses it when
+btbcm marks the controller's own address invalid
+(HCI_QUIRK_INVALID_BDADDR -> HCI_QUIRK_USE_BDADDR_PROPERTY).
+---
+ drivers/bluetooth/btbcm.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/bluetooth/btbcm.c b/drivers/bluetooth/btbcm.c
+index fc4d33cf4..c81d02206 100644
+--- a/drivers/bluetooth/btbcm.c
++++ b/drivers/bluetooth/btbcm.c
+@@ -32,6 +32,7 @@
+ #define BDADDR_BCM4345C5 (&(bdaddr_t) {{0xac, 0x1f, 0x00, 0xc5, 0x45, 0x43}})
+ #define BDADDR_BCM4355C0 (&(bdaddr_t) {{0xac, 0x1f, 0x00, 0xc0, 0x55, 0x43}})
+ #define BDADDR_BCM4355C1 (&(bdaddr_t) {{0x93, 0x76, 0x00, 0xc1, 0x55, 0x43}})
++#define BDADDR_BCM4357B1 (&(bdaddr_t) {{0xac, 0x1f, 0x00, 0xb1, 0x47, 0x43}})
+ #define BDADDR_BCM43341B (&(bdaddr_t) {{0xac, 0x1f, 0x00, 0x1b, 0x34, 0x43}})
+ 
+ #define BCM_FW_NAME_LEN			64
+@@ -128,6 +129,9 @@ int btbcm_check_bdaddr(struct hci_dev *hdev)
+ 	 *
+ 	 * The address 43:55:C1:00:76:93 indicates a BCM4355C1 controller
+ 	 * with no configured address.
++	 *
++	 * The address 43:47:B1:00:1F:AC indicates a BCM4357B1 controller
++	 * (Apple's A11 iPhones) with no configured address.
+ 	 */
+ 	if (!bacmp(&bda->bdaddr, BDADDR_BCM20702A0) ||
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM20702A1) ||
+@@ -138,6 +142,7 @@ int btbcm_check_bdaddr(struct hci_dev *hdev)
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM4345C5) ||
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM4355C0) ||
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM4355C1) ||
++	    !bacmp(&bda->bdaddr, BDADDR_BCM4357B1) ||
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM43430A0) ||
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM43430A1) ||
+ 	    !bacmp(&bda->bdaddr, BDADDR_BCM43341B)) {
+-- 
+2.54.0 (Apple Git-157)
+

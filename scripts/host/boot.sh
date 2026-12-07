@@ -1,8 +1,8 @@
 #!/bin/bash
-# Boots the phase 1 payload on the iPhone X from macOS and records the DCSD
-# serial output into logs/.
+# Boots a payload on the iPhone X from macOS and records the DCSD serial
+# output into logs/.
 #
-#   checkm8 (palera1n) -> pongoOS -> m1n1 -> Linux + test ramdisk
+#   checkm8 (palera1n) -> pongoOS -> m1n1 -> Linux + test ramdisk, or Android
 #
 # Nothing is written to the phone: everything is loaded into RAM over USB and
 # a reboot returns to iOS. Written for the stock macOS bash 3.2.
@@ -12,9 +12,21 @@ set -u
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
-MODE="linux"           # "m1n1"  = boot m1n1 only (first smoke test)
+# MODE and CONSOLE can also be set from the environment, e.g.
+#   MODE=linux CONSOLE=agent scripts/host/boot.sh
+MODE="${MODE:-linux}"  # "m1n1"  = boot m1n1 only (first smoke test)
                        # "linux" = boot m1n1 + kernel + ramdisk
                        # "linux-nofw" = same, without files from firmware/
+                       # "android" = Android from out/android/ (needs the
+                       #   system images on the phone, docs/ANDROID-BUILD.md)
+                       # "android-recovery" = Android recovery
+                       # "android-test" = the build's payload with extra m1n1
+                       #   variables (scripts/host/payload-test.sh)
+CONSOLE="${CONSOLE:-screen}"
+                       # "screen" = open an interactive serial shell at the end
+                       # "agent"  = hand the serial port to scripts/host/console.py,
+                       #   which logs the whole boot and lets scripts (and Claude)
+                       #   run commands on the phone: console.py run "<cmd>"
 BOARD="d221"
 SERIAL_DEV=""          # empty = first /dev/cu.usbserial-* found
 SERIAL_BAUD=115200
@@ -43,8 +55,17 @@ case "$MODE" in
   m1n1)  PAYLOAD="$OUT_DIR/m1n1.bin" ;;
   linux) PAYLOAD="$OUT_DIR/m1n1-linux-$BOARD.bin" ;;
   linux-nofw) PAYLOAD="$OUT_DIR/m1n1-linux-$BOARD-nofw.bin" ;;
-  *)     die "MODE must be m1n1, linux or linux-nofw" ;;
+  android) PAYLOAD="$OUT_DIR/android/m1n1-android-$BOARD.bin" ;;
+  android-recovery) PAYLOAD="$OUT_DIR/android/m1n1-android-recovery-$BOARD.bin" ;;
+  # scripts/host/payload-test.sh: the build's payload with extra m1n1 variables
+  android-test) PAYLOAD="$OUT_DIR/android/m1n1-android-$BOARD-test.bin" ;;
+  *)     die "MODE must be m1n1, linux, linux-nofw, android, android-recovery or android-test" ;;
 esac
+case "$CONSOLE" in
+  screen|agent) ;;
+  *) die "CONSOLE must be screen or agent" ;;
+esac
+CONSOLE_PY="$REPO_DIR/scripts/host/console.py"
 PONGO="$OUT_DIR/Pongo.bin"
 
 SUDO=""
@@ -54,7 +75,21 @@ SUDO=""
 step "Checking artifacts"
 [ -f "$PAYLOAD" ] || die "missing $PAYLOAD (run the build first)"
 [ -f "$PONGO" ]   || die "missing $PONGO"
-( cd "$OUT_DIR" && shasum -a 256 -c SHA256SUMS ) || die "out/ does not match SHA256SUMS"
+case "$MODE" in
+  android*)
+    # Android builds are not bit-reproducible, so their checksums are not in
+    # git: out/android/SHA256SUMS comes from the build machine with the files.
+    # Only the payload is needed here; the system images go onto the phone.
+    echo "$PONGO_SHA256  $PONGO" | shasum -a 256 -c - || die "Pongo.bin does not match the pin"
+    sums=SHA256SUMS
+    [ "$MODE" = android-test ] && sums=SHA256SUMS.test
+    ( cd "$OUT_DIR/android" && grep " $(basename "$PAYLOAD")\$" "$sums" | shasum -a 256 -c - ) \
+      || die "$(basename "$PAYLOAD") does not match out/android/$sums"
+    ;;
+  *)
+    ( cd "$OUT_DIR" && shasum -a 256 -c SHA256SUMS ) || die "out/ does not match SHA256SUMS"
+    ;;
+esac
 
 # --- 2. host tools -----------------------------------------------------------
 step "Checking host tools"
@@ -94,7 +129,15 @@ if [ -z "$SERIAL_DEV" ]; then
   done
 fi
 
-if [ -n "$SERIAL_DEV" ] && [ -e "$SERIAL_DEV" ]; then
+# A console server left over from an earlier boot holds the port.
+python3 "$CONSOLE_PY" stop >/dev/null 2>&1
+
+if [ "$CONSOLE" = agent ] && [ -n "$SERIAL_DEV" ] && [ -e "$SERIAL_DEV" ]; then
+  step "Handing $SERIAL_DEV to console.py (logs the whole boot)"
+  python3 "$CONSOLE_PY" serve --detach --device "$SERIAL_DEV" --baud "$SERIAL_BAUD" \
+    --tag "$MODE" || die "console.py could not take the serial port"
+  SERIAL_LOG="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$CACHE_DIR/console.log")"
+elif [ -n "$SERIAL_DEV" ] && [ -e "$SERIAL_DEV" ]; then
   step "Capturing serial from $SERIAL_DEV at $SERIAL_BAUD into $SERIAL_LOG"
   # Hold the port open on fd 3 first: macOS resets the line settings when the
   # last handle closes, so stty has to run while something keeps it open.
@@ -138,7 +181,12 @@ echo "pongoterm exited with status ${PIPESTATUS[1]}" | tee -a "$HOST_LOG"
 trap - INT
 
 # --- 6. serial: interactive shell (linux) or just follow the log (m1n1) -------
-if [ "$MODE" != "m1n1" ] && [ -n "$CAT_PID" ]; then
+if [ "$CONSOLE" = agent ]; then
+  step "Booted. The console stays with console.py:"
+  echo "  python3 scripts/host/console.py wait            # until the shell answers"
+  echo "  python3 scripts/host/console.py run \"gpu-probe\""
+  echo "  python3 scripts/host/console.py attach          # type yourself"
+elif [ "$MODE" != "m1n1" ] && [ -n "$CAT_PID" ]; then
   step "Opening the serial shell. Press Enter for a prompt; leave with Ctrl-A, K, Y."
   # Only one program can read the port, so the background capture stops here
   # and screen takes over. screen -L logs into the current directory.

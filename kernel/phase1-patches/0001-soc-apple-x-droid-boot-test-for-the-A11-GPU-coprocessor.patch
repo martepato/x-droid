@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 18:50:53 +0100
+Subject: [PATCH] soc: apple: x-droid boot test for the A11 GPU coprocessor
+ (gfx-kf)
+
+Adds a small driver that starts the firmware of the A11 (T8015) GPU
+coprocessor and waits for the RTKit handshake, and the device-tree nodes
+it needs: the coprocessor's mailbox at 0x204d28000 (coprocessor +
+0x8000, apple,t8015-asc-mailbox, as for the PMP) and the test node with
+the coprocessor and Fender windows.
+
+The sequence follows iOS (AppleA7IOPV4GFX, AppleA7IOP::startCPUWithOptions)
+and OrchardLinux's A10 driver: firmware window in the Fender and the
+coprocessor, timebase sync, Fender run bit, apple_rtkit_boot(). It does
+nothing unless booted with xdroid_gfx_kf.enable=1.
+---
+ arch/arm64/boot/dts/apple/t8015.dtsi |  31 +++
+ drivers/soc/apple/Kconfig            |  10 +
+ drivers/soc/apple/Makefile           |   2 +
+ drivers/soc/apple/xdroid-gfx-kf.c    | 274 +++++++++++++++++++++++++++
+ 4 files changed, 317 insertions(+)
+ create mode 100644 drivers/soc/apple/xdroid-gfx-kf.c
+
+diff --git a/arch/arm64/boot/dts/apple/t8015.dtsi b/arch/arm64/boot/dts/apple/t8015.dtsi
+index 85ab9bf..3250671 100644
+--- a/arch/arm64/boot/dts/apple/t8015.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015.dtsi
+@@ -453,6 +453,37 @@
+ 			power-domains = <&ps_pmp>;
+ 		};
+ 
++		/*
++		 * x-droid: the GPU coprocessor (ADT gfx-kf), an A7IOP V4 like the
++		 * PMP: its mailbox is at coprocessor + 0x8000 (iOS
++		 * AppleA7IOPV4GFX). Interrupts: the ADT lists 260, 259, 262, 261;
++		 * mapped like the PMP's (230, 229, 232, 231 above).
++		 */
++		gfx_kf_mbox: mbox@204d28000 {
++			compatible = "apple,t8015-asc-mailbox";
++			reg = <0x2 0x04d28000 0x0 0x4000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 259 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 260 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 261 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 262 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "send-empty", "send-not-empty",
++				"recv-empty", "recv-not-empty";
++			#mbox-cells = <0>;
++			power-domains = <&ps_gfx>;
++		};
++
++		/* x-droid boot test (drivers/soc/apple/xdroid-gfx-kf.c) */
++		gfx_kf: gfx-kf@204d20000 {
++			compatible = "x-droid,t8015-gfx-kf-test";
++			reg = <0x2 0x04d20000 0x0 0x20000>,
++			      <0x2 0x04d00000 0x0 0x20000>;
++			reg-names = "iop", "fender";
++			mboxes = <&gfx_kf_mbox>;
++			power-domains = <&ps_gfx>;
++			firmware-name = "apple/gfx-t8015.bin";
++		};
++
+ 
+ 		pinctrl_ap: pinctrl@233100000 {
+ 			compatible = "apple,t8015-pinctrl", "apple,pinctrl";
+diff --git a/drivers/soc/apple/Kconfig b/drivers/soc/apple/Kconfig
+index 86f7ecc..36a33b8 100644
+--- a/drivers/soc/apple/Kconfig
++++ b/drivers/soc/apple/Kconfig
+@@ -38,6 +38,16 @@ config APPLE_PMP_T8015_V1
+ 
+ 	  Say 'y' here if you have an Apple A11 SoC.
+ 
++config XDROID_GFX_KF_TEST
++	tristate "x-droid: Apple A11 GPU coprocessor boot test"
++	depends on APPLE_RTKIT && ARM64
++	depends on ARCH_APPLE || COMPILE_TEST
++	help
++	  Starts the firmware of the A11 (T8015) GPU coprocessor (gfx-kf)
++	  and waits for the RTKit handshake, as a bring-up test. It does not
++	  drive the GPU, and does nothing unless the kernel command line has
++	  xdroid_gfx_kf.enable=1.
++
+ config APPLE_SART
+ 	tristate "Apple SART DMA address filter"
+ 	depends on ARCH_APPLE || COMPILE_TEST
+diff --git a/drivers/soc/apple/Makefile b/drivers/soc/apple/Makefile
+index 68e1afd..8bd1d87 100644
+--- a/drivers/soc/apple/Makefile
++++ b/drivers/soc/apple/Makefile
+@@ -13,3 +13,5 @@ obj-$(CONFIG_APPLE_TUNABLE) += apple-tunable.o
+ apple-tunable-y = tunable.o
+ 
+ obj-$(CONFIG_APPLE_PMP_T8015_V1) += pmp_t8015_v1.o
++
++obj-$(CONFIG_XDROID_GFX_KF_TEST) += xdroid-gfx-kf.o
+diff --git a/drivers/soc/apple/xdroid-gfx-kf.c b/drivers/soc/apple/xdroid-gfx-kf.c
+new file mode 100644
+index 0000000..0fd7f7f
+--- /dev/null
++++ b/drivers/soc/apple/xdroid-gfx-kf.c
+@@ -0,0 +1,274 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++/*
++ * x-droid: boot test for the GPU coprocessor of the Apple A11 (T8015).
++ *
++ * The GPU's firmware runs on "gfx-kf", an A7IOP V4 coprocessor. This driver
++ * only starts that firmware and waits for the RTKit handshake (HELLO,
++ * endpoint map, power acknowledgement); it does not drive the GPU. It follows
++ * what iOS does (AppleA7IOPV4GFX, AppleA7IOP::startCPUWithOptions) and the
++ * A10 driver in OrchardLinux (pvr_apple.c), which uses the same window and
++ * run bit; the difference on the A11 is the V4 mailbox at coprocessor +
++ * 0x8000 (apple,t8015-asc-mailbox) and the timebase sync. See x-droid's
++ * docs/GPU.md.
++ *
++ * Sequence: the GFX power domain is on (power-domains), RTKit is set up so
++ * the mailbox listens before the firmware runs, the firmware is copied into
++ * a 1 MiB DMA window at coprocessor address 0, the window is programmed in
++ * the Fender and in the coprocessor, the timebase is synced, the Fender run
++ * bit is set, and apple_rtkit_boot() waits for the handshake. RTKit buffers
++ * the firmware asks for are carved out of the window, as on the A10.
++ *
++ * Everything is logged with the prefix "gfx-kf"; failure leaves the
++ * firmware stopped and the device unbound. Nothing happens unless the kernel
++ * command line has xdroid_gfx_kf.enable=1, so a misbehaving firmware cannot
++ * break ordinary boots.
++ *
++ * The coprocessor window is mapped without claiming it: the mailbox node
++ * (coprocessor + 0x8000) lies inside it and claims its own part.
++ */
++
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/firmware.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/sizes.h>
++#include <linux/soc/apple/rtkit.h>
++
++#include <asm/arch_timer.h>
++
++/* Coprocessor (gfx-kf reg[0]): firmware window, iOS AppleA7IOPV4::_mapFirmware */
++#define IOP_WINDOW		0x0008	/* 6 fields, 8-byte stride */
++#define IOP_WINDOW_ENABLE	0x0038
++#define IOP_STATUS0		0x0040
++#define IOP_STATUS1		0x0048
++#define IOP_TIMEBASE_CTRL	0x080c
++#define IOP_TIMEBASE_SYNC	BIT(1)
++#define IOP_TIMEBASE_LO		0x10030
++#define IOP_TIMEBASE_HI		0x10038
++
++/* Fender (gfx-kf reg[1]): window copy and run bit, AppleA7IOPV4GFX */
++#define FENDER_POWER_STATE	0x1000
++#define FENDER_WINDOW		0x200c	/* 6 fields, 4-byte stride */
++#define FENDER_RUN		0x2048
++#define FENDER_RUN_ENABLE	BIT(0)
++
++#define WINDOW_SIZE		SZ_1M
++#define FW_RUNTIME		0x8f000	/* image + firmware runtime data */
++
++static bool enable;
++module_param(enable, bool, 0444);
++MODULE_PARM_DESC(enable, "start the GPU coprocessor firmware at probe");
++
++struct gfx_kf {
++	struct device *dev;
++	void __iomem *iop;
++	void __iomem *fender;
++	struct apple_rtkit *rtk;
++	void *win;
++	dma_addr_t win_dma;
++	size_t win_next;
++};
++
++static void gfx_kf_dump(struct gfx_kf *kf, const char *when)
++{
++	dev_info(kf->dev,
++		 "gfx-kf %s: iop+0x40 %#x +0x48 %#x +0x80c %#x, fender+0x1000 %#x +0x2048 %#x\n",
++		 when, readl(kf->iop + IOP_STATUS0), readl(kf->iop + IOP_STATUS1),
++		 readl(kf->iop + IOP_TIMEBASE_CTRL), readl(kf->fender + FENDER_POWER_STATE),
++		 readl(kf->fender + FENDER_RUN));
++}
++
++static int gfx_kf_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
++{
++	struct gfx_kf *kf = cookie;
++	size_t size = ALIGN(bfr->size, SZ_16K);
++
++	dev_info(kf->dev, "gfx-kf: firmware asks for %#zx bytes at %pad\n", bfr->size,
++		 &bfr->iova);
++	if (bfr->iova) {
++		/* Firmware-chosen address: must lie inside the window */
++		if (bfr->iova + bfr->size > WINDOW_SIZE)
++			return -EINVAL;
++		bfr->buffer = kf->win + bfr->iova;
++		bfr->is_mapped = true;
++		return 0;
++	}
++	if (kf->win_next + size > WINDOW_SIZE)
++		return -ENOMEM;
++	bfr->iova = kf->win_next;
++	bfr->buffer = kf->win + kf->win_next;
++	kf->win_next += size;
++	return 0;
++}
++
++static void gfx_kf_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
++{
++	/* Carved from the window, which lives as long as the device */
++}
++
++static void gfx_kf_recv_message(void *cookie, u8 endpoint, u64 message)
++{
++	struct gfx_kf *kf = cookie;
++
++	dev_info(kf->dev, "gfx-kf: endpoint %#x message %#018llx\n", endpoint, message);
++}
++
++static void gfx_kf_crashed(void *cookie, const void *crashlog, size_t size)
++{
++	struct gfx_kf *kf = cookie;
++
++	dev_err(kf->dev, "gfx-kf: firmware crashed (%zu byte crashlog)\n", size);
++	if (crashlog)
++		print_hex_dump(KERN_ERR, "gfx-kf crashlog: ", DUMP_PREFIX_OFFSET, 16, 4,
++			       crashlog, min_t(size_t, size, 1024), true);
++}
++
++static const struct apple_rtkit_ops gfx_kf_rtkit_ops = {
++	.crashed = gfx_kf_crashed,
++	.recv_message = gfx_kf_recv_message,
++	.shmem_setup = gfx_kf_shmem_setup,
++	.shmem_destroy = gfx_kf_shmem_destroy,
++};
++
++/* Both copies of the window: Fender with a 4-byte, coprocessor with an 8-byte stride. */
++static void gfx_kf_set_window(struct gfx_kf *kf)
++{
++	const u32 fields[] = {
++		lower_32_bits(kf->win_dma), upper_32_bits(kf->win_dma),
++		0, 0, WINDOW_SIZE, 0,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(fields); i++) {
++		writel(fields[i], kf->fender + FENDER_WINDOW + 4 * i);
++		writel(fields[i], kf->iop + IOP_WINDOW + 8 * i);
++	}
++	writel(1, kf->iop + IOP_WINDOW_ENABLE);
++}
++
++/* iOS AppleA7IOPV4 (force-timebase-sync): hand the coprocessor the AP's time. */
++static void gfx_kf_sync_timebase(struct gfx_kf *kf)
++{
++	u32 ctrl = readl(kf->iop + IOP_TIMEBASE_CTRL);
++	u64 now;
++
++	writel(ctrl & ~IOP_TIMEBASE_SYNC, kf->iop + IOP_TIMEBASE_CTRL);
++	now = __arch_counter_get_cntvct();
++	writel(lower_32_bits(now), kf->iop + IOP_TIMEBASE_LO);
++	writel(upper_32_bits(now), kf->iop + IOP_TIMEBASE_HI);
++	writel(ctrl | IOP_TIMEBASE_SYNC, kf->iop + IOP_TIMEBASE_CTRL);
++}
++
++static void gfx_kf_stop(void *data)
++{
++	struct gfx_kf *kf = data;
++
++	writel(readl(kf->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE, kf->fender + FENDER_RUN);
++}
++
++static int gfx_kf_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	const struct firmware *fw;
++	struct resource *res;
++	const char *fw_name;
++	struct gfx_kf *kf;
++	int err;
++
++	if (!enable) {
++		dev_info(dev, "gfx-kf: not started (boot with xdroid_gfx_kf.enable=1)\n");
++		return -ENODEV;
++	}
++
++	kf = devm_kzalloc(dev, sizeof(*kf), GFP_KERNEL);
++	if (!kf)
++		return -ENOMEM;
++	kf->dev = dev;
++	platform_set_drvdata(pdev, kf);
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "iop");
++	if (!res)
++		return dev_err_probe(dev, -EINVAL, "gfx-kf: no iop window\n");
++	kf->iop = devm_ioremap(dev, res->start, resource_size(res));
++	if (!kf->iop)
++		return -ENOMEM;
++	kf->fender = devm_platform_ioremap_resource_byname(pdev, "fender");
++	if (IS_ERR(kf->fender))
++		return PTR_ERR(kf->fender);
++	gfx_kf_dump(kf, "at probe");
++
++	err = of_property_read_string(dev->of_node, "firmware-name", &fw_name);
++	if (err)
++		return dev_err_probe(dev, err, "gfx-kf: no firmware-name\n");
++	err = request_firmware(&fw, fw_name, dev);
++	if (err)
++		return dev_err_probe(dev, err, "gfx-kf: cannot load %s\n", fw_name);
++	if (fw->size > FW_RUNTIME) {
++		release_firmware(fw);
++		return dev_err_probe(dev, -EINVAL, "gfx-kf: firmware too large (%zu)\n", fw->size);
++	}
++
++	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
++	if (err) {
++		release_firmware(fw);
++		return dev_err_probe(dev, err, "gfx-kf: no 40-bit DMA\n");
++	}
++	kf->win = dmam_alloc_coherent(dev, WINDOW_SIZE, &kf->win_dma, GFP_KERNEL);
++	if (!kf->win) {
++		release_firmware(fw);
++		return -ENOMEM;
++	}
++	if (!IS_ALIGNED(kf->win_dma, SZ_16K)) {
++		release_firmware(fw);
++		return dev_err_probe(dev, -EINVAL, "gfx-kf: window %pad not 16K aligned\n",
++				     &kf->win_dma);
++	}
++	memset(kf->win, 0, WINDOW_SIZE);
++	memcpy(kf->win, fw->data, fw->size);
++	kf->win_next = ALIGN(FW_RUNTIME, SZ_16K);
++	dev_info(dev, "gfx-kf: %s (%zu bytes) in window %pad\n", fw_name, fw->size, &kf->win_dma);
++	release_firmware(fw);
++
++	/* The mailbox first: the firmware talks as soon as it runs */
++	kf->rtk = devm_apple_rtkit_init(dev, kf, NULL, 0, &gfx_kf_rtkit_ops);
++	if (IS_ERR(kf->rtk))
++		return dev_err_probe(dev, PTR_ERR(kf->rtk), "gfx-kf: RTKit init failed\n");
++
++	err = devm_add_action(dev, gfx_kf_stop, kf);
++	if (err)
++		return err;
++
++	gfx_kf_set_window(kf);
++	gfx_kf_sync_timebase(kf);
++	writel(readl(kf->fender + FENDER_RUN) | FENDER_RUN_ENABLE, kf->fender + FENDER_RUN);
++	gfx_kf_dump(kf, "after run");
++
++	err = apple_rtkit_boot(kf->rtk);
++	gfx_kf_dump(kf, err ? "after failed boot" : "after boot");
++	if (err)
++		return dev_err_probe(dev, err, "gfx-kf: RTKit boot failed\n");
++
++	dev_info(dev, "gfx-kf: RTKit boot done, the GPU coprocessor is running\n");
++	return 0;
++}
++
++static const struct of_device_id gfx_kf_of_match[] = {
++	{ .compatible = "x-droid,t8015-gfx-kf-test" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gfx_kf_of_match);
++
++static struct platform_driver gfx_kf_driver = {
++	.driver = {
++		.name = "xdroid-gfx-kf",
++		.of_match_table = gfx_kf_of_match,
++	},
++	.probe = gfx_kf_probe,
++};
++module_platform_driver(gfx_kf_driver);
++
++MODULE_DESCRIPTION("x-droid: Apple A11 GPU coprocessor boot test");
++MODULE_LICENSE("Dual MIT/GPL");
+-- 
+2.54.0 (Apple Git-157)
+

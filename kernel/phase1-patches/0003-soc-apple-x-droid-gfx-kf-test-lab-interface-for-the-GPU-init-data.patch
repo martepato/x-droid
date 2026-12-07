@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 16:49:04 +0100
+Subject: [PATCH] soc: apple: x-droid gfx-kf test: lab interface for the GPU
+ init data
+
+Give the GPU coprocessor test driver a 64 MiB heap next to its window and
+a debugfs interface (/sys/kernel/debug/gfx-kf/: info, window, heap, cmd)
+for working out the A11 GPU's init data by hand: poke and zero words in
+the window and the heap, send raw RTKit messages, request Fender power
+states and restart the firmware from a fresh image without rebooting.
+
+The restart follows pvr_apple_fw_stop()/pvr_apple_fw_restart() on the
+A10: Fender state 0, RTKit shutdown (or reinit after a crash), run bit
+off, window below 0x98000 rebuilt from the kept image, then the boot as
+at probe. The heap and the host part of the window stay.
+
+Test code for x-droid's GPU bring-up, not for upstream.
+---
+ drivers/soc/apple/xdroid-gfx-kf.c | 219 +++++++++++++++++++++++++++++-
+ 1 file changed, 215 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/soc/apple/xdroid-gfx-kf.c b/drivers/soc/apple/xdroid-gfx-kf.c
+index 694720e..e4213ae 100644
+--- a/drivers/soc/apple/xdroid-gfx-kf.c
++++ b/drivers/soc/apple/xdroid-gfx-kf.c
+@@ -31,18 +31,42 @@
+  * Fender for power state N (the GPU core's power and clock step, as
+  * pvr_apple_request_power_state() on the A10) and, only if the state is
+  * reached, reads the first GPU core (RGX) registers.
++ *
++ * Lab interface, for working out the GPU's init data by hand: a 64 MiB heap
++ * next to the window, and debugfs files under /sys/kernel/debug/gfx-kf/:
++ *
++ *   info     window and heap physical addresses, Fender and RTKit state
++ *   window   the 1 MiB window (image, firmware RAM, host part), read-only
++ *   heap     the heap, read-only
++ *   cmd      one command per line:
++ *              poke win|heap OFFSET VALUE...   32-bit words from OFFSET
++ *              zero win|heap OFFSET LENGTH
++ *              send ENDPOINT MESSAGE           a raw RTKit message
++ *              fender STATE                    Fender power request
++ *              restart                         firmware from a fresh image
++ *
++ * restart keeps the heap and the window from WIN_HOST up (where the host's
++ * init page and descriptors go, as on the A10) and rebuilds everything
++ * below: image, zeroed firmware RAM, RTKit buffers. Firmware messages and
++ * crash logs go to the kernel log. Everything the firmware is told to map
++ * is the caller's responsibility: wrong descriptors let it write anywhere.
+  */
+ 
++#include <linux/debugfs.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/seq_file.h>
+ #include <linux/sizes.h>
++#include <linux/slab.h>
+ #include <linux/soc/apple/rtkit.h>
++#include <linux/string.h>
+ 
+ #include <asm/arch_timer.h>
+ 
+@@ -73,6 +97,8 @@
+ 
+ #define WINDOW_SIZE		SZ_1M
+ #define FW_RUNTIME		0x8f000	/* image + firmware runtime data */
++#define WIN_HOST		0x98000	/* host part of the window, kept by restart */
++#define HEAP_SIZE		SZ_64M
+ 
+ static bool enable;
+ module_param(enable, bool, 0444);
+@@ -91,6 +117,13 @@ struct gfx_kf {
+ 	void *win;
+ 	dma_addr_t win_dma;
+ 	size_t win_next;
++	void *heap;
++	dma_addr_t heap_dma;
++	const void *fw_image;
++	size_t fw_size;
++	struct mutex lock;	/* lab commands */
++	struct debugfs_blob_wrapper win_blob, heap_blob;
++	struct dentry *dbg;
+ };
+ 
+ static void gfx_kf_dump(struct gfx_kf *kf, const char *when)
+@@ -204,7 +237,7 @@ static void gfx_kf_start_eps(struct gfx_kf *kf)
+ }
+ 
+ /* pvr_apple_request_power_state() on the A10 */
+-static void gfx_kf_fender_power(struct gfx_kf *kf, u32 state)
++static int gfx_kf_fender_power(struct gfx_kf *kf, u32 state)
+ {
+ 	u32 val;
+ 	int err;
+@@ -216,13 +249,180 @@ static void gfx_kf_fender_power(struct gfx_kf *kf, u32 state)
+ 				 (val & FENDER_POWER_STATE_MASK) == state, 100, 100000);
+ 	dev_info(kf->dev, "gfx-kf: Fender state %u %s (%#x)\n", state,
+ 		 err ? "NOT reached" : "reached", val);
+-	if (err || !kf->rgx)
+-		return;
++	if (err || !kf->rgx || !state)
++		return err;
+ 
+ 	for (u32 off = 0; off < 4 * RGX_ID_WORDS; off += 16)
+ 		dev_info(kf->dev, "gfx-kf: rgx+%#04x: %08x %08x %08x %08x\n", off,
+ 			 readl(kf->rgx + off), readl(kf->rgx + off + 4),
+ 			 readl(kf->rgx + off + 8), readl(kf->rgx + off + 12));
++	return 0;
++}
++
++/* Run the firmware from the kept image (pvr_apple_fw_stop/_fw_restart on the A10). */
++static int gfx_kf_restart(struct gfx_kf *kf)
++{
++	int err = -EIO;
++
++	if ((readl(kf->fender + FENDER_POWER_STATE) & FENDER_POWER_STATE_MASK) != 0)
++		gfx_kf_fender_power(kf, 0);
++	if (apple_rtkit_is_running(kf->rtk) && !apple_rtkit_is_crashed(kf->rtk))
++		err = apple_rtkit_shutdown(kf->rtk);
++	if (err)
++		apple_rtkit_reinit(kf->rtk);
++	gfx_kf_stop(kf);
++
++	memset(kf->win, 0, WIN_HOST);
++	memcpy(kf->win, kf->fw_image, kf->fw_size);
++	kf->win_next = ALIGN(FW_RUNTIME, SZ_16K);
++	wmb();
++
++	gfx_kf_set_window(kf);
++	gfx_kf_sync_timebase(kf);
++	writel(readl(kf->fender + FENDER_RUN) | FENDER_RUN_ENABLE, kf->fender + FENDER_RUN);
++	err = apple_rtkit_boot(kf->rtk);
++	gfx_kf_dump(kf, err ? "after failed restart" : "after restart");
++	if (err) {
++		gfx_kf_stop(kf);
++		return err;
++	}
++	gfx_kf_start_eps(kf);
++	return 0;
++}
++
++static void *gfx_kf_region(struct gfx_kf *kf, const char *name, u64 off, u64 len)
++{
++	void *base = NULL;
++	size_t size = 0;
++
++	if (!strcmp(name, "win")) {
++		base = kf->win;
++		size = WINDOW_SIZE;
++	} else if (!strcmp(name, "heap")) {
++		base = kf->heap;
++		size = HEAP_SIZE;
++	}
++	if (!base || off > size || len > size - off)
++		return NULL;
++	return base + off;
++}
++
++static int gfx_kf_command(struct gfx_kf *kf, char *line)
++{
++	char *argv[66], *tok;
++	u64 val[66];
++	bool bad = false;	/* argv[1] is not a number */
++	int argc = 0, i;
++
++	while ((tok = strsep(&line, " \t")) && argc < ARRAY_SIZE(argv))
++		if (*tok)
++			argv[argc++] = tok;
++	if (!argc)
++		return 0;
++	if (tok)
++		return -E2BIG;
++	for (i = 2; i < argc; i++)
++		if (kstrtou64(argv[i], 0, &val[i]))
++			return -EINVAL;
++	/* argv[1] is a region name for poke and zero, a number otherwise */
++	if (argc > 1 && kstrtou64(argv[1], 0, &val[1]))
++		bad = true;
++
++	if (!strcmp(argv[0], "poke") && argc >= 4) {
++		u32 *dst = gfx_kf_region(kf, argv[1], val[2], 4ull * (argc - 3));
++
++		if (!dst || !IS_ALIGNED(val[2], 4))
++			return -EINVAL;
++		for (i = 3; i < argc; i++) {
++			if (val[i] > U32_MAX)
++				return -EINVAL;
++			dst[i - 3] = val[i];
++		}
++		wmb();
++		return 0;
++	}
++	if (!strcmp(argv[0], "zero") && argc == 4) {
++		void *dst = gfx_kf_region(kf, argv[1], val[2], val[3]);
++
++		if (!dst)
++			return -EINVAL;
++		memset(dst, 0, val[3]);
++		wmb();
++		return 0;
++	}
++	if (!strcmp(argv[0], "send") && argc == 3 && !bad && val[1] < 0x100) {
++		dev_info(kf->dev, "gfx-kf: send endpoint %#llx message %#018llx\n", val[1], val[2]);
++		return apple_rtkit_send_message(kf->rtk, val[1], val[2], NULL, false);
++	}
++	if (!strcmp(argv[0], "fender") && argc == 2 && !bad && val[1] <= FENDER_POWER_STATE_MASK)
++		return gfx_kf_fender_power(kf, val[1]);
++	if (!strcmp(argv[0], "restart") && argc == 1)
++		return gfx_kf_restart(kf);
++	return -EINVAL;
++}
++
++static ssize_t gfx_kf_cmd_write(struct file *file, const char __user *ubuf, size_t len,
++				loff_t *ppos)
++{
++	struct gfx_kf *kf = file->private_data;
++	char *buf, *cur, *line;
++	int err = 0;
++
++	if (len >= PAGE_SIZE)
++		return -E2BIG;
++	buf = memdup_user_nul(ubuf, len);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++
++	mutex_lock(&kf->lock);
++	cur = buf;
++	while (!err && (line = strsep(&cur, "\n")))
++		err = gfx_kf_command(kf, line);
++	mutex_unlock(&kf->lock);
++	kfree(buf);
++	if (err)
++		dev_info(kf->dev, "gfx-kf: lab command failed: %d\n", err);
++	return err ?: len;
++}
++
++static const struct file_operations gfx_kf_cmd_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = gfx_kf_cmd_write,
++	.llseek = noop_llseek,
++};
++
++static int gfx_kf_info_show(struct seq_file *m, void *unused)
++{
++	struct gfx_kf *kf = m->private;
++
++	seq_printf(m, "window %pad %#x\nheap %pad %#x\nhost 0x%x\n", &kf->win_dma, WINDOW_SIZE,
++		   &kf->heap_dma, HEAP_SIZE, WIN_HOST);
++	seq_printf(m, "fender %#x run %#x\nrtkit %s\n", readl(kf->fender + FENDER_POWER_STATE),
++		   readl(kf->fender + FENDER_RUN),
++		   apple_rtkit_is_crashed(kf->rtk) ? "crashed" :
++		   apple_rtkit_is_running(kf->rtk) ? "running" : "stopped");
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(gfx_kf_info);
++
++static void gfx_kf_debugfs_remove(void *data)
++{
++	debugfs_remove_recursive(data);
++}
++
++static int gfx_kf_debugfs_init(struct gfx_kf *kf)
++{
++	kf->dbg = debugfs_create_dir("gfx-kf", NULL);
++	kf->win_blob.data = kf->win;
++	kf->win_blob.size = WINDOW_SIZE;
++	kf->heap_blob.data = kf->heap;
++	kf->heap_blob.size = HEAP_SIZE;
++	debugfs_create_file("info", 0400, kf->dbg, kf, &gfx_kf_info_fops);
++	debugfs_create_blob("window", 0400, kf->dbg, &kf->win_blob);
++	debugfs_create_blob("heap", 0400, kf->dbg, &kf->heap_blob);
++	debugfs_create_file("cmd", 0200, kf->dbg, kf, &gfx_kf_cmd_fops);
++	return devm_add_action_or_reset(kf->dev, gfx_kf_debugfs_remove, kf->dbg);
+ }
+ 
+ static int gfx_kf_probe(struct platform_device *pdev)
+@@ -292,7 +492,18 @@ static int gfx_kf_probe(struct platform_device *pdev)
+ 	memcpy(kf->win, fw->data, fw->size);
+ 	kf->win_next = ALIGN(FW_RUNTIME, SZ_16K);
+ 	dev_info(dev, "gfx-kf: %s (%zu bytes) in window %pad\n", fw_name, fw->size, &kf->win_dma);
++	kf->fw_size = fw->size;
++	kf->fw_image = devm_kmemdup(dev, fw->data, fw->size, GFP_KERNEL);
+ 	release_firmware(fw);
++	if (!kf->fw_image)
++		return -ENOMEM;
++
++	kf->heap = dmam_alloc_coherent(dev, HEAP_SIZE, &kf->heap_dma, GFP_KERNEL);
++	if (!kf->heap || !IS_ALIGNED(kf->heap_dma, SZ_16K))
++		return dev_err_probe(dev, -ENOMEM, "gfx-kf: no 16K-aligned heap\n");
++	memset(kf->heap, 0, HEAP_SIZE);
++	dev_info(dev, "gfx-kf: heap %pad (%#x bytes)\n", &kf->heap_dma, HEAP_SIZE);
++	mutex_init(&kf->lock);
+ 
+ 	/* The mailbox first: the firmware talks as soon as it runs */
+ 	kf->rtk = devm_apple_rtkit_init(dev, kf, NULL, 0, &gfx_kf_rtkit_ops);
+@@ -318,7 +529,7 @@ static int gfx_kf_probe(struct platform_device *pdev)
+ 	gfx_kf_start_eps(kf);
+ 	if (fender_state)
+ 		gfx_kf_fender_power(kf, fender_state);
+-	return 0;
++	return gfx_kf_debugfs_init(kf);
+ }
+ 
+ static const struct of_device_id gfx_kf_of_match[] = {
+-- 
+2.54.0 (Apple Git-157)
+

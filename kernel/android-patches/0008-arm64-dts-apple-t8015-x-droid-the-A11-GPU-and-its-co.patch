@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 09:16:55 +0100
+Subject: [PATCH] arm64: dts: apple: t8015: x-droid: the A11 GPU and its
+ coprocessor mailbox
+
+The GPU node for the A11 GPU driver, the external module powervr-t8015
+(x-droid's kernel/powervr-t8015: powervr with x-droid's A11 variant,
+driving the GPU through Apple's firmware), as in x-droid's phase-1 tree
+(phase-1 patches 0001 and 0009):
+
+- the GPU coprocessor's mailbox (ADT gfx-kf, an A7IOP V4 like the PMP):
+  coprocessor + 0x8000, interrupts 259-262 in the PMP's order;
+- the GPU (apple,t8015-gpu): the RGX registers, the Fender power
+  controller and the coprocessor, the mailbox, ps_gfx, and the
+  firmware the driver loads (apple/gfx-t8015.bin).
+
+The driver is idle unless loaded with apple_enable=1. OrchardLinux's
+powervr (the A10's, apple,t8010-gpu) does not bind this node.
+
+Bring-up code for x-droid, not for upstream.
+---
+ arch/arm64/boot/dts/apple/t8015.dtsi | 37 ++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/apple/t8015.dtsi b/arch/arm64/boot/dts/apple/t8015.dtsi
+index deb047541..e74731963 100644
+--- a/arch/arm64/boot/dts/apple/t8015.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015.dtsi
+@@ -490,6 +490,43 @@ pmp_mbox: mbox@232308000 {
+ 			power-domains = <&ps_pmp>;
+ 		};
+ 
++		/*
++		 * x-droid: the GPU coprocessor (ADT gfx-kf), an A7IOP V4 like the
++		 * PMP: its mailbox is at coprocessor + 0x8000 (iOS
++		 * AppleA7IOPV4GFX). Interrupts: the ADT lists 260, 259, 262, 261;
++		 * mapped like the PMP's.
++		 */
++		gfx_kf_mbox: mbox@204d28000 {
++			compatible = "apple,t8015-asc-mailbox";
++			reg = <0x2 0x04d28000 0x0 0x4000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 259 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 260 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 261 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 262 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "send-empty", "send-not-empty",
++				"recv-empty", "recv-not-empty";
++			#mbox-cells = <0>;
++			power-domains = <&ps_gfx>;
++		};
++
++		/*
++		 * x-droid: the GPU, driven through Apple's firmware by the A11 GPU
++		 * driver (the module powervr-t8015, x-droid's kernel/powervr-t8015:
++		 * powervr with an A11 variant). Idle unless loaded with
++		 * apple_enable=1.
++		 */
++		gpu: gpu@204000000 {
++			compatible = "apple,t8015-gpu";
++			reg = <0x2 0x04000000 0x0 0x100000>,
++			      <0x2 0x04d00000 0x0 0x20000>,
++			      <0x2 0x04d20000 0x0 0x20000>;
++			reg-names = "rgx", "fender", "iop";
++			mboxes = <&gfx_kf_mbox>;
++			power-domains = <&ps_gfx>;
++			firmware-name = "apple/gfx-t8015.bin";
++		};
++
+ 
+ 		pinctrl_ap: pinctrl@233100000 {
+ 			compatible = "apple,t8015-pinctrl", "apple,pinctrl";

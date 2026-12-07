@@ -1,0 +1,91 @@
+From 11aa0565ce4e7e671b6966202cd348a91681e8d6 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 03:26:15 +0100
+Subject: [PATCH] snowcastle: standby on D221: the audio HAL without a card,
+ autosuspend on request, a wake alarm
+
+Three things the iPhone X (D221) needs to sleep with the screen off:
+
+- The audio HAL (AOSP's example, primary module) opens ALSA card 0,
+  which the A11 has no driver for. Its output stream goes to ERROR on
+  the first write, audioserver's mixer never drains SystemUI's sound
+  tracks and never goes to standby, and its AudioMix wakelock holds the
+  phone awake for ever after the first notification or UI sound. On D221
+  ro.boot.audio.tinyalsa.ignore_output makes StreamPrimary take the
+  samples at real-time pace without a card.
+- suspend_blocker (mainline/common, while TARGET_INITIAL_BRINGUP keeps
+  TARGET_SUPPORTS_SUSPEND false) stops when
+  persist.vendor.xdroid.autosuspend is 1, and starts again at 0. Not by
+  default: adb over USB drops whenever the phone suspends, and s2idle
+  saves little until the cores power down (x-droid docs/POWER.md).
+- rtc-xdroid-wake (x-droid kernel patch 0025), loaded from
+  modules.load.normal, so Android's alarms wake a suspended phone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ configs/init/init.snowcastle.rc      | 23 +++++++++++++++++++++++
+ configs/kernel/x-droid.config        |  5 +++++
+ configs/modprobe/modules.load.normal |  3 +++
+ 3 files changed, 31 insertions(+)
+
+diff --git a/configs/init/init.snowcastle.rc b/configs/init/init.snowcastle.rc
+index 80a80f9..4b0db21 100644
+--- a/configs/init/init.snowcastle.rc
++++ b/configs/init/init.snowcastle.rc
+@@ -49,6 +49,29 @@ on early-init && property:ro.boot.x_droid_board=d221
+     setprop vendor.hwc.drm.device /dev/dri/card1
+     setprop vendor.minigbm.device /dev/dri/card1
+ 
++# iPhone X (D221): standby (x-droid docs/POWER.md).
++# The audio HAL (AOSP's example, primary module) opens ALSA card 0, which
++# the A11 has no driver for: its output stream goes to ERROR on the first
++# write, audioserver's mixer never drains SystemUI's sound tracks, never
++# goes to standby, and its AudioMix wakelock keeps the phone awake for
++# ever. With ignore_output the HAL takes the samples at real-time pace
++# without a card (StreamPrimary's stub), so the mixer idles normally.
++on early-init && property:ro.boot.x_droid_board=d221
++    setprop ro.boot.audio.tinyalsa.ignore_output true
++
++# mainline/common installs suspend_blocker while TARGET_INITIAL_BRINGUP
++# keeps TARGET_SUPPORTS_SUSPEND false. On D221 suspend-to-idle works
++# (resumes; Wi-Fi in WoWLAN, NVMe through its shutdown) and the power
++# button, the network and alarms (rtc-xdroid-wake) wake it, so Android may
++# autosuspend with the screen off: setprop persist.vendor.xdroid.autosuspend 1
++# (0 holds it awake again). Not by default: adb over USB drops whenever the
++# phone suspends, and s2idle saves little until the cores power down.
++on property:init.svc.suspend_blocker=running && property:persist.vendor.xdroid.autosuspend=1 && property:ro.boot.x_droid_board=d221
++    stop suspend_blocker
++
++on property:persist.vendor.xdroid.autosuspend=0 && property:ro.boot.x_droid_board=d221
++    start suspend_blocker
++
+ # Display
+ on property:sys.bootstat.first_boot_completed=1
+     write /sys/class/vtconsole/vtcon0/bind 0
+diff --git a/configs/kernel/x-droid.config b/configs/kernel/x-droid.config
+index 898ed39..145e3d9 100644
+--- a/configs/kernel/x-droid.config
++++ b/configs/kernel/x-droid.config
+@@ -48,3 +48,8 @@ CONFIG_DEVFREQ_THERMAL=y
+ # The A11's die temperature sensors (x-droid kernel patch 0017): the
+ # die-thermal zone holds the die at 80 C, iOS's target.
+ CONFIG_APPLE_T8015_THERMAL=y
++
++# Standby (D221, docs/POWER.md in x-droid): a wake alarm for Android's
++# alarms while the A11's PMU RTC alarm has no driver (kernel patch 0025),
++# loaded from modules.load.normal.
++CONFIG_RTC_DRV_XDROID_WAKE=m
+diff --git a/configs/modprobe/modules.load.normal b/configs/modprobe/modules.load.normal
+index 7bb3abd..251d005 100644
+--- a/configs/modprobe/modules.load.normal
++++ b/configs/modprobe/modules.load.normal
+@@ -10,3 +10,6 @@ apple_z2
+ 
+ # GPU (the A11's, from x-droid; its firmware comes from generate_firmware)
+ powervr-t8015
++
++# Wake alarm (the A11; binds nowhere else): x-droid kernel patch 0025
++rtc-xdroid-wake
+-- 
+2.54.0 (Apple Git-157)
+

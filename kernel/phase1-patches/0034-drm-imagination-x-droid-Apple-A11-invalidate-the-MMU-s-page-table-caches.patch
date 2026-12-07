@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 19:09:50 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: invalidate the MMU's
+ page-table caches
+
+The host's TLB invalidation before each client job (0x7ff to 0x18030,
+what the firmware's 0x16288 writes) did not drop the GPU MMU's cached
+page-table entries: with Mesa's driver mapping buffers between jobs, a
+page mapped after a job had walked its neighbours faulted (MMU fault at
+the new state program), and an address remapped to a new page ran the
+old page's contents. The firmware invalidates a context's page-table
+caches separately (0x19cd4, when its generation T+0x9148[k] differs from
+the acknowledged copy): the level mask from its table at 0x2fc40 (4 =
+PC, a full invalidation; 2 = PD; 1 = PT) | context << 3 written to GPU
+0x17020, then polled until those bits clear, Rogue's MMU_CTRL_INVAL
+layout. The kernel now does the full invalidation for all 32 contexts
+(they hold the same root) after the 0x7ff flush, before every client job.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 34 ++++++++++++++++++++++---
+ 1 file changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index a004be1da..87900ed91 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -568,6 +568,14 @@ static int pvr_apple_cube_thread(void *data)
+ /* and invalidates the TLB with (fw 0x16288): 0x7ff, then bit 0 of the status */
+ #define GPU_MMU_INVAL		0x18030
+ #define GPU_MMU_INVAL_DONE	0x18038
++/*
++ * Per-context MMU invalidation (fw 0x19cd4, run when a context's generation
++ * T+0x9148[k] differs from its acknowledged copy X+0x100[k]): level mask
++ * (fw table 0x2fc40: 4 = PC, a full invalidation; 2 = PD; 1 = PT) | context
++ * << 3, then poll until those bits clear. Rogue's MMU_CTRL_INVAL layout.
++ */
++#define GPU_MMU_CTX_INVAL	0x17020
++#define GPU_MMU_CTX_INVAL_PC	0x4
+ 
+ /*
+  * Invalidate the GPU MMU's TLB as the firmware does (fw 0x16288). powervr's
+@@ -576,14 +584,34 @@ static int pvr_apple_cube_thread(void *data)
+  */
+ static int pvr_apple_tlb_inval(struct pvr_apple *apple)
+ {
+-	u32 v;
++	u32 v, k, req;
+ 	int err;
+ 
+ 	pvr_cr_write32(apple->pvr_dev, GPU_MMU_INVAL, 0x7ff);
+ 	err = readl_poll_timeout(apple->pvr_dev->regs + GPU_MMU_INVAL_DONE, v, v & 1, 10, 10000);
+-	if (err)
++	if (err) {
+ 		dev_warn(apple->dev, "GPU TLB invalidation not acknowledged (%#x)\n", v);
+-	return err;
++		return err;
++	}
++	/*
++	 * The 0x7ff flush alone leaves the MMU's cached page-table entries:
++	 * a page mapped after a job had walked its neighbours faulted (or a
++	 * remapped address ran the old page). Invalidate every context's
++	 * page-table caches as the firmware does for a full generation change
++	 * (all 32 contexts hold the same root, K2c-1).
++	 */
++	for (k = 0; k < GFX_CONTEXTS; k++) {
++		req = GPU_MMU_CTX_INVAL_PC | k << 3;
++		pvr_cr_write32(apple->pvr_dev, GPU_MMU_CTX_INVAL, req);
++		err = readl_poll_timeout(apple->pvr_dev->regs + GPU_MMU_CTX_INVAL, v, !(v & req),
++					 10, 10000);
++		if (err) {
++			dev_warn(apple->dev, "GPU MMU context %u invalidation not acknowledged (%#x)\n",
++				 k, v);
++			return err;
++		}
++	}
++	return 0;
+ }
+ 
+ static u64 pvr_apple_hw_root(struct pvr_apple *apple, u32 ctx)
+-- 
+2.54.0 (Apple Git-157)
+

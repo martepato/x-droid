@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:27:40 +0100
+Subject: [PATCH] drm: x-droid: h10p: keep the display across kexecs
+
+After a kexec with a GLES client running, the next kernel refused the
+pipe ("not running as iBoot leaves it", format 0x057c8001) and simpledrm
+drew x2r10g10b10 pixels into an XRGB8888 layer: a garbled panel, and
+every later kernel failed the same way, since none of them ran h10p to
+park.
+
+User space still runs during a kexec's device shutdown. h10p parked on
+iBoot's surface, then the client exited, fbdev got the display back and
+its restore commit put an XRGB8888 buffer on the layer again. After
+parking, commits no longer reach the hardware (shutdown and remove set
+the flag; a later flush drops its layer updates and still completes its
+event, layer off is skipped).
+
+The probe also adopts a pipe an earlier kernel left on its own buffer
+(crashed, or did not park), or with the layer off: iBoot's surface is
+found from the boot framebuffer, which m1n1 places x-droid,hidden-rows
+rows into it (16 KiB aligned: 0x8b1687d80 - 90 * 4544 -> 0x8b1624000),
+in iBoot's format. The first commit replaces the stale buffer, parking
+restores iBoot's surface.
+---
+ drivers/gpu/drm/h10p/h10p_drv.c | 73 ++++++++++++++++++++++++---------
+ 1 file changed, 54 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
+index 69cdcf56f..59056207b 100644
+--- a/drivers/gpu/drm/h10p/h10p_drv.c
++++ b/drivers/gpu/drm/h10p/h10p_drv.c
+@@ -227,6 +227,7 @@ struct h10p {
+ 	u32 boot_format;
+ 	u32 layer_ctrl;		/* iBoot's layer control word, restored on enable */
+ 	u32 cm_boot;		/* iBoot's ColorManager control word, restored when parking */
++	bool parked;		/* shut down: iBoot's surface stays, no more commits */
+ 	u32 cm_ctrl;
+ 	bool layer_off;
+ 	u32 width;
+@@ -473,7 +474,7 @@ static void h10p_layer_off(struct h10p *h)
+ 	unsigned long flags;
+ 	u32 tag;
+ 
+-	if (h->layer_off)
++	if (h->layer_off || READ_ONCE(h->parked))
+ 		return;
+ 	spin_lock_irqsave(&h->drm.event_lock, flags);
+ 	if (h->ov_on) {
+@@ -764,6 +765,11 @@ static void h10p_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_comm
+ 	unsigned long flags;
+ 
+ 	crtc->state->event = NULL;
++	if (READ_ONCE(h->parked)) {
++		/* fbdev or a client after shutdown: keep iBoot's surface for the next kernel */
++		h->next_dirty = false;
++		h->ov_dirty = false;
++	}
+ 	if (h->next_dirty || h->ov_dirty) {
+ 		u32 format = h->next_dirty ? h->next_format : h->cur_format;
+ 		u32 base = h->next_dirty ? h->next_base : h->cur_base;
+@@ -1003,19 +1009,25 @@ static int h10p_take_boot_fb(struct h10p *h, struct device_node *fb_np)
+ 	return 0;
+ }
+ 
+-/* Check that the pipe runs as iBoot (or a parked earlier kernel) leaves it; reads only. */
+-static int h10p_adopt(struct h10p *h)
++/*
++ * Check that the pipe runs as iBoot (or a parked earlier kernel) leaves it;
++ * reads only. A pipe an earlier kernel left on its own buffer (it crashed,
++ * or did not park) is adopted too: iBoot's surface is found from the boot
++ * framebuffer, which m1n1 places x-droid,hidden-rows rows into it.
++ */
++static int h10p_adopt(struct h10p *h, struct device_node *fb_np)
+ {
+ 	struct device *dev = h->drm.dev;
+-	u32 run = readl(h->regs + H10P_RUN_MODE), size, frame;
++	u32 run = readl(h->regs + H10P_RUN_MODE), size, frame, hidden, fb_stride;
++	u32 ctrl = readl(h->regs + H10P_LAYER_CTRL);
++	u32 live_format = readl(h->regs + H10P_LAYER_FORMAT);
++	u32 live_base = readl(h->regs + H10P_LAYER_BASE);
++	u32 live_stride = readl(h->regs + H10P_LAYER_STRIDE);
++	bool left = !(ctrl & BIT(31)) || live_format != H10P_FMT_BOOT;
+ 	u64 surface;
+ 
+-	h->boot_format = readl(h->regs + H10P_LAYER_FORMAT);
+-	if ((run != 0x41 && run != 0x42) || !(readl(h->regs + H10P_LAYER_CTRL) & BIT(31)) ||
+-	    h->boot_format != H10P_FMT_BOOT)
+-		return dev_err_probe(dev, -ENODEV,
+-				     "pipe is not running as iBoot leaves it (run mode %#x, format %#x)\n",
+-				     run, h->boot_format);
++	if (run != 0x41 && run != 0x42)
++		return dev_err_probe(dev, -ENODEV, "pipe is not running (run mode %#x)\n", run);
+ 
+ 	frame = readl(h->regs + H10P_FRAME);
+ 	msleep(50);
+@@ -1025,8 +1037,23 @@ static int h10p_adopt(struct h10p *h)
+ 	size = readl(h->regs + H10P_LAYER_SIZE);
+ 	h->width = size >> 16;
+ 	h->height = size & 0xffff;
+-	h->boot_base = readl(h->regs + H10P_LAYER_BASE);
+-	h->boot_stride = readl(h->regs + H10P_LAYER_STRIDE);
++	h->dram_base = h->boot_fb.start & ~(u64)U32_MAX;
++	h->boot_format = H10P_FMT_BOOT;
++	if (!left) {
++		h->boot_base = live_base;
++		h->boot_stride = live_stride;
++	} else {
++		if (of_property_read_u32(fb_np, "stride", &fb_stride) ||
++		    of_property_read_u32(fb_np, "x-droid,hidden-rows", &hidden))
++			return dev_err_probe(dev, -ENODEV,
++					     "pipe is not as iBoot leaves it (control %#x, format %#x) and the boot framebuffer does not locate iBoot's surface\n",
++					     ctrl, live_format);
++		surface = round_down(h->boot_fb.start - (u64)hidden * fb_stride, SZ_16K);
++		h->boot_base = surface - h->dram_base;
++		h->boot_stride = fb_stride;
++		dev_info(dev, "adopting the pipe as an earlier kernel left it (control %#x, format %#x, base %#x); iBoot's surface at %#llx\n",
++			 ctrl, live_format, live_base, surface);
++	}
+ 	if (!h->width || !h->height || h->width > 4096 || h->height > 4096 ||
+ 	    h->boot_stride < h->width * 4 || h->boot_stride % H10P_ALIGN)
+ 		return dev_err_probe(dev, -ENODEV, "unexpected layer %ux%u, stride %u\n",
+@@ -1037,7 +1064,6 @@ static int h10p_adopt(struct h10p *h)
+ 	 * start of Linux's memory node, which m1n1 moves up) at bus address 0:
+ 	 * the window that holds m1n1's framebuffer.
+ 	 */
+-	h->dram_base = h->boot_fb.start & ~(u64)U32_MAX;
+ 	surface = h->dram_base + h->boot_base;
+ 	h->boot_size = (u64)h->boot_stride * h->height;
+ 	/* m1n1's framebuffer is a window into the surface iBoot scans out. */
+@@ -1045,13 +1071,14 @@ static int h10p_adopt(struct h10p *h)
+ 		return dev_err_probe(dev, -ENODEV, "boot framebuffer %pR is not in the layer at %#llx\n",
+ 				     &h->boot_fb, surface);
+ 
+-	h->cur_base = h->boot_base;
+-	h->cur_format = h->boot_format;
+-	h->cur_stride = h->boot_stride;
++	h->cur_base = live_base;
++	h->cur_format = live_format;
++	h->cur_stride = live_stride;
+ 	h->ov_on = readl(h->regs + H10P_GP(1, H10P_LAYER_CTRL)) & BIT(31);
+ 	h->tag = h10p_done_tag(h);
+ 	h->saved_enable = readl(h->regs + H10P_IRQ_ENABLE);
+-	h->layer_ctrl = readl(h->regs + H10P_LAYER_CTRL);
++	h->layer_ctrl = left ? H10P_GP_ON : ctrl;
++	h->layer_off = !(ctrl & BIT(31));
+ 	h->boot_va = devm_ioremap_wc(dev, surface, h->boot_size);
+ 	if (!h->boot_va)
+ 		return -ENOMEM;
+@@ -1197,7 +1224,7 @@ static int h10p_probe(struct platform_device *pdev)
+ 	if (IS_ERR(fb_np))
+ 		return dev_err_probe(dev, PTR_ERR(fb_np), "no boot framebuffer\n");
+ 
+-	ret = h10p_adopt(h);
++	ret = h10p_adopt(h, fb_np);
+ 	if (ret)
+ 		goto put_fb;
+ 	h10p_colour_init(h);
+@@ -1256,17 +1283,25 @@ static void h10p_remove(struct platform_device *pdev)
+ 
+ 	drm_dev_unplug(&h->drm);
+ 	drm_atomic_helper_shutdown(&h->drm);
++	WRITE_ONCE(h->parked, true);
+ 	h10p_park(h);
+ 	timer_delete_sync(&h->flip_timer);
+ 	writel(h->saved_enable, h->regs + H10P_IRQ_ENABLE);
+ }
+ 
+-/* Park on iBoot's surface, so a kexec'd kernel adopts the pipe as iBoot left it. */
++/*
++ * Park on iBoot's surface, so a kexec'd kernel adopts the pipe as iBoot left
++ * it. User space still runs during a kexec's device shutdown: a client that
++ * exits afterwards gives the display back to fbdev, whose restore commit
++ * would put an XRGB8888 buffer back on the layer. After parking, commits
++ * no longer reach the hardware.
++ */
+ static void h10p_shutdown(struct platform_device *pdev)
+ {
+ 	struct h10p *h = platform_get_drvdata(pdev);
+ 
+ 	drm_atomic_helper_shutdown(&h->drm);
++	WRITE_ONCE(h->parked, true);
+ 	h10p_park(h);
+ 	writel(h->saved_enable, h->regs + H10P_IRQ_ENABLE);
+ }
+-- 
+2.54.0 (Apple Git-157)
+

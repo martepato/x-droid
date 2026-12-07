@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 23:45:58 +0100
+Subject: [PATCH] snowcastle: run the foreground app on the performance cores
+ (D221)
+
+Patch 0002 opened the foreground cpusets to the A11's two performance
+cores, but the scheduler still kept the top app's threads on the
+efficiency cores: there is no energy model, and placement goes by
+capacity (431 against 1024), which a UI thread's utilization does not
+exceed. A minimum utilization of 50% for the top-app group does: on
+the phone a scrolling frame in Settings took 29 ms instead of 47 (the
+same as with the top app confined to the performance cores). Android
+would boost on touch through a power HAL; this device has none yet.
+---
+ configs/init/init.snowcastle.rc | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/configs/init/init.snowcastle.rc b/configs/init/init.snowcastle.rc
+index 35ca54c..19bbe56 100644
+--- a/configs/init/init.snowcastle.rc
++++ b/configs/init/init.snowcastle.rc
+@@ -24,6 +24,13 @@ on early-boot && property:ro.boot.x_droid_board=d221
+     write /dev/cpuset/foreground/cpus 0-5
+     write /dev/cpuset/foreground_window/cpus 0-5
+     write /dev/cpuset/top-app/cpus 0-5
++    # The cpusets alone leave the foreground app on the efficiency cores:
++    # there is no energy model, and the scheduler places by capacity (431
++    # against 1024). A minimum utilization of 50% for the top app's
++    # threads is more than an efficiency core holds, so they run on the
++    # performance cores; a scrolling frame in Settings took 29 ms instead
++    # of 47. A power HAL would boost on touch only; there is none yet.
++    write /dev/cpuctl/top-app/cpu.uclamp.min 50
+ 
+ # iPhone X (D221): x-droid's display driver (apple-h10p) is /dev/dri/card1,
+ # simpledrm having taken card0 before the driver retired it. drm_hwcomposer

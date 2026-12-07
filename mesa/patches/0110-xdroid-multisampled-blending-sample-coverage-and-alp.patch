@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 04:19:02 +0100
+Subject: [PATCH 110/110] xdroid: multisampled blending, sample coverage and
+ alpha to coverage
+
+A multisampled pass with blending, a colour mask, alpha to coverage or
+a sample mask (glSampleCoverage) blends each sample on its own: from
+the compiler's preprocessing, every colour store becomes one per
+sample, nir_lower_blend reads each sample's tile value, the samples
+outside the sample mask are not stored, and alpha to coverage keeps a
+sample's tile value unless round(alpha * samples) exceeds its index.
+The store keeps to the covered samples. multisample.fbo_4_samples and
+fbo_max_samples pass (common edges under additive blending, coverage
+and alpha to coverage).
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.c |   1 +
+ src/gallium/drivers/xdroid/xd_context.h |   1 +
+ src/gallium/drivers/xdroid/xd_draw.c    |  16 +++-
+ src/gallium/drivers/xdroid/xd_gl.c      | 111 +++++++++++++++++++++++-
+ src/gallium/drivers/xdroid/xd_gl.h      |   9 ++
+ src/gallium/drivers/xdroid/xd_state.c   |   1 +
+ 6 files changed, 137 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+index 8204af5..90d4342 100644
+--- a/src/gallium/drivers/xdroid/xd_context.c
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -916,6 +916,7 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
+ 
+    if (!ctx)
+       return NULL;
++   ctx->sample_mask = ~0u;
+    struct pipe_context *p = &ctx->base;
+    p->screen = screen;
+    p->priv = priv;
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index 4c6632e..1db5543 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -74,6 +74,7 @@ struct xd_context {
+    float blend_color[4];
+    struct pipe_depth_stencil_alpha_state *dsa; /* the depth and stencil tests (ISP words) */
+    struct pipe_stencil_ref stencil_ref;
++   unsigned sample_mask;   /* glSampleCoverage's (pipe set_sample_mask) */
+    bool has_zs;                     /* a depth buffer is bound */
+    struct pipe_resource *zs;        /* it (loaded and stored by each pass) */
+    struct pipe_resource *target;    /* colour buffer 0 (the client's tile programs: the
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index dca347f..5c75677 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -358,13 +358,15 @@ xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, bool reads_z, bool re
+       memcpy(bin.rt_offset, bk->rt_offset, sizeof(bin.rt_offset));
+       memcpy(bin.rt_comps, bk->rt_comps, sizeof(bin.rt_comps));
+       memcpy(bin.rt_int, bk->rt_int, sizeof(bin.rt_int));
++      bin.rt_per_sample = bk->samples > 1;
+    }
+ 
+    if (xd_trace())
+       fprintf(stderr, "xdroid: compiling the %s shader %s\n", vertex ? "vertex" : "fragment",
+               nir->info.name ? nir->info.name : "");
+ 
+-   xd_preprocess_nir(nir);
++   xd_preprocess_nir_hook(nir, !vertex && bk && bk->samples > 1 ? xd_gl_msaa_blend : NULL,
++                          (void *)bk);
+    if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa"))
+       nir_print_shader(nir, stderr);
+    if (!xd_compile_nir(nir, &bin, getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa") ?
+@@ -1483,6 +1485,18 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+       }
+       if (ctx->blend && ctx->blend->logicop_enable)
+          mesa_logw("xdroid: logic ops not supported yet: ignored");
++      /* multisampled: blending, colour masks, alpha to coverage and the
++       * sample mask per sample (xd_gl.c lower_blend_rt), translucent */
++      if (l->samples > 1) {
++         const unsigned all = (1u << l->samples) - 1;
++         const bool a2c = ctx->blend && ctx->blend->alpha_to_coverage;
++         if (bk.on || a2c || (ctx->sample_mask & all) != all) {
++            bk.samples = l->samples;
++            bk.smask = ctx->sample_mask & all;
++            bk.a2c = a2c;
++            translucent = true;
++         }
++      }
+       if (ctx->fs->gl_fs) {
+          if (!xd_gl_fs_variant(pctx, ctx->fs, &bk, &fs_code_va, &fs_chunks, &fs58))
+             return;
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index 4a565cc..364a7b9 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -740,6 +740,104 @@ is_colour_store(const nir_instr *instr)
+  * what the program writes, so a program without colour writes needs no
+  * store of its own here.
+  */
++/*
++ * Multisampled blending (bk->samples > 1), run from the compiler's
++ * preprocessing once outputs are intrinsics again (xd_gl_msaa_blend;
++ * nir_unlower_io_to_vars would merge the samples' stores): each colour
++ * store becomes one per sample, tagged with the sample in io_semantics'
++ * per_view and _pad bits (xd_binary.rt_per_sample), which nir_lower_blend
++ * copies onto its framebuffer read; the compiler reads and stores each
++ * sample with its own mask (the store keeps to the covered samples). The
++ * stores move to the program's end (where the preprocessing put them),
++ * after colour 0's alpha for alpha to coverage.
++ */
++static nir_def *
++split_samples(nir_shader *nir, const struct xd_blend_key *bk)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_create(impl);
++   nir_def *alpha = NULL;
++   nir_intrinsic_instr *stores[64];
++   unsigned ns = 0;
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
++         if (st->intrinsic != nir_intrinsic_store_output)
++            continue;
++         nir_io_semantics sem = nir_intrinsic_io_semantics(st);
++         const int a = (int)sem.location - FRAG_RESULT_DATA0;
++         if (a < 0 || a >= (int)bk->rt_count || !bk->rt_comps[a] || ns == ARRAY_SIZE(stores))
++            continue;
++         stores[ns++] = st;
++      }
++   }
++   for (unsigned i = 0; i < ns; ++i) {
++      nir_intrinsic_instr *st = stores[i];
++      nir_io_semantics sem = nir_intrinsic_io_semantics(st);
++      nir_def *v = st->src[0].ssa;
++      const unsigned c0 = nir_intrinsic_component(st);
++      b.cursor = nir_after_impl(impl);
++      if (sem.location == FRAG_RESULT_DATA0 && c0 <= 3 && 3 < c0 + v->num_components)
++         alpha = nir_f2f32(&b, nir_channel(&b, v, 3 - c0));
++      for (unsigned smp = 0; smp < bk->samples; ++smp) {
++         sem.per_view = smp & 1;
++         sem._pad = smp >> 1;
++         nir_store_output(&b, v, st->src[1].ssa, .base = nir_intrinsic_base(st),
++                          .component = c0, .write_mask = nir_intrinsic_write_mask(st),
++                          .src_type = nir_intrinsic_src_type(st), .io_semantics = sem);
++      }
++      nir_instr_remove(&st->instr);
++   }
++   nir_progress(true, impl, nir_metadata_none);
++   return alpha;
++}
++
++/* after the blend: samples outside the sample mask not stored; alpha to
++ * coverage keeps a sample's tile value unless round(alpha * samples) > the
++ * sample's index */
++static void
++mask_samples(nir_shader *nir, const struct xd_blend_key *bk, nir_def *alpha)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_create(impl);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
++         if (st->intrinsic != nir_intrinsic_store_output)
++            continue;
++         nir_io_semantics sem = nir_intrinsic_io_semantics(st);
++         const int a = (int)sem.location - FRAG_RESULT_DATA0;
++         if (a < 0 || a >= (int)bk->rt_count || !bk->rt_comps[a])
++            continue;
++         const unsigned smp = sem.per_view | sem._pad << 1;
++         if (!(bk->smask >> smp & 1)) {
++            nir_instr_remove(instr);
++            continue;
++         }
++         if (!bk->a2c || !alpha)
++            continue;
++         b.cursor = nir_before_instr(instr);
++         nir_def *v = st->src[0].ssa;
++         sem.fb_fetch_output = true;
++         nir_def *dst = nir_load_output(&b, v->num_components, v->bit_size, nir_imm_int(&b, 0),
++                                        .component = nir_intrinsic_component(st),
++                                        .dest_type = nir_intrinsic_src_type(st),
++                                        .io_semantics = sem);
++         nir_def *cov = nir_fge_imm(&b, nir_fmul_imm(&b, alpha, bk->samples), smp + 0.5);
++         nir_src_rewrite(&st->src[0], nir_bcsel(&b, cov, v, dst));
++         nir->info.outputs_read |= BITFIELD64_BIT(sem.location);
++         nir->info.fs.uses_fbfetch_output = true;
++      }
++   }
++   nir_progress(true, impl, nir_metadata_none);
++}
++
+ static void
+ lower_blend_rt(nir_shader *nir, const struct xd_blend_key *bk)
+ {
+@@ -770,6 +868,16 @@ lower_blend_rt(nir_shader *nir, const struct xd_blend_key *bk)
+             (void *)bk);
+ }
+ 
++/* multisampled blending from the compiler's preprocessing (above) */
++void
++xd_gl_msaa_blend(nir_shader *nir, void *data)
++{
++   const struct xd_blend_key *bk = data;
++   nir_def *alpha = split_samples(nir, bk);
++   lower_blend_rt(nir, bk);
++   mask_samples(nir, bk, alpha);
++}
++
+ /*
+  * gl_FragColor with several colour buffers: written to every one
+  * (EXT_draw_buffers; OpenGL's broadcast), as stores to DATA0..n-1; with
+@@ -1142,7 +1250,8 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
+    if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->rt_count)
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass, broadcast_color, nir_metadata_control_flow,
+                (void *)bk);
+-   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on) {
++   /* (multisampled blending later: xd_gl_msaa_blend) */
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on && bk->samples <= 1) {
+       lower_blend(nir, bk);
+       discard_to_select(nir);
+    }
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+index f04ad36..cb4f709 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.h
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -61,6 +61,12 @@ struct xd_blend_key {
+       bool on;
+       unsigned rgb_func, rgb_src, rgb_dst, alpha_func, alpha_src, alpha_dst, colormask;
+    } rt[8];
++   /* multisampled colour buffers (client programs) with blending, a colour
++    * mask, alpha to coverage or a sample mask: each sample blended and
++    * stored on its own (samples > 1), the samples smask keeps, alpha to
++    * coverage from colour 0's alpha */
++   unsigned samples, smask;
++   bool a2c;
+ };
+ 
+ /* a colour buffer's tile: 8-bit (and 10-bit), or the 16-bit packed formats'
+@@ -71,6 +77,9 @@ struct xd_blend_key {
+ /* a 16-bit packed format's clear colour as the two bytes in the tile */
+ void xd_gl_pack16_clear(enum pipe_format f, const uint32_t raw[4], uint32_t out[4]);
+ 
++/* multisampled blending (xd_blend_key.samples > 1), from the compiler's
++ * preprocessing (xd_preprocess_nir_hook; data: the key) */
++void xd_gl_msaa_blend(struct nir_shader *nir, void *data);
+ /* every input and output as lowered IO intrinsics (some st/mesa shaders keep variables) */
+ void xd_gl_normalize(struct nir_shader *nir);
+ /* attributes a (lowered-IO) vertex shader reads: push-constant bytes 16 + 16 * n */
+diff --git a/src/gallium/drivers/xdroid/xd_state.c b/src/gallium/drivers/xdroid/xd_state.c
+index c2b8b65..ef82579 100644
+--- a/src/gallium/drivers/xdroid/xd_state.c
++++ b/src/gallium/drivers/xdroid/xd_state.c
+@@ -119,6 +119,7 @@ xd_set_stencil_ref(struct pipe_context *pctx, const struct pipe_stencil_ref ref)
+ static void
+ xd_set_sample_mask(struct pipe_context *pctx, unsigned mask)
+ {
++   xd_context(pctx)->sample_mask = mask;
+ }
+ 
+ static void
+-- 
+2.54.0 (Apple Git-157)
+

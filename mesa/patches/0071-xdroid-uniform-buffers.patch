@@ -1,0 +1,349 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 20:38:19 +0100
+Subject: [PATCH 71/74] xdroid: uniform buffers
+
+OpenGL ES 3.0 needs 12 uniform blocks per stage of at least 16 KB.
+Uniform buffers 1-12 of the vertex and fragment stages are read where
+they are: a shader that reads them gets the address of a table in the
+pass's uniform memory (16 bytes per buffer: GPU address, size), and each
+load_ubo becomes a global load at the buffer's address plus the offset,
+the offset kept inside the buffer. An unbound buffer, or one smaller than
+the load, reads the table itself instead, so the GPU never faults. The
+buffers are kept for the pass (pass_buffer), as vertex buffers are; a
+user buffer gets a buffer of its own.
+
+Caps: 13 constant buffers per graphics stage (the uniforms and 12
+blocks), 64 KB per block, offsets 16-byte aligned.
+
+Not yet checked on the GPU: GLES 2 has no uniform blocks, so this needs
+an ES 3 context (MESA_GLES_VERSION_OVERRIDE) to be tried.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.c | 26 +++++++++++++-
+ src/gallium/drivers/xdroid/xd_context.h |  9 +++++
+ src/gallium/drivers/xdroid/xd_draw.c    | 39 +++++++++++++++++++-
+ src/gallium/drivers/xdroid/xd_gl.c      | 48 +++++++++++++++++++++++++
+ src/gallium/drivers/xdroid/xd_gl.h      |  7 ++++
+ src/gallium/drivers/xdroid/xd_screen.c  |  9 +++--
+ src/xdroid/compiler/xd_isel.c           |  9 +++++
+ 7 files changed, 142 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+index e060b14..fd36689 100644
+--- a/src/gallium/drivers/xdroid/xd_context.c
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -473,7 +473,28 @@ xd_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader, uint
+    struct xd_context *ctx = xd_context(pctx);
+    const void *src = NULL;
+ 
+-   if (shader >= ARRAY_SIZE(ctx->cb) || index != 0)
++   /* uniform buffers: the buffer itself, read where it is (a user buffer
++    * gets one) */
++   if (index > 0) {
++      if (shader > MESA_SHADER_FRAGMENT || index >= XD_MAX_UBOS)
++         return;
++      struct xd_ubo *u = &ctx->ubo[shader][index];
++      pipe_resource_reference(&u->res, NULL);
++      u->offset = u->size = 0;
++      if (!cb)
++         return;
++      if (cb->buffer) {
++         pipe_resource_reference(&u->res, cb->buffer);
++         u->offset = cb->buffer_offset;
++      } else if (cb->user_buffer) {
++         u->res = pipe_buffer_create_with_data(pctx, 0, PIPE_USAGE_STREAM, cb->buffer_size,
++                                               cb->user_buffer);
++      }
++      if (u->res)
++         u->size = MIN2(cb->buffer_size, u->res->width0 - MIN2(u->offset, u->res->width0));
++      return;
++   }
++   if (shader >= ARRAY_SIZE(ctx->cb))
+       return;
+    ctx->cb[shader].size = 0;
+    if (!cb)
+@@ -622,6 +643,9 @@ xd_context_destroy(struct pipe_context *pctx)
+       u_upload_destroy(pctx->stream_uploader);
+    for (unsigned i = 0; i < XD_MAX_GLOBALS; ++i)
+       pipe_resource_reference(&ctx->globals[i], NULL);
++   for (unsigned s = 0; s < ARRAY_SIZE(ctx->ubo); ++s)
++      for (unsigned i = 0; i < XD_MAX_UBOS; ++i)
++         pipe_resource_reference(&ctx->ubo[s][i].res, NULL);
+    xd_bo_destroy(dev, ctx->usc);
+    xd_bo_destroy(dev, ctx->state);
+    xd_bo_destroy(dev, ctx->stream);
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index 7626e7e..aa82fe7 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -7,6 +7,7 @@
+ #define XD_CONTEXT_H
+ 
+ #include "util/u_dynarray.h"
++#include "xd_gl.h"
+ #include "xd_screen.h"
+ 
+ #define XD_MAX_GLOBALS 32
+@@ -24,11 +25,19 @@ struct xd_cb {
+ 
+ struct xd_gfx_shader;
+ 
++/* a uniform buffer: constant buffer 1-12 of a stage */
++struct xd_ubo {
++   struct pipe_resource *res;
++   unsigned offset, size;
++};
++
+ struct xd_context {
+    struct pipe_context base;
+ 
+    /* constant buffer 0 per stage (MESA_SHADER_VERTEX .. COMPUTE) */
+    struct xd_cb cb[MESA_SHADER_COMPUTE + 1];
++   /* uniform buffers of the vertex and fragment stages (index 0 unused) */
++   struct xd_ubo ubo[MESA_SHADER_FRAGMENT + 1][XD_MAX_UBOS];
+ 
+    /* compute */
+    struct xd_compute *cs;
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 8cfd7db..21ba05f 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -105,6 +105,8 @@ struct xd_draw {
+       unsigned size;
+       int mem_ptr;            /* where the uniforms' memory address goes, or -1 */
+       uint32_t mem_off;       /* the uniforms' copy in the pass's uniform memory */
++      int ubo_ptr;            /* where the uniform buffers' table address goes, or -1 */
++      uint32_t ubo_off;       /* that table in the pass's uniform memory */
+    } vcb, fcb;
+    unsigned count, cull;
+    unsigned topo;             /* the VDM's primitive topology (Rogue's) */
+@@ -401,6 +403,35 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct
+  * or that are indexed come from a copy in the pass's uniform memory,
+  * whose address the flush puts at mem_ptr.
+  */
++static void pass_buffer(struct xd_context *ctx, struct pipe_resource *pres);
++
++/* the uniform buffers' table for a draw (xd_gl.c: XD_UBO_ENTRY), in the
++ * pass's uniform memory; the buffers are kept for the pass */
++static void
++push_ubos(struct xd_context *ctx, const struct xd_gfx_shader *sh, mesa_shader_stage stage,
++          int *ubo_ptr, uint32_t *ubo_off, unsigned *size)
++{
++   *ubo_ptr = sh->ul.ubo_ptr;
++   *ubo_off = 0;
++   if (sh->ul.ubo_ptr < 0)
++      return;
++   *size = MAX2(*size, (unsigned)sh->ul.ubo_ptr + 8);
++   *ubo_off = align(util_dynarray_num_elements(&ctx->uniforms, uint8_t), 16);
++   util_dynarray_resize(&ctx->uniforms, uint8_t, *ubo_off + XD_MAX_UBOS * XD_UBO_ENTRY);
++   uint8_t *t = (uint8_t *)ctx->uniforms.data + *ubo_off;
++   memset(t, 0, XD_MAX_UBOS * XD_UBO_ENTRY);
++   for (unsigned i = 1; i < XD_MAX_UBOS; ++i) {
++      const struct xd_ubo *u = &ctx->ubo[stage][i];
++      if (!u->res || !u->size)
++         continue;
++      const uint64_t va = xd_resource(u->res)->bo->va + u->offset;
++      const uint32_t sz = u->size;
++      memcpy(t + i * XD_UBO_ENTRY, &va, 8);
++      memcpy(t + i * XD_UBO_ENTRY + 8, &sz, 4);
++      pass_buffer(ctx, u->res);
++   }
++}
++
+ static void
+ push_uniforms(struct xd_context *ctx, const struct xd_gfx_shader *sh, const struct xd_cb *cb,
+               uint8_t *data, unsigned *size, int *mem_ptr, uint32_t *mem_off)
+@@ -556,7 +587,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+                   (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
+    sh->ntex = ntex;
+    sh->gl_fs = gl_fs;
+-   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1 };
++   sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1 };
+    if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, &sh->code, &sh->size, &sh->chunks)) {
+       ralloc_free(gl_fs);
+       FREE(sh);
+@@ -1118,6 +1149,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+                     &d.vcb.mem_ptr, &d.vcb.mem_off);
+       push_uniforms(ctx, ctx->fs, &ctx->cb[MESA_SHADER_FRAGMENT], d.fcb.data, &d.fcb.size,
+                     &d.fcb.mem_ptr, &d.fcb.mem_off);
++      push_ubos(ctx, ctx->vs, MESA_SHADER_VERTEX, &d.vcb.ubo_ptr, &d.vcb.ubo_off, &d.vcb.size);
++      push_ubos(ctx, ctx->fs, MESA_SHADER_FRAGMENT, &d.fcb.ubo_ptr, &d.fcb.ubo_off, &d.fcb.size);
+       /* gl_FrontFacing: the hardware's front (sr62 clear) is a clockwise
+        * triangle as PPP_CTRL's cull mode 1 sees it, the one GL calls back
+        * with counter-clockwise fronts (xd_create_rasterizer_state);
+@@ -1398,6 +1431,8 @@ xd_draw_flush(struct xd_context *ctx)
+       memcpy(pp + PPP_VCB, dr->vcb.data, dr->vcb.size);
+       if (dr->vcb.mem_ptr >= 0)
+          put64(pp + PPP_VCB + dr->vcb.mem_ptr, stream->va + uni_off + dr->vcb.mem_off);
++      if (dr->vcb.ubo_ptr >= 0)
++         put64(pp + PPP_VCB + dr->vcb.ubo_ptr, stream->va + uni_off + dr->vcb.ubo_off);
+       off = put_uniform_loads(u, off, 0x03, vcb_va, dr->vcb.size);
+       /* launch bit 36: set by iOS for its vec4-varying pairs, clear otherwise */
+       put64(u + off, 0x1000f | (uint64_t)(dr->vs_chunks & 0xf) << 4 |
+@@ -1434,6 +1469,8 @@ xd_draw_flush(struct xd_context *ctx)
+       memcpy(pp + PPP_FCB, dr->fcb.data, dr->fcb.size);
+       if (dr->fcb.mem_ptr >= 0)
+          put64(pp + PPP_FCB + dr->fcb.mem_ptr, stream->va + uni_off + dr->fcb.mem_off);
++      if (dr->fcb.ubo_ptr >= 0)
++         put64(pp + PPP_FCB + dr->fcb.ubo_ptr, stream->va + uni_off + dr->fcb.ubo_off);
+       off = put_uniform_loads(u, off, 0x03, fcb_va, dr->fcb.size);
+       put64(u + off, 0x9050f | (uint64_t)(dr->fs_chunks & 0xf) << 4 | (nv ? 0x8000 : 0) |
+                      1ull << 32 | (uint64_t)(fmain >> 6) << 38);
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index c288b51..d3f99e9 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -62,6 +62,8 @@ scan_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ 
+    if (intr->intrinsic == nir_intrinsic_load_front_face)
+       ul->l.face = 1;   /* marked */
++   if (intr->intrinsic == nir_intrinsic_load_ubo)
++      ul->l.ubo_ptr = 1;   /* marked */
+    if (intr->intrinsic != nir_intrinsic_load_uniform)
+       return false;
+    ul->size = MAX2(ul->size, uniform_end(intr, &direct));
+@@ -85,6 +87,7 @@ xd_gl_uniform_layout(nir_shader *nir)
+    ul.l.base = nir->info.stage == MESA_SHADER_VERTEX ? 16 + 16 * xd_gl_vertex_inputs(nir) : 0;
+    ul.l.mem_ptr = 0;
+    ul.l.face = 0;
++   ul.l.ubo_ptr = 0;
+    nir_shader_intrinsics_pass(nir, scan_uniform, nir_metadata_all, &ul);
+    /* gl_FrontFacing: a word first */
+    if (ul.l.face) {
+@@ -93,6 +96,13 @@ xd_gl_uniform_layout(nir_shader *nir)
+    } else {
+       ul.l.face = -1;
+    }
++   /* uniform buffers: their table's address */
++   if (ul.l.ubo_ptr) {
++      ul.l.ubo_ptr = ul.l.base;
++      ul.l.base += 16;
++   } else {
++      ul.l.ubo_ptr = -1;
++   }
+    if (!ul.l.mem_ptr && ul.l.base + ul.size <= XD_PUSH_MAX) {
+       ul.l.mem_ptr = -1;
+    } else {
+@@ -120,6 +130,44 @@ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+       nir_def_rewrite_uses_after(&intr->def, f);
+       return true;
+    }
++   /* a uniform buffer: its address and size from the table, the offset
++    * kept inside the buffer; an unbound or too small buffer (size 0)
++    * reads the table itself, so the GPU never faults */
++   if (intr->intrinsic == nir_intrinsic_load_ubo && ul->l.ubo_ptr >= 0) {
++      b->cursor = nir_before_instr(&intr->instr);
++      const unsigned bytes = intr->def.num_components * intr->def.bit_size / 8;
++      nir_def *tbl = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 0), .base = ul->l.ubo_ptr,
++                                            .range = 8);
++      /* block i is constant buffer 1 + i (st/mesa: cb0 holds the uniforms) */
++      nir_def *idx = nir_umin(b, nir_iadd_imm(b, intr->src[0].ssa, 1),
++                              nir_imm_int(b, XD_MAX_UBOS - 1));
++      nir_def *e = nir_iadd(b, tbl, nir_u2u64(b, nir_imul_imm(b, idx, XD_UBO_ENTRY)));
++      /* the address as two words (the compiler loads 32 bits at most);
++       * read-only memory: constant loads, which NIR may merge and move
++       * (plain global loads kept every block access's table reads apart:
++       * 123 loads ran a vertex shader out of registers) */
++      nir_def *w = nir_load_global_constant(b, e, 8, 2, 32);
++      nir_def *va = nir_pack_64_2x32_split(b, nir_channel(b, w, 0), nir_channel(b, w, 1));
++      nir_def *size = nir_load_global_constant(b, nir_iadd_imm(b, e, 8), 4, 1, 32);
++      nir_def *ok = nir_uge_imm(b, size, bytes);
++      nir_def *last = nir_bcsel(b, ok, nir_iadd_imm(b, size, -(int)bytes), nir_imm_int(b, 0));
++      nir_def *at = nir_umin(b, intr->src[1].ssa, last);
++      /* the 64-bit base per buffer (shared by its loads), the offset 32-bit
++       * (spillable) and added at each load: per-load 64-bit addresses
++       * cannot be spilled and filled the registers */
++      nir_def *base = nir_bcsel(b, ok, va, tbl);
++      /* one load per component: scalars the register allocator can spill
++       * (it spills values up to 64 bits read whole; dEQP's struct block
++       * arrays kept 32 vec3 loads live and ran out of registers), and
++       * components nothing reads are not loaded */
++      nir_def *c[NIR_MAX_VEC_COMPONENTS];
++      const unsigned cb = intr->def.bit_size / 8;
++      for (unsigned i = 0; i < intr->def.num_components; ++i)
++         c[i] = nir_load_global_constant(b, nir_iadd(b, base, nir_u2u64(b, nir_iadd_imm(b, at, i * cb))),
++                                         MIN2(cb, 4), 1, intr->def.bit_size);
++      nir_def_replace(&intr->def, nir_vec(b, c, intr->def.num_components));
++      return true;
++   }
+    if (intr->intrinsic != nir_intrinsic_load_uniform)
+       return false;
+    b->cursor = nir_before_instr(&intr->instr);
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+index 1e59b17..1cc65ba 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.h
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -13,6 +13,9 @@
+ struct nir_shader;
+ 
+ #define XD_GL_MAX_VARYINGS 8
++/* constant buffers per stage: 0 the default uniform block, 1-12 uniform
++ * buffers (OpenGL ES 3.0's minimum of 12 blocks per stage) */
++#define XD_MAX_UBOS 13
+ 
+ /* the vertex layout a vertex shader variant is compiled for (compared whole) */
+ struct xd_vertex_layout {
+@@ -64,7 +67,11 @@ struct xd_uniform_layout {
+    unsigned base;   /* push offset of the first uniform */
+    int mem_ptr;     /* push offset of the uniforms' memory address, or -1: all pushed */
+    int face;        /* push offset of the front-face word (XD_FACE_*), or -1 */
++   int ubo_ptr;     /* push offset of the uniform buffers' table address, or -1 */
+ };
++/* the uniform buffers' table in the pass's uniform memory: per constant
++ * buffer index, its GPU address (u64) and size in bytes (u32), 16 bytes */
++#define XD_UBO_ENTRY 16
+ /* the front-face word: the hardware's front (sr62 clear) is GL's back, or
+  * the primitive has no face (points, lines: always front) */
+ #define XD_FACE_SWAP   1u
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index cde6d2f..c7342a6 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -355,8 +355,10 @@ xd_init_caps(struct xd_screen *screen)
+    caps->max_point_size_aa = 1;
+    caps->max_texture_anisotropy = 1;
+    caps->max_texture_lod_bias = 0;
+-   caps->max_constant_buffer_size = 128;   /* the uniform block one load brings in */
+-   caps->constant_buffer_offset_alignment = 4;
++   /* a uniform buffer is read where it is, at most this much of it
++    * (OpenGL ES 3.0: at least 16 KB); its offset 16-byte aligned */
++   caps->max_constant_buffer_size = 65536;
++   caps->constant_buffer_offset_alignment = 16;
+    caps->min_map_buffer_alignment = 64;
+    caps->max_texel_buffer_elements = 0;
+ 
+@@ -394,7 +396,8 @@ xd_init_caps(struct xd_screen *screen)
+       g->max_inputs = st ? 8 : 16;
+       g->max_outputs = st ? 1 : 9;
+       g->max_const_buffer0_size = 4096;
+-      g->max_const_buffers = 1;
++      g->max_const_buffers = XD_MAX_UBOS;   /* the uniforms and 12 uniform buffers */
++      g->indirect_const_addr = true;        /* indexed uniforms come from memory (xd_gl.c) */
+       g->max_temps = 128;
+       g->cont_supported = true;
+       g->integers = true;
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 5fbbe7a..7978137 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -700,6 +700,15 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+                               .moved = -1};
+          return;
+       }
++      /* (v.x, v.y) of one 32-bit vector: its two registers as a 64-bit
++       * pair (vectors start at a full register, as 64-bit values do) */
++      if (srcv->kind == VAL_SSA && srcv->bits == 32 && hi->kind == VAL_SSA &&
++          hi->bits == 32 && hi->index == srcv->index && hi->offset == srcv->offset + 2 &&
++          srcv->offset % 2 == 0) {
++         *dstv = (struct val){.kind = VAL_SSA, .bits = 64, .index = srcv->index,
++                              .offset = srcv->offset, .moved = -1};
++         return;
++      }
+       break;
+    }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

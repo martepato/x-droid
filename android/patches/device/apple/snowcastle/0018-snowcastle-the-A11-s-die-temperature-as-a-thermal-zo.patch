@@ -1,0 +1,57 @@
+From 08f1a19d85cfd75d4a90c993c84588ab9e217990 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:32:39 +0100
+Subject: [PATCH] snowcastle: the A11's die temperature as a thermal zone
+ (D221)
+
+The kernel's die-thermal zone (x-droid kernel patch 0017) reads the
+hottest of the A11's seven die sensors and throttles both CPU clusters and
+the GPU from 75 C, just under the die target of iOS's thermalmonitord
+(80 C). This enables
+its driver and names the zone to the thermal HAL: Light at 80 C, Severe at
+95 C (the CPU complex's hardware throttle, SOCHOT, takes over at
+115 C). Optional, like the other zones.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ configs/kernel/x-droid.config |  3 +++
+ configs/thermal/thermal.json  | 12 ++++++++++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/configs/kernel/x-droid.config b/configs/kernel/x-droid.config
+index 858ff9b..898ed39 100644
+--- a/configs/kernel/x-droid.config
++++ b/configs/kernel/x-droid.config
+@@ -45,3 +45,6 @@ CONFIG_THERMAL_GOV_USER_SPACE=y
+ CONFIG_CPU_THERMAL=y
+ CONFIG_CPU_FREQ_THERMAL=y
+ CONFIG_DEVFREQ_THERMAL=y
++# The A11's die temperature sensors (x-droid kernel patch 0017): the
++# die-thermal zone holds the die at 80 C, iOS's target.
++CONFIG_APPLE_T8015_THERMAL=y
+diff --git a/configs/thermal/thermal.json b/configs/thermal/thermal.json
+index 9b9ef6c..563385d 100644
+--- a/configs/thermal/thermal.json
++++ b/configs/thermal/thermal.json
+@@ -23,6 +23,18 @@
+                     "Light": 65
+                 }
+             ]
++        },
++        {
++            "Name": "die-thermal",
++            "Type": "CPU",
++            "Optional": true,
++            "Throttling": [
++                {
++                    "Type": "Hot",
++                    "Light": 80,
++                    "Severe": 95
++                }
++            ]
+         }
+     ],
+     "CoolingDevices": [
+-- 
+2.54.0 (Apple Git-157)
+

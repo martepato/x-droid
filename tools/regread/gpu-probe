@@ -1,0 +1,37 @@
+#!/bin/sh
+# gpu-probe: read-only snapshot of the A11 GPU power state, for docs/GPU.md.
+# Runs in the phase 1 test ramdisk (busybox sh) on the root console.
+#
+# Reads only registers known to be readable: the PMGR power-state words, and
+# the GPU's Fender block only while the GFX domain reports itself on. Never
+# writes anything. Addresses are literals on purpose: no shell arithmetic on
+# 36-bit addresses, which a 32-bit busybox build would get wrong.
+
+word() { regread "$1" | sed 's/.*: //'; }
+
+echo "== PMP driver"
+dmesg | grep -i -E 'pmp|rtkit' | tail -n 12
+
+# pmgr0 + 0x80300 bank (ADT ps-regs [4]): bits 7:4 actual, 3:0 target, f = on
+echo "== PMGR power states"
+printf 'PMP       %s\n' "$(word 0x232080308)"
+printf 'PMS_SRAM  %s\n' "$(word 0x232080310)"
+gfx=$(word 0x232080338)
+printf 'GFX       %s\n' "$gfx"
+
+case "$gfx" in
+	0x??????f?) ;;
+	*)
+		echo "GFX domain is not on: not reading the Fender."
+		echo "On our phone it is off at boot: run 'gfx-power on', then gpu-probe again."
+		exit 0
+		;;
+esac
+
+# Fender = 0x204d00000 (ADT, A10 register layout). +0x1008 and +0x1020
+# mirror the GFX-KF gate: 0 while the GPU's coprocessor is gated.
+echo "== Fender"
+printf '+0x1000   %s\n' "$(word 0x204d01000)"
+printf '+0x1008   %s\n' "$(word 0x204d01008)"
+printf '+0x1010   %s\n' "$(word 0x204d01010)"
+printf '+0x1020   %s\n' "$(word 0x204d01020)"

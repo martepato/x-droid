@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 19:27:55 +0100
+Subject: [PATCH] snowcastle: the shade clear of the housing again, status bar
+ items at 55 px, a backlight table (D221)
+
+The notification shade's header takes its height from
+status_bar_height_portrait. At 132 px its clock sat at 64 px and the
+quick settings started below the housing; at 90 px they touched it.
+Back to 132 px.
+
+The status bar's items move up from 64 px to 55 px (padding 20 px):
+at 45 px they looked too high in the ears, at 64 px too low. The lock
+screen's bar (90 px, same padding) matches.
+
+The brightness slider always spans 0.0-1.0: the display service's range
+is PowerManager's, and config_screenBrightnessSettingMinimumFloat only
+clamps the backlight table. Without a table, brightness reached the
+panel unchanged and the slider's lowest third wrote 8-150 of 2047,
+which shows nothing. A two-point table (8-bit 1-255, rough nits) now
+maps slider 0.0 to the minimum, 0.071 (152, the lowest step that shows)
+and 1.0 to 2047. Dimmed before the screen times out is brightness 0.0,
+the same 152.
+---
+ .../res/values/config.xml                     | 27 +++++++++++++++----
+ .../res/values/dimens.xml                     | 10 ++++---
+ .../res/values/dimens.xml                     | 16 +++++------
+ 3 files changed, 36 insertions(+), 17 deletions(-)
+
+diff --git a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml
+index 9e3695d..a96f15e 100644
+--- a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml
++++ b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/config.xml
+@@ -23,11 +23,28 @@
+     </string>
+     <!-- The OLED panel's brightness is an 11-bit DCS value (apple_dsi_bl);
+          below 152 of 2047 it shows no difference (stepped on the phone, by
+-         eye). The slider starts there: 0.0745 is the lights HAL's 8-bit 19,
+-         which it writes as 152. The dim level before the screen times out
+-         goes no lower either. -->
+-    <item name="config_screenBrightnessSettingMinimumFloat" format="float" type="dimen">0.0745</item>
+-    <item name="config_screenBrightnessDimFloat" format="float" type="dimen">0.0745</item>
++         eye). 0.071 is the lights HAL's 8-bit 19, which it writes as 152.
++
++         The slider always spans brightness 0.0-1.0 (the display service's
++         range is PowerManager's, whatever these say); the minimum and
++         maximum below only clamp the backlight table. With the table, slider
++         0.0 is the backlight minimum and 1.0 the maximum, in a straight
++         line; without one, brightness went to the panel unchanged and the
++         slider's lowest third wrote 8-150, which shows nothing. The nits are
++         rough (the table needs them; nothing here uses them without
++         automatic brightness). -->
++    <item name="config_screenBrightnessSettingMinimumFloat" format="float" type="dimen">0.071</item>
++    <integer-array name="config_screenBrightnessBacklight">
++        <item>1</item>
++        <item>255</item>
++    </integer-array>
++    <array name="config_screenBrightnessNits">
++        <item>1.0</item>
++        <item>625.0</item>
++    </array>
++    <!-- Dimmed before the screen times out: the lowest step that shows
++         (brightness, so 0.0 is 152 through the table). -->
++    <item name="config_screenBrightnessDimFloat" format="float" type="dimen">0.0</item>
+     <item name="config_screenBrightnessSettingMaximumFloat" format="float" type="dimen">1.0</item>
+     <item name="config_screenBrightnessSettingDefaultFloat" format="float" type="dimen">0.36</item>
+ </resources>
+diff --git a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/dimens.xml b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/dimens.xml
+index 1874c33..834b4b9 100644
+--- a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/dimens.xml
++++ b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/dimens.xml
+@@ -4,11 +4,13 @@
+     SPDX-License-Identifier: Apache-2.0
+ -->
+ <resources>
+-    <!-- SystemUI makes the status bar as tall as the housing (90 px,
++    <!-- The status bar window itself is as tall as the housing (90 px,
+          SystemBarUtils: the larger of status_bar_height_default and the
+-         cutout); the older resources apps read say the same, and landscape
+-         (the housing at the side) keeps the default. -->
+-    <dimen name="status_bar_height_portrait">90px</dimen>
++         cutout). The notification shade's header is as tall as this: at
++         132 px (44 points, iOS's status bar) its clock sits at 64 px and the
++         quick settings start below the housing. At 90 px they touched it.
++         Landscape (the housing at the side) keeps the default. -->
++    <dimen name="status_bar_height_portrait">132px</dimen>
+     <dimen name="status_bar_height_landscape">28dp</dimen>
+     <!-- The panel's corners: 39 points (117 px). -->
+     <dimen name="rounded_corner_radius">117px</dimen>
+diff --git a/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/res/values/dimens.xml b/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/res/values/dimens.xml
+index 28c10cc..3616fd2 100644
+--- a/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/res/values/dimens.xml
++++ b/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/res/values/dimens.xml
+@@ -5,15 +5,15 @@
+ -->
+ <resources>
+     <!-- Status bar items clear of the 117 px corners: at the items' height
+-         (centred at 64 px) the corner's curve reaches about 25 px in; 50 px puts the clock about where iOS has it, in the
++         (centred at 55 px) the corner's curve reaches about 25 px in; 50 px puts the clock about where iOS has it, in the
+          ear left of the housing (x 0-232). -->
+     <dimen name="rounded_corner_content_padding">50px</dimen>
+-    <!-- The status bar's items 38 px down in its 90 px: centred at 64 px,
+-         where the notification shade's header has them, so they do not
+-         jump when the shade opens (and sit lower in the ears, as on iOS). -->
+-    <dimen name="status_bar_padding_top">38px</dimen>
++    <!-- The status bar's items 20 px down in its 90 px: centred at 55 px.
++         Centred in the bar (45 px) they looked too high in the ears, at
++         64 px (38 px) too low (judged on the phone). -->
++    <dimen name="status_bar_padding_top">20px</dimen>
+     <!-- The lock screen's status bar is its own view, as tall as this
+-         (it referred to the framework's status_bar_height): 132 px keeps
+-         its items at 64 px too. -->
+-    <dimen name="status_bar_header_height_keyguard">132px</dimen>
++         (at least the 90 px bar), with the same padding: 90 px centres its
++         items at 55 px too. -->
++    <dimen name="status_bar_header_height_keyguard">90px</dimen>
+ </resources>
+-- 
+2.54.0 (Apple Git-157)
+

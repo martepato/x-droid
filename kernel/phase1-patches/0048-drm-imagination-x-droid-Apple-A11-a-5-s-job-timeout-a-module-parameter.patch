@@ -1,0 +1,60 @@
+From 4d354be5f16b9bf299f8ea4d21dbc342e035e868 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 00:17:17 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: a 5 s job timeout, a
+ module parameter
+
+A job that did not complete within 1 s counted as hung (patch 0047
+restarts the firmware then). dEQP-GLES2's flush_finish cases render for
+longer on purpose, and a heavy frame may as well. powervr.apple_job_timeout_ms
+(default 5000, at least 1000) sets the limit for the firmware's stamps;
+past 2 ms the wait polls every 200-500 us instead of 20-50.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index bf28583d1..1dcd7f68f 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -159,6 +159,15 @@ module_param_named(apple_selftest, pvr_apple_selftest, uint, 0400);
+ MODULE_PARM_DESC(apple_selftest,
+ 		 "Apple A11 bring-up: after firmware init, 1 = clear the screen, 2 = endless rotating cube, 3 = GPU VM switch probe, then the cube");
+ 
++/*
++ * How long a job may take before it counts as hung: dEQP's flush_finish
++ * cases render for over a second on purpose, and a heavy frame may too.
++ */
++static unsigned int pvr_apple_job_timeout_ms = 5000;
++module_param_named(apple_job_timeout_ms, pvr_apple_job_timeout_ms, uint, 0644);
++MODULE_PARM_DESC(apple_job_timeout_ms,
++		 "Apple A11: milliseconds a GPU job may run before the firmware is restarted (default 5000)");
++
+ static bool pvr_apple_heap_tables;
+ module_param_named(apple_heap_tables, pvr_apple_heap_tables, bool, 0400);
+ MODULE_PARM_DESC(apple_heap_tables,
+@@ -412,11 +421,17 @@ static int pvr_apple_wait_word(struct pvr_apple *apple, u32 off, u32 val, s64 *u
+ 	u32 now;
+ 
+ 	while ((now = READ_ONCE(*(u32 *)(apple->heap + off))) != val) {
+-		if (ktime_us_delta(ktime_get(), start) > USEC_PER_SEC) {
++		s64 waited = ktime_us_delta(ktime_get(), start);
++
++		if (waited > (s64)max(pvr_apple_job_timeout_ms, 1000u) * USEC_PER_MSEC) {
+ 			dev_err(apple->dev, "heap %#x = %#x, waited for %#x\n", off, now, val);
+ 			return -ETIMEDOUT;
+ 		}
+-		usleep_range(20, 50);
++		/* short jobs answer within microseconds; long ones need no fast polling */
++		if (waited < 2000)
++			usleep_range(20, 50);
++		else
++			usleep_range(200, 500);
+ 	}
+ 	rmb();
+ 	*us = ktime_us_delta(ktime_get(), start);
+-- 
+2.54.0 (Apple Git-157)
+

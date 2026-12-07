@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 13:05:27 +0100
+Subject: [PATCH] soc: apple: x-droid: A11 GPU init data and render jobs as a
+ library
+
+The GPU firmware's init data (xdroid-gfx-layout.c) and the render jobs
+(xdroid-gfx-render.c) were linked into the gfx-kf test module. The
+powervr driver's Apple variant needs the same code, and both drivers are
+built in, so build the two files once as their own object (CONFIG_XDROID_GFX,
+selected by its users) and export their functions. The files stay
+verbatim copies of x-droid's kernel/gfx; the exports are in a separate
+file.
+
+Test code for x-droid's GPU bring-up, not for upstream.
+---
+ drivers/soc/apple/Kconfig              |  9 +++++++++
+ drivers/soc/apple/Makefile             |  5 ++++-
+ drivers/soc/apple/xdroid-gfx-exports.c | 25 +++++++++++++++++++++++++
+ 3 files changed, 38 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/soc/apple/xdroid-gfx-exports.c
+
+diff --git a/drivers/soc/apple/Kconfig b/drivers/soc/apple/Kconfig
+index 36a33b85c..326e37dee 100644
+--- a/drivers/soc/apple/Kconfig
++++ b/drivers/soc/apple/Kconfig
+@@ -38,10 +38,19 @@ config APPLE_PMP_T8015_V1
+ 
+ 	  Say 'y' here if you have an Apple A11 SoC.
+ 
++config XDROID_GFX
++	tristate
++	help
++	  x-droid: the Apple A11 (T8015) GPU's firmware init data and render
++	  jobs, as proven by x-droid's lab (copies of x-droid's kernel/gfx).
++	  Shared by the gfx-kf test driver and the powervr driver's Apple
++	  variant; selected by them.
++
+ config XDROID_GFX_KF_TEST
+ 	tristate "x-droid: Apple A11 GPU coprocessor boot test"
+ 	depends on APPLE_RTKIT && ARM64
+ 	depends on ARCH_APPLE || COMPILE_TEST
++	select XDROID_GFX
+ 	help
+ 	  Starts the firmware of the A11 (T8015) GPU coprocessor (gfx-kf)
+ 	  and waits for the RTKit handshake, as a bring-up test. It does not
+diff --git a/drivers/soc/apple/Makefile b/drivers/soc/apple/Makefile
+index e2dc04066..4293570ab 100644
+--- a/drivers/soc/apple/Makefile
++++ b/drivers/soc/apple/Makefile
+@@ -14,5 +14,8 @@ apple-tunable-y = tunable.o
+ 
+ obj-$(CONFIG_APPLE_PMP_T8015_V1) += pmp_t8015_v1.o
+ 
++obj-$(CONFIG_XDROID_GFX) += xdroid-gfx.o
++xdroid-gfx-y := xdroid-gfx-layout.o xdroid-gfx-render.o xdroid-gfx-exports.o
++
+ obj-$(CONFIG_XDROID_GFX_KF_TEST) += xdroid-gfx-kf.o
+-xdroid-gfx-kf-y := xdroid-gfx-kf-core.o xdroid-gfx-layout.o xdroid-gfx-render.o
++xdroid-gfx-kf-y := xdroid-gfx-kf-core.o
+diff --git a/drivers/soc/apple/xdroid-gfx-exports.c b/drivers/soc/apple/xdroid-gfx-exports.c
+new file mode 100644
+index 000000000..c8974ac43
+--- /dev/null
++++ b/drivers/soc/apple/xdroid-gfx-exports.c
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++/*
++ * x-droid: the A11 GPU's init data (xdroid-gfx-layout.c) and render jobs
++ * (xdroid-gfx-render.c) as a library for the gfx-kf test driver and
++ * powervr's Apple variant. Those two files are verbatim copies of x-droid's
++ * kernel/gfx, checked against the lab on the host
++ * (tools/gfx-layout-test), so the exports live here.
++ */
++#include <linux/export.h>
++#include <linux/module.h>
++
++#include "xdroid-gfx-layout.h"
++#include "xdroid-gfx-render.h"
++
++EXPORT_SYMBOL_GPL(gfx_layout_init);
++EXPORT_SYMBOL_GPL(gfx_f32_ratio);
++EXPORT_SYMBOL_GPL(gfx_job_clear);
++EXPORT_SYMBOL_GPL(gfx_job_cube);
++EXPORT_SYMBOL_GPL(gfx_cube_mvp);
++EXPORT_SYMBOL_GPL(gfx_frame_ta);
++EXPORT_SYMBOL_GPL(gfx_frame_3d);
++EXPORT_SYMBOL_GPL(gfx_frame_3d_done);
++
++MODULE_DESCRIPTION("x-droid: Apple A11 GPU init data and render jobs");
++MODULE_LICENSE("Dual MIT/GPL");

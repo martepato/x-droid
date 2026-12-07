@@ -1,0 +1,66 @@
+From eba557aea00936b3aeaf8b13a7de996231d19cd4 Mon Sep 17 00:00:00 2001
+From: x-droid <x-droid@localhost>
+Date: Thu, 26 Nov 2026 19:05:51 +0100
+Subject: [PATCH] generic_init: charger uevents do not keep first-stage ueventd
+ running
+
+After the vendor partition is mounted, first-stage init runs ueventd
+until 5 s pass without a uevent. Battery and charger drivers send
+"change" uevents on their own schedule: on the iPhone X the Apple SMC
+reports a charger status event three times every 6 s while a weak USB
+supply (a DCSD serial cable on a low battery) is plugged in, so the
+quiet period never comes and the boot stops there for as long as the
+cable stays in.
+
+power_supply "change" events are still handled, but no longer restart
+the 5 s wait.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ services/generic_init/ueventd.cpp | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/services/generic_init/ueventd.cpp b/services/generic_init/ueventd.cpp
+index 33c368a..121bd33 100644
+--- a/services/generic_init/ueventd.cpp
++++ b/services/generic_init/ueventd.cpp
+@@ -139,9 +139,36 @@ static std::string ConstructUeventString(const Uevent& uevent) {
+     return result;
+ }
+ 
++// Battery and charger drivers send "change" uevents on their own schedule
++// (the Apple SMC on every charger status event, which a weak USB supply
++// can repeat every few seconds for as long as it is plugged in). They are
++// handled like any other event, but do not count as activity: otherwise
++// the loop below, which waits for 5 s without uevents, never ends and the
++// boot stops here.
++static bool IsBackgroundUevent(const Uevent& uevent) {
++    return uevent.action == "change" && uevent.subsystem == "power_supply";
++}
++
+ void main_loop(const UeventListener& uevent_listener,
+                const std::vector<std::shared_ptr<UeventHandler>>& uevent_handlers,
+                const bool& first_run) {
++    if (!first_run) {
++        using namespace std::chrono;
++        auto last_activity = steady_clock::now();
++        do {
++            uevent_listener.Poll([&uevent_handlers, &last_activity](const Uevent& uevent) {
++                LOG(INFO) << "Handle uevent " << ConstructUeventString(uevent);
++                for (auto& uevent_handler : uevent_handlers) {
++                    uevent_handler->HandleUevent(uevent);
++                }
++                LOG(INFO) << "Handled uevent";
++                if (!IsBackgroundUevent(uevent)) last_activity = steady_clock::now();
++                return ListenerAction::kContinue;
++            }, false, 1s);
++        } while (steady_clock::now() - last_activity < 5s ||
++                 !MountHandler::CanQuitUeventd(true));
++        return;
++    }
+     do {
+         uevent_listener.Poll([&uevent_handlers, &first_run](const Uevent& uevent) {
+             if (!first_run) {
+-- 
+2.54.0 (Apple Git-157)
+

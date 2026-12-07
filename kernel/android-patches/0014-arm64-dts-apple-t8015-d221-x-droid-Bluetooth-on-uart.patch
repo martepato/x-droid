@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 23:42:03 +0100
+Subject: [PATCH] arm64: dts: apple: t8015-d221: x-droid: Bluetooth on uart1
+
+The iPhone X's Bluetooth is the BCM4357B1 module's BT core (the Wi-Fi
+chip's) on uart1, H4. From Apple's device tree (DeviceTree.d221ap,
+iOS 16.7.16), /arm-io/uart1 and its bluetooth child:
+
+- uart1: 0x22e604000, AIC 283, the same clock-ids as uart0, TX on AP
+  GPIO 211 and RTS on 213, and no no-flow-control property (uart0 and
+  uart5 have one), so RTS/CTS;
+- transport-speed 3,000,000 baud;
+- function-power_enable: SMC PMU GPIO 9 ('gP09'), the same decoding as
+  the Wi-Fi's REG_ON on SMC GPIO 14 ('gP0e');
+- function-bt_wake: AP GPIO 2, flags 0x101 like the Wi-Fi device wake.
+
+Add serial1 to t8015.dtsi (disabled) and, for the D221, the pin group,
+the serdev child for hci_uart/hci_bcm and the bluetooth0 alias, which
+is what m1n1's dt_set_bluetooth() and dt_set_mac_addresses() look for
+to pass the Taurus calibration and the device address
+(local-bd-address).
+
+Inferred, not read: RX on 212 and CTS on 214 (four consecutive pins
+with function 1 as on the A10's uart1; uart4 has TX 215 and RTS 217, and
+no ADT function names 212 or 214), the 24 MHz clkref as the baud clock
+(as serial0), and active-high BT_REG_ON and BT_WAKE. apple,t8010-uart's
+variable oversampling gives 3 Mbit/s exactly (oversampling 8, divisor
+1). The brcm,bcm4345c5 fallback is what hci_bcm matches without a C
+change, as on the iPhone 7. Host wake goes through the SMC (PMU event
+10) and gpio-macsmc has no interrupts, so it is not described.
+---
+ arch/arm64/boot/dts/apple/t8015-d221.dts | 42 ++++++++++++++++++++++++
+ arch/arm64/boot/dts/apple/t8015.dtsi     | 18 ++++++++++
+ 2 files changed, 60 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/apple/t8015-d221.dts b/arch/arm64/boot/dts/apple/t8015-d221.dts
+index dfbdbe6e8..a2e7dc802 100644
+--- a/arch/arm64/boot/dts/apple/t8015-d221.dts
++++ b/arch/arm64/boot/dts/apple/t8015-d221.dts
+@@ -19,6 +19,13 @@ / {
+ 	 */
+ 	aliases {
+ 		wifi0 = &wifi0;
++		serial1 = &serial1;
++		/*
++		 * m1n1 copies the Bluetooth device address (local-bd-address)
++		 * and the Taurus calibration (brcm,taurus-cal-blob) into the
++		 * node behind this alias.
++		 */
++		bluetooth0 = &bluetooth;
+ 	};
+ 
+ 	/* The BCM4357's REG_ON: SMC PMU GPIO 14 ("gP0e"), active-high. */
+@@ -54,3 +61,38 @@ wifi0: wifi@0,0 {
+ 		brcm,board-type = "apple,herculesk";
+ 	};
+ };
++
++/*
++ * x-droid: the BCM4357B1's Bluetooth core, from the ADT's uart1/bluetooth
++ * node: H4 at 3,000,000 baud (transport-speed) with RTS/CTS (uart1 has no
++ * no-flow-control), BT_REG_ON on SMC PMU GPIO 9 (function-power_enable
++ * 'gP09'), BT_WAKE on AP GPIO 2 (function-bt_wake). The UART's TX (211) and
++ * RTS (213) are named in the ADT; RX 212 and CTS 214 are inferred (four
++ * consecutive pins with function 1, as on the A10; uart4 has TX 215 and
++ * RTS 217, and no ADT function uses 212 or 214). No host wake: it goes
++ * through the SMC (PMU event 10), and gpio-macsmc has no interrupts.
++ * The brcm,bcm4345c5 fallback is what hci_bcm matches today.
++ */
++&pinctrl_ap {
++	bluetooth_uart1_pins: bluetooth-uart1-pins {
++		pinmux = <APPLE_PINMUX(211, 1)>,
++			 <APPLE_PINMUX(212, 1)>,
++			 <APPLE_PINMUX(213, 1)>,
++			 <APPLE_PINMUX(214, 1)>;
++	};
++};
++
++&serial1 {
++	pinctrl-0 = <&bluetooth_uart1_pins>;
++	pinctrl-names = "default";
++	uart-has-rtscts;
++	status = "okay";
++
++	bluetooth: bluetooth {
++		compatible = "apple,d221-bcm4357b1-bt", "brcm,bcm4345c5";
++		current-speed = <115200>;
++		max-speed = <3000000>;
++		shutdown-gpios = <&smc_gpio 9 GPIO_ACTIVE_HIGH>;
++		device-wakeup-gpios = <&pinctrl_ap 2 GPIO_ACTIVE_HIGH>;
++	};
++};
+diff --git a/arch/arm64/boot/dts/apple/t8015.dtsi b/arch/arm64/boot/dts/apple/t8015.dtsi
+index 7f7d1af20..31a7615bf 100644
+--- a/arch/arm64/boot/dts/apple/t8015.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015.dtsi
+@@ -362,6 +362,24 @@ serial0: serial@22e600000 {
+ 			status = "disabled";
+ 		};
+ 
++		/*
++		 * x-droid: the Bluetooth UART, ADT uart1 ("uart-1,samsung",
++		 * AIC 283, the same clock-ids as uart0). Variable oversampling
++		 * (apple,t8010-uart) for 3 Mbit/s from the 24 MHz clkref.
++		 */
++		serial1: serial@22e604000 {
++			compatible = "apple,t8015-uart", "apple,t8010-uart", "apple,s5l-uart";
++			reg = <0x2 0x2e604000 0x0 0x4000>;
++			reg-io-width = <4>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 283 IRQ_TYPE_LEVEL_HIGH>;
++			/* Use the bootloader-enabled clocks for now. */
++			clocks = <&clkref>, <&clkref>;
++			clock-names = "uart", "clk_uart_baud0";
++			power-domains = <&ps_uart1>;
++			status = "disabled";
++		};
++
+ 		bus@230000000 {
+ 			compatible = "apple,t8015-usb-complex", "simple-pm-bus";
+ 			#address-cells = <2>;
+-- 
+2.54.0 (Apple Git-157)
+

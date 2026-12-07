@@ -1,0 +1,700 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 21:18:39 +0100
+Subject: [PATCH] xdroid: blending (fragment code, tile read) and the depth
+ test
+
+The A11 blends in the fragment shader: GL fragment shaders get a variant
+per blend state with nir_lower_blend, whose framebuffer read the compiler
+turns into Apple's tile read (79 .. fa ff into r0-r3, after wait_pix 00c2
+and 08; the store then waits with 04). Such draws are translucent (ISPA
+pass type 1).
+
+Depth is tested in the tile (the render job clears it to 1.0): ISPA's
+compare mode and depth write from the depth-stencil state when a depth
+buffer is bound, GL's depth range in the viewport's z words, depth formats
+accepted as storage.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.h |   4 +
+ src/gallium/drivers/xdroid/xd_draw.c    | 121 ++++++++++++++++++++++--
+ src/gallium/drivers/xdroid/xd_gl.c      |  54 ++++++++++-
+ src/gallium/drivers/xdroid/xd_gl.h      |  14 ++-
+ src/gallium/drivers/xdroid/xd_screen.c  |  19 +++-
+ src/gallium/drivers/xdroid/xd_state.c   |  46 ++++++---
+ src/xdroid/compiler/xd_compiler.h       |   1 +
+ src/xdroid/compiler/xd_isel.c           |  61 +++++++++++-
+ src/xdroid/compiler/xd_opt.c            |   2 +-
+ src/xdroid/compiler/xd_pack.c           |   8 ++
+ src/xdroid/compiler/xd_print.c          |   2 +-
+ 11 files changed, 299 insertions(+), 33 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index 8e039e9..b45b382 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -47,6 +47,10 @@ struct xd_context {
+    struct xd_vertex_elements *ve;
+    struct pipe_viewport_state viewport;
+    bool has_viewport;               /* set by the frontend (GL); else the whole target */
++   struct pipe_blend_state *blend;  /* colour buffer 0's blending (fragment code) */
++   float blend_color[4];
++   struct pipe_depth_stencil_alpha_state *dsa; /* the depth test (ISP words) */
++   bool has_zs;                     /* a depth buffer is bound (kept in the tile) */
+    struct pipe_resource *target;    /* colour buffer 0 */
+    bool clear;
+    uint32_t clear_rgba[4];
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 7e7995d..ed1a459 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -76,6 +76,15 @@ struct xd_gfx_shader {
+    unsigned gl_attribs;
+    struct xd_variant variants[8];
+    unsigned nvariants;
++   /* an OpenGL fragment shader: compiled per blend state (blending is
++    * fragment code) */
++   nir_shader *gl_fs;
++   struct {
++      struct xd_blend_key key;
++      struct xd_bo *code;
++      unsigned chunks;
++   } fs_variants[8];
++   unsigned nfs_variants;
+ };
+ 
+ struct xd_draw {
+@@ -85,6 +94,10 @@ struct xd_draw {
+    struct xd_cb vcb, fcb;
+    unsigned count, cull;
+    bool flat_last;            /* flat varyings from the triangle's last vertex */
++   uint64_t fs_code_va;
++   unsigned fs_chunks;
++   uint32_t ispa;             /* ISP word A (front and back): depth test, pass type */
++   float depth[2];            /* the viewport's z: translate, scale */
+    struct pipe_resource *tex; /* referenced until the pass is submitted */
+    struct pipe_resource *ib;  /* the index buffer an OpenGL vertex shader reads, likewise */
+    uint64_t sampler;
+@@ -290,7 +303,7 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct
+    struct xd_variant *v = &sh->variants[sh->nvariants];
+    nir_shader *nir = nir_shader_clone(NULL, sh->gl_nir);
+ 
+-   xd_gl_prepare(nir, vl);
++   xd_gl_prepare(nir, vl, NULL);
+    if (!xd_compile_gfx(pctx, nir, &v->code, &size, &v->chunks))
+       return NULL;
+    v->key = *vl;
+@@ -298,12 +311,40 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct
+    return v;
+ }
+ 
++/* an OpenGL fragment shader's code for a blend state (false: refused) */
++static bool
++xd_gl_fs_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh,
++                 const struct xd_blend_key *bk, uint64_t *va, unsigned *chunks)
++{
++   unsigned size, i;
++
++   for (i = 0; i < sh->nfs_variants; ++i)
++      if (!memcmp(&sh->fs_variants[i].key, bk, sizeof(*bk)))
++         break;
++   if (i == sh->nfs_variants) {
++      if (i == ARRAY_SIZE(sh->fs_variants)) {
++         mesa_loge("xdroid: too many blend states for one fragment shader");
++         return false;
++      }
++      nir_shader *nir = nir_shader_clone(NULL, sh->gl_fs);
++
++      xd_gl_prepare(nir, NULL, bk);
++      if (!xd_compile_gfx(pctx, nir, &sh->fs_variants[i].code, &size, &sh->fs_variants[i].chunks))
++         return false;
++      sh->fs_variants[i].key = *bk;
++      sh->nfs_variants++;
++   }
++   *va = sh->fs_variants[i].code->va;
++   *chunks = sh->fs_variants[i].chunks;
++   return true;
++}
++
+ static void *
+ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *cso)
+ {
+    struct xd_gfx_shader *sh;
+    struct xd_gfx_shader vary = {0};
+-   nir_shader *nir;
++   nir_shader *nir, *gl_fs = NULL;
+ 
+    if (cso->type != PIPE_SHADER_IR_NIR)
+       return NULL;
+@@ -337,7 +378,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+          for (unsigned a = 0; a < all4.count; ++a)
+             all4.format[a] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+          probe = nir_shader_clone(NULL, nir);
+-         xd_gl_prepare(probe, &all4);
++         xd_gl_prepare(probe, &all4, NULL);
+          bool vary_ok = collect_varyings(probe, nir_var_shader_out, sh);
+          ralloc_free(probe);
+          if (!vary_ok) {
+@@ -352,11 +393,13 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+          }
+          return sh;
+       }
+-      xd_gl_prepare(nir, NULL);
++      gl_fs = nir_shader_clone(NULL, nir);
++      xd_gl_prepare(nir, NULL, NULL);
+    }
+    if (!collect_varyings(nir, nir->info.stage == MESA_SHADER_VERTEX ? nir_var_shader_out
+                                                                     : nir_var_shader_in, &vary)) {
+       ralloc_free(nir);
++      ralloc_free(gl_fs);
+       return NULL;
+    }
+    unsigned ntex = count_textures(nir);
+@@ -364,6 +407,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+       mesa_loge("xdroid: %u textures in a %s shader: one fragment texture so far", ntex,
+                 nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment");
+       ralloc_free(nir);
++      ralloc_free(gl_fs);
+       return NULL;
+    }
+    sh = CALLOC_STRUCT(xd_gfx_shader);
+@@ -373,7 +417,9 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+    memcpy(sh->vary_comps, vary.vary_comps, sizeof(vary.vary_comps));
+    memcpy(sh->vary_kind, vary.vary_kind, sizeof(vary.vary_kind));
+    sh->ntex = ntex;
++   sh->gl_fs = gl_fs;
+    if (!xd_compile_gfx(pctx, nir, &sh->code, &sh->size, &sh->chunks)) {
++      ralloc_free(gl_fs);
+       FREE(sh);
+       return NULL;
+    }
+@@ -395,7 +441,10 @@ xd_delete_gfx_state(struct pipe_context *pctx, void *cso)
+    xd_bo_destroy(xd_dev(pctx), sh->code);
+    for (unsigned i = 0; i < sh->nvariants; ++i)
+       xd_bo_destroy(xd_dev(pctx), sh->variants[i].code);
++   for (unsigned i = 0; i < sh->nfs_variants; ++i)
++      xd_bo_destroy(xd_dev(pctx), sh->fs_variants[i].code);
+    ralloc_free(sh->gl_nir);
++   ralloc_free(sh->gl_fs);
+    FREE(sh);
+ }
+ 
+@@ -526,6 +575,7 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
+    if (t != ctx->target)
+       xd_draw_flush(ctx);
+    pipe_resource_reference(&ctx->target, t);
++   ctx->has_zs = fb->zsbuf.texture != NULL;
+ }
+ 
+ static void
+@@ -534,6 +584,11 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
+ {
+    struct xd_context *ctx = xd_context(pctx);
+ 
++   /* depth lives in the tile, cleared to 1.0 when each pass starts */
++   if ((buffers & PIPE_CLEAR_DEPTH) && depth != 1.0)
++      mesa_logw("xdroid: depth clears to %g not supported yet: 1.0", depth);
++   if ((buffers & PIPE_CLEAR_DEPTH) && !(buffers & PIPE_CLEAR_COLOR0) && ctx->draws.size)
++      mesa_logw("xdroid: a depth clear between draws is not supported yet: ignored");
+    if (!(buffers & PIPE_CLEAR_COLOR0))
+       return;
+    if (scissor)
+@@ -629,9 +684,58 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+       vs_chunks = v->chunks;
+    }
+ 
++   /*
++    * Blending is fragment code (xd_gl.c): a GL fragment shader's variant
++    * for colour buffer 0's blend state, its draws translucent (ISPA pass
++    * type 1, as Orchard found on the A10: they read the tile)
++    */
++   uint64_t fs_code_va = ctx->fs->code->va;
++   unsigned fs_chunks = ctx->fs->chunks;
++   struct xd_blend_key bk;
++   const struct pipe_rt_blend_state *rb = ctx->blend ? &ctx->blend->rt[0] : NULL;
++
++   memset(&bk, 0, sizeof(bk));
++   if (rb && (rb->blend_enable || rb->colormask != 0xf)) {
++      bk.on = true;
++      bk.rgb_func = rb->blend_enable ? rb->rgb_func : PIPE_BLEND_ADD;
++      bk.rgb_src = rb->blend_enable ? rb->rgb_src_factor : PIPE_BLENDFACTOR_ONE;
++      bk.rgb_dst = rb->blend_enable ? rb->rgb_dst_factor : PIPE_BLENDFACTOR_ZERO;
++      bk.alpha_func = rb->blend_enable ? rb->alpha_func : PIPE_BLEND_ADD;
++      bk.alpha_src = rb->blend_enable ? rb->alpha_src_factor : PIPE_BLENDFACTOR_ONE;
++      bk.alpha_dst = rb->blend_enable ? rb->alpha_dst_factor : PIPE_BLENDFACTOR_ZERO;
++      bk.colormask = rb->colormask;
++      bk.format = ctx->target->format;
++      unsigned f[4] = { bk.rgb_src, bk.rgb_dst, bk.alpha_src, bk.alpha_dst };
++      for (unsigned k = 0; k < 4; ++k)
++         if (f[k] == PIPE_BLENDFACTOR_CONST_COLOR || f[k] == PIPE_BLENDFACTOR_CONST_ALPHA ||
++             f[k] == PIPE_BLENDFACTOR_INV_CONST_COLOR || f[k] == PIPE_BLENDFACTOR_INV_CONST_ALPHA)
++            memcpy(bk.color, ctx->blend_color, sizeof(bk.color));
++      if (ctx->blend->logicop_enable)
++         mesa_logw("xdroid: logic ops not supported yet: ignored");
++   }
++   bool translucent = false;
++   if (bk.on && ctx->fs->gl_fs) {
++      if (!xd_gl_fs_variant(pctx, ctx->fs, &bk, &fs_code_va, &fs_chunks))
++         return;
++      translucent = true;
++   } else if (bk.on) {
++      mesa_logw("xdroid: blending: OpenGL fragment shaders only so far");
++   }
++
++   /* the depth test, in the tile (ISPA: compare mode bits 17-19 in
++    * gallium's PIPE_FUNC order, which is Rogue's; depth write disable
++    * bit 21; point/line width 0x0f as iOS's) */
++   const struct pipe_depth_stencil_alpha_state *dsa = ctx->dsa;
++   bool dtest = ctx->has_zs && dsa && dsa->depth_enabled;
++   uint32_t ispa = 0x0f00 | (dtest ? dsa->depth_func : PIPE_FUNC_ALWAYS) << 17 |
++                   (dtest && dsa->depth_writemask ? 0 : 1u << 21) | (translucent ? 1u << 24 : 0);
++
+    for (unsigned i = 0; i < num_draws; ++i) {
+       struct xd_draw d = {
+          .vs = ctx->vs, .fs = ctx->fs,
++         .fs_code_va = fs_code_va, .fs_chunks = fs_chunks, .ispa = ispa,
++         .depth = { ctx->has_viewport ? ctx->viewport.translate[2] : 0.0f,
++                    ctx->has_viewport ? ctx->viewport.scale[2] : 1.0f },
+          .vs_code_va = vs_code_va, .vs_chunks = vs_chunks,
+          .vcb = ctx->cb[MESA_SHADER_VERTEX], .fcb = ctx->cb[MESA_SHADER_FRAGMENT],
+          .count = draws[i].count, .cull = ctx->cull, .flat_last = ctx->flat_last,
+@@ -780,7 +884,7 @@ xd_draw_flush(struct xd_context *ctx)
+       uint32_t usc_off = (uint32_t)(usc->va - XD_USC_BASE) + d * USC_PER_DRAW;
+       uint32_t vs_prog = usc_off, fs_prog = usc_off + 0x40, varying = usc_off + 0x80;
+       uint32_t vmain = (uint32_t)(dr->vs_code_va - XD_USC_BASE);
+-      uint32_t fmain = (uint32_t)(dr->fs->code->va - XD_USC_BASE);
++      uint32_t fmain = (uint32_t)(dr->fs_code_va - XD_USC_BASE);
+       uint64_t pbase = ppp_base + d * PPP_PER_DRAW;
+       uint8_t *pp = (uint8_t *)stream->map + pbase;
+       uint64_t vcb_va = stream->va + pbase + PPP_VCB, fcb_va = stream->va + pbase + PPP_FCB;
+@@ -813,7 +917,7 @@ xd_draw_flush(struct xd_context *ctx)
+       }
+       memcpy(pp + PPP_FCB, dr->fcb.data, dr->fcb.size);
+       off = put_uniform_loads(u, off, 0x03, fcb_va, dr->fcb.size);
+-      put64(u + off, 0x9050f | (uint64_t)(dr->fs->chunks & 0xf) << 4 | (nv ? 0x8000 : 0) |
++      put64(u + off, 0x9050f | (uint64_t)(dr->fs_chunks & 0xf) << 4 | (nv ? 0x8000 : 0) |
+                      1ull << 32 | (uint64_t)(fmain >> 6) << 38);
+       off += 8;
+       memcpy(u + off, FS58, 4); off += 4;
+@@ -846,12 +950,13 @@ xd_draw_flush(struct xd_context *ctx)
+                           (dr->tex ? 1 << 4 | 1 << 9 : 0),
+            fs_prog | 1 << 2, nv ? vt : 0, nv ? vt_words - 1 : 0 },
+          { 0x00020000, (4 + nv) << 24 | 0x010000 },
+-         { 0x0000001f, 0x00040000, 0x002e0f00, 0x0e000000, 0x002e0f00, 0x0e000000 },
++         /* ISPCTL (back words present), ISPA/ISPB front, ISPA/ISPB back */
++         { 0x0000001f, 0x00040000, dr->ispa, 0x0e000000, dr->ispa, 0x0e000000 },
+          /* the viewport (a0, m0 per axis): GL's, else the whole target y-down, as the lab */
+          { 0x00000c00, 0x80000000 | (tx - 1), ty - 1,
+            fui(dr->has_viewport ? dr->vp[0] : W / 2.0f), fui(dr->has_viewport ? dr->vp[1] : W / 2.0f),
+            fui(dr->has_viewport ? dr->vp[2] : H / 2.0f),
+-           fui(dr->has_viewport ? dr->vp[3] : -(H / 2.0f)), 0, fui(1.0f) },
++           fui(dr->has_viewport ? dr->vp[3] : -(H / 2.0f)), fui(dr->depth[0]), fui(dr->depth[1]) },
+          { 0x00210000, 0x1e3ce508, 0x4a0 | (dr->cull & 3) },
+          { 0x00000020, 0 },
+       };
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index ae63fea..0eeddf3 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -30,6 +30,7 @@
+ 
+ #include "compiler/nir/nir.h"
+ #include "compiler/nir/nir_builder.h"
++#include "compiler/nir/nir_lower_blend.h"
+ #include "util/format/u_format.h"
+ #include "xd_gl.h"
+ 
+@@ -232,12 +233,63 @@ xd_gl_vertex_format_supported(enum pipe_format f)
+    return true;
+ }
+ 
++/* gl_FragColor is colour buffer 0 (one buffer): nir_lower_blend wants DATA0 */
++static bool
++color_to_data0(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_store_output)
++      return false;
++   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++   if (sem.location != FRAG_RESULT_COLOR)
++      return false;
++   sem.location = FRAG_RESULT_DATA0;
++   nir_intrinsic_set_io_semantics(intr, sem);
++   return true;
++}
++
++/* the blend constant, part of the variant's key */
++static bool
++blend_constant(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct xd_blend_key *bk = data;
++
++   if (intr->intrinsic != nir_intrinsic_load_blend_const_color_rgba)
++      return false;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def_replace(&intr->def, nir_imm_vec4(b, bk->color[0], bk->color[1], bk->color[2],
++                                            bk->color[3]));
++   return true;
++}
++
++/*
++ * Blending is fragment code on the A11, as on Orchard's A10 (no blender:
++ * Apple's compiler appends the blend, reading the tile's colour): Mesa's
++ * nir_lower_blend, its framebuffer read becoming the tile read
++ */
++static void
++lower_blend(nir_shader *nir, const struct xd_blend_key *bk)
++{
++   nir_lower_blend_options o;
++
++   memset(&o, 0, sizeof(o));
++   o.format[0] = bk->format;
++   o.rt[0].rgb = (nir_lower_blend_channel){bk->rgb_func, bk->rgb_src, bk->rgb_dst};
++   o.rt[0].alpha = (nir_lower_blend_channel){bk->alpha_func, bk->alpha_src, bk->alpha_dst};
++   o.rt[0].colormask = bk->colormask;
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, color_to_data0, nir_metadata_control_flow, NULL);
++   NIR_PASS(_, nir, nir_lower_blend, &o);
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, blend_constant, nir_metadata_control_flow,
++            (void *)bk);
++}
++
+ void
+-xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl)
++xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct xd_blend_key *bk)
+ {
+    struct uniform_lower ul = { 0 };
+ 
+    xd_gl_normalize(nir);
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && bk && bk->on)
++      lower_blend(nir, bk);
+    if (nir->info.stage == MESA_SHADER_VERTEX) {
+       ul.base_bytes = 16 + 16 * xd_gl_vertex_inputs(nir);
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_input, nir_metadata_control_flow,
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+index 82b7256..e99355b 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.h
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -24,6 +24,17 @@ struct xd_vertex_layout {
+    unsigned char vary_kind[XD_GL_MAX_VARYINGS];
+ };
+ 
++/* the blend state a fragment shader variant is compiled for (compared
++ * whole; zeroed when blending and the colour mask are off) */
++struct xd_blend_key {
++   bool on;
++   unsigned rgb_func, rgb_src, rgb_dst;       /* enum pipe_blend_func / pipe_blendfactor */
++   unsigned alpha_func, alpha_src, alpha_dst;
++   unsigned colormask;                         /* 4 bits, R first */
++   enum pipe_format format;                    /* colour buffer 0 */
++   float color[4];                             /* the blend constant */
++};
++
+ /* every input and output as lowered IO intrinsics (some st/mesa shaders keep variables) */
+ void xd_gl_normalize(struct nir_shader *nir);
+ /* attributes a (lowered-IO) vertex shader reads: push-constant bytes 16 + 16 * n */
+@@ -31,6 +42,7 @@ unsigned xd_gl_vertex_inputs(const struct nir_shader *nir);
+ /* vertex formats the pulling converts (others: u_vbuf translates them first) */
+ bool xd_gl_vertex_format_supported(enum pipe_format f);
+ /* st/mesa's NIR (io_lowered) into the form x-droid's compiler takes */
+-void xd_gl_prepare(struct nir_shader *nir, const struct xd_vertex_layout *vl);
++void xd_gl_prepare(struct nir_shader *nir, const struct xd_vertex_layout *vl,
++                   const struct xd_blend_key *bk);
+ 
+ #endif
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index df367ed..4482400 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -40,6 +40,19 @@ xd_get_device_vendor(struct pipe_screen *pscreen)
+  * one layer, one sample): rows of a multiple of 4 pixels, as the kernel's
+  * render job needs them.
+  */
++/*
++ * Depth buffers: the depth test runs in the tile (the render job clears
++ * each tile's depth to 1.0 and neither loads nor stores it), so a depth
++ * resource only gives GL its storage; its contents are not kept.
++ */
++static bool
++xd_format_depth(enum pipe_format f)
++{
++   return f == PIPE_FORMAT_Z16_UNORM || f == PIPE_FORMAT_Z24X8_UNORM ||
++          f == PIPE_FORMAT_Z24_UNORM_S8_UINT || f == PIPE_FORMAT_X8Z24_UNORM ||
++          f == PIPE_FORMAT_S8_UINT_Z24_UNORM || f == PIPE_FORMAT_Z32_FLOAT;
++}
++
+ static struct pipe_resource *
+ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *templ)
+ {
+@@ -54,7 +67,9 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
+               xd_size_sampled(templ->width0, templ->height0) && templ->last_level == 0 &&
+               templ->array_size <= 1 && templ->depth0 <= 1 && templ->nr_samples <= 1) {
+       size = 0; /* below: twiddled RGBA8 */
+-   } else if (templ->target == PIPE_TEXTURE_2D && xd_format_renderable(templ->format) &&
++   } else if (templ->target == PIPE_TEXTURE_2D &&
++              (xd_format_renderable(templ->format) ||
++               (xd_format_depth(templ->format) && (templ->bind & PIPE_BIND_DEPTH_STENCIL))) &&
+               templ->last_level == 0 && templ->array_size <= 1 && templ->depth0 <= 1 &&
+               templ->nr_samples <= 1) {
+       size = 0; /* below */
+@@ -157,6 +172,8 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
+       return false;
+    if (bind & PIPE_BIND_SAMPLER_VIEW)
+       return xd_format_sampled(format) && !(bind & PIPE_BIND_RENDER_TARGET);
++   if (bind & PIPE_BIND_DEPTH_STENCIL)
++      return xd_format_depth(format) && !(bind & ~(PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_LINEAR));
+    return xd_format_renderable(format) &&
+           !(bind & ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR));
+ }
+diff --git a/src/gallium/drivers/xdroid/xd_state.c b/src/gallium/drivers/xdroid/xd_state.c
+index bfdde67..b00e854 100644
+--- a/src/gallium/drivers/xdroid/xd_state.c
++++ b/src/gallium/drivers/xdroid/xd_state.c
+@@ -2,38 +2,53 @@
+  * Copyright 2026 x-droid contributors
+  * SPDX-License-Identifier: MIT
+  *
+- * The pipe state OpenGL (st/mesa) sets that the draw path does not use yet:
+- * kept (vertex buffers and elements, the viewport) or accepted. Blending,
+- * depth and stencil, scissors, sample masks and clip planes have no
+- * hardware words in the driver so far: drawing is opaque, unclipped, with
+- * no depth buffer (x-droid's docs/MESA-G10.md).
++ * The pipe state OpenGL (st/mesa) sets: kept for the draw path (vertex
++ * buffers and elements, the viewport, blending, the depth test) or
++ * accepted. Stencil, scissors, sample masks and clip planes have no
++ * hardware words in the driver so far (x-droid's docs/MESA-G10.md).
+  */
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "util/log.h"
+ #include "util/u_helpers.h"
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
+ #include "xd_context.h"
+ 
+-/* a CSO that only needs to exist */
++static void
++xd_delete_cso(struct pipe_context *pctx, void *cso)
++{
++   FREE(cso);
++}
++
++/* blend and depth-stencil-alpha state: copies, used per draw (xd_draw.c) */
+ static void *
+-xd_create_dummy(struct pipe_context *pctx, const void *templ)
++xd_create_blend(struct pipe_context *pctx, const struct pipe_blend_state *s)
+ {
+-   return MALLOC(1);
++   return mem_dup(s, sizeof(*s));
+ }
+ 
+ static void
+-xd_bind_dummy(struct pipe_context *pctx, void *cso)
++xd_bind_blend(struct pipe_context *pctx, void *cso)
+ {
++   xd_context(pctx)->blend = cso;
++}
++
++static void *
++xd_create_dsa(struct pipe_context *pctx, const struct pipe_depth_stencil_alpha_state *s)
++{
++   if (s->stencil[0].enabled)
++      mesa_logw("xdroid: stencil test not supported yet: ignored");
++   return mem_dup(s, sizeof(*s));
+ }
+ 
+ static void
+-xd_delete_cso(struct pipe_context *pctx, void *cso)
++xd_bind_dsa(struct pipe_context *pctx, void *cso)
+ {
+-   FREE(cso);
++   xd_context(pctx)->dsa = cso;
+ }
+ 
+ static void *
+@@ -92,6 +107,7 @@ xd_set_scissor_states(struct pipe_context *pctx, unsigned start, unsigned num,
+ static void
+ xd_set_blend_color(struct pipe_context *pctx, const struct pipe_blend_color *c)
+ {
++   memcpy(xd_context(pctx)->blend_color, c->color, sizeof(c->color));
+ }
+ 
+ static void
+@@ -129,11 +145,11 @@ xd_state_init(struct xd_context *ctx)
+ {
+    struct pipe_context *p = &ctx->base;
+ 
+-   p->create_blend_state = (void *)xd_create_dummy;
+-   p->bind_blend_state = xd_bind_dummy;
++   p->create_blend_state = xd_create_blend;
++   p->bind_blend_state = xd_bind_blend;
+    p->delete_blend_state = xd_delete_cso;
+-   p->create_depth_stencil_alpha_state = (void *)xd_create_dummy;
+-   p->bind_depth_stencil_alpha_state = xd_bind_dummy;
++   p->create_depth_stencil_alpha_state = xd_create_dsa;
++   p->bind_depth_stencil_alpha_state = xd_bind_dsa;
+    p->delete_depth_stencil_alpha_state = xd_delete_cso;
+    p->create_vertex_elements_state = xd_create_vertex_elements;
+    p->bind_vertex_elements_state = xd_bind_vertex_elements;
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index 0c1abbb..35ec28a 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -87,6 +87,7 @@ enum xd_op {
+                     * (11, z), 2 flat (91); tt = centroid 02 / sample 01 */
+    XD_OP_WAIT_PIX, /* raw 4 bytes in label */
+    XD_OP_ST_TILE,  /* the colour from r0 to the tile (src[0]: 128 bits fp32, 64 fp16) */
++   XD_OP_LD_TILE,  /* the tile's colour into r0 (dst: 128 bits fp32, 64 fp16), for blending */
+    XD_OP_SAMPLE_MASK, /* discard: src[0] (r0l, 16-bit) = keep (1) or not (0) */
+    XD_OP_IMAD,     /* dst (32/64-bit) = src[0] (32-bit) * src[1] + src[2] (none: imm
+                     * 0 of 0 bits, or 32/64-bit) - the 8-byte multiply-add */
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 6ae5a58..2700b5a 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -79,6 +79,9 @@ struct isel {
+     * per component (flat) */
+    struct val vary[VARYING_SLOT_MAX][2], vary_c[VARYING_SLOT_MAX][4];
+    struct val *color[4];
++   int tile;          /* the tile's colour read for blending (r0), or -1 */
++   unsigned tile_bits; /* its components' size (32: r0-r3, 16: r0l-r1h) */
++   bool has_cf;       /* the program has control flow */
+    int vertex_id;
+    int keep; /* discard: the keep variable (0 or Apple's 0x2400), -1 without */
+    unsigned z_slot;
+@@ -1104,6 +1107,44 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
+       set_ssa(c, &intr->def, c->vertex_id);
+       return;
+ 
++   case nir_intrinsic_load_output: {
++      /* the framebuffer read nir_lower_blend makes: Apple's [[color(0)]]
++       * sequence, wait_pix 00c2 and 08, then the tile read into r0-r3
++       * (fp32); the colour store then waits with 04 only */
++      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++      if (c->stage != MESA_SHADER_FRAGMENT || !sem.fb_fetch_output ||
++          (sem.location != FRAG_RESULT_DATA0 && sem.location != FRAG_RESULT_COLOR) ||
++          (intr->def.bit_size != 32 && intr->def.bit_size != 16) ||
++          nir_src_as_uint(intr->src[0])) {
++         fail(c, user, "output read");
++         return;
++      }
++      if (c->has_cf) {
++         fail(c, user, "tile read with control flow (r0 is the mask counter)");
++         return;
++      }
++      if (c->tile >= 0 && c->tile_bits != intr->def.bit_size) {
++         fail(c, user, "tile read in two sizes");
++         return;
++      }
++      if (c->tile < 0) {
++         struct xd_ins w00 = {.op = XD_OP_WAIT_PIX, .label = 0x00c20048};
++         struct xd_ins w08 = {.op = XD_OP_WAIT_PIX, .label = 0x00000848};
++         push(c, &w00);
++         push(c, &w08);
++         struct xd_ins t = {.op = XD_OP_LD_TILE};
++         c->tile_bits = intr->def.bit_size;
++         c->tile = push_def(c, &t, 4 * c->tile_bits);
++         c->s->ssa_fixed[c->tile] = 0;
++      }
++      for (unsigned i = 0; i < intr->def.num_components; ++i) {
++         struct val r = ssa_val(c->tile, c->tile_bits);
++         r.offset = c->tile_bits / 16 * (nir_intrinsic_component(intr) + i);
++         *val_of(c, &intr->def, i) = r;
++      }
++      return;
++   }
++
+    case nir_intrinsic_store_output: {
+       nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+       unsigned comp = nir_intrinsic_component(intr);
+@@ -1813,7 +1854,8 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+    nir_index_ssa_defs(impl);
+ 
+    struct isel c = {.s = s, .nr_regions = 1, .stage = nir->info.stage, .vertex_id = -1,
+-                    .keep = -1};
++                    .keep = -1, .tile = -1,
++                    .has_cf = exec_list_length(&impl->body) != 1};
+    c.vals = calloc(impl->ssa_alloc * 4, sizeof(struct val));
+    c.parent = calloc(1, sizeof(uint32_t));
+ 
+@@ -1925,6 +1967,10 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+        * colour from r0 (fixed), wait_pix [00c2 without discard] 0c, the
+        * tile store (BGRA8Unorm; fp32 colour 09 02 .. f2 ff, fp16 .. f0 ff) */
+       struct xd_ins w00 = {.op = XD_OP_WAIT_PIX, .label = 0x00c20048};
++      if (c.keep >= 0 && c.tile >= 0) {
++         fail(&c, NULL, "discard with blending");
++         c.keep = -1;
++      }
+       if (c.keep >= 0) {
+          unsigned k = new_ssa(&c, 16);
+          s->ssa_fixed[k] = 0;
+@@ -1977,10 +2023,15 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+          t.dst = xd_ssa_part(col, cbits, step * i);
+          push(&c, &t);
+       }
+-      if (c.keep < 0)
+-         push(&c, &w00);
+-      struct xd_ins w1 = {.op = XD_OP_WAIT_PIX, .label = 0x00000c48};
+-      push(&c, &w1);
++      if (c.tile >= 0) {
++         struct xd_ins w04 = {.op = XD_OP_WAIT_PIX, .label = 0x00000448};
++         push(&c, &w04);
++      } else {
++         if (c.keep < 0)
++            push(&c, &w00);
++         struct xd_ins w1 = {.op = XD_OP_WAIT_PIX, .label = 0x00000c48};
++         push(&c, &w1);
++      }
+       struct xd_ins st = {.op = XD_OP_ST_TILE, .nr_srcs = 1};
+       st.src[0] = xd_ssa(col, 4 * cbits);
+       push(&c, &st);
+diff --git a/src/xdroid/compiler/xd_opt.c b/src/xdroid/compiler/xd_opt.c
+index 0fc54fe..c2b32cb 100644
+--- a/src/xdroid/compiler/xd_opt.c
++++ b/src/xdroid/compiler/xd_opt.c
+@@ -28,7 +28,7 @@ is_cf(const struct xd_ins *I)
+     * must not start before it */
+    return I->op == XD_OP_MASK || I->op == XD_OP_JMP_ANY || I->op == XD_OP_JMP_NONE ||
+           I->op == XD_OP_LABEL || I->op == XD_OP_WAIT_PIX || I->op == XD_OP_SAMPLE_MASK ||
+-          I->op == XD_OP_ST_TILE;
++          I->op == XD_OP_ST_TILE || I->op == XD_OP_LD_TILE;
+ }
+ 
+ static bool
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index f770ea5..aaa70da 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -285,6 +285,14 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+          put(out, I->label, 4);
+          break;
+ 
++      case XD_OP_LD_TILE:
++         /* the tile's colour into r0-r3 as fp32 (Apple's [[color(0)]] read:
++          * 79 02 00 00 00 00 fa ff, the store's layout; f8 ff: halves) */
++         check(I->dst.kind == XD_REF_REG && I->dst.index == 0 &&
++               (I->dst.bits == 128 || I->dst.bits == 64));
++         put(out, I->dst.bits == 128 ? 0xfffa000000000279ull : 0xfff8000000000279ull, 8);
++         break;
++
+       case XD_OP_ST_TILE:
+          /* the colour from r0 to a BGRA8Unorm tile, Apple's bytes: fp32 in
+           * r0-r3 (byte 6 = f2) or fp16 in r0l-r1h (f0, fs_half) */
+diff --git a/src/xdroid/compiler/xd_print.c b/src/xdroid/compiler/xd_print.c
+index eb088b5..d18fd04 100644
+--- a/src/xdroid/compiler/xd_print.c
++++ b/src/xdroid/compiler/xd_print.c
+@@ -16,7 +16,7 @@ static const char *const names[] = {
+    [XD_OP_MOV] = "mov",       [XD_OP_MASK] = "mask",       [XD_OP_JMP_ANY] = "jmp_any",
+    [XD_OP_JMP_NONE] = "jmp_none", [XD_OP_LABEL] = "label",
+    [XD_OP_PRELOAD] = "preload", [XD_OP_ST_VAR] = "st_var", [XD_OP_LD_VAR] = "ld_var",
+-   [XD_OP_WAIT_PIX] = "wait_pix", [XD_OP_ST_TILE] = "st_tile",
++   [XD_OP_WAIT_PIX] = "wait_pix", [XD_OP_ST_TILE] = "st_tile", [XD_OP_LD_TILE] = "ld_tile",
+    [XD_OP_SAMPLE_MASK] = "sample_mask", [XD_OP_TEX] = "tex", [XD_OP_IMAD] = "imad",
+    [XD_OP_GET_SR] = "get_sr", [XD_OP_LOAD] = "load",       [XD_OP_STORE] = "store",
+    [XD_OP_WAIT] = "wait",     [XD_OP_STOP] = "stop",
+-- 
+2.54.0 (Apple Git-157)
+

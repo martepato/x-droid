@@ -1,0 +1,1246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 19:09:38 +0100
+Subject: [PATCH] xdroid: gallium driver, first slice: buffers and compute
+
+A gallium driver for the Apple A11 GPU on x-droid's kernel interface
+(powervr's UAPI with Apple compute jobs, one GPU VM per screen):
+
+- device: heaps from DEV_QUERY (general, USC code, and the PDS heap,
+  which on the A11 is the state data heap at 0x17_0000_0000), buffer
+  objects mapped at addresses from util_vma_heap, synchronous compute
+  submission;
+- screen: buffer resources, compute caps, our compiler's NIR options;
+- context: buffer maps, constant buffer 0 as the kernel arguments
+  (our compiler reads argument byte B from uniform half B / 2),
+  set_global_binding, create_compute_state through xd_preprocess_nir and
+  xd_compile_nir (kernels that would spill are refused: compute jobs set
+  up no scratch memory yet), launch_grid with the layout x-droid's
+  pvr-compute ran on the phone (uniform block in the state data heap, a
+  state program that loads it and starts the kernel, a CDM stream with
+  one launch).
+
+xd-cl-run runs OpenCL kernels (SPIR-V) through the driver; built
+statically for the phone's musl userland, all of x-droid's 86 test
+kernels match the emulator on the GPU this way. XD_DEBUG=trace prints
+each launch, XD_DEBUG=fresh-va never reuses a GPU address.
+
+Selected with -Dgallium-drivers=xdroid; no loader integration yet.
+
+Generated-by: LLM
+---
+ meson.build                             |   1 +
+ meson.options                           |   2 +-
+ src/gallium/drivers/xdroid/meson.build  |  34 +++
+ src/gallium/drivers/xdroid/xd_cl_run.c  | 193 +++++++++++++
+ src/gallium/drivers/xdroid/xd_context.c | 359 ++++++++++++++++++++++++
+ src/gallium/drivers/xdroid/xd_device.c  | 197 +++++++++++++
+ src/gallium/drivers/xdroid/xd_device.h  |  72 +++++
+ src/gallium/drivers/xdroid/xd_public.h  |  14 +
+ src/gallium/drivers/xdroid/xd_screen.c  | 172 ++++++++++++
+ src/gallium/drivers/xdroid/xd_screen.h  |  47 ++++
+ src/gallium/meson.build                 |   5 +
+ src/meson.build                         |   2 +-
+ 12 files changed, 1096 insertions(+), 2 deletions(-)
+ create mode 100644 src/gallium/drivers/xdroid/meson.build
+ create mode 100644 src/gallium/drivers/xdroid/xd_cl_run.c
+ create mode 100644 src/gallium/drivers/xdroid/xd_context.c
+ create mode 100644 src/gallium/drivers/xdroid/xd_device.c
+ create mode 100644 src/gallium/drivers/xdroid/xd_device.h
+ create mode 100644 src/gallium/drivers/xdroid/xd_public.h
+ create mode 100644 src/gallium/drivers/xdroid/xd_screen.c
+ create mode 100644 src/gallium/drivers/xdroid/xd_screen.h
+
+diff --git a/meson.build b/meson.build
+index f85cd26..433c65e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -215,6 +215,7 @@ with_gallium_d3d12 = gallium_drivers.contains('d3d12')
+ with_gallium_asahi = gallium_drivers.contains('asahi')
+ with_gallium_rocket = gallium_drivers.contains('rocket')
+ with_gallium_ethosu = gallium_drivers.contains('ethosu')
++with_gallium_xdroid = gallium_drivers.contains('xdroid')
+ foreach gallium_driver : gallium_drivers
+   pre_args += '-DHAVE_@0@'.format(gallium_driver.to_upper())
+ endforeach
+diff --git a/meson.options b/meson.options
+index 56fd616..5c1f086 100644
+--- a/meson.options
++++ b/meson.options
+@@ -88,7 +88,7 @@ option(
+     'all', 'auto',
+     'asahi', 'crocus', 'd3d12', 'ethosu', 'etnaviv', 'freedreno', 'i915', 'iris',
+     'lima', 'llvmpipe', 'nouveau', 'panfrost', 'r300', 'r600', 'radeonsi',
+-    'rocket', 'softpipe', 'svga', 'tegra', 'v3d', 'vc4', 'virgl', 'zink',
++    'rocket', 'softpipe', 'svga', 'tegra', 'v3d', 'vc4', 'virgl', 'xdroid', 'zink',
+   ],
+   description : 'List of gallium drivers to build. If this is set to auto ' +
+                 'all drivers applicable to the target OS/architecture ' +
+diff --git a/src/gallium/drivers/xdroid/meson.build b/src/gallium/drivers/xdroid/meson.build
+new file mode 100644
+index 0000000..b88d8ba
+--- /dev/null
++++ b/src/gallium/drivers/xdroid/meson.build
+@@ -0,0 +1,34 @@
++# Copyright 2026 x-droid contributors
++# SPDX-License-Identifier: MIT
++#
++# x-droid's gallium driver for the Apple A11 GPU (G10): x-droid's
++# docs/MESA-G10.md.
++
++libxdroidgallium = static_library(
++  'xdroidgallium',
++  files(
++    'xd_context.c',
++    'xd_device.c',
++    'xd_screen.c',
++  ),
++  include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_xdroid],
++  dependencies : [idep_nir, idep_mesautil],
++  c_args : [no_override_init_args],
++  gnu_symbol_visibility : 'hidden',
++)
++
++driver_xdroid = declare_dependency(
++  compile_args : '-DGALLIUM_XDROID',
++  link_with : [libxdroidgallium, libxdroid_compiler],
++)
++
++# OpenCL kernels through the driver, for the phone (stage 2)
++xd_cl_run = executable(
++  'xd-cl-run',
++  files('xd_cl_run.c'),
++  link_with : [libxdroidgallium, libxdroid_compiler, libgallium],
++  include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_xdroid],
++  dependencies : [idep_vtn, idep_nir, idep_mesautil],
++  c_args : [no_override_init_args],
++  build_by_default : true,
++)
+diff --git a/src/gallium/drivers/xdroid/xd_cl_run.c b/src/gallium/drivers/xdroid/xd_cl_run.c
+new file mode 100644
+index 0000000..8bfc886
+--- /dev/null
++++ b/src/gallium/drivers/xdroid/xd_cl_run.c
+@@ -0,0 +1,193 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * xd-cl-run: OpenCL kernels through the gallium driver on the phone (x-droid
++ * stage 2, docs/MESA-G10.md): SPIR-V -> NIR (spirv_to_nir), the driver's
++ * create_compute_state (x-droid's compiler), buffers, global bindings,
++ * constant buffer 0 as the kernel arguments, launch_grid.
++ *
++ *    xd-cl-run CASES RESULTS [/dev/dri/renderD128]
++ *
++ * CASES (x-droid's scripts/host/pvr-xdtests.py --gallium): "XDCS" u32 1,
++ * u32 spv_len, the SPIR-V module (padded to 4), u32 count, per kernel:
++ * name[32], entry[64], u32 threads, group, nbufs, per buffer u32 len, bytes
++ * (padded to 4). Buffer 0 is the output; argument i is buffer i's address.
++ * RESULTS as x-droid's pvr-compute writes them: per kernel u32 status (0 or
++ * an error), u32 microseconds, u32 len, buffer 0 (padded to 4).
++ */
++
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "compiler/glsl_types.h"
++#include "compiler/spirv/nir_spirv.h"
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "util/u_inlines.h"
++#include "xd_public.h"
++
++#define MAX_BUFS 16
++
++static uint32_t
++rd32(const uint8_t **p)
++{
++   uint32_t v;
++
++   memcpy(&v, *p, 4);
++   *p += 4;
++   return v;
++}
++
++static uint64_t
++now_us(void)
++{
++   struct timespec ts;
++
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return ts.tv_sec * 1000000ull + ts.tv_nsec / 1000;
++}
++
++static void
++wr32(FILE *f, uint32_t v)
++{
++   fwrite(&v, 4, 1, f);
++}
++
++int
++main(int argc, char **argv)
++{
++   if (argc < 3) {
++      fprintf(stderr, "usage: %s CASES RESULTS [render node]\n", argv[0]);
++      return 1;
++   }
++   int cfd = open(argv[1], O_RDONLY);
++   struct stat st;
++   if (cfd < 0 || fstat(cfd, &st)) {
++      perror(argv[1]);
++      return 1;
++   }
++   const uint8_t *p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, cfd, 0);
++   if (p == MAP_FAILED || memcmp(p, "XDCS", 4)) {
++      fprintf(stderr, "%s: not a case bundle\n", argv[1]);
++      return 1;
++   }
++   p += 4;
++   if (rd32(&p) != 1) {
++      fprintf(stderr, "%s: unknown version\n", argv[1]);
++      return 1;
++   }
++   uint32_t spv_len = rd32(&p);
++   const uint32_t *spirv = (const uint32_t *)p;
++   p += (spv_len + 3) & ~3u;
++   uint32_t count = rd32(&p);
++
++   int fd = open(argc > 3 ? argv[3] : "/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
++   if (fd < 0) {
++      perror("render node");
++      return 1;
++   }
++   struct pipe_screen *screen = xd_screen_create(fd);
++   if (!screen) {
++      fprintf(stderr, "xd-cl-run: no A11 screen\n");
++      return 1;
++   }
++   struct pipe_context *ctx = screen->context_create(screen, NULL, PIPE_CONTEXT_COMPUTE_ONLY);
++   printf("xd-cl-run: %s (%s), %u kernels through gallium\n", screen->get_name(screen),
++          screen->get_vendor(screen), count);
++
++   const struct spirv_to_nir_options opts = {
++      .environment = NIR_SPIRV_OPENCL,
++      .shared_addr_format = nir_address_format_32bit_offset_as_64bit,
++      .global_addr_format = nir_address_format_64bit_global,
++      .temp_addr_format = nir_address_format_32bit_offset_as_64bit,
++      .constant_addr_format = nir_address_format_64bit_global,
++      .phys_ssbo_addr_format = nir_address_format_64bit_global,
++      .push_const_addr_format = nir_address_format_32bit_offset,
++   };
++
++   FILE *out = fopen(argv[2], "wb");
++   if (!out) {
++      perror(argv[2]);
++      return 1;
++   }
++   unsigned failed = 0;
++   for (uint32_t k = 0; k < count; ++k) {
++      char name[33] = {0}, entry[65] = {0};
++      memcpy(name, p, 32);
++      memcpy(entry, p + 32, 64);
++      p += 96;
++      uint32_t threads = rd32(&p), group = rd32(&p), nbufs = rd32(&p);
++      uint32_t len[MAX_BUFS];
++      const uint8_t *data[MAX_BUFS];
++      for (uint32_t b = 0; b < nbufs && b < MAX_BUFS; ++b) {
++         len[b] = rd32(&p);
++         data[b] = p;
++         p += (len[b] + 3) & ~3u;
++      }
++
++      uint32_t status = 0;
++      uint64_t t0 = now_us(), us = 0;
++      struct pipe_resource *res[MAX_BUFS] = {0};
++      uint8_t *result = calloc(1, len[0] + 4);
++      nir_shader *nir = spirv_to_nir(spirv, spv_len / 4, NULL, 0, MESA_SHADER_KERNEL, entry,
++                                     &opts, screen->nir_options[MESA_SHADER_COMPUTE]);
++      struct pipe_compute_state cso = { .ir_type = PIPE_SHADER_IR_NIR, .prog = nir };
++      void *cs = nir ? ctx->create_compute_state(ctx, &cso) : NULL;
++
++      if (!cs) {
++         status = 1;
++      } else {
++         uint64_t args[MAX_BUFS] = {0};
++         uint32_t *handles[MAX_BUFS];
++
++         for (uint32_t b = 0; b < nbufs; ++b) {
++            res[b] = pipe_buffer_create(screen, PIPE_BIND_GLOBAL, PIPE_USAGE_DEFAULT, len[b]);
++            if (b) {
++               pipe_buffer_write(ctx, res[b], 0, len[b], data[b]);
++            } else {
++               uint8_t *zero = calloc(1, len[0]);
++               pipe_buffer_write(ctx, res[0], 0, len[0], zero);
++               free(zero);
++            }
++            handles[b] = (uint32_t *)&args[b];
++         }
++         ctx->bind_compute_state(ctx, cs);
++         ctx->set_global_binding(ctx, 0, nbufs, res, handles);
++         struct pipe_constant_buffer cb = { .user_buffer = args, .buffer_size = 8 * nbufs };
++         ctx->set_constant_buffer(ctx, MESA_SHADER_COMPUTE, 0, &cb);
++         struct pipe_grid_info grid = {
++            .work_dim = 1,
++            .block = { group, 1, 1 },
++            .grid = { threads / group, 1, 1 },
++         };
++         t0 = now_us();
++         ctx->launch_grid(ctx, &grid);
++         us = now_us() - t0;
++         pipe_buffer_read(ctx, res[0], 0, len[0], result);
++         ctx->set_global_binding(ctx, 0, nbufs, NULL, NULL);
++         ctx->delete_compute_state(ctx, cs);
++         for (uint32_t b = 0; b < nbufs; ++b)
++            pipe_resource_reference(&res[b], NULL);
++      }
++      printf("  %s: %s, %llu us\n", name, status ? "not compiled" : "launched",
++             (unsigned long long)us);
++      failed += status != 0;
++      wr32(out, status);
++      wr32(out, (uint32_t)us);
++      wr32(out, len[0]);
++      fwrite(result, 1, (len[0] + 3) & ~3u, out);
++      free(result);
++   }
++   fclose(out);
++   ctx->destroy(ctx);
++   screen->destroy(screen);
++   printf("xd-cl-run: results written, %u kernels not compiled\n", failed);
++   return failed ? 1 : 0;
++}
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+new file mode 100644
+index 0000000..9ed90d6
+--- /dev/null
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -0,0 +1,359 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * The context: buffer transfers and compute dispatches.
++ *
++ * A dispatch is laid out as x-droid's pvr-compute ran every test kernel on
++ * the phone (x-droid's tools/regread/pvr-compute.c, docs/GPU-DRIVER.md K4a):
++ *
++ *   state data heap  constant buffer 0 (the kernel arguments, global buffer
++ *                    addresses patched in by set_global_binding): our
++ *                    compiler reads argument byte B from uniform half B / 2
++ *   USC code heap    the state program: mov r0, the block's word offset
++ *                    from XD_STATE_BASE; mov r1, 0; the indirect uniform
++ *                    load (u0.., one 32-bit uniform per word); the start
++ *                    word (main shader offset, register chunks); stop.
++ *                    The kernel itself in a buffer of its own
++ *   general heap     the CDM control stream: the launch (header 3, the
++ *                    state program with 2 register chunks, total threads,
++ *                    thread group size), 0xc0000160, the terminate
++ *
++ * Submissions are synchronous, so the launch's buffers are reused.
++ */
++
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "compiler/nir/nir.h"
++#include "util/log.h"
++#include "util/u_inlines.h"
++#include "util/u_memory.h"
++#include "util/u_transfer.h"
++#include "xd_compiler.h"
++#include "xd_screen.h"
++
++#define XD_MAX_GLOBALS 32
++#define XD_STREAM_SIZE 0x10000 /* the CDM may read past the stream: keep mapped memory */
++#define XD_CB0_MAX     128     /* one uniform load: 32 words */
++
++struct xd_compute {
++   struct xd_bo *code;
++   unsigned size, chunks;
++};
++
++struct xd_context {
++   struct pipe_context base;
++   struct xd_compute *cs;
++   uint8_t cb0[XD_CB0_MAX];
++   unsigned cb0_size;
++   struct pipe_resource *globals[XD_MAX_GLOBALS];
++   struct xd_bo *usc, *state, *stream; /* the launch's state program, uniforms, stream */
++};
++
++static inline struct xd_context *
++xd_context(struct pipe_context *p)
++{
++   return (struct xd_context *)p;
++}
++
++static struct xd_device *
++xd_dev(struct pipe_context *pctx)
++{
++   return &xd_screen(pctx->screen)->dev;
++}
++
++/* ---- transfers: buffers are CPU-mapped and coherent, jobs synchronous ---- */
++
++static void *
++xd_buffer_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned level,
++              unsigned usage, const struct pipe_box *box, struct pipe_transfer **out)
++{
++   struct pipe_transfer *t = CALLOC_STRUCT(pipe_transfer);
++
++   if (!t)
++      return NULL;
++   pipe_resource_reference(&t->resource, pres);
++   t->usage = usage;
++   t->level = level;
++   t->box = *box;
++   *out = t;
++   return (uint8_t *)xd_resource(pres)->bo->map + box->x;
++}
++
++static void
++xd_buffer_unmap(struct pipe_context *pctx, struct pipe_transfer *t)
++{
++   pipe_resource_reference(&t->resource, NULL);
++   FREE(t);
++}
++
++static void
++xd_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence, unsigned flags)
++{
++   if (fence) {
++      struct pipe_fence_handle *f = CALLOC_STRUCT(pipe_fence_handle);
++
++      pipe_reference_init(&f->reference, 1);
++      pctx->screen->fence_reference(pctx->screen, fence, NULL);
++      *fence = f;
++   }
++}
++
++static void
++xd_memory_barrier(struct pipe_context *pctx, unsigned flags)
++{
++   /* jobs complete before launch_grid returns */
++}
++
++/* ---- compute ---- */
++
++static void *
++xd_create_compute_state(struct pipe_context *pctx, const struct pipe_compute_state *cso)
++{
++   struct xd_binary bin = {0};
++   struct xd_compute *cs;
++   nir_shader *nir;
++
++   if (cso->ir_type != PIPE_SHADER_IR_NIR || cso->static_shared_mem)
++      return NULL;
++   /*
++    * NIR as spirv_to_nir gives it for an OpenCL kernel (x-droid's test
++    * frontend); the driver owns it from here.
++    */
++   nir = (nir_shader *)cso->prog;
++   xd_preprocess_nir(nir);
++   if (!xd_compile_nir(nir, &bin, NULL) || bin.scratch_bytes) {
++      /* spilling needs scratch memory, which compute jobs do not set up yet */
++      mesa_loge("xdroid: %s cannot be compiled%s", nir->info.name ? nir->info.name : "kernel",
++                bin.scratch_bytes ? " (it spills)" : "");
++      ralloc_free(nir);
++      free(bin.code);
++      return NULL;
++   }
++   ralloc_free(nir);
++
++   cs = CALLOC_STRUCT(xd_compute);
++   cs->code = xd_bo_create(xd_dev(pctx), bin.size, XD_HEAP_USC);
++   if (!cs->code) {
++      free(bin.code);
++      FREE(cs);
++      return NULL;
++   }
++   memcpy(cs->code->map, bin.code, bin.size);
++   cs->size = bin.size;
++   /* register chunks of 16 halves; 16 chunks (all 256 halves) encode as 0 */
++   cs->chunks = CLAMP(DIV_ROUND_UP(bin.nr_halves, 16), 1, 16);
++   free(bin.code);
++   return cs;
++}
++
++static void
++xd_bind_compute_state(struct pipe_context *pctx, void *cso)
++{
++   xd_context(pctx)->cs = cso;
++}
++
++static void
++xd_delete_compute_state(struct pipe_context *pctx, void *cso)
++{
++   struct xd_compute *cs = cso;
++
++   if (xd_context(pctx)->cs == cs)
++      xd_context(pctx)->cs = NULL;
++   xd_bo_destroy(xd_dev(pctx), cs->code);
++   FREE(cs);
++}
++
++static void
++xd_get_compute_state_info(struct pipe_context *pctx, void *cso,
++                          struct pipe_compute_state_object_info *info)
++{
++   info->max_threads = 512;
++   info->preferred_simd_size = 32;
++   info->simd_sizes = 32;
++   info->private_memory = 0;
++}
++
++static void
++xd_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader, uint index,
++                       const struct pipe_constant_buffer *cb)
++{
++   struct xd_context *ctx = xd_context(pctx);
++   const void *src = NULL;
++
++   if (shader != MESA_SHADER_COMPUTE || index != 0)
++      return;
++   ctx->cb0_size = 0;
++   if (!cb)
++      return;
++   if (cb->user_buffer)
++      src = cb->user_buffer;
++   else if (cb->buffer)
++      src = (uint8_t *)xd_resource(cb->buffer)->bo->map + cb->buffer_offset;
++   if (!src || cb->buffer_size > XD_CB0_MAX) {
++      mesa_loge("xdroid: constant buffer 0 larger than %u bytes", XD_CB0_MAX);
++      return;
++   }
++   memcpy(ctx->cb0, src, cb->buffer_size);
++   ctx->cb0_size = cb->buffer_size;
++}
++
++/* the buffers' GPU addresses, added to what the handles point at */
++static void
++xd_set_global_binding(struct pipe_context *pctx, unsigned first, unsigned count,
++                      struct pipe_resource **resources, uint32_t **handles)
++{
++   struct xd_context *ctx = xd_context(pctx);
++
++   for (unsigned i = 0; i < count && first + i < XD_MAX_GLOBALS; ++i) {
++      pipe_resource_reference(&ctx->globals[first + i], resources ? resources[i] : NULL);
++      if (resources && resources[i]) {
++         uint64_t addr;
++
++         memcpy(&addr, handles[i], sizeof(addr));
++         addr += xd_resource(resources[i])->bo->va;
++         memcpy(handles[i], &addr, sizeof(addr));
++      }
++   }
++}
++
++static void
++put32(uint8_t *p, uint32_t v)
++{
++   memcpy(p, &v, 4);
++}
++
++static void
++put64(uint8_t *p, uint64_t v)
++{
++   memcpy(p, &v, 8);
++}
++
++static void
++xd_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
++{
++   struct xd_context *ctx = xd_context(pctx);
++   struct xd_device *dev = xd_dev(pctx);
++   struct xd_compute *cs = ctx->cs;
++   uint8_t *p;
++   unsigned off = 0, words;
++   uint32_t prog_off, main_off, total[3];
++   int err;
++
++   if (!cs || info->indirect || info->variable_shared_mem) {
++      mesa_loge("xdroid: dispatch not supported yet (%s)",
++                !cs ? "no kernel" : info->indirect ? "indirect" : "shared memory");
++      return;
++   }
++   if (dev->fresh_va && ctx->usc) {
++      xd_bo_destroy(dev, ctx->usc);
++      xd_bo_destroy(dev, ctx->state);
++      xd_bo_destroy(dev, ctx->stream);
++      ctx->usc = ctx->state = ctx->stream = NULL;
++   }
++   if (!ctx->usc) {
++      ctx->usc = xd_bo_create(dev, XD_PAGE, XD_HEAP_USC);
++      ctx->state = xd_bo_create(dev, XD_PAGE, XD_HEAP_STATE);
++      ctx->stream = xd_bo_create(dev, XD_STREAM_SIZE, XD_HEAP_GENERAL);
++      if (!ctx->usc || !ctx->state || !ctx->stream) {
++         mesa_loge("xdroid: no memory for the dispatch");
++         return;
++      }
++   }
++
++   /* the uniform block */
++   memcpy(ctx->state->map, ctx->cb0, ctx->cb0_size);
++   words = DIV_ROUND_UP(ctx->cb0_size, 4);
++
++   /* the state program */
++   prog_off = (uint32_t)(ctx->usc->va - XD_USC_BASE);
++   main_off = (uint32_t)(cs->code->va - XD_USC_BASE);
++   p = ctx->usc->map;
++   p[off++] = 0x52; p[off++] = 0x00;                          /* mov r0, imm32 */
++   put32(p + off, (uint32_t)((ctx->state->va - XD_STATE_BASE) / 4)); off += 4;
++   p[off++] = 0x52; p[off++] = 0x02;                          /* mov r1, 0 */
++   put32(p + off, 0); off += 4;
++   if (words) {                                               /* u0.. <- STATE_BASE + r0 * 4 */
++      put64(p + off, 0x1b | (uint64_t)(words & 0x1f) << 21);
++      off += 8;
++   }
++   put64(p + off, 0x1000f | (uint64_t)(cs->chunks & 0xf) << 4 |   /* start the kernel */
++                  (uint64_t)(main_off >> 6) << 38);
++   off += 8;
++   p[off++] = 0x08; p[off++] = 0x01;                          /* stop */
++
++   /* the CDM stream: one launch */
++   for (unsigned i = 0; i < 3; ++i)
++      total[i] = info->grid[i] * info->block[i];
++   p = ctx->stream->map;
++   put32(p + 0x00, 3);                  /* header: no shared memory, uniforms or textures */
++   put32(p + 0x04, prog_off | 2 << 2);  /* the state program, 2 register chunks */
++   put32(p + 0x08, total[0]);
++   put32(p + 0x0c, total[1]);
++   put32(p + 0x10, total[2]);
++   put32(p + 0x14, info->block[0]);
++   put32(p + 0x18, info->block[1]);
++   put32(p + 0x1c, info->block[2]);
++   put32(p + 0x20, 0xc0000160);
++   put32(p + 0x24, 0x80000000);
++
++   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace")) {
++      fprintf(stderr, "xdroid: launch: stream %#" PRIx64 ", state program %#" PRIx64
++              " (r0 %#x), uniforms %u words at %#" PRIx64 ", kernel %#" PRIx64
++              " (%u bytes, %u chunks), %u x %u threads:",
++              ctx->stream->va, ctx->usc->va, (uint32_t)((ctx->state->va - XD_STATE_BASE) / 4),
++              words, ctx->state->va, cs->code->va, cs->size, cs->chunks, total[0], info->block[0]);
++      for (unsigned i = 0; i < off; ++i)
++         fprintf(stderr, " %02x", ((uint8_t *)ctx->usc->map)[i]);
++      fprintf(stderr, "\n");
++   }
++   err = xd_submit_compute(dev, ctx->stream->va);
++   if (err)
++      mesa_loge("xdroid: compute job failed: %d", err);
++}
++
++/* ---- the context ---- */
++
++static void
++xd_context_destroy(struct pipe_context *pctx)
++{
++   struct xd_context *ctx = xd_context(pctx);
++   struct xd_device *dev = xd_dev(pctx);
++
++   for (unsigned i = 0; i < XD_MAX_GLOBALS; ++i)
++      pipe_resource_reference(&ctx->globals[i], NULL);
++   xd_bo_destroy(dev, ctx->usc);
++   xd_bo_destroy(dev, ctx->state);
++   xd_bo_destroy(dev, ctx->stream);
++   FREE(ctx);
++}
++
++struct pipe_context *
++xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
++{
++   struct xd_context *ctx = CALLOC_STRUCT(xd_context);
++
++   if (!ctx)
++      return NULL;
++   struct pipe_context *p = &ctx->base;
++   p->screen = screen;
++   p->priv = priv;
++   p->destroy = xd_context_destroy;
++   p->flush = xd_flush;
++   p->buffer_map = xd_buffer_map;
++   p->buffer_unmap = xd_buffer_unmap;
++   p->buffer_subdata = u_default_buffer_subdata;
++   p->transfer_flush_region = u_default_transfer_flush_region;
++   p->memory_barrier = xd_memory_barrier;
++   p->set_constant_buffer = xd_set_constant_buffer;
++   p->create_compute_state = xd_create_compute_state;
++   p->bind_compute_state = xd_bind_compute_state;
++   p->delete_compute_state = xd_delete_compute_state;
++   p->get_compute_state_info = xd_get_compute_state_info;
++   p->set_global_binding = xd_set_global_binding;
++   p->launch_grid = xd_launch_grid;
++   return p;
++}
+diff --git a/src/gallium/drivers/xdroid/xd_device.c b/src/gallium/drivers/xdroid/xd_device.c
+new file mode 100644
+index 0000000..b4412f8
+--- /dev/null
++++ b/src/gallium/drivers/xdroid/xd_device.c
+@@ -0,0 +1,197 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "xd_device.h"
++
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++
++#include "drm-uapi/pvr_drm.h"
++#include "util/macros.h"
++#include "util/log.h"
++#include "util/u_math.h"
++
++static int
++xd_ioctl(struct xd_device *dev, unsigned long req, void *arg)
++{
++   int ret;
++
++   do {
++      ret = ioctl(dev->fd, req, arg);
++   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++   return ret == -1 ? -errno : 0;
++}
++
++/*
++ * The heaps from DEV_QUERY: general (0), PDS code/data (1, the A11's state
++ * data heap at XD_STATE_BASE), USC code (2).
++ */
++static bool
++xd_query_heaps(struct xd_device *dev)
++{
++   struct drm_pvr_heap heaps[8] = {0};
++   struct drm_pvr_dev_query_heap_info info = {
++      .heaps = {
++         .stride = sizeof(heaps[0]),
++         .count = ARRAY_SIZE(heaps),
++         .array = (uintptr_t)heaps,
++      },
++   };
++   struct drm_pvr_ioctl_dev_query_args q = {
++      .type = DRM_PVR_DEV_QUERY_HEAP_INFO_GET,
++      .pointer = (uintptr_t)&info,
++      .size = sizeof(info),
++   };
++
++   if (xd_ioctl(dev, DRM_IOCTL_PVR_DEV_QUERY, &q) || info.heaps.count < 3)
++      return false;
++   dev->heap_base[XD_HEAP_GENERAL] = heaps[DRM_PVR_HEAP_GENERAL].base;
++   dev->heap_size[XD_HEAP_GENERAL] = heaps[DRM_PVR_HEAP_GENERAL].size;
++   dev->heap_base[XD_HEAP_STATE] = heaps[DRM_PVR_HEAP_PDS_CODE_DATA].base;
++   dev->heap_size[XD_HEAP_STATE] = heaps[DRM_PVR_HEAP_PDS_CODE_DATA].size;
++   dev->heap_base[XD_HEAP_USC] = heaps[DRM_PVR_HEAP_USC_CODE].base;
++   dev->heap_size[XD_HEAP_USC] = heaps[DRM_PVR_HEAP_USC_CODE].size;
++   /* the A11's layout (x-droid kernel patch 0033): anything else is not ours */
++   if (dev->heap_base[XD_HEAP_STATE] != XD_STATE_BASE ||
++       dev->heap_base[XD_HEAP_USC] < XD_USC_BASE ||
++       dev->heap_base[XD_HEAP_USC] + dev->heap_size[XD_HEAP_USC] > XD_USC_BASE + (1ull << 32))
++      return false;
++   return true;
++}
++
++bool
++xd_device_init(struct xd_device *dev, int fd)
++{
++   struct drm_pvr_ioctl_create_vm_context_args vm = {0};
++
++   memset(dev, 0, sizeof(*dev));
++   dev->fd = fd;
++   if (!xd_query_heaps(dev)) {
++      mesa_loge("xdroid: not an A11 with x-droid's kernel interface");
++      return false;
++   }
++   if (xd_ioctl(dev, DRM_IOCTL_PVR_CREATE_VM_CONTEXT, &vm)) {
++      mesa_loge("xdroid: CREATE_VM_CONTEXT failed");
++      return false;
++   }
++   dev->vm = vm.handle;
++   dev->fresh_va = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "fresh-va");
++   simple_mtx_init(&dev->lock, mtx_plain);
++   for (unsigned h = 0; h < XD_HEAP_COUNT; ++h)
++      util_vma_heap_init(&dev->heap[h], dev->heap_base[h], dev->heap_size[h]);
++   return true;
++}
++
++void
++xd_device_fini(struct xd_device *dev)
++{
++   struct drm_pvr_ioctl_destroy_vm_context_args vm = { .handle = dev->vm };
++
++   xd_ioctl(dev, DRM_IOCTL_PVR_DESTROY_VM_CONTEXT, &vm);
++   for (unsigned h = 0; h < XD_HEAP_COUNT; ++h)
++      util_vma_heap_finish(&dev->heap[h]);
++   simple_mtx_destroy(&dev->lock);
++}
++
++struct xd_bo *
++xd_bo_create(struct xd_device *dev, uint64_t size, enum xd_heap heap)
++{
++   struct xd_bo *bo = calloc(1, sizeof(*bo));
++   struct drm_pvr_ioctl_create_bo_args c = {
++      .size = align64(MAX2(size, 1), XD_PAGE),
++      .flags = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
++   };
++   struct drm_pvr_ioctl_get_bo_mmap_offset_args mo = {0};
++   struct drm_pvr_ioctl_vm_map_args m = {0};
++
++   if (!bo)
++      return NULL;
++   bo->heap = heap;
++   bo->size = c.size;
++   if (xd_ioctl(dev, DRM_IOCTL_PVR_CREATE_BO, &c))
++      goto fail_free;
++   bo->handle = c.handle;
++   mo.handle = bo->handle;
++   if (xd_ioctl(dev, DRM_IOCTL_PVR_GET_BO_MMAP_OFFSET, &mo))
++      goto fail_close;
++   bo->map = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd, mo.offset);
++   if (bo->map == MAP_FAILED)
++      goto fail_close;
++
++   simple_mtx_lock(&dev->lock);
++   bo->va = util_vma_heap_alloc(&dev->heap[heap], bo->size, XD_PAGE);
++   simple_mtx_unlock(&dev->lock);
++   if (!bo->va)
++      goto fail_unmap;
++   m.vm_context_handle = dev->vm;
++   m.device_addr = bo->va;
++   m.handle = bo->handle;
++   m.size = bo->size;
++   if (xd_ioctl(dev, DRM_IOCTL_PVR_VM_MAP, &m))
++      goto fail_va;
++   return bo;
++
++fail_va:
++   simple_mtx_lock(&dev->lock);
++   util_vma_heap_free(&dev->heap[heap], bo->va, bo->size);
++   simple_mtx_unlock(&dev->lock);
++fail_unmap:
++   munmap(bo->map, bo->size);
++fail_close: {
++   struct drm_gem_close cl = { .handle = bo->handle };
++   xd_ioctl(dev, DRM_IOCTL_GEM_CLOSE, &cl);
++}
++fail_free:
++   free(bo);
++   return NULL;
++}
++
++void
++xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
++{
++   if (!bo)
++      return;
++
++   struct drm_pvr_ioctl_vm_unmap_args u = {
++      .vm_context_handle = dev->vm,
++      .device_addr = bo->va,
++      .size = bo->size,
++   };
++   struct drm_gem_close cl = { .handle = bo->handle };
++
++   xd_ioctl(dev, DRM_IOCTL_PVR_VM_UNMAP, &u);
++   if (!dev->fresh_va) {
++      simple_mtx_lock(&dev->lock);
++      util_vma_heap_free(&dev->heap[bo->heap], bo->va, bo->size);
++      simple_mtx_unlock(&dev->lock);
++   }
++   munmap(bo->map, bo->size);
++   xd_ioctl(dev, DRM_IOCTL_GEM_CLOSE, &cl);
++   free(bo);
++}
++
++int
++xd_submit_compute(struct xd_device *dev, uint64_t stream_va)
++{
++   struct xd_apple_compute cmd = {
++      .magic = XD_APPLE_COMPUTE_MAGIC,
++      .vm_context_handle = dev->vm,
++      .stream_va = stream_va,
++   };
++   struct drm_pvr_job job = {
++      .type = DRM_PVR_JOB_TYPE_COMPUTE,
++      .sync_ops = { .stride = sizeof(struct drm_pvr_sync_op) },
++      .cmd_stream = (uintptr_t)&cmd,
++      .cmd_stream_len = sizeof(cmd),
++   };
++   struct drm_pvr_ioctl_submit_jobs_args args = {
++      .jobs = { .stride = sizeof(job), .count = 1, .array = (uintptr_t)&job },
++   };
++
++   return xd_ioctl(dev, DRM_IOCTL_PVR_SUBMIT_JOBS, &args);
++}
+diff --git a/src/gallium/drivers/xdroid/xd_device.h b/src/gallium/drivers/xdroid/xd_device.h
+new file mode 100644
+index 0000000..a0bb6e8
+--- /dev/null
++++ b/src/gallium/drivers/xdroid/xd_device.h
+@@ -0,0 +1,72 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * The A11's kernel interface: powervr's UAPI with x-droid's Apple jobs
++ * (x-droid's docs/GPU-DRIVER.md, K2c and K4a). One GPU VM per device;
++ * buffer objects mapped into it at addresses from the A11's heaps.
++ */
++
++#ifndef XD_DEVICE_H
++#define XD_DEVICE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "util/simple_mtx.h"
++#include "util/vma.h"
++
++/* the heaps the kernel reports for the A11 (drivers/gpu/drm/imagination/pvr_apple.h) */
++enum xd_heap {
++   XD_HEAP_GENERAL,  /* buffers, streams */
++   XD_HEAP_USC,      /* shader code: within 4 GiB of XD_USC_BASE */
++   XD_HEAP_STATE,    /* uniform data for state programs' indirect loads */
++   XD_HEAP_COUNT,
++};
++
++#define XD_USC_BASE    0x1100000000ull  /* shader addresses are 32-bit offsets from it */
++#define XD_STATE_BASE  0x1700000000ull  /* indirect uniform loads: word offsets from it */
++#define XD_PAGE        0x4000ull        /* GPU page */
++
++/*
++ * x-droid's Apple compute job (version 1), the command stream of a compute
++ * job: pvr_apple.h's struct pvr_apple_compute.
++ */
++#define XD_APPLE_COMPUTE_MAGIC 0x31434458 /* "XDC1" */
++
++struct xd_apple_compute {
++   uint32_t magic;
++   uint32_t vm_context_handle;
++   uint64_t stream_va;
++   uint32_t flags;
++   uint32_t _reserved0;
++   uint64_t _reserved1;
++};
++
++struct xd_device {
++   int fd;
++   uint32_t vm;
++   simple_mtx_t lock; /* the VA heaps */
++   struct util_vma_heap heap[XD_HEAP_COUNT];
++   uint64_t heap_base[XD_HEAP_COUNT], heap_size[XD_HEAP_COUNT];
++   bool fresh_va; /* XD_DEBUG=fresh-va: never reuse a GPU address (cache experiments) */
++};
++
++struct xd_bo {
++   uint32_t handle;
++   enum xd_heap heap;
++   uint64_t size; /* a multiple of XD_PAGE */
++   uint64_t va;   /* GPU address in the device's VM */
++   void *map;     /* CPU mapping (coherent) */
++};
++
++bool xd_device_init(struct xd_device *dev, int fd);
++void xd_device_fini(struct xd_device *dev);
++
++struct xd_bo *xd_bo_create(struct xd_device *dev, uint64_t size, enum xd_heap heap);
++void xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo);
++
++/* Run a CDM control stream at stream_va to completion (synchronous). 0 or -errno. */
++int xd_submit_compute(struct xd_device *dev, uint64_t stream_va);
++
++#endif
+diff --git a/src/gallium/drivers/xdroid/xd_public.h b/src/gallium/drivers/xdroid/xd_public.h
+new file mode 100644
+index 0000000..5845ac9
+--- /dev/null
++++ b/src/gallium/drivers/xdroid/xd_public.h
+@@ -0,0 +1,14 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef XD_PUBLIC_H
++#define XD_PUBLIC_H
++
++struct pipe_screen;
++
++/* A screen on a powervr render node driving an A11 (x-droid's kernel interface). */
++struct pipe_screen *xd_screen_create(int fd);
++
++#endif
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+new file mode 100644
+index 0000000..c1cb102
+--- /dev/null
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -0,0 +1,172 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "xd_screen.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "util/u_inlines.h"
++#include "util/u_memory.h"
++#include "util/u_screen.h"
++#include "xd_compiler.h"
++#include "xd_public.h"
++
++static const char *
++xd_get_name(struct pipe_screen *pscreen)
++{
++   return "Apple A11 (G10)";
++}
++
++static const char *
++xd_get_vendor(struct pipe_screen *pscreen)
++{
++   return "x-droid";
++}
++
++static const char *
++xd_get_device_vendor(struct pipe_screen *pscreen)
++{
++   return "Apple";
++}
++
++/* buffers only, so far */
++static struct pipe_resource *
++xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *templ)
++{
++   struct xd_screen *screen = xd_screen(pscreen);
++   struct xd_resource *res;
++
++   if (templ->target != PIPE_BUFFER)
++      return NULL;
++   res = CALLOC_STRUCT(xd_resource);
++   if (!res)
++      return NULL;
++   res->base = *templ;
++   res->base.screen = pscreen;
++   pipe_reference_init(&res->base.reference, 1);
++   res->bo = xd_bo_create(&screen->dev, templ->width0, XD_HEAP_GENERAL);
++   if (!res->bo) {
++      FREE(res);
++      return NULL;
++   }
++   return &res->base;
++}
++
++static void
++xd_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *pres)
++{
++   struct xd_resource *res = xd_resource(pres);
++
++   xd_bo_destroy(&xd_screen(pscreen)->dev, res->bo);
++   FREE(res);
++}
++
++static void
++xd_fence_reference(struct pipe_screen *pscreen, struct pipe_fence_handle **ptr,
++                   struct pipe_fence_handle *fence)
++{
++   if (pipe_reference(*ptr ? &(*ptr)->reference : NULL, fence ? &fence->reference : NULL))
++      FREE(*ptr);
++   *ptr = fence;
++}
++
++static bool
++xd_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
++                struct pipe_fence_handle *fence, uint64_t timeout)
++{
++   return true;
++}
++
++static bool
++xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
++                       enum pipe_texture_target target, unsigned sample_count,
++                       unsigned storage_sample_count, unsigned bind)
++{
++   return target == PIPE_BUFFER && sample_count <= 1 &&
++          !(bind & ~(PIPE_BIND_GLOBAL | PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER));
++}
++
++static void
++xd_screen_destroy(struct pipe_screen *pscreen)
++{
++   struct xd_screen *screen = xd_screen(pscreen);
++
++   xd_device_fini(&screen->dev);
++   glsl_type_singleton_decref();
++   FREE(screen);
++}
++
++/*
++ * Compute only: what the decoded hardware and our compiler support (one
++ * thread group launch per dispatch, 11-bit thread group sizes in the CDM's
++ * launch words, 64-bit global addresses; no shared memory yet).
++ */
++static void
++xd_init_caps(struct xd_screen *screen)
++{
++   struct pipe_caps *caps = (struct pipe_caps *)&screen->base.caps;
++   struct pipe_compute_caps *cc = (struct pipe_compute_caps *)&screen->base.compute_caps;
++   struct pipe_shader_caps *sc =
++      (struct pipe_shader_caps *)&screen->base.shader_caps[MESA_SHADER_COMPUTE];
++
++   caps->compute = true;
++   caps->max_constant_buffer_size = 128;   /* the uniform block one load brings in */
++   caps->constant_buffer_offset_alignment = 4;
++   caps->min_map_buffer_alignment = 64;
++   caps->max_texel_buffer_elements = 0;
++
++   cc->address_bits = 64;
++   cc->grid_dimension = 3;
++   cc->max_grid_size[0] = cc->max_grid_size[1] = cc->max_grid_size[2] = 65535;
++   cc->max_block_size[0] = cc->max_block_size[1] = 512;
++   cc->max_block_size[2] = 64;
++   cc->max_threads_per_block = 512;
++   cc->max_local_size = 0;
++   cc->max_clock_frequency = 1000;
++   cc->max_compute_units = 3;
++   cc->subgroup_sizes = 32;
++   cc->max_subgroups = 512 / 32;
++   cc->max_mem_alloc_size = 256 << 20;
++   cc->max_global_size = 1ull << 30;
++
++   sc->max_const_buffer0_size = 128;
++   sc->max_const_buffers = 1;
++   sc->max_shader_buffers = 0;
++   sc->max_inputs = 0;
++   sc->max_temps = 128;
++   sc->integers = true;
++   sc->fp16 = true;
++   sc->supported_irs = 1 << PIPE_SHADER_IR_NIR;
++}
++
++struct pipe_screen *
++xd_screen_create(int fd)
++{
++   struct xd_screen *screen = CALLOC_STRUCT(xd_screen);
++
++   if (!screen)
++      return NULL;
++   if (!xd_device_init(&screen->dev, fd)) {
++      FREE(screen);
++      return NULL;
++   }
++   glsl_type_singleton_init_or_ref();
++
++   struct pipe_screen *ps = &screen->base;
++   ps->destroy = xd_screen_destroy;
++   ps->get_name = xd_get_name;
++   ps->get_vendor = xd_get_vendor;
++   ps->get_device_vendor = xd_get_device_vendor;
++   ps->context_create = xd_context_create;
++   ps->resource_create = xd_resource_create;
++   ps->resource_destroy = xd_resource_destroy;
++   ps->fence_reference = xd_fence_reference;
++   ps->fence_finish = xd_fence_finish;
++   ps->is_format_supported = xd_is_format_supported;
++   ps->nir_options[MESA_SHADER_COMPUTE] = &xd_nir_options; /* kernels too */
++   xd_init_caps(screen);
++   return ps;
++}
+diff --git a/src/gallium/drivers/xdroid/xd_screen.h b/src/gallium/drivers/xdroid/xd_screen.h
+new file mode 100644
+index 0000000..2ea4314
+--- /dev/null
++++ b/src/gallium/drivers/xdroid/xd_screen.h
+@@ -0,0 +1,47 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * x-droid's gallium driver for the Apple A11 GPU (G10): x-droid's
++ * docs/MESA-G10.md. First slice: buffers and compute.
++ */
++
++#ifndef XD_SCREEN_H
++#define XD_SCREEN_H
++
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++
++#include "xd_device.h"
++
++struct xd_screen {
++   struct pipe_screen base;
++   struct xd_device dev;
++};
++
++struct xd_resource {
++   struct pipe_resource base;
++   struct xd_bo *bo;
++};
++
++/* every submission is synchronous so far: a fence is always signalled */
++struct pipe_fence_handle {
++   struct pipe_reference reference;
++};
++
++static inline struct xd_screen *
++xd_screen(struct pipe_screen *s)
++{
++   return (struct xd_screen *)s;
++}
++
++static inline struct xd_resource *
++xd_resource(struct pipe_resource *r)
++{
++   return (struct xd_resource *)r;
++}
++
++struct pipe_context *xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags);
++
++#endif
+diff --git a/src/gallium/meson.build b/src/gallium/meson.build
+index 9b02fd1..db757a6 100644
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -178,6 +178,11 @@ if with_gallium_virgl
+ else
+   driver_virgl = declare_dependency()
+ endif
++if with_gallium_xdroid
++  subdir('drivers/xdroid')
++else
++  driver_xdroid = declare_dependency()
++endif
+ if with_gallium_lima
+   subdir('winsys/lima/drm')
+   subdir('drivers/lima')
+diff --git a/src/meson.build b/src/meson.build
+index cb947e3..a72aa26 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -53,7 +53,7 @@ if with_gallium_or_lvp or with_gbm or with_platform_wayland
+   subdir('loader')
+ endif
+ subdir('compiler')
+-if with_tools.contains('xdroid')
++if with_tools.contains('xdroid') or with_gallium_xdroid
+   # x-droid's driver for the Apple A11 GPU (G10): its compiler and test tool
+   subdir('xdroid')
+ endif
+-- 
+2.54.0 (Apple Git-157)
+

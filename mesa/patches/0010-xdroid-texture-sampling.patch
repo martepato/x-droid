@@ -1,0 +1,302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 10:52:02 +0100
+Subject: [PATCH] xdroid: texture sampling
+
+The A11's texture instruction (21 sample / 61 read, 6 or 10 bytes):
+destination and dimension in byte 1, texture and sampler in byte 2, the
+coordinates' register and a 32-bit-result bit in byte 3, the component
+mask, the LOD mode (the M1's numbering) and a kill-helpers bit in byte 5,
+the LOD register in the long form.
+
+- nir_tex_instr: tex, txl, txb, txf on 1D/2D/3D/cube/2D-array textures;
+  texture and sampler indices from the bindings (combined or separate);
+  coordinates in a vector of their own; explicit LOD and bias as fp16
+  registers, a constant level 0 as mode 2; only the components read,
+  packed; the last texture instruction kills helper invocations.
+- Texture results are waited for like loads.
+
+11 texture pipelines match Apple's programs under emulation (21 in all);
+the 76 compute tests still pass.
+
+Generated-by: LLM
+---
+ src/xdroid/compiler/xd_compiler.h |   6 ++
+ src/xdroid/compiler/xd_isel.c     | 145 ++++++++++++++++++++++++++++++
+ src/xdroid/compiler/xd_pack.c     |  38 ++++++++
+ src/xdroid/compiler/xd_print.c    |   2 +-
+ src/xdroid/compiler/xd_ra.c       |   2 +-
+ 5 files changed, 191 insertions(+), 2 deletions(-)
+
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index 592b374..f365433 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -82,6 +82,12 @@ enum xd_op {
+    XD_OP_WAIT_PIX, /* raw 4 bytes in label */
+    XD_OP_ST_TILE,  /* the colour from r0 to the tile (src[0]: 128 bits fp32, 64 fp16) */
+    XD_OP_SAMPLE_MASK, /* discard: src[0] (r0l, 16-bit) = keep (1) or not (0) */
++   XD_OP_TEX,      /* texture sample/read: dst = the masked components packed,
++                    * src[0] coordinates (consecutive 32-bit), src[1] the LOD
++                    * (16-bit) for modes 5/6; slot = texture, count = sampler,
++                    * format = dimension (1D 0, 2D 1, 3D 2, cube 3) | layered
++                    * << 2 | integer coordinates << 3, mode = LOD mode, mask,
++                    * last = the program's last (kill helper invocations) */
+ };
+ 
+ enum xd_mask_kind {
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 6609a25..72f0f44 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -198,6 +198,7 @@ mov_imm(struct isel *c, uint32_t v, unsigned bits)
+ }
+ 
+ static xd_ref reg_of(struct isel *c, struct val *v, nir_instr *user);
++static void select_tex(struct isel *c, nir_tex_instr *tex);
+ static unsigned emit_select(struct isel *c, struct val *cond, struct val *x, struct val *y,
+                             unsigned bits, nir_instr *user);
+ 
+@@ -1344,6 +1345,11 @@ select_block(struct isel *c, nir_block *block)
+                .kind = VAL_CONST, .bits = u->def.bit_size, .value = 0, .moved = -1};
+          break;
+       }
++      case nir_instr_type_deref:
++         break; /* textures and samplers: their bindings, read by select_tex */
++      case nir_instr_type_tex:
++         select_tex(c, nir_instr_as_tex(instr));
++         break;
+       case nir_instr_type_jump: {
+          nir_jump_instr *j = nir_instr_as_jump(instr);
+          if (j->type == nir_jump_return && !c->in_loop && c->region == 0)
+@@ -1440,6 +1446,135 @@ select_loop(struct isel *c, nir_loop *loop)
+    emit_mask(c, XD_MASK_POP, 2);
+ }
+ 
++/* A texture or sampler deref's binding */
++static int
++tex_binding(nir_tex_instr *tex, nir_tex_src_type type)
++{
++   int i = nir_tex_instr_src_index(tex, type);
++   if (i < 0)
++      return -1;
++   nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(tex->src[i].src));
++   return var ? (int)var->data.binding : -1;
++}
++
++/* Texture sample/read (docs/G10-ISA.md "Textures"): the coordinates in a
++ * vector of their own, the LOD as a 16-bit register, the components read
++ * come back packed */
++static void
++select_tex(struct isel *c, nir_tex_instr *tex)
++{
++   nir_instr *user = &tex->instr;
++   int T = tex_binding(tex, nir_tex_src_texture_deref);
++   int S = tex_binding(tex, nir_tex_src_sampler_deref);
++   if (S < 0)
++      S = T;
++   if (T < 0 || T > 15 || S > 15) {
++      fail(c, user, "texture binding");
++      return;
++   }
++   unsigned dim, layer = tex->is_array;
++   switch (tex->sampler_dim) {
++   case GLSL_SAMPLER_DIM_1D: dim = 0; break;
++   case GLSL_SAMPLER_DIM_2D: dim = 1; break;
++   case GLSL_SAMPLER_DIM_3D: dim = 2; layer = 1; break; /* Apple: a1 02 */
++   case GLSL_SAMPLER_DIM_CUBE: dim = 3; break;
++   default: fail(c, user, "texture dimension"); return;
++   }
++   if (tex->is_array && dim != 1) {
++      fail(c, user, "texture array dimension");
++      return;
++   }
++   bool icoord = tex->op == nir_texop_txf;
++   if (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb &&
++       !icoord) {
++      fail(c, user, "texture operation");
++      return;
++   }
++   int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++   int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
++   int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
++   if (ci < 0 || nir_src_bit_size(tex->src[ci].src) != 32 || tex->is_shadow ||
++       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
++       nir_tex_instr_src_index(tex, nir_tex_src_ddx) >= 0) {
++      fail(c, user, "texture sources");
++      return;
++   }
++   unsigned nc = nir_src_num_components(tex->src[ci].src);
++
++   unsigned mask = nir_def_components_read(&tex->def) & 0xf;
++   if (!mask)
++      return;
++   unsigned rbits = tex->def.bit_size == 16 ? 16 : 32;
++   if (tex->def.bit_size != rbits) {
++      fail(c, user, "texture result size");
++      return;
++   }
++
++   /* coordinates */
++   unsigned cv = new_ssa(c, 32 * nc);
++   for (unsigned i = 0; i < nc; ++i) {
++      struct val *v = get_val(c, val_of(c, tex->src[ci].src.ssa, i), user);
++      struct xd_ins m = {.nr_srcs = 1};
++      if (v->kind == VAL_CONST) {
++         m.op = XD_OP_MOV_IMM;
++         m.src[0] = xd_imm((uint32_t)v->value, 32);
++      } else {
++         m.op = XD_OP_MOV;
++         m.src[0] = reg_of(c, v, user);
++      }
++      m.dst = xd_ssa_part(cv, 32, 2 * i);
++      push(c, &m);
++   }
++
++   /* LOD: implicit (0), level 0 (2), bias (5) or level (6) in a 16-bit
++    * register (an fp16 value; integer for txf) */
++   unsigned mode = 0;
++   int lodv = -1;
++   int src = li >= 0 ? li : bi;
++   if (c->stage != MESA_SHADER_FRAGMENT && tex->op == nir_texop_tex)
++      mode = 2;
++   if (src >= 0) {
++      struct val *v = get_val(c, val_of(c, tex->src[src].src.ssa, 0), user);
++      if (li >= 0 && v->kind == VAL_CONST && v->value == 0) {
++         mode = 2;
++      } else {
++         mode = li >= 0 ? 6 : 5;
++         lodv = new_ssa(c, 16);
++         struct xd_ins m = {.nr_srcs = 2};
++         if (icoord) {
++            m.op = XD_OP_MOV;
++            m.nr_srcs = 1;
++            xd_ref r = reg_of(c, v, user);
++            r.bits = 16;
++            m.src[0] = r;
++         } else {
++            m.op = XD_OP_FADD; /* fp32 -> fp16 */
++            m.src[0] = fp_operand(c, v, false, user);
++            m.src[1] = xd_imm(0x80, 32);
++         }
++         m.dst = xd_ssa(lodv, 16);
++         push(c, &m);
++      }
++   } else if (icoord) {
++      mode = 2;
++   }
++
++   struct xd_ins t = {.op = XD_OP_TEX, .nr_srcs = lodv >= 0 ? 2 : 1, .slot = T, .count = S,
++                      .format = dim | (layer << 2) | (icoord << 3), .mode = mode, .mask = mask};
++   t.src[0] = xd_ssa(cv, 32 * nc);
++   if (lodv >= 0)
++      t.src[1] = xd_ssa(lodv, 16);
++   unsigned d = push_def(c, &t, rbits * util_bitcount(mask));
++   unsigned k = 0;
++   for (unsigned i = 0; i < 4; ++i) {
++      if (!(mask >> i & 1))
++         continue;
++      struct val r = ssa_val(d, rbits);
++      r.offset = (rbits / 16) * k++;
++      *val_of(c, &tex->def, i) = r;
++   }
++}
++
+ static void
+ select_cf_list(struct isel *c, struct exec_list *list)
+ {
+@@ -1604,6 +1739,16 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+       st.src[0] = xd_ssa(col, 4 * cbits);
+       push(&c, &st);
+    }
++   {
++      /* the last texture instruction kills helper invocations (Apple's
++       * byte 5 bit 3) */
++      struct xd_ins *last = NULL;
++      xd_foreach_ins(s, I)
++         if (I->op == XD_OP_TEX)
++            last = I;
++      if (last)
++         last->last = true;
++   }
+    if (c.stage == MESA_SHADER_VERTEX) {
+       /* bit 7 on the last output */
+       struct xd_ins *last = NULL;
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index fa2db50..ebaa7fb 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -278,6 +278,44 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+          break;
+ 
+ 
++      case XD_OP_TEX: {
++         /* docs/G10-ISA.md "Textures": 21 (sample) / 61 (integer
++          * coordinates) | 80 (3D, layered); D << 2 | dimension; T | S << 4;
++          * coordinates' register << 1 | 32-bit result, 40 = last use of
++          * the coordinates; mask; LOD mode | 08 kill helpers | 40, 80 =
++          * long form: LOD register, 80, 00, LOD kind (20 none, 10 fp16, 30
++          * integer). The long form for 2D and explicit LODs, the short one
++          * otherwise, as Apple's code. */
++         xd_ref D = I->dst, C = I->src[0];
++         unsigned dim = I->format & 3, layer = (I->format >> 2) & 1, icoord = (I->format >> 3) & 1;
++         check(D.kind == XD_REF_REG && D.index < 64);
++         check(C.kind == XD_REF_REG && C.index < 64 && !(C.index & 1));
++         check(I->slot < 16 && I->count < 16 && I->mask && I->mask < 16);
++         bool lod_reg = I->mode == 5 || I->mode == 6;
++         bool longf = (dim == 1 && !layer) || I->mode != 0;
++         uint64_t raw = (0x21 | (icoord ? 0x40 : 0) | (layer ? 0x80 : 0)) |
++                        ((uint64_t)((D.index << 2) | dim) << 8) |
++                        ((uint64_t)(I->slot | (I->count << 4)) << 16) |
++                        ((uint64_t)(0x40 | ((C.index / 2) << 1) | (D.bits >= 32 ? 1 : 0)) << 24) |
++                        ((uint64_t)I->mask << 32) |
++                        ((uint64_t)(I->mode | (I->last ? 0x08 : 0) | 0x40 | (longf ? 0x80 : 0))
++                         << 40);
++         if (longf) {
++            unsigned lod = 0;
++            if (lod_reg) {
++               check(I->src[1].kind == XD_REF_REG && I->src[1].bits == 16 &&
++                     I->src[1].index < 256);
++               lod = I->src[1].index;
++            }
++            raw |= ((uint64_t)lod << 48) | (0x80ull << 56);
++            put(out, raw, 8);
++            put(out, (uint64_t)(lod_reg ? (icoord ? 0x30 : 0x10) : 0x20) << 8, 2);
++         } else {
++            put(out, raw, 6);
++         }
++         break;
++      }
++
+       case XD_OP_SAMPLE_MASK:
+          /* discard: c1 fe RR 23, the keep flag (16-bit, non-zero = keep) in
+           * byte 2 as a header's destination (Apple: c1 fe 10 23 = r2l) */
+diff --git a/src/xdroid/compiler/xd_print.c b/src/xdroid/compiler/xd_print.c
+index 2234bf2..89ba834 100644
+--- a/src/xdroid/compiler/xd_print.c
++++ b/src/xdroid/compiler/xd_print.c
+@@ -17,7 +17,7 @@ static const char *const names[] = {
+    [XD_OP_JMP_NONE] = "jmp_none", [XD_OP_LABEL] = "label",
+    [XD_OP_PRELOAD] = "preload", [XD_OP_ST_VAR] = "st_var", [XD_OP_LD_VAR] = "ld_var",
+    [XD_OP_WAIT_PIX] = "wait_pix", [XD_OP_ST_TILE] = "st_tile",
+-   [XD_OP_SAMPLE_MASK] = "sample_mask",
++   [XD_OP_SAMPLE_MASK] = "sample_mask", [XD_OP_TEX] = "tex",
+    [XD_OP_GET_SR] = "get_sr", [XD_OP_LOAD] = "load",       [XD_OP_STORE] = "store",
+    [XD_OP_WAIT] = "wait",     [XD_OP_STOP] = "stop",
+ };
+diff --git a/src/xdroid/compiler/xd_ra.c b/src/xdroid/compiler/xd_ra.c
+index 3b5decf..37e1e2b 100644
+--- a/src/xdroid/compiler/xd_ra.c
++++ b/src/xdroid/compiler/xd_ra.c
+@@ -60,7 +60,7 @@ xd_insert_waits(struct xd_shader *s)
+          memset(pending, 0, s->nr_ssa * sizeof(bool));
+       }
+       util_dynarray_append(&out, struct xd_ins, *I);
+-      if (I->op == XD_OP_LOAD)
++      if (I->op == XD_OP_LOAD || I->op == XD_OP_TEX)
+          pending[I->dst.index] = true;
+    }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

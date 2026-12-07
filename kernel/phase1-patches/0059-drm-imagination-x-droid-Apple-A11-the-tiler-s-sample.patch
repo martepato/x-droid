@@ -1,0 +1,44 @@
+From ec58f3f0dd786a7b3671288b7835ac8f993ef7d1 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 12:40:08 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: the tiler's sample
+ positions
+
+The render job left the tiler's 0x10138 at 0. iOS's 4-sample tiler
+command has the sample positions there, eaa26e26 right after 0x10148
+(kernel reads of the tiler command ring, the same encoding as the 3D
+side's 0x10018). With 0 the tiler takes every sample at the pixel's
+corner and drops multisampled triangles that cover no corner: Skia's
+atlas masks of round caps a pixel wide came out empty (the zero-length
+paths GM), and gles-test mswedge, a circle of radius 0.55 around a pixel
+centre as four wedges, left the pixel clear at 4 samples while it is
+set at 1. Multisampled passes now give the tiler their positions; one
+sample keeps 0.
+---
+ drivers/soc/apple/xdroid-gfx-render.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/apple/xdroid-gfx-render.c b/drivers/soc/apple/xdroid-gfx-render.c
+index 2b85cb3e4..1c6ee67b7 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.c
++++ b/drivers/soc/apple/xdroid-gfx-render.c
+@@ -638,7 +638,15 @@ static u32 ta_regs(u8 *heap, const struct gfx_target *t, const struct job_params
+ 	blk_b[2] = data_va(TA_BIG_RGN);				/* 0x14c98 region headers */
+ 	blk_b[3] = data_va(TA_BIG_TPC);				/* 0x14ca0 TPC */
+ 	blk_b[4] = utile_config(&tp);				/* 0x10148 utile_config */
+-	blk_b[5] = 0;						/* 0x10138 */
++	/*
++	 * 0x10138: the tiler's sample positions (0x10018's encoding). iOS's
++	 * 4-sample tiler command has eaa26e26 right after 0x10148 (kernel
++	 * reads, certain). Left 0 the tiler takes every sample at the pixel's
++	 * corner and drops multisampled triangles that cover no corner, e.g.
++	 * Skia's atlas masks of 1-pixel round caps (gles-test mswedge). One
++	 * sample keeps 0 (its draws are complete with it).
++	 */
++	blk_b[5] = tp.samples > 1 ? sample_positions(tp.samples) : 0;	/* 0x10138 */
+ 	blk_b[6] = data_va(PREEMPT1);				/* 0x10110 */
+ 	blk_b[7] = data_va(PREEMPT2);				/* 0x10118 */
+ 	blk_b[8] = 1;						/* 0x14c38 */
+-- 
+2.54.0 (Apple Git-157)
+

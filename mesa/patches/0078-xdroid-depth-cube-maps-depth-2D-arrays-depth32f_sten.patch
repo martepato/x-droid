@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 00:57:46 +0100
+Subject: [PATCH] xdroid: depth cube maps, depth 2D arrays, depth32f_stencil8
+
+OpenGL ES 3.0 samples depth cube maps (OES_depth_texture_cube_map is in
+Mesa's list) and depth 2D arrays, and has DEPTH32F_STENCIL8.
+
+- Depth cube maps and 2D arrays (sampled, not drawn into): twiddled like
+  colour textures, with AGXMetalA11's Depth16Unorm (0x09, unorm) and
+  Depth32Float (0x21, float) codes; the Z24 formats and Z32F_S8X24 are
+  stored as floats, converted in the texture transfers. 2D depth textures
+  stay the render job's depth plane; mipmapped ones are twiddled too.
+- Z32_FLOAT_S8X24_UINT on the depth plane: its float depth and stencil
+  byte go to the planes Z24S8 already uses.
+- Shadow samplers: the sampler word's compare enable (bit 42) and
+  function (bits 39-41: less 0, greater 1, lequal 2, gequal 3, equal 4,
+  notequal 5, always 6, never 7).
+- A stored depth back to 24-bit unorm rounds in double (xd_unorm24):
+  1.0f * 16777215.0f + 0.5f is 2^24 in float, which put depth 1.0 into
+  the stencil byte as depth 0 when st/mesa copied level 0 into the full
+  mipmap chain.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.c | 67 ++++++++++++++++++++++++-
+ src/gallium/drivers/xdroid/xd_draw.c    | 19 +++++--
+ src/gallium/drivers/xdroid/xd_screen.c  | 15 ++++--
+ src/gallium/drivers/xdroid/xd_screen.h  |  3 +-
+ src/gallium/drivers/xdroid/xd_texture.c | 39 ++++++++++++--
+ src/gallium/drivers/xdroid/xd_texture.h | 23 ++++++++-
+ 6 files changed, 150 insertions(+), 16 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+index 9e8c412..bcad825 100644
+--- a/src/gallium/drivers/xdroid/xd_context.c
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -127,17 +127,78 @@ struct xd_transfer {
+    uint8_t *staging;
+ };
+ 
++/* a layered depth texture's pixels: GL's format in staging memory, 32-bit
++ * floats in the texture for the Z24 formats and Z32F_S8X24 (16-bit and
++ * 32-bit float depth are stored as they are) */
++static bool
++xd_depth_converts(enum pipe_format f)
++{
++   return util_format_is_depth_or_stencil(f) && f != PIPE_FORMAT_Z16_UNORM &&
++          f != PIPE_FORMAT_Z32_FLOAT;
++}
++
++static void
++xd_depth_convert(enum pipe_format f, uint8_t *gl, float *tex, unsigned n, bool to_texture)
++{
++   const unsigned bpp = util_format_get_blocksize(f);
++
++   for (unsigned i = 0; i < n; ++i, gl += bpp) {
++      uint32_t v;
++      memcpy(&v, gl, 4);
++      if (to_texture) {
++         switch (f) {
++         case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT: memcpy(&tex[i], &v, 4); break;
++         case PIPE_FORMAT_X8Z24_UNORM:
++         case PIPE_FORMAT_S8_UINT_Z24_UNORM: tex[i] = (v >> 8) / 16777215.0f; break;
++         default: tex[i] = (v & 0xffffff) / 16777215.0f; break; /* Z24X8, Z24S8 */
++         }
++      } else {
++         const uint32_t z = xd_unorm24(tex[i]);
++         memset(gl, 0, bpp);
++         switch (f) {
++         case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT: memcpy(gl, &tex[i], 4); break;
++         case PIPE_FORMAT_X8Z24_UNORM:
++         case PIPE_FORMAT_S8_UINT_Z24_UNORM: v = z << 8; memcpy(gl, &v, 4); break;
++         default: memcpy(gl, &z, 4); break;
++         }
++      }
++   }
++}
++
+ /* a box of layers between the texture and staging memory, layer by layer */
+ static void
+ xd_twiddled_copy_layers(struct xd_resource *res, unsigned level, const struct pipe_box *box,
+                         uint8_t *lin, unsigned stride, uintptr_t layer_stride, bool to_texture)
+ {
++   const enum pipe_format f = res->base.format;
++   const bool conv = xd_depth_converts(f);
++   const unsigned n = box->width * box->height;
++   float *tmp = conv ? malloc(sizeof(float) * MAX2(n, 1)) : NULL;
++
++   if (conv && !tmp)
++      return;
+    for (int z = 0; z < MAX2(box->depth, 1); ++z) {
+       struct pipe_box b = *box;
+       b.z = box->z + z;
+       b.depth = 1;
+-      xd_tex_copy_box(res, level, &b, lin + z * layer_stride, stride, to_texture);
++      if (!conv) {
++         xd_tex_copy_box(res, level, &b, lin + z * layer_stride, stride, to_texture);
++         continue;
++      }
++      /* rows of the staging image are `stride` apart, the floats packed */
++      if (to_texture) {
++         for (int y = 0; y < box->height; ++y)
++            xd_depth_convert(f, lin + z * layer_stride + (size_t)y * stride, tmp + y * box->width,
++                             box->width, true);
++         xd_tex_copy_box(res, level, &b, (uint8_t *)tmp, box->width * 4, true);
++      } else {
++         xd_tex_copy_box(res, level, &b, (uint8_t *)tmp, box->width * 4, false);
++         for (int y = 0; y < box->height; ++y)
++            xd_depth_convert(f, lin + z * layer_stride + (size_t)y * stride, tmp + y * box->width,
++                             box->width, false);
++      }
+    }
++   free(tmp);
+ }
+ 
+ static void *
+@@ -145,7 +206,9 @@ xd_twiddled_map(struct xd_resource *res, unsigned level, unsigned usage,
+                 const struct pipe_box *box, struct pipe_transfer **out)
+ {
+    struct xd_transfer *t = CALLOC_STRUCT(xd_transfer);
+-   const unsigned bpp = xd_tex_format(res->base.format)->bpp;
++   /* the staging image in the resource's own format (a layered depth
++    * texture's differs from what it stores: xd_depth_convert) */
++   const unsigned bpp = util_format_get_blocksize(res->base.format);
+ 
+    if (!t)
+       return NULL;
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index e07148b..1ab8469 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -701,14 +701,15 @@ xd_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *tex,
+                        const struct pipe_sampler_view *templ)
+ {
+    struct xd_resource *res = xd_resource(tex);
+-   const bool zs = tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format);
++   const bool zs = tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) && !res->twiddled;
+    const struct xd_tex_format *f = zs ? xd_tex_format_zs(res) : xd_tex_format(templ->format);
+    struct xd_sampler_view *v;
+ 
+    if (!f || tex->target != templ->target ||
+        (tex->target != PIPE_TEXTURE_2D && tex->target != PIPE_TEXTURE_CUBE &&
+         tex->target != PIPE_TEXTURE_2D_ARRAY && tex->target != PIPE_TEXTURE_3D) ||
+-       (!zs && f->bpp != util_format_get_blocksize(tex->format)) ||
++       (!zs && f->bpp != util_format_get_blocksize(tex->format) &&
++        !(xd_format_depth(tex->format) && res->twiddled)) ||
+        (!zs && !res->twiddled && (res->stride & 15))) {
+       mesa_loge("xdroid: a view of %s as %s (target %u) is not supported yet",
+                 util_format_name(tex->format), util_format_name(templ->format), templ->target);
+@@ -801,8 +802,15 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
+    pipe_resource_reference(&ctx->target, t);
+    ctx->target_level = level;
+    ctx->target_layer = layer;
+-   pipe_resource_reference(&ctx->zs, fb->zsbuf.texture);
+-   ctx->has_zs = fb->zsbuf.texture != NULL;
++   /* a twiddled depth texture (mipmapped, cube, array) has no depth plane
++    * the render job could use: drawn without depth */
++   if (fb->zsbuf.texture && xd_resource(fb->zsbuf.texture)->twiddled) {
++      mesa_logw("xdroid: a mipmapped or layered depth texture as depth buffer: not supported");
++      pipe_resource_reference(&ctx->zs, NULL);
++   } else {
++      pipe_resource_reference(&ctx->zs, fb->zsbuf.texture);
++   }
++   ctx->has_zs = ctx->zs != NULL;
+ }
+ 
+ static void
+@@ -1204,7 +1212,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+       for (unsigned t = 0; t < d.ntex; ++t) {
+          struct pipe_resource *tex = ctx->fs_views[t]->texture;
+          /* a depth texture that was only cleared: its values into memory */
+-         if (tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) && tex != ctx->zs)
++         if (tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) && tex != ctx->zs &&
++             !xd_resource(tex)->twiddled)
+             xd_zs_materialize(xd_resource(tex));
+          pipe_resource_reference(&d.tex[t], tex);
+          xd_image_state((struct xd_sampler_view *)ctx->fs_views[t], d.tex_state[t]);
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 5b33142..a2c1fcc 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -60,7 +60,12 @@ xd_get_device_vendor(struct pipe_screen *pscreen)
+ static bool
+ xd_twiddled_texture(const struct pipe_resource *t)
+ {
+-   return (t->bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(t->format);
++   /* depth: cube maps, 2D arrays, and mipmapped 2D textures (the render
++    * job's depth plane has one level) */
++   return (t->bind & PIPE_BIND_SAMPLER_VIEW) &&
++          (xd_format_sampled(t->format) || xd_layered_depth(t->format, t->target) ||
++           (t->target == PIPE_TEXTURE_2D && t->last_level > 0 &&
++            xd_layered_depth(t->format, PIPE_TEXTURE_CUBE)));
+ }
+ 
+ static struct pipe_resource *
+@@ -134,7 +139,8 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
+    }
+    /* depth (and stencil): the tile layout's pages only (XD_DEPTH_PAD, for
+     * finding faults: a whole marked buffer instead) */
+-   if (xd_format_depth(templ->format) && !getenv("XD_DEPTH_PAD"))
++   /* (a layered depth texture is twiddled: an ordinary buffer of its size) */
++   if (xd_format_depth(templ->format) && !res->twiddled && !getenv("XD_DEPTH_PAD"))
+       res->bo = xd_bo_create_zs(&screen->dev, templ->width0, templ->height0, res->stencil,
+                                 res->depth16);
+    else
+@@ -143,7 +149,7 @@ xd_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *temp
+       FREE(res);
+       return NULL;
+    }
+-   if (xd_format_depth(templ->format) && getenv("XD_DEPTH_PAD"))
++   if (xd_format_depth(templ->format) && !res->twiddled && getenv("XD_DEPTH_PAD"))
+       memset(res->bo->map, 0xab, size);
+    return &res->base;
+ }
+@@ -259,7 +265,8 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
+       return false;
+    if (target == PIPE_TEXTURE_CUBE || target == PIPE_TEXTURE_2D_ARRAY ||
+        target == PIPE_TEXTURE_3D)
+-      return (bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(format) &&
++      return (bind & PIPE_BIND_SAMPLER_VIEW) &&
++             (xd_format_sampled(format) || xd_layered_depth(format, target)) &&
+              !(bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET));
+    if (target != PIPE_TEXTURE_2D)
+       return false;
+diff --git a/src/gallium/drivers/xdroid/xd_screen.h b/src/gallium/drivers/xdroid/xd_screen.h
+index fcfeb4f..5c964d3 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.h
++++ b/src/gallium/drivers/xdroid/xd_screen.h
+@@ -50,7 +50,8 @@ xd_format_depth(enum pipe_format f)
+ {
+    return f == PIPE_FORMAT_Z16_UNORM || f == PIPE_FORMAT_Z24X8_UNORM ||
+           f == PIPE_FORMAT_Z24_UNORM_S8_UINT || f == PIPE_FORMAT_X8Z24_UNORM ||
+-          f == PIPE_FORMAT_S8_UINT_Z24_UNORM || f == PIPE_FORMAT_Z32_FLOAT;
++          f == PIPE_FORMAT_S8_UINT_Z24_UNORM || f == PIPE_FORMAT_Z32_FLOAT ||
++          f == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+ }
+ 
+ /* the colour buffers the shader packs into the tile's first bytes, which
+diff --git a/src/gallium/drivers/xdroid/xd_texture.c b/src/gallium/drivers/xdroid/xd_texture.c
+index 8a261ca..d10d21b 100644
+--- a/src/gallium/drivers/xdroid/xd_texture.c
++++ b/src/gallium/drivers/xdroid/xd_texture.c
+@@ -127,6 +127,17 @@ static const struct xd_tex_format formats[] = {
+    { PIPE_FORMAT_R10G10B10A2_UINT, 0x26, 2, 4 },
+    { PIPE_FORMAT_R11G11B10_FLOAT, 0x25, 4, 4 },
+    { PIPE_FORMAT_R9G9B9E5_FLOAT, 0x27, 4, 4 },
++   /* depth cube maps and 2D arrays (sampled, not drawn into): twiddled like
++    * colour textures, 16-bit unorm or 32-bit float (Z24 converted to float
++    * on upload: xd_depth_convert), AGXMetalA11's Depth16Unorm and
++    * Depth32Float codes; 2D depth textures are the depth plane instead */
++   { PIPE_FORMAT_Z16_UNORM, 0x09, 0, 2 },
++   { PIPE_FORMAT_Z32_FLOAT, 0x21, 4, 4 },
++   { PIPE_FORMAT_Z24X8_UNORM, 0x21, 4, 4 },
++   { PIPE_FORMAT_Z24_UNORM_S8_UINT, 0x21, 4, 4 },
++   { PIPE_FORMAT_X8Z24_UNORM, 0x21, 4, 4 },
++   { PIPE_FORMAT_S8_UINT_Z24_UNORM, 0x21, 4, 4 },
++   { PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, 0x21, 4, 4 },
+    /* sRGB: the linear format's code and the image state's gamma bits */
+    { PIPE_FORMAT_R8G8B8A8_SRGB, 0x28, 0, 4, 3 },
+    { PIPE_FORMAT_R8G8B8X8_SRGB, 0x28, 0, 4, 3 },
+@@ -215,6 +226,7 @@ xd_zs_copy_box(struct xd_resource *res, const struct pipe_box *box, uint8_t *lin
+             memcpy(&v, l, 4);
+             switch (f) {
+             case PIPE_FORMAT_Z32_FLOAT: memcpy(&d, &v, 4); break;
++            case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT: memcpy(&d, &v, 4); s = l[4]; break;
+             case PIPE_FORMAT_X8Z24_UNORM:
+             case PIPE_FORMAT_S8_UINT_Z24_UNORM: d = (v >> 8) / 16777215.0f; s = v & 0xff; break;
+             default: d = (v & 0xffffff) / 16777215.0f; s = v >> 24; break; /* Z24X8, Z24S8 */
+@@ -224,8 +236,14 @@ xd_zs_copy_box(struct xd_resource *res, const struct pipe_box *box, uint8_t *lin
+                stencil[i] = s;
+          } else {
+             memcpy(&d, depth + 4 * i, 4);
+-            const uint32_t z = (uint32_t)(CLAMP(d, 0.0f, 1.0f) * 16777215.0f + 0.5f);
++            const uint32_t z = xd_unorm24(d);
+             s = res->stencil ? stencil[i] : 0;
++            if (f == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
++               memcpy(l, &d, 4);
++               l[4] = s;
++               l[5] = l[6] = l[7] = 0;
++               continue;
++            }
+             switch (f) {
+             case PIPE_FORMAT_Z32_FLOAT: memcpy(&v, &d, 4); break;
+             case PIPE_FORMAT_X8Z24_UNORM:
+@@ -319,7 +337,8 @@ void
+ xd_image_state(const struct xd_sampler_view *v, uint64_t w[3])
+ {
+    const struct xd_resource *res = xd_resource(v->base.texture);
+-   const bool zs = xd_format_depth(res->base.format);
++   /* the depth plane: 2D depth textures (layered ones are twiddled) */
++   const bool zs = xd_format_depth(res->base.format) && !res->twiddled;
+    const struct xd_tex_format *f = zs ? xd_tex_format_zs(res) : xd_tex_format(v->base.format);
+    const uint64_t levels = res->twiddled ? res->base.last_level + 1 : 1;
+    const uint64_t width = res->base.width0, height = res->base.height0;
+@@ -390,7 +409,21 @@ xd_sampler_word(const struct pipe_sampler_state *ss)
+    w |= wrap(ss->wrap_s) << 29 | wrap(ss->wrap_t) << 32 | wrap(ss->wrap_r) << 35;
+    if (ss->unnormalized_coords)
+       w |= 1ull << 38;
+-   return w | 0x300ull << 32; /* compare function 6, not enabled: iOS's default */
++   /* depth compare (shadow samplers): enable bit 42, the function at bits
++    * 39-41 in the hardware's order, found on the phone with dEQP-GLES3's
++    * texture.shadow cases (each code tried per function): less 0, greater
++    * 1, lequal 2, gequal 3, equal 4, notequal 5, always 6, never 7 (dEQP
++    * cannot tell less from lequal: its references never equal the depth).
++    * Otherwise function 6 (always), not enabled: iOS's default. */
++   if (ss->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE) {
++      static const uint8_t fn[8] = {
++         [PIPE_FUNC_NEVER] = 7, [PIPE_FUNC_LESS] = 0, [PIPE_FUNC_EQUAL] = 4,
++         [PIPE_FUNC_LEQUAL] = 2, [PIPE_FUNC_GREATER] = 1, [PIPE_FUNC_NOTEQUAL] = 5,
++         [PIPE_FUNC_GEQUAL] = 3, [PIPE_FUNC_ALWAYS] = 6,
++      };
++      return w | (uint64_t)fn[ss->compare_func & 7] << 39 | 1ull << 42;
++   }
++   return w | 0x300ull << 32;
+ }
+ 
+ /*
+diff --git a/src/gallium/drivers/xdroid/xd_texture.h b/src/gallium/drivers/xdroid/xd_texture.h
+index 814938b..7579dc0 100644
+--- a/src/gallium/drivers/xdroid/xd_texture.h
++++ b/src/gallium/drivers/xdroid/xd_texture.h
+@@ -7,6 +7,7 @@
+ #define XD_TEXTURE_H
+ 
+ #include "pipe/p_state.h"
++#include "util/format/u_format.h"
+ #include "xd_screen.h"
+ 
+ #define XD_MAX_TEXTURES 16 /* per fragment shader */
+@@ -24,10 +25,21 @@ struct xd_tex_format {
+ 
+ const struct xd_tex_format *xd_tex_format(enum pipe_format f);
+ 
++/* colour formats sampled as such (depth formats have entries for layered
++ * depth textures only) */
+ static inline bool
+ xd_format_sampled(enum pipe_format f)
+ {
+-   return xd_tex_format(f) != NULL;
++   return xd_tex_format(f) != NULL && !util_format_is_depth_or_stencil(f);
++}
++
++/* a depth texture stored as a twiddled colour-like texture: cube maps and
++ * 2D arrays of a depth format */
++static inline bool
++xd_layered_depth(enum pipe_format f, enum pipe_texture_target t)
++{
++   return util_format_is_depth_or_stencil(f) && xd_tex_format(f) &&
++          (t == PIPE_TEXTURE_CUBE || t == PIPE_TEXTURE_2D_ARRAY);
+ }
+ 
+ /*
+@@ -42,6 +54,15 @@ const struct xd_tex_format *xd_tex_format_zs(const struct xd_resource *res);
+ /* a depth plane that was only ever cleared, filled with its clear values
+  * (the pass clears in the tile; memory holds nothing yet) */
+ void xd_zs_materialize(struct xd_resource *res);
++/* a stored float depth as 24-bit unorm, rounded to nearest; in double, as
++ * 16777215.0f + 0.5f rounds up to 2^24 in float and 1.0 would carry into
++ * the stencil byte */
++static inline uint32_t
++xd_unorm24(float d)
++{
++   return (uint32_t)(CLAMP((double)d, 0.0, 1.0) * 16777215.0 + 0.5);
++}
++
+ /* copy a box between a depth (and stencil) resource and linear memory in
+  * the resource's own format */
+ void xd_zs_copy_box(struct xd_resource *res, const struct pipe_box *box, uint8_t *lin,
+-- 
+2.54.0 (Apple Git-157)
+

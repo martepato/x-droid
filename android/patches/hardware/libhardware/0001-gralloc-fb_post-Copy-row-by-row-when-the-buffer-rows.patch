@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 22:16:31 +0000
+Subject: [PATCH] gralloc: fb_post: Copy row by row when the buffer rows are
+ longer
+
+gralloc_alloc() rounds the buffer width up to an even number of pixels,
+but fb_post() copied the whole buffer with one memcpy sized from the
+framebuffer's line length. On a panel with an odd width (iPhone X,
+1125 px) the buffer's stride is 1126 px while the framebuffer's is
+1125 px, so each row landed one pixel further along and the picture
+came out skewed diagonally.
+
+Copy row by row when the two line lengths differ.
+---
+ modules/gralloc/framebuffer.cpp | 21 ++++++++++++++++++++-
+ modules/gralloc/gralloc.cpp     |  4 ++--
+ modules/gralloc/gralloc_priv.h  |  5 +++++
+ 3 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/modules/gralloc/framebuffer.cpp b/modules/gralloc/framebuffer.cpp
+index fc220db..c3fe861 100644
+--- a/modules/gralloc/framebuffer.cpp
++++ b/modules/gralloc/framebuffer.cpp
+@@ -108,7 +108,26 @@ static int fb_post(struct framebuffer_device_t* dev, buffer_handle_t buffer)
+                 0, 0, m->info.xres, m->info.yres,
+                 &buffer_vaddr);
+ 
+-        memcpy(fb_vaddr, buffer_vaddr, m->finfo.line_length * m->info.yres);
++        // The buffer's rows are as long as gralloc_alloc() made them, which is
++        // the width rounded up to GRALLOC_TILE_WIDTH pixels. On a panel whose
++        // width is not a multiple of that (e.g. 1125 px) they are longer than
++        // the framebuffer's rows, and one big memcpy would shift every row a
++        // little further, skewing the picture diagonally.
++        const size_t bytesPerPixel = m->info.bits_per_pixel >> 3;
++        const size_t srcLine = ((m->info.xres + GRALLOC_TILE_WIDTH - 1)
++                / GRALLOC_TILE_WIDTH) * GRALLOC_TILE_WIDTH * bytesPerPixel;
++        const size_t dstLine = m->finfo.line_length;
++        if (srcLine == dstLine) {
++            memcpy(fb_vaddr, buffer_vaddr, dstLine * m->info.yres);
++        } else {
++            size_t rowBytes = m->info.xres * bytesPerPixel;
++            if (rowBytes > dstLine) rowBytes = dstLine;
++            const char* src = static_cast<const char*>(buffer_vaddr);
++            char* dst = static_cast<char*>(fb_vaddr);
++            for (uint32_t y = 0; y < m->info.yres; y++) {
++                memcpy(dst + y * dstLine, src + y * srcLine, rowBytes);
++            }
++        }
+         
+         m->base.unlock(&m->base, buffer); 
+         m->base.unlock(&m->base, m->framebuffer); 
+diff --git a/modules/gralloc/gralloc.cpp b/modules/gralloc/gralloc.cpp
+index f7ea01c..51f256f 100644
+--- a/modules/gralloc/gralloc.cpp
++++ b/modules/gralloc/gralloc.cpp
+@@ -232,8 +232,8 @@ static int gralloc_alloc(alloc_device_t* dev,
+             return -EINVAL;
+     }
+ 
+-    const size_t tileWidth = 2;
+-    const size_t tileHeight = 2;
++    const size_t tileWidth = GRALLOC_TILE_WIDTH;
++    const size_t tileHeight = GRALLOC_TILE_HEIGHT;
+ 
+     size_t stride = align(width, tileWidth);
+     size_t size = align(height, tileHeight) * stride * bytesPerPixel + 4;
+diff --git a/modules/gralloc/gralloc_priv.h b/modules/gralloc/gralloc_priv.h
+index 2cd1007..63fe848 100644
+--- a/modules/gralloc/gralloc_priv.h
++++ b/modules/gralloc/gralloc_priv.h
+@@ -31,6 +31,11 @@
+ 
+ /*****************************************************************************/
+ 
++// gralloc_alloc() rounds buffer dimensions up to a multiple of this many
++// pixels. fb_post() needs it to know the row length of the buffers it copies.
++#define GRALLOC_TILE_WIDTH 2
++#define GRALLOC_TILE_HEIGHT 2
++
+ struct private_module_t;
+ struct private_handle_t;
+ 
+-- 
+2.43.0
+

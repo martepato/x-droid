@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 04:04:09 +0100
+Subject: [PATCH 106/110] xdroid: no multisampled 32-bit float targets; 24-bit
+ depth kept through staging
+
+- The end of tile's resolve gave no correct 32-bit float result under
+  any K: R32F, RG32F and RGBA32F report no sample counts.
+- A staging write of a Z24 format whose 24-bit depth is unchanged keeps
+  the plane's float: the round trip moved it, so a stencil-only blit
+  changed the destination's depth tests.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_screen.c  | 11 +++++++++--
+ src/gallium/drivers/xdroid/xd_texture.c | 10 ++++++++++
+ 2 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 8320b5b..820a822 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -83,7 +83,11 @@ xd_format_rt(const struct xd_screen *screen, enum pipe_format f)
+ }
+ 
+ /* multisample render targets (patch 0057): 2 or 4 samples of a colour
+- * format that is not an integer one, or a depth/stencil format */
++ * format that is not an integer one, or a depth/stencil format. Not the
++ * 32-bit float ones: the end of tile's resolve (the PBE store of the
++ * resolve slot) gave no correct result for them under any K (measured
++ * with fbo.msaa r32f/rg32f/rgba32f, K 0-15): GetInternalformativ
++ * reports no sample counts for them */
+ static bool
+ xd_samples_ok(const struct xd_screen *screen, enum pipe_format f, unsigned samples)
+ {
+@@ -91,7 +95,10 @@ xd_samples_ok(const struct xd_screen *screen, enum pipe_format f, unsigned sampl
+       return true;
+    if (!screen->dev.client_programs || (samples != 2 && samples != 4))
+       return false;
+-   return xd_format_zs(f) || (xd_rt_format(f) && !util_format_is_pure_integer(f));
++   if (xd_format_zs(f))
++      return true;
++   const struct xd_rt_format *rf = xd_rt_format(f);
++   return rf && !util_format_is_pure_integer(f) && rf->F != 2;
+ }
+ 
+ static struct pipe_resource *
+diff --git a/src/gallium/drivers/xdroid/xd_texture.c b/src/gallium/drivers/xdroid/xd_texture.c
+index 819fc79..2d5af8e 100644
+--- a/src/gallium/drivers/xdroid/xd_texture.c
++++ b/src/gallium/drivers/xdroid/xd_texture.c
+@@ -304,6 +304,16 @@ xd_zs_copy_box(struct xd_resource *res, const struct pipe_box *box, uint8_t *lin
+             case PIPE_FORMAT_S8_UINT_Z24_UNORM: d = (v >> 8) / 16777215.0f; s = v & 0xff; break;
+             default: d = (v & 0xffffff) / 16777215.0f; s = v >> 24; break; /* Z24X8, Z24S8 */
+             }
++            /* a 24-bit depth the staging copy did not change keeps the
++             * plane's float (the round trip through 24 bits would move it:
++             * a stencil-only write, then a depth test) */
++            const bool d24 = f != PIPE_FORMAT_Z32_FLOAT && f != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
++            float d0;
++            if (d24 && dp) {
++               memcpy(&d0, dp, 4);
++               if (xd_unorm24(d0) == xd_unorm24(d))
++                  d = d0;
++            }
+             for (unsigned k = 0; k < ns; ++k) {
+                if (dp && (dp = xd_zs_depth_ptr(res, i, k)))
+                   memcpy(dp, &d, 4);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 23:50:09 +0100
+Subject: [PATCH] xdroid: drawing into textures
+
+The render job draws into twiddled texture levels and cube faces in
+RGBA8 and BGRA8 (x-droid kernel patch 0039): a framebuffer's texture
+level and face give the render size and the address, and the render
+command the twiddled flag and the byte order. Every sampled texture is
+twiddled now, the EGL pbuffer too; renderbuffers and imported buffers
+stay linear, now also in RGBA8. A map of the texture being drawn into
+runs the pass first.
+
+Inside a level the twiddle follows the level's own size padded to
+powers of two, as iOS hands its twiddle and its PBE the level's size
+(the level offsets still pad level 0 and halve it): a 5x17 chain's
+levels 1 and 2 sample right only so.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.c |  5 +++-
+ src/gallium/drivers/xdroid/xd_context.h |  1 +
+ src/gallium/drivers/xdroid/xd_device.h  |  3 +++
+ src/gallium/drivers/xdroid/xd_draw.c    | 32 +++++++++++++++++++------
+ src/gallium/drivers/xdroid/xd_screen.c  | 23 ++++++++----------
+ src/gallium/drivers/xdroid/xd_screen.h  |  3 ++-
+ src/gallium/drivers/xdroid/xd_texture.c |  5 +++-
+ src/gallium/drivers/xdroid/xd_texture.h |  8 +++++++
+ 8 files changed, 57 insertions(+), 23 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+index 2c1051d..0ff5916 100644
+--- a/src/gallium/drivers/xdroid/xd_context.c
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -149,7 +149,10 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
+    if (res->twiddled) {
+       if (level > pres->last_level || box->z >= (int)xd_tex_layers(res))
+          return NULL;
+-      if ((usage & PIPE_MAP_WRITE) && xd_draw_uses(xd_context(pctx), pres))
++      /* a pass that samples it runs before a write; one that renders into
++       * it before any access */
++      if (((usage & PIPE_MAP_WRITE) || pres == xd_context(pctx)->target) &&
++          xd_draw_uses(xd_context(pctx), pres))
+          xd_draw_flush(xd_context(pctx));
+       return xd_twiddled_map(res, level, usage, box, out);
+    }
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index 3f59bef..7393132 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -55,6 +55,7 @@ struct xd_context {
+    bool has_zs;                     /* a depth buffer is bound */
+    struct pipe_resource *zs;        /* it (loaded and stored by each pass) */
+    struct pipe_resource *target;    /* colour buffer 0 */
++   unsigned target_level, target_layer; /* a texture's level and cube face */
+    bool clear;
+    uint32_t clear_rgba[4];
+    struct util_dynarray draws;      /* struct xd_draw */
+diff --git a/src/gallium/drivers/xdroid/xd_device.h b/src/gallium/drivers/xdroid/xd_device.h
+index 4c6c697..1727eda 100644
+--- a/src/gallium/drivers/xdroid/xd_device.h
++++ b/src/gallium/drivers/xdroid/xd_device.h
+@@ -80,6 +80,9 @@ struct xd_apple_render {
+ /* the depth buffer holds 16-bit unorm depth, no stencil plane (x-droid
+  * kernel patch 0038): the same tiles at 2 KiB, XD_DEPTH16_SIZE */
+ #define XD_RENDER_DEPTH_16 (1u << 5)
++/* the target is a twiddled texture level, stride_px 0 (x-droid kernel
++ * patch 0039); format 2: RGBA8 */
++#define XD_RENDER_TWIDDLED (1u << 6)
+ /* its size: 32x32 tiles of 4 KiB in Morton order, the y bit first (as the
+  * render job stores them, measured), up to the last tile's index */
+ static inline uint64_t
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 0ffffd0..5a51bab 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -620,15 +620,22 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
+    struct xd_context *ctx = xd_context(pctx);
+    struct pipe_resource *t = fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
+ 
+-   /* twiddled textures: the render job stores linear images only so far */
+-   if (t && xd_resource(t)->twiddled) {
+-      mesa_loge("xdroid: rendering into a sampled (twiddled) texture is not supported yet: "
+-                "its draws are dropped");
++   unsigned level = fb->nr_cbufs ? fb->cbufs[0].level : 0;
++   unsigned layer = fb->nr_cbufs ? fb->cbufs[0].first_layer : 0;
++
++   /* a twiddled texture: a level (and cube face) the render job stores into
++    * twiddled (kernel patch 0039), in its 8-bit RGBA formats */
++   if (t && xd_resource(t)->twiddled && !xd_format_rt_twiddled(t->format)) {
++      mesa_loge("xdroid: rendering into a %s texture is not supported yet: its draws are dropped",
++                util_format_name(t->format));
+       t = NULL;
+    }
+-   if (t != ctx->target || fb->zsbuf.texture != ctx->zs)
++   if (t != ctx->target || fb->zsbuf.texture != ctx->zs || level != ctx->target_level ||
++       layer != ctx->target_layer)
+       xd_draw_flush(ctx);
+    pipe_resource_reference(&ctx->target, t);
++   ctx->target_level = level;
++   ctx->target_layer = layer;
+    pipe_resource_reference(&ctx->zs, fb->zsbuf.texture);
+    ctx->has_zs = fb->zsbuf.texture != NULL;
+ }
+@@ -946,8 +953,8 @@ xd_draw_flush(struct xd_context *ctx)
+    if (!ctx->target)
+       goto out;
+    rt = xd_resource(ctx->target);
+-   W = ctx->target->width0;
+-   H = ctx->target->height0;
++   W = u_minify(ctx->target->width0, ctx->target_level);
++   H = u_minify(ctx->target->height0, ctx->target_level);
+    if (W > XD_RENDER_MAX_W || H > XD_RENDER_MAX_H) {
+       mesa_loge("xdroid: render target %ux%u larger than the kernel's %ux%u", W, H,
+                 XD_RENDER_MAX_W, XD_RENDER_MAX_H);
+@@ -1114,6 +1121,17 @@ xd_draw_flush(struct xd_context *ctx)
+          memcpy(r.clear_rgba, ctx->clear_rgba, sizeof(r.clear_rgba));
+       else
+          r.flags = XD_RENDER_LOAD;
++      /* a twiddled texture: its level (and cube face), RGBA8 or BGRA8 */
++      if (rt->twiddled) {
++         r.target_va = rt->bo->va + rt->level_offset[ctx->target_level] +
++                       (uint64_t)ctx->target_layer * rt->layer_stride;
++         r.stride_px = 0;
++         r.flags |= XD_RENDER_TWIDDLED;
++      }
++      /* the byte order: RGBA8 (kernel patch 0039) or BGRA8 */
++      if (ctx->target->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
++          ctx->target->format == PIPE_FORMAT_R8G8B8X8_UNORM)
++         r.format = 2;
+       /* the depth buffer: loaded unless cleared since, stored for the next
+        * pass */
+       struct xd_resource *zs = ctx->zs ? xd_resource(ctx->zs) : NULL;
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 628e422..59f5df4 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -59,16 +59,15 @@ xd_format_depth(enum pipe_format f)
+ 
+ /*
+  * Sampled textures are twiddled, also those that may become render targets
+- * (st/mesa asks for both for GLES's renderable 565, 4444, 5551 and RGBA8;
+- * rendering into them is not supported yet). Linear instead: what the
+- * render job can draw into (BGRA8 render targets, the EGL pbuffer among
+- * them, which is also a sampler view).
++ * (st/mesa asks for both, the EGL pbuffer too): the render job draws into
++ * twiddled RGBA8 and BGRA8 levels (kernel patch 0039); other formats it
++ * cannot draw into yet. Render targets alone (renderbuffers) and imported
++ * buffers are linear.
+  */
+ static bool
+ xd_twiddled_texture(const struct pipe_resource *t)
+ {
+-   return (t->bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(t->format) &&
+-          !((t->bind & PIPE_BIND_RENDER_TARGET) && xd_format_renderable(t->format));
++   return (t->bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(t->format);
+ }
+ 
+ static struct pipe_resource *
+@@ -221,16 +220,14 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
+               util_format_name(format), target, bind);
+    if (target == PIPE_TEXTURE_CUBE)
+       return (bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(format) &&
+-             !(bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)) &&
+-             !((bind & PIPE_BIND_RENDER_TARGET) && xd_format_renderable(format));
++             !(bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET));
+    if (target != PIPE_TEXTURE_2D)
+       return false;
+-   /* sampled: twiddled (xd_twiddled_texture); a texture that may become a
+-    * render target only in the formats the render job cannot draw into
+-    * linearly (st/mesa then asks for BGRA8 textures as sampler views alone) */
++   /* sampled: twiddled (xd_twiddled_texture), render targets too (st/mesa
++    * needs GLES's renderable formats so; drawing into those other than
++    * RGBA8 and BGRA8 is refused at the draw) */
+    if (bind & PIPE_BIND_SAMPLER_VIEW)
+-      return xd_format_sampled(format) &&
+-             !((bind & PIPE_BIND_RENDER_TARGET) && xd_format_renderable(format));
++      return xd_format_sampled(format);
+    if (bind & PIPE_BIND_DEPTH_STENCIL)
+       return xd_format_depth(format) && !(bind & ~(PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_LINEAR));
+    return xd_format_renderable(format) &&
+diff --git a/src/gallium/drivers/xdroid/xd_screen.h b/src/gallium/drivers/xdroid/xd_screen.h
+index a389686..43332d0 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.h
++++ b/src/gallium/drivers/xdroid/xd_screen.h
+@@ -42,7 +42,8 @@ struct xd_resource {
+ static inline bool
+ xd_format_renderable(enum pipe_format f)
+ {
+-   return f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM;
++   return f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM ||
++          f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_R8G8B8X8_UNORM;
+ }
+ 
+ /* every submission is synchronous so far: a fence is always signalled */
+diff --git a/src/gallium/drivers/xdroid/xd_texture.c b/src/gallium/drivers/xdroid/xd_texture.c
+index c6241ab..5dde559 100644
+--- a/src/gallium/drivers/xdroid/xd_texture.c
++++ b/src/gallium/drivers/xdroid/xd_texture.c
+@@ -130,7 +130,10 @@ xd_tex_copy_box(struct xd_resource *res, unsigned level, const struct pipe_box *
+ 
+    if (!col)
+       return;
+-   xd_twiddle_masks(xd_tex_level_pw(res, level), xd_tex_level_ph(res, level), &mx, &my);
++   /* the level's own size padded (iOS hands the twiddle and the PBE the
++    * level's size); the offsets pad level 0 and halve it */
++   xd_twiddle_masks(util_next_power_of_two(u_minify(res->base.width0, level)),
++                    util_next_power_of_two(u_minify(res->base.height0, level)), &mx, &my);
+    for (int x = 0; x < box->width; ++x)
+       col[x] = xd_pdep(box->x + x, mx) * bpp;
+    for (int y = 0; y < box->height; ++y) {
+diff --git a/src/gallium/drivers/xdroid/xd_texture.h b/src/gallium/drivers/xdroid/xd_texture.h
+index c52ae78..5344bef 100644
+--- a/src/gallium/drivers/xdroid/xd_texture.h
++++ b/src/gallium/drivers/xdroid/xd_texture.h
+@@ -60,6 +60,14 @@ xd_tex_layers(const struct xd_resource *res)
+    return res->base.target == PIPE_TEXTURE_CUBE ? 6 : 1;
+ }
+ 
++/* the twiddled textures the render job can draw into (kernel patch 0039) */
++static inline bool
++xd_format_rt_twiddled(enum pipe_format f)
++{
++   return f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_R8G8B8X8_UNORM ||
++          f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM;
++}
++
+ struct xd_sampler_view {
+    struct pipe_sampler_view base;
+    uint8_t swizzle[4]; /* the image state's: 0-3 a channel, 4 one, 5 zero */
+-- 
+2.54.0 (Apple Git-157)
+

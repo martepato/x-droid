@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 22:44:05 +0100
+Subject: [PATCH] drm: x-droid: h10p: ABGR8888 and XBGR8888
+
+SurfaceFlinger's client target on a physical display is always RGBA_8888,
+DRM's ABGR8888, as are most app buffers; without the format every
+client-composed frame fails to import (ADDFB2 -EINVAL) and drm_hwcomposer
+presents nothing.
+
+The format word is iOS's for 'RGBA': its pixel descriptor
+(fw 0xfffffff004f86e70) has component order 02 01 00 03, which the
+format-word function (fw 0xfffffff005c6ae60) writes into bits 13-20 as
+four 2-bit fields; bits 21-27 come from type, class and size, as for
+'BGRA'. That gives 0x0578c001. The abgr_format parameter (writable)
+lets a different word be tried while bring-up confirms it on the panel.
+---
+ drivers/gpu/drm/h10p/h10p_drv.c | 32 ++++++++++++++++++++++++++++----
+ 1 file changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
+index cf4c51332..e55f6c07e 100644
+--- a/drivers/gpu/drm/h10p/h10p_drv.c
++++ b/drivers/gpu/drm/h10p/h10p_drv.c
+@@ -127,6 +127,18 @@
+ 
+ #define H10P_FMT_BOOT		0x03dc8001	/* iBoot's two-plane 'b3a8' */
+ #define H10P_FMT_XRGB8888	0x057c8001	/* iOS's 'BGRA' */
++/*
++ * iOS's 'RGBA' (bytes R, G, B, A: DRM's ABGR8888), from its pixel
++ * descriptor (fw 0xfffffff004f86e70: class 2, 4 bytes, component order
++ * 02 01 00 03): the format-word function (fw 0xfffffff005c6ae60) puts the
++ * four 2-bit order fields into bits 13-20, where 'BGRA', which has none,
++ * keeps iBoot's 0x1c8001; bits 21-27 are those of 'BGRA'.
++ */
++#define H10P_FMT_XBGR8888	0x0578c001
++
++static unsigned int abgr_format = H10P_FMT_XBGR8888;
++module_param(abgr_format, uint, 0644);
++MODULE_PARM_DESC(abgr_format, "format word for ABGR8888/XBGR8888 (bring-up: the next flip uses it)");
+ 
+ #define H10P_ALIGN		64		/* plane base and stride */
+ #define H10P_BUS_LIMIT		SZ_4G
+@@ -420,9 +432,18 @@ static void h10p_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_
+ 	if (!h10p_pa_to_bus(h, drm_fb_dma_get_gem_addr(fb, new_state, 0), H10P_ALIGN, &bus))
+ 		return;
+ 	/* the layer ignores the fourth channel (probe v4: alpha 0 showed) */
+-	h->next_format = fb->format->format == DRM_FORMAT_XRGB2101010 ||
+-			 fb->format->format == DRM_FORMAT_ARGB2101010 ? h->boot_format :
+-			 H10P_FMT_XRGB8888;
++	switch (fb->format->format) {
++	case DRM_FORMAT_XRGB2101010:
++	case DRM_FORMAT_ARGB2101010:
++		h->next_format = h->boot_format;
++		break;
++	case DRM_FORMAT_XBGR8888:
++	case DRM_FORMAT_ABGR8888:
++		h->next_format = READ_ONCE(abgr_format);
++		break;
++	default:
++		h->next_format = H10P_FMT_XRGB8888;
++	}
+ 	h->next_base = bus;
+ 	h->next_stride = fb->pitches[0];
+ 	h->next_dirty = true;
+@@ -445,11 +466,14 @@ static const struct drm_plane_funcs h10p_plane_funcs = {
+ /*
+  * The A variants scan out exactly like the X ones: the only layer ignores
+  * the fourth channel (probe v4 showed a pattern with alpha 0 normally).
+- * Android's SurfaceFlinger composes in BGRA_8888, DRM's ARGB8888.
++ * SurfaceFlinger's client target on a physical display is always RGBA_8888
++ * (DRM's ABGR8888), as are most app buffers.
+  */
+ static const u32 h10p_formats[] = {
+ 	DRM_FORMAT_XRGB8888,
+ 	DRM_FORMAT_ARGB8888,
++	DRM_FORMAT_XBGR8888,
++	DRM_FORMAT_ABGR8888,
+ 	DRM_FORMAT_XRGB2101010,
+ 	DRM_FORMAT_ARGB2101010,
+ };
+-- 
+2.54.0 (Apple Git-157)
+

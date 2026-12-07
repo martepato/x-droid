@@ -1,0 +1,247 @@
+From 74b0372c5c9d976d7a6ecc83d09540fd8a73801b Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 22:47:51 +0100
+Subject: [PATCH 49/50] xdroid: tile reads and discard in programs with control
+ flow
+
+Blending and colour masks read the tile, and the read went into r0-r3,
+where a program with control flow keeps its execution-mask counter: such
+shaders did not compile ("tile read with control flow"). Skia's shaders
+branch and SurfaceFlinger blends its layers.
+
+Apple's compiler, given a [[color(0)]] read in a loop, reads the tile
+into r5 (79 2a .. fa ff) and stores the colour from r5 (09 2a .. f2 ff):
+byte 1 of both is the first register as a header's destination (half
+index << 2 | 2, as the discard's flag). So both now take any register;
+without control flow they stay in r0, as Apple's.
+
+A discard in a blending shader became a select of the tile's colour only
+in straight-line code. Inside control flow the hardware discard stayed,
+which a translucent pass ignores: nothing was discarded. Each discard
+now sets a flag (a local variable, then SSA) and the colour's store
+selects the tile's colour where it is set, wherever the discard is.
+
+gles-test builtins: blending, blending with discard, and a colour mask,
+each in a program with a loop, match the CPU.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_gl.c | 99 +++++++++++++++++++-----------
+ src/xdroid/compiler/xd_isel.c      | 14 +++--
+ src/xdroid/compiler/xd_pack.c      | 17 +++--
+ 3 files changed, 83 insertions(+), 47 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index 8237c86..c970833 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -416,62 +416,89 @@ lower_blend(nir_shader *nir, const struct xd_blend_key *bk)
+  * hardware discard dropped pixels it should keep when other objects shared
+  * the tile (Orchard, MESA.md "Discard in blending shaders keeps the tile's
+  * colour"; not reproduced on the A11, the same design assumed). So the
+- * shader stores the tile's own colour where it discards: the discard
+- * conditions gathered (straight-line code), the colour's store moved to
+- * the end, the tile read and selected there. Discards inside control flow
+- * keep the hardware discard.
++ * shader stores the tile's own colour where it discards: each discard sets
++ * a flag (a local variable, so discards inside control flow too: there the
++ * hardware discard did nothing at all, a translucent pass ignores it) and
++ * carries on, the colour's store selects the tile's colour where the flag
++ * is set. Needs the colour's stores in the program's last block (they are,
++ * after the outputs' lowering); otherwise the hardware discard stays.
+  */
+ static void
+ discard_to_select(nir_shader *nir)
+ {
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_block *last = nir_impl_last_block(impl);
+    nir_intrinsic_instr *stores[4];
+-   nir_def *disc = NULL;
+    unsigned ns = 0;
++   bool discards = false, movable = true;
+ 
+-   if (exec_list_length(&impl->body) != 1)
+-      return;
+-   nir_block *block = nir_start_block(impl);
+-   nir_builder b = nir_builder_create(impl);
+-   nir_foreach_instr_safe(instr, block) {
+-      if (instr->type != nir_instr_type_intrinsic)
+-         continue;
+-      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+-      b.cursor = nir_before_instr(instr);
+-      nir_def *c;
+-      switch (intr->intrinsic) {
+-      case nir_intrinsic_terminate_if:
+-      case nir_intrinsic_demote_if:
+-         c = nir_b2i32(&b, intr->src[0].ssa);
+-         break;
+-      case nir_intrinsic_terminate:
+-      case nir_intrinsic_demote:
+-         c = nir_imm_int(&b, 1);
+-         break;
+-      case nir_intrinsic_store_output:
+-         if (nir_intrinsic_io_semantics(intr).location == FRAG_RESULT_DATA0 && ns < 4)
+-            stores[ns++] = intr;
+-         continue;
+-      default:
+-         continue;
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         switch (intr->intrinsic) {
++         case nir_intrinsic_terminate_if:
++         case nir_intrinsic_demote_if:
++         case nir_intrinsic_terminate:
++         case nir_intrinsic_demote:
++            discards = true;
++            break;
++         case nir_intrinsic_store_output:
++            if (nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_DATA0)
++               break;
++            if (block == last && ns < 4)
++               stores[ns++] = intr;
++            else
++               movable = false;
++            break;
++         default:
++            break;
++         }
+       }
+-      disc = disc ? nir_ior(&b, disc, c) : c;
+-      nir_instr_remove(instr);
+    }
+-   if (!disc)
++   if (!discards || !movable)
+       return;
++
++   nir_variable *flag = nir_local_variable_create(impl, glsl_bool_type(), "xd_discarded");
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   nir_store_var(&b, flag, nir_imm_false(&b), 1);
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         nir_def *c;
++         b.cursor = nir_before_instr(instr);
++         switch (intr->intrinsic) {
++         case nir_intrinsic_terminate_if:
++         case nir_intrinsic_demote_if:
++            c = intr->src[0].ssa;
++            break;
++         case nir_intrinsic_terminate:
++         case nir_intrinsic_demote:
++            c = nir_imm_true(&b);
++            break;
++         default:
++            continue;
++         }
++         nir_store_var(&b, flag, nir_ior(&b, nir_load_var(&b, flag), c), 1);
++         nir_instr_remove(instr);
++      }
++   }
++   b.cursor = nir_after_block(last);
++   nir_def *off = nir_load_var(&b, flag);
+    for (unsigned i = 0; i < ns; ++i) {
+       nir_intrinsic_instr *st = stores[i];
+       nir_def *v = st->src[0].ssa, *ch[4];
+       nir_io_semantics sem = nir_intrinsic_io_semantics(st);
+ 
+       nir_instr_remove(&st->instr);
+-      b.cursor = nir_after_block(block);
++      b.cursor = nir_after_block(last);
+       sem.fb_fetch_output = true;
+       nir_def *tile = nir_load_output(&b, 4, v->bit_size, nir_imm_int(&b, 0),
+                                       .dest_type = nir_intrinsic_src_type(st),
+                                       .io_semantics = sem);
+-      nir_def *off = nir_ine_imm(&b, disc, 0);
+       for (unsigned c = 0; c < v->num_components; ++c)
+          ch[c] = nir_bcsel(&b, off, nir_channel(&b, tile, nir_intrinsic_component(st) + c),
+                            nir_channel(&b, v, c));
+@@ -479,6 +506,8 @@ discard_to_select(nir_shader *nir)
+       nir_builder_instr_insert(&b, &st->instr);
+       nir_src_rewrite(&st->src[0], sel);
+    }
++   nir_progress(true, impl, nir_metadata_none);
++   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+ }
+ 
+ /*
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index d596bd7..769242f 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -1190,10 +1190,6 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
+          fail(c, user, "output read");
+          return;
+       }
+-      if (c->has_cf) {
+-         fail(c, user, "tile read with control flow (r0 is the mask counter)");
+-         return;
+-      }
+       if (c->tile >= 0 && c->tile_bits != intr->def.bit_size) {
+          fail(c, user, "tile read in two sizes");
+          return;
+@@ -1206,7 +1202,10 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
+          struct xd_ins t = {.op = XD_OP_LD_TILE};
+          c->tile_bits = intr->def.bit_size;
+          c->tile = push_def(c, &t, 4 * c->tile_bits);
+-         c->s->ssa_fixed[c->tile] = 0;
++         /* r0-r3 as Apple's; with control flow r0 is the mask counter,
++          * and the read goes where the allocator puts it (Apple: r5) */
++         if (!c->has_cf)
++            c->s->ssa_fixed[c->tile] = 0;
+       }
+       for (unsigned i = 0; i < intr->def.num_components; ++i) {
+          struct val r = ssa_val(c->tile, c->tile_bits);
+@@ -2134,7 +2133,10 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+          s->ssa_fixed[col] = 0;
+       } else {
+          col = new_ssa(&c, 4 * cbits);
+-         s->ssa_fixed[col] = 0;
++         /* from r0 as Apple's, except under control flow (r0 is the mask
++          * counter: Apple stores from r5 there) */
++         if (!c.has_cf)
++            s->ssa_fixed[col] = 0;
+       }
+       for (unsigned i = 0; i < 4 && !whole; ++i) {
+          struct val *v = c.color[i];
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index aaa70da..9323273 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -286,18 +286,23 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+          break;
+ 
+       case XD_OP_LD_TILE:
+-         /* the tile's colour into r0-r3 as fp32 (Apple's [[color(0)]] read:
+-          * 79 02 00 00 00 00 fa ff, the store's layout; f8 ff: halves) */
+-         check(I->dst.kind == XD_REF_REG && I->dst.index == 0 &&
++         /* the tile's colour as fp32 (Apple's [[color(0)]] read:
++          * 79 02 00 00 00 00 fa ff into r0-r3, the store's layout; f8 ff:
++          * halves). Byte 1 is the first register as a header's destination
++          * (half index << 2 | 2): with control flow, where r0 is the mask
++          * counter, Apple reads into r5 (79 2a) and stores from there. */
++         check(I->dst.kind == XD_REF_REG && I->dst.index < 64 &&
+                (I->dst.bits == 128 || I->dst.bits == 64));
+-         put(out, I->dst.bits == 128 ? 0xfffa000000000279ull : 0xfff8000000000279ull, 8);
++         put(out, (I->dst.bits == 128 ? 0xfffa000000000079ull : 0xfff8000000000079ull) |
++                  (uint64_t)(I->dst.index << 2 | 2) << 8, 8);
+          break;
+ 
+       case XD_OP_ST_TILE:
+          /* the colour from r0 to a BGRA8Unorm tile, Apple's bytes: fp32 in
+           * r0-r3 (byte 6 = f2) or fp16 in r0l-r1h (f0, fs_half) */
+-         check(I->src[0].kind == XD_REF_REG && I->src[0].index == 0);
+-         put(out, I->src[0].bits == 64 ? 0xfff0000000000209ull : 0xfff2000000000209ull, 8);
++         check(I->src[0].kind == XD_REF_REG && I->src[0].index < 64);
++         put(out, (I->src[0].bits == 64 ? 0xfff0000000000009ull : 0xfff2000000000009ull) |
++                  (uint64_t)(I->src[0].index << 2 | 2) << 8, 8);
+          break;
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+

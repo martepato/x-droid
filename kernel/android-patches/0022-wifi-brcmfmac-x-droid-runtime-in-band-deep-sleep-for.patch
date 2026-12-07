@@ -1,0 +1,721 @@
+From 5e99e4afc53de8f237b180180b8d85ae58d65a82 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 22:50:08 +0100
+Subject: [PATCH] wifi: brcmfmac: x-droid: runtime in-band deep sleep for
+ Apple's BCM4357
+
+0021 turned on the BCM4357 firmware's in-band deep sleep protocol so that
+it acknowledges D3, but left its deep sleep requests unanswered, so the
+chip never slept while the host was up. Answer them, as Apple's driver
+(iOS 16's AppleBCMWLANBusInterfacePCIe) does:
+
+- once the host acknowledges a request (DS_ACK, 0x2), the device may be
+  sent nothing but a device wake request (DS_DEVICE_WAKE, 0x40) until it
+  reports its exit (DS_EXIT_NOTE, 0x4); anything else makes it trap on
+  purpose. The host confirms each exit with DS_ACTIVE (0x20), without
+  which the firmware never asks to sleep again;
+- every ring post is bracketed by two new bus operations, hold_awake and
+  release_awake. Holding wakes a sleeping device and waits for its exit
+  (process context: ioctls, which hold until their response, the TX
+  work, flow ring creation and deletion, suspend). The interrupt thread
+  never waits: its buffer posts only succeed while the device is awake,
+  are skipped otherwise, and are made at the end of the pass, after a
+  device-initiated exit; the pass itself holds an awake device, so a
+  request answered in it cannot strand the posts after it;
+- a request that arrives while someone holds the device is answered by
+  the last holder to let go; the acknowledgement and the wake request go
+  out under one lock, so they keep their order on the control ring;
+- no exit within 500 ms: the doorbell is rung once more (as iOS does),
+  then the caller gets -EIO;
+- suspend wakes a sleeping device before D3_INFORM; resume starts awake;
+- ringing a doorbell while the device sleeps warns once;
+- /sys/bus/pci/devices/<dev>/deep_sleep shows the state and counters
+  (entries, exits, host wakes, wake latency, time asleep).
+
+On the phone (not associated, screen off) the device slept through every
+idle minute, woke on a host request in 1-3 ms (1.3 ms on average), woke
+itself about ten times per scan, scans worked, and three s2idle cycles
+from deep sleep suspended and resumed hot. The battery current did not
+change measurably in that state (284 against 285 mA, three 60 s pairs);
+the saving should come while associated, which is untested.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../broadcom/brcm80211/brcmfmac/bus.h         |  19 ++
+ .../broadcom/brcm80211/brcmfmac/msgbuf.c      |  80 ++++-
+ .../broadcom/brcm80211/brcmfmac/pcie.c        | 286 +++++++++++++++++-
+ 3 files changed, 370 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+index bef8124ac..61fdc3501 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+@@ -89,6 +89,10 @@ struct brcmf_bus_dcmd {
+  * @remove: initiate unbind of the device.
+  * @rx_mb_data: handle device-to-host mailbox data that arrived as a message
+  *	on the control complete ring (optional).
++ * @hold_awake: keep the device out of deep sleep while the caller posts to
++ *	its rings, waking it first if it sleeps; with @wait false only succeed
++ *	if it is awake, without waking it (optional).
++ * @release_awake: end a successful @hold_awake (optional).
+  *
+  * This structure provides an abstract interface towards the
+  * bus specific driver. For control messages to common driver
+@@ -111,6 +115,8 @@ struct brcmf_bus_ops {
+ 	int (*reset)(struct device *dev);
+ 	void (*remove)(struct device *dev);
+ 	void (*rx_mb_data)(struct device *dev, u32 mb_data);
++	int (*hold_awake)(struct device *dev, bool wait);
++	void (*release_awake)(struct device *dev);
+ };
+ 
+ 
+@@ -291,6 +297,19 @@ static inline void brcmf_bus_rx_mb_data(struct brcmf_bus *bus, u32 mb_data)
+ 		bus->ops->rx_mb_data(bus->dev, mb_data);
+ }
+ 
++static inline int brcmf_bus_hold_awake(struct brcmf_bus *bus, bool wait)
++{
++	if (!bus->ops->hold_awake)
++		return 0;
++	return bus->ops->hold_awake(bus->dev, wait);
++}
++
++static inline void brcmf_bus_release_awake(struct brcmf_bus *bus)
++{
++	if (bus->ops->release_awake)
++		bus->ops->release_awake(bus->dev);
++}
++
+ static inline void brcmf_bus_remove(struct brcmf_bus *bus)
+ {
+ 	if (!bus->ops->remove) {
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+index c9389f859..43bc3a15b 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -249,6 +249,8 @@ struct brcmf_msgbuf {
+ 	struct brcmf_commonring **flowrings;
+ 	dma_addr_t *flowring_dma_handle;
+ 
++	bool rxbuf_refill;	/* buffer posts skipped while the device slept */
++
+ 	u16 max_flowrings;
+ 	u16 max_submissionrings;
+ 	u16 max_completionrings;
+@@ -557,23 +559,30 @@ static int brcmf_msgbuf_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+ 
+ 	brcmf_dbg(MSGBUF, "ifidx=%d, cmd=%d, len=%d\n", ifidx, cmd, len);
+ 	*fwerr = 0;
++	/* the device stays awake until the response is in */
++	err = brcmf_bus_hold_awake(drvr->bus_if, true);
++	if (err)
++		return err;
+ 	msgbuf->ctl_completed = false;
+ 	err = brcmf_msgbuf_tx_ioctl(drvr, ifidx, cmd, buf, len);
+ 	if (err)
+-		return err;
++		goto out;
+ 
+ 	timeout = brcmf_msgbuf_ioctl_resp_wait(msgbuf);
+ 	if (!timeout) {
+ 		bphy_err(drvr, "Timeout on response for query command\n");
+-		return -EIO;
++		err = -EIO;
++		goto out;
+ 	}
+ 
+ 	skb = brcmf_msgbuf_get_pktid(msgbuf->drvr->bus_if->dev,
+ 				     msgbuf->rx_pktids,
+ 				     msgbuf->ioctl_resp_pktid);
+ 	if (msgbuf->ioctl_resp_ret_len != 0) {
+-		if (!skb)
+-			return -EBADF;
++		if (!skb) {
++			err = -EBADF;
++			goto out;
++		}
+ 
+ 		memcpy(buf, skb->data, (len < msgbuf->ioctl_resp_ret_len) ?
+ 				       len : msgbuf->ioctl_resp_ret_len);
+@@ -581,7 +590,9 @@ static int brcmf_msgbuf_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+ 	brcmu_pkt_buf_free_skb(skb);
+ 
+ 	*fwerr = msgbuf->ioctl_resp_status;
+-	return 0;
++out:
++	brcmf_bus_release_awake(drvr->bus_if);
++	return err;
+ }
+ 
+ 
+@@ -688,12 +699,18 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
+ 				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+ 				BRCMF_H2D_TXFLOWRING_ITEMSIZE, dma_buf);
+ 
++	if (brcmf_bus_hold_awake(drvr->bus_if, true)) {
++		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
++		return BRCMF_FLOWRING_INVALID_ID;
++	}
++
+ 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+ 	brcmf_commonring_lock(commonring);
+ 	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
+ 	if (!ret_ptr) {
+ 		bphy_err(drvr, "Failed to reserve space in commonring\n");
+ 		brcmf_commonring_unlock(commonring);
++		brcmf_bus_release_awake(drvr->bus_if);
+ 		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
+ 		return BRCMF_FLOWRING_INVALID_ID;
+ 	}
+@@ -718,6 +735,7 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
+ 
+ 	err = brcmf_commonring_write_complete(commonring);
+ 	brcmf_commonring_unlock(commonring);
++	brcmf_bus_release_awake(drvr->bus_if);
+ 	if (err) {
+ 		bphy_err(drvr, "Failed to write commonring\n");
+ 		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
+@@ -855,10 +873,14 @@ static void brcmf_msgbuf_txflow_worker(struct work_struct *worker)
+ 	u32 flowid;
+ 
+ 	msgbuf = container_of(worker, struct brcmf_msgbuf, txflow_work);
++	/* on failure the flows stay marked for the next run */
++	if (brcmf_bus_hold_awake(msgbuf->drvr->bus_if, true))
++		return;
+ 	for_each_set_bit(flowid, msgbuf->flow_map, msgbuf->max_flowrings) {
+ 		clear_bit(flowid, msgbuf->flow_map);
+ 		brcmf_msgbuf_txflow(msgbuf, flowid);
+ 	}
++	brcmf_bus_release_awake(msgbuf->drvr->bus_if);
+ }
+ 
+ 
+@@ -1071,6 +1093,13 @@ brcmf_msgbuf_rxbuf_data_fill(struct brcmf_msgbuf *msgbuf)
+ 	u32 retcount;
+ 
+ 	fillbufs = msgbuf->max_rxbufpost - msgbuf->rxbufpost;
++	if (!fillbufs)
++		return;
++	/* runs in the interrupt thread too: never wait here */
++	if (brcmf_bus_hold_awake(msgbuf->drvr->bus_if, false)) {
++		msgbuf->rxbuf_refill = true;
++		return;
++	}
+ 
+ 	while (fillbufs) {
+ 		retcount = brcmf_msgbuf_rxbuf_data_post(msgbuf, fillbufs);
+@@ -1079,6 +1108,7 @@ brcmf_msgbuf_rxbuf_data_fill(struct brcmf_msgbuf *msgbuf)
+ 		msgbuf->rxbufpost += retcount;
+ 		fillbufs -= retcount;
+ 	}
++	brcmf_bus_release_awake(msgbuf->drvr->bus_if);
+ }
+ 
+ 
+@@ -1171,8 +1201,15 @@ static void brcmf_msgbuf_rxbuf_ioctlresp_post(struct brcmf_msgbuf *msgbuf)
+ 	u32 count;
+ 
+ 	count = msgbuf->max_ioctlrespbuf - msgbuf->cur_ioctlrespbuf;
++	if (!count)
++		return;
++	if (brcmf_bus_hold_awake(msgbuf->drvr->bus_if, false)) {
++		msgbuf->rxbuf_refill = true;
++		return;
++	}
+ 	count = brcmf_msgbuf_rxbuf_ctrl_post(msgbuf, false, count);
+ 	msgbuf->cur_ioctlrespbuf += count;
++	brcmf_bus_release_awake(msgbuf->drvr->bus_if);
+ }
+ 
+ 
+@@ -1181,8 +1218,15 @@ static void brcmf_msgbuf_rxbuf_event_post(struct brcmf_msgbuf *msgbuf)
+ 	u32 count;
+ 
+ 	count = msgbuf->max_eventbuf - msgbuf->cur_eventbuf;
++	if (!count)
++		return;
++	if (brcmf_bus_hold_awake(msgbuf->drvr->bus_if, false)) {
++		msgbuf->rxbuf_refill = true;
++		return;
++	}
+ 	count = brcmf_msgbuf_rxbuf_ctrl_post(msgbuf, true, count);
+ 	msgbuf->cur_eventbuf += count;
++	brcmf_bus_release_awake(msgbuf->drvr->bus_if);
+ }
+ 
+ 
+@@ -1473,6 +1517,14 @@ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
+ 	void *buf;
+ 	u32 flowid;
+ 	int qlen;
++	bool awake;
++
++	/*
++	 * A deep sleep request answered in this pass would let the buffer
++	 * posts after it reach a sleeping device: hold it awake until the
++	 * end, if it is awake now.
++	 */
++	awake = !brcmf_bus_hold_awake(bus_if, false);
+ 
+ 	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_RX_COMPLETE];
+ 	brcmf_msgbuf_process_rx(msgbuf, buf);
+@@ -1481,6 +1533,14 @@ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
+ 	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_CONTROL_COMPLETE];
+ 	brcmf_msgbuf_process_rx(msgbuf, buf);
+ 
++	/* the device may have woken up in this pass (DS exit) */
++	if (msgbuf->rxbuf_refill) {
++		msgbuf->rxbuf_refill = false;
++		brcmf_msgbuf_rxbuf_data_fill(msgbuf);
++		brcmf_msgbuf_rxbuf_ioctlresp_post(msgbuf);
++		brcmf_msgbuf_rxbuf_event_post(msgbuf);
++	}
++
+ 	for_each_set_bit(flowid, msgbuf->txstatus_done_map,
+ 			 msgbuf->max_flowrings) {
+ 		clear_bit(flowid, msgbuf->txstatus_done_map);
+@@ -1492,6 +1552,9 @@ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
+ 			brcmf_msgbuf_schedule_txdata(msgbuf, flowid, true);
+ 	}
+ 
++	if (awake)
++		brcmf_bus_release_awake(bus_if);
++
+ 	return 0;
+ }
+ 
+@@ -1530,12 +1593,18 @@ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
+ 		return;
+ 	}
+ 
++	if (brcmf_bus_hold_awake(drvr->bus_if, true)) {
++		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
++		return;
++	}
++
+ 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+ 	brcmf_commonring_lock(commonring);
+ 	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
+ 	if (!ret_ptr) {
+ 		bphy_err(drvr, "FW unaware, flowring will be removed !!\n");
+ 		brcmf_commonring_unlock(commonring);
++		brcmf_bus_release_awake(drvr->bus_if);
+ 		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
+ 		return;
+ 	}
+@@ -1557,6 +1626,7 @@ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
+ 
+ 	err = brcmf_commonring_write_complete(commonring);
+ 	brcmf_commonring_unlock(commonring);
++	brcmf_bus_release_awake(drvr->bus_if);
+ 	if (err) {
+ 		bphy_err(drvr, "Failed to submit RING_DELETE, flowring will be removed\n");
+ 		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index 0afb0bd72..c01f0cc76 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -49,6 +49,13 @@ enum brcmf_pcie_state {
+ 	BRCMFMAC_PCIE_STATE_UP
+ };
+ 
++/* In-band deep sleep, from the host's side */
++enum brcmf_pcie_ds_state {
++	BRCMF_PCIE_DS_AWAKE,
++	BRCMF_PCIE_DS_SLEEPING,	/* request acknowledged */
++	BRCMF_PCIE_DS_WAKING,	/* device wake request sent */
++};
++
+ BRCMF_FW_DEF(43602, "brcmfmac43602-pcie");
+ BRCMF_FW_DEF(4350, "brcmfmac4350-pcie");
+ BRCMF_FW_DEF(4350C, "brcmfmac4350c2-pcie");
+@@ -274,8 +281,11 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
+ #define BRCMF_H2D_HOST_DS_ACK			0x00000002
+ #define BRCMF_H2D_HOST_D0_INFORM_IN_USE		0x00000008
+ #define BRCMF_H2D_HOST_D0_INFORM		0x00000010
++#define BRCMF_H2D_HOST_DS_ACTIVE		0x00000020
++#define BRCMF_H2D_HOST_DS_DEVICE_WAKE		0x00000040
+ 
+ #define BRCMF_PCIE_MBDATA_TIMEOUT		msecs_to_jiffies(2000)
++#define BRCMF_PCIE_DS_EXIT_TIMEOUT		msecs_to_jiffies(500)
+ 
+ #define BRCMF_PCIE_CFGREG_STATUS_CMD		0x4
+ #define BRCMF_PCIE_CFGREG_PM_CSR		0x4C
+@@ -356,6 +366,20 @@ struct brcmf_pciedev_info {
+ 	wait_queue_head_t mbdata_resp_wait;
+ 	bool mbdata_completed;
+ 	bool inband_ds;
++	/* in-band deep sleep, under ds_lock */
++	spinlock_t ds_lock;
++	enum brcmf_pcie_ds_state ds_state;
++	unsigned int ds_users;		/* holders keeping the device awake */
++	bool ds_req_pending;		/* request waiting for the last holder */
++	wait_queue_head_t ds_wait;
++	u32 ds_entries;
++	u32 ds_exits;
++	u32 ds_host_wakes;
++	u32 ds_wake_fails;
++	u32 ds_wake_us_max;
++	u64 ds_wake_us_sum;
++	u64 ds_asleep_ns;
++	ktime_t ds_since;		/* entered the current state */
+ 	bool irq_allocated;
+ 	bool wowl_enabled;
+ 	u8 dma_idx_sz;
+@@ -813,24 +837,160 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
+ }
+ 
+ 
++/*
++ * In-band deep sleep (Apple's BCM4357 firmware). Once the host acknowledges
++ * the device's request, the device may be sent nothing but a device wake
++ * request until it reports its exit: anything else, and a NAK, makes it
++ * trap. Every ring post is therefore bracketed by hold_awake/release_awake;
++ * a request that arrives while someone holds the device is answered by the
++ * last one to let go, as Apple's driver does when it releases its hold.
++ * The acknowledgement and the wake request go out under ds_lock, so they
++ * keep their order on the control ring.
++ */
++static void brcmf_pcie_ds_set_state(struct brcmf_pciedev_info *devinfo,
++				    enum brcmf_pcie_ds_state state)
++{
++	ktime_t now = ktime_get();
++
++	if (devinfo->ds_state != BRCMF_PCIE_DS_AWAKE)
++		devinfo->ds_asleep_ns += ktime_to_ns(ktime_sub(now,
++							   devinfo->ds_since));
++	devinfo->ds_state = state;
++	devinfo->ds_since = now;
++}
++
++/* with ds_lock held, the device awake and nobody holding it */
++static void brcmf_pcie_ds_ack(struct brcmf_pciedev_info *devinfo)
++{
++	devinfo->ds_req_pending = false;
++	if (brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_DS_ACK))
++		return;
++	brcmf_pcie_ds_set_state(devinfo, BRCMF_PCIE_DS_SLEEPING);
++	devinfo->ds_entries++;
++}
++
++static int brcmf_pcie_hold_awake(struct brcmf_pciedev_info *devinfo,
++				 bool wait)
++{
++	bool retried = false;
++	unsigned long flags;
++	long left;
++
++	if (!devinfo->inband_ds)
++		return 0;
++
++	spin_lock_irqsave(&devinfo->ds_lock, flags);
++	for (;;) {
++		if (devinfo->ds_state == BRCMF_PCIE_DS_AWAKE) {
++			devinfo->ds_users++;
++			spin_unlock_irqrestore(&devinfo->ds_lock, flags);
++			return 0;
++		}
++		if (!wait)
++			break;
++		if (devinfo->ds_state == BRCMF_PCIE_DS_SLEEPING) {
++			brcmf_pcie_ds_set_state(devinfo, BRCMF_PCIE_DS_WAKING);
++			devinfo->ds_host_wakes++;
++			if (brcmf_pcie_send_mb_data(devinfo,
++						    BRCMF_H2D_HOST_DS_DEVICE_WAKE)) {
++				brcmf_pcie_ds_set_state(devinfo,
++							BRCMF_PCIE_DS_SLEEPING);
++				break;
++			}
++		}
++		spin_unlock_irqrestore(&devinfo->ds_lock, flags);
++		left = wait_event_timeout(devinfo->ds_wait,
++				READ_ONCE(devinfo->ds_state) !=
++				BRCMF_PCIE_DS_WAKING,
++				BRCMF_PCIE_DS_EXIT_TIMEOUT);
++		spin_lock_irqsave(&devinfo->ds_lock, flags);
++		if (!left && devinfo->ds_state == BRCMF_PCIE_DS_WAKING) {
++			if (retried)
++				break;
++			/* as Apple's driver: ring the doorbell once more */
++			retried = true;
++			brcmf_err(dev_get_drvdata(&devinfo->pdev->dev),
++				  "no deep sleep exit, ringing again\n");
++			brcmf_pcie_write_reg32(devinfo,
++					       devinfo->reginfo->h2d_mailbox_0,
++					       1);
++		}
++	}
++	if (wait) {
++		devinfo->ds_wake_fails++;
++		brcmf_err(dev_get_drvdata(&devinfo->pdev->dev),
++			  "device does not leave deep sleep\n");
++	}
++	spin_unlock_irqrestore(&devinfo->ds_lock, flags);
++	return wait ? -EIO : -EAGAIN;
++}
++
++static void brcmf_pcie_release_awake(struct brcmf_pciedev_info *devinfo)
++{
++	unsigned long flags;
++
++	if (!devinfo->inband_ds)
++		return;
++
++	spin_lock_irqsave(&devinfo->ds_lock, flags);
++	if (!WARN_ON(!devinfo->ds_users))
++		devinfo->ds_users--;
++	if (!devinfo->ds_users && devinfo->ds_req_pending &&
++	    devinfo->ds_state == BRCMF_PCIE_DS_AWAKE)
++		brcmf_pcie_ds_ack(devinfo);
++	spin_unlock_irqrestore(&devinfo->ds_lock, flags);
++}
++
++static void brcmf_pcie_ds_mb_data(struct brcmf_pciedev_info *devinfo,
++				  u32 dtoh_mb_data)
++{
++	unsigned long flags;
++	u32 us;
++
++	spin_lock_irqsave(&devinfo->ds_lock, flags);
++	if (dtoh_mb_data & BRCMF_D2H_DEV_DS_EXIT_NOTE) {
++		if (devinfo->ds_state == BRCMF_PCIE_DS_WAKING) {
++			us = ktime_us_delta(ktime_get(), devinfo->ds_since);
++			devinfo->ds_wake_us_sum += us;
++			devinfo->ds_wake_us_max = max(devinfo->ds_wake_us_max,
++						      us);
++		}
++		if (devinfo->ds_state != BRCMF_PCIE_DS_AWAKE) {
++			brcmf_pcie_ds_set_state(devinfo, BRCMF_PCIE_DS_AWAKE);
++			devinfo->ds_exits++;
++		}
++		/*
++		 * Confirm the exit, as Apple's driver does: without it the
++		 * firmware never asks for deep sleep again.
++		 */
++		brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_DS_ACTIVE);
++		wake_up_all(&devinfo->ds_wait);
++	}
++	if (dtoh_mb_data & BRCMF_D2H_DEV_DS_ENTER_REQ) {
++		if (devinfo->ds_state == BRCMF_PCIE_DS_AWAKE &&
++		    !devinfo->ds_users)
++			brcmf_pcie_ds_ack(devinfo);
++		else
++			devinfo->ds_req_pending = true;
++	}
++	spin_unlock_irqrestore(&devinfo->ds_lock, flags);
++}
++
+ static void brcmf_pcie_process_mb_data(struct brcmf_pciedev_info *devinfo,
+ 				       u32 dtoh_mb_data)
+ {
+ 	brcmf_dbg(PCIE, "D2H_MB_DATA: 0x%04x\n", dtoh_mb_data);
+-	if (dtoh_mb_data & BRCMF_D2H_DEV_DS_ENTER_REQ)  {
+-		brcmf_dbg(PCIE, "D2H_MB_DATA: DEEP SLEEP REQ\n");
+-		/*
+-		 * In band, an acknowledged device may only be sent a device
+-		 * wake request before anything else, so keep it awake by not
+-		 * answering (a NAK makes it trap).
+-		 */
+-		if (!devinfo->inband_ds) {
++	if (devinfo->inband_ds) {
++		brcmf_pcie_ds_mb_data(devinfo, dtoh_mb_data);
++	} else {
++		if (dtoh_mb_data & BRCMF_D2H_DEV_DS_ENTER_REQ)  {
++			brcmf_dbg(PCIE, "D2H_MB_DATA: DEEP SLEEP REQ\n");
+ 			brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_DS_ACK);
+ 			brcmf_dbg(PCIE, "D2H_MB_DATA: sent DEEP SLEEP ACK\n");
+ 		}
++		if (dtoh_mb_data & BRCMF_D2H_DEV_DS_EXIT_NOTE)
++			brcmf_dbg(PCIE, "D2H_MB_DATA: DEEP SLEEP EXIT\n");
+ 	}
+-	if (dtoh_mb_data & BRCMF_D2H_DEV_DS_EXIT_NOTE)
+-		brcmf_dbg(PCIE, "D2H_MB_DATA: DEEP SLEEP EXIT\n");
+ 	if (dtoh_mb_data & (BRCMF_D2H_DEV_D3_ACK |
+ 			    BRCMF_D2H_DEV_HOST_SLEEP_EXIT_ACK)) {
+ 		brcmf_dbg(PCIE, "D2H_MB_DATA: %s ACK\n",
+@@ -1093,6 +1253,11 @@ static int brcmf_pcie_ring_mb_ring_bell(void *ctx)
+ 	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
+ 		return -EIO;
+ 
++	/* anything but the device wake request makes a sleeping device trap */
++	WARN_ONCE(devinfo->inband_ds &&
++		  READ_ONCE(devinfo->ds_state) == BRCMF_PCIE_DS_SLEEPING,
++		  "brcmfmac: ring posted while the device is in deep sleep\n");
++
+ 	brcmf_dbg(PCIE, "RING !\n");
+ 	/* Any arbitrary value will do, lets use 1 */
+ 	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->h2d_mailbox_0, 1);
+@@ -1620,6 +1785,71 @@ static void brcmf_pcie_rx_mb_data(struct device *dev, u32 mb_data)
+ 	brcmf_pcie_process_mb_data(bus_if->bus_priv.pcie->devinfo, mb_data);
+ }
+ 
++static const char * const brcmf_pcie_ds_names[] = {
++	[BRCMF_PCIE_DS_AWAKE] = "awake",
++	[BRCMF_PCIE_DS_SLEEPING] = "sleeping",
++	[BRCMF_PCIE_DS_WAKING] = "waking",
++};
++
++/* in-band deep sleep state and counters */
++static ssize_t deep_sleep_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
++	struct brcmf_pciedev_info *devinfo;
++	enum brcmf_pcie_ds_state state;
++	u32 entries, exits, wakes, fails, us_max;
++	unsigned int users;
++	unsigned long flags;
++	u64 asleep, us_sum;
++	bool pending;
++
++	if (!bus_if || !bus_if->bus_priv.pcie)
++		return -ENODEV;
++	devinfo = bus_if->bus_priv.pcie->devinfo;
++
++	spin_lock_irqsave(&devinfo->ds_lock, flags);
++	state = devinfo->ds_state;
++	users = devinfo->ds_users;
++	pending = devinfo->ds_req_pending;
++	entries = devinfo->ds_entries;
++	exits = devinfo->ds_exits;
++	wakes = devinfo->ds_host_wakes;
++	fails = devinfo->ds_wake_fails;
++	us_max = devinfo->ds_wake_us_max;
++	us_sum = devinfo->ds_wake_us_sum;
++	asleep = devinfo->ds_asleep_ns;
++	if (state != BRCMF_PCIE_DS_AWAKE)
++		asleep += ktime_to_ns(ktime_sub(ktime_get(),
++						devinfo->ds_since));
++	spin_unlock_irqrestore(&devinfo->ds_lock, flags);
++
++	return sysfs_emit(buf,
++			  "state %s\nholders %u\nrequest_pending %d\n"
++			  "entries %u\nexits %u\nhost_wakes %u\n"
++			  "wake_fails %u\nwake_us_avg %llu\nwake_us_max %u\n"
++			  "asleep_ms %llu\n",
++			  brcmf_pcie_ds_names[state], users, pending, entries,
++			  exits, wakes, fails,
++			  wakes ? div_u64(us_sum, wakes) : 0, us_max,
++			  div_u64(asleep, NSEC_PER_MSEC));
++}
++static DEVICE_ATTR_RO(deep_sleep);
++
++static int brcmf_pcie_bus_hold_awake(struct device *dev, bool wait)
++{
++	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
++
++	return brcmf_pcie_hold_awake(bus_if->bus_priv.pcie->devinfo, wait);
++}
++
++static void brcmf_pcie_bus_release_awake(struct device *dev)
++{
++	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
++
++	brcmf_pcie_release_awake(bus_if->bus_priv.pcie->devinfo);
++}
++
+ static const struct brcmf_bus_ops brcmf_pcie_bus_ops = {
+ 	.preinit = brcmf_pcie_preinit,
+ 	.txdata = brcmf_pcie_tx,
+@@ -1633,6 +1863,8 @@ static const struct brcmf_bus_ops brcmf_pcie_bus_ops = {
+ 	.reset = brcmf_pcie_reset,
+ 	.debugfs_create = brcmf_pcie_debugfs_create,
+ 	.rx_mb_data = brcmf_pcie_rx_mb_data,
++	.hold_awake = brcmf_pcie_bus_hold_awake,
++	.release_awake = brcmf_pcie_bus_release_awake,
+ };
+ 
+ 
+@@ -1720,6 +1952,10 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
+ 			host_cap |= BRCMF_HOSTCAP_H2D_ENABLE_HOSTRDY;
+ 		addr = sharedram_addr + BRCMF_SHARED_HOST_CAP_OFFSET;
+ 		brcmf_pcie_write_tcm32(devinfo, addr, host_cap);
++		devinfo->ds_state = BRCMF_PCIE_DS_AWAKE;
++		devinfo->ds_since = ktime_get();
++		devinfo->ds_users = 0;
++		devinfo->ds_req_pending = false;
+ 		devinfo->inband_ds = true;
+ 		brcmf_dbg(PCIE, "in-band deep sleep, host capabilities 0x%x\n",
+ 			  host_cap);
+@@ -2311,6 +2547,10 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
+ 	if (ret)
+ 		goto fail;
+ 
++	if (devinfo->inband_ds &&
++	    device_create_file(&devinfo->pdev->dev, &dev_attr_deep_sleep))
++		brcmf_err(bus, "no deep_sleep attribute\n");
++
+ 	brcmf_pcie_bus_console_read(devinfo, false);
+ 
+ 	brcmf_pcie_fwcon_timer(devinfo, true);
+@@ -2553,6 +2793,8 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 		return ret;
+ 
+ 	devinfo->pdev = pdev;
++	spin_lock_init(&devinfo->ds_lock);
++	init_waitqueue_head(&devinfo->ds_wait);
+ 	pcie_bus_dev = NULL;
+ 	devinfo->ci = brcmf_chip_attach(devinfo, pdev->device,
+ 					&brcmf_pcie_buscore_ops);
+@@ -2680,6 +2922,7 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ 		return;
+ 
+ 	devinfo = bus->bus_priv.pcie->devinfo;
++	device_remove_file(&pdev->dev, &dev_attr_deep_sleep);
+ 	brcmf_pcie_bus_console_read(devinfo, false);
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
+ 
+@@ -2734,6 +2977,12 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
+ 	brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
+ 
++	/* out of deep sleep first: D3_INFORM is not a device wake request */
++	if (brcmf_pcie_hold_awake(devinfo, true)) {
++		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
++		return -EIO;
++	}
++
+ 	devinfo->mbdata_completed = false;
+ 	brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D3_INFORM);
+ 
+@@ -2741,10 +2990,21 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 			   BRCMF_PCIE_MBDATA_TIMEOUT);
+ 	if (!devinfo->mbdata_completed) {
+ 		brcmf_err(bus, "Timeout on response for entering D3 substate\n");
++		brcmf_pcie_release_awake(devinfo);
+ 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
+ 		return -EIO;
+ 	}
+ 
++	if (devinfo->inband_ds) {
++		unsigned long flags;
++
++		/* in D3 now: no deep sleep answer until D0 */
++		spin_lock_irqsave(&devinfo->ds_lock, flags);
++		devinfo->ds_users--;
++		devinfo->ds_req_pending = false;
++		spin_unlock_irqrestore(&devinfo->ds_lock, flags);
++	}
++
+ 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+ 
+ 	return 0;
+@@ -2757,8 +3017,14 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+  */
+ static int brcmf_pcie_inband_d0_inform(struct brcmf_pciedev_info *devinfo)
+ {
++	unsigned long flags;
+ 	int err;
+ 
++	spin_lock_irqsave(&devinfo->ds_lock, flags);
++	brcmf_pcie_ds_set_state(devinfo, BRCMF_PCIE_DS_AWAKE);
++	devinfo->ds_req_pending = false;
++	spin_unlock_irqrestore(&devinfo->ds_lock, flags);
++
+ 	devinfo->mbdata_completed = false;
+ 	devinfo->state = BRCMFMAC_PCIE_STATE_UP;
+ 	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+-- 
+2.54.0 (Apple Git-157)
+

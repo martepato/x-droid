@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 18:23:44 +0100
+Subject: [PATCH] snowcastle: status bar items where the shade has them (D221)
+
+On the phone the D221 overlays gave a 90 px status bar, the housing's
+depth: SystemUI takes the larger of status_bar_height_default and the
+cutout, so the 132 px status_bar_height_portrait did not apply. The
+items were centred at 43 px, while the notification shade's header and
+the lock screen's status bar put them at 64 px, so they jumped down when
+the shade opened, and they sat high in the ears.
+
+status_bar_padding_top 38 px centres them at 64 px, as in the shade.
+status_bar_height_portrait now says 90 px, what the bar is, and
+status_bar_height_landscape keeps the default (it referred to the
+portrait value, so the 132 px reached apps reading the landscape one).
+The lock screen's status bar took its height from status_bar_height;
+status_bar_header_height_keyguard 132 px keeps its items at 64 px.
+---
+ .../res/values/dimens.xml                             |  9 ++++++---
+ .../res/values/dimens.xml                             | 11 +++++++++--
+ 2 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/dimens.xml b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/dimens.xml
+index 5e76a03..1874c33 100644
+--- a/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/dimens.xml
++++ b/overlays/rro_overlays/SnowcastleD221FrameworkOverlay/res/values/dimens.xml
+@@ -4,9 +4,12 @@
+     SPDX-License-Identifier: Apache-2.0
+ -->
+ <resources>
+-    <!-- iOS's status bar on the iPhone X: 44 points (132 px), so its items
+-         are centred beside the housing and content starts clear of it. -->
+-    <dimen name="status_bar_height_portrait">132px</dimen>
++    <!-- SystemUI makes the status bar as tall as the housing (90 px,
++         SystemBarUtils: the larger of status_bar_height_default and the
++         cutout); the older resources apps read say the same, and landscape
++         (the housing at the side) keeps the default. -->
++    <dimen name="status_bar_height_portrait">90px</dimen>
++    <dimen name="status_bar_height_landscape">28dp</dimen>
+     <!-- The panel's corners: 39 points (117 px). -->
+     <dimen name="rounded_corner_radius">117px</dimen>
+     <dimen name="rounded_corner_radius_top">117px</dimen>
+diff --git a/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/res/values/dimens.xml b/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/res/values/dimens.xml
+index 62cee08..28c10cc 100644
+--- a/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/res/values/dimens.xml
++++ b/overlays/rro_overlays/SnowcastleD221SystemUIOverlay/res/values/dimens.xml
+@@ -5,8 +5,15 @@
+ -->
+ <resources>
+     <!-- Status bar items clear of the 117 px corners: at the items' height
+-         (centred at 66 px in the 132 px bar) the corner's curve reaches
+-         about 25 px in; 50 px puts the clock about where iOS has it, in the
++         (centred at 64 px) the corner's curve reaches about 25 px in; 50 px puts the clock about where iOS has it, in the
+          ear left of the housing (x 0-232). -->
+     <dimen name="rounded_corner_content_padding">50px</dimen>
++    <!-- The status bar's items 38 px down in its 90 px: centred at 64 px,
++         where the notification shade's header has them, so they do not
++         jump when the shade opens (and sit lower in the ears, as on iOS). -->
++    <dimen name="status_bar_padding_top">38px</dimen>
++    <!-- The lock screen's status bar is its own view, as tall as this
++         (it referred to the framework's status_bar_height): 132 px keeps
++         its items at 64 px too. -->
++    <dimen name="status_bar_header_height_keyguard">132px</dimen>
+ </resources>

@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:13:10 +0100
+Subject: [PATCH] soc: apple: x-droid: display probe v2: all five interrupts, a
+ first page flip
+
+The first run showed the A11 display pipe's frame boundary: status bits
+10, 20 and 21 of disp0 + 0x45818 each come back 60 times a second. With
+bit 20 enabled alone in 0x4581c, AIC 220 delivered no interrupt at all.
+
+The probe now takes all five of disp0's interrupts (the ADT's order:
+AIC 220, 226, 217, 218, 219; the disp0 node gets them) and counts each
+for a second with iOS's bits ORed into 0x4581c, then with 0x4581c
+cleared (in case it masks rather than enables); each line has a storm
+guard. With xdroid_disp_probe.flip=1 it also tries a first page flip:
+a copy of the scanout with a green band across the middle, the layer
+base (0x50020) switched to it at the frame boundary for three seconds,
+then back the same way.
+
+Test code for x-droid's display bring-up, not for upstream.
+---
+ arch/arm64/boot/dts/apple/t8015.dtsi  |  13 +-
+ drivers/soc/apple/xdroid-disp-probe.c | 196 +++++++++++++++++++++-----
+ 2 files changed, 169 insertions(+), 40 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/apple/t8015.dtsi b/arch/arm64/boot/dts/apple/t8015.dtsi
+index d3f7d82ec..98a77f0c0 100644
+--- a/arch/arm64/boot/dts/apple/t8015.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015.dtsi
+@@ -492,15 +492,20 @@ gfx_kf: gfx-kf@204d20000 {
+ 		 * off. Idle unless booted with powervr.apple_enable=1.
+ 		 */
+ 		/*
+-		 * x-droid: the display pipe (ADT disp0, interrupt 0 = AIC 220),
+-		 * for its vblank probe (drivers/soc/apple/xdroid-disp-probe.c).
+-		 * Idle unless booted with xdroid_disp_probe.enable=1.
++		 * x-droid: the display pipe (ADT disp0; its interrupts in the
++		 * ADT's order), for its vblank probe
++		 * (drivers/soc/apple/xdroid-disp-probe.c). Idle unless booted
++		 * with xdroid_disp_probe.enable=1.
+ 		 */
+ 		disp0_probe: display-pipe@218000000 {
+ 			compatible = "x-droid,t8015-disp0-probe";
+ 			reg = <0x2 0x18000000 0x0 0x2a6000>;
+ 			interrupt-parent = <&aic>;
+-			interrupts = <AIC_IRQ 220 IRQ_TYPE_LEVEL_HIGH>;
++			interrupts = <AIC_IRQ 220 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 226 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 217 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 218 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 219 IRQ_TYPE_LEVEL_HIGH>;
+ 		};
+ 
+ 		gpu: gpu@204000000 {
+diff --git a/drivers/soc/apple/xdroid-disp-probe.c b/drivers/soc/apple/xdroid-disp-probe.c
+index 6b5cb252f..edd1b4243 100644
+--- a/drivers/soc/apple/xdroid-disp-probe.c
++++ b/drivers/soc/apple/xdroid-disp-probe.c
+@@ -14,18 +14,28 @@
+  *
+  *  1. logs status and enable;
+  *  2. acknowledges the status, polls it every 0.5 ms for a second and counts
+- *     how often each bit comes back (the mask does not matter for the status);
+- *  3. enables bit 20 alone, takes the interrupt for a second (acknowledging
+- *     in the handler) and counts, then restores iBoot's mask. More than 2000
+- *     interrupts restore the mask at once (a storm guard).
++ *     how often each bit comes back (the mask does not matter for the status).
++ *     First run (2026-11-22): bits 10, 20 and 21 come back 60 times a second;
++ *  3. takes all five of disp0's interrupts (the ADT's order: AIC 220, 226,
++ *     217, 218, 219) and counts each for a second with iOS's full mask ORed
++ *     into 0x4581c, then for a second with 0x4581c cleared (in case it masks
++ *     rather than enables), then restores iBoot's mask. With bit 20 enabled
++ *     alone, AIC 220 delivered nothing on the first run. A line that fires
++ *     more than 2000 times is disabled (a storm guard);
++ *  4. with xdroid_disp_probe.flip=1, the first page flip: copies the scanout
++ *     into a new buffer with a green band across the middle, waits for the
++ *     frame boundary (bit 20), writes the new buffer's bus address (physical
++ *     address - 0x800000000, the scanout's convention) into the layer base
++ *     0x50020, keeps it three seconds and flips back the same way. Whether
++ *     the band shows says whether a base write takes effect by itself.
+  *
+- * A bit that comes back 60 times a second is the frame boundary. It changes
+- * nothing else: no timing, no layer, no link. Everything is logged with the
+- * prefix "disp0".
++ * Everything is logged with the prefix "disp0".
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
++#include <linux/iopoll.h>
+ #include <linux/io.h>
+ #include <linux/jiffies.h>
+ #include <linux/ktime.h>
+@@ -35,34 +45,141 @@
+ 
+ #define DISP_IRQ_STATUS		0x45818		/* write 1 to clear, except bit 0 */
+ #define DISP_IRQ_ENABLE		0x4581c
+-#define DISP_VBI_CANDIDATE	BIT(20)
++#define DISP_IRQ_IOS_MASK	0xc0180c08	/* bits iOS ORs into the enable */
++#define DISP_VBI		BIT(20)		/* frame boundary: 60/s */
+ #define DISP_STORM		2000
++#define DISP_NIRQ		5
++
++/* the layer (GenPipe 0) */
++#define DISP_LAYER_BASE		0x50020		/* bus address = PA - DRAM base */
++#define DISP_LAYER_STRIDE	0x50028
++#define DISP_LAYER_SIZE		0x50038		/* width << 16 | height */
++#define DISP_DRAM_BASE		0x800000000ULL
+ 
+ static bool enable;
+ module_param(enable, bool, 0444);
+ MODULE_PARM_DESC(enable, "probe the A11 display pipe's interrupt status at boot");
+ 
++static bool flip;
++module_param(flip, bool, 0444);
++MODULE_PARM_DESC(flip, "also try a first page flip (a green band for three seconds)");
++
++struct disp_probe;
++
++struct disp_line {
++	struct disp_probe *d;
++	int irq;
++	unsigned int index;
++	atomic_t count;
++	u32 bits_seen;
++};
++
+ struct disp_probe {
+ 	struct device *dev;
+ 	void __iomem *regs;
+ 	u32 enable0;		/* iBoot's mask, restored */
+-	atomic_t irqs, vbi;
+-	u32 bits_seen;
++	struct disp_line line[DISP_NIRQ];
+ };
+ 
+ static irqreturn_t disp_probe_irq(int irq, void *data)
+ {
+-	struct disp_probe *d = data;
++	struct disp_line *l = data;
++	struct disp_probe *d = l->d;
+ 	u32 st = readl(d->regs + DISP_IRQ_STATUS) & ~1u;
+ 
+ 	if (st)
+ 		writel(st, d->regs + DISP_IRQ_STATUS);
+-	d->bits_seen |= st;
+-	if (st & DISP_VBI_CANDIDATE)
+-		atomic_inc(&d->vbi);
+-	if (atomic_inc_return(&d->irqs) == DISP_STORM)
+-		writel(d->enable0, d->regs + DISP_IRQ_ENABLE);
+-	return st ? IRQ_HANDLED : IRQ_NONE;
++	l->bits_seen |= st;
++	if (atomic_inc_return(&l->count) == DISP_STORM)
++		disable_irq_nosync(irq);
++	return IRQ_HANDLED;
++}
++
++/* Count each line's interrupts for a second with the enable register at val. */
++static void disp_probe_irq_phase(struct disp_probe *d, const char *what, u32 val)
++{
++	char line[200];
++	int n = 0, i;
++
++	for (i = 0; i < DISP_NIRQ; i++) {
++		atomic_set(&d->line[i].count, 0);
++		d->line[i].bits_seen = 0;
++	}
++	writel(readl(d->regs + DISP_IRQ_STATUS) & ~1u, d->regs + DISP_IRQ_STATUS);
++	writel(val, d->regs + DISP_IRQ_ENABLE);
++	msleep(1000);
++	writel(d->enable0, d->regs + DISP_IRQ_ENABLE);
++	for (i = 0; i < DISP_NIRQ; i++)
++		if (d->line[i].irq > 0)
++			n += scnprintf(line + n, sizeof(line) - n, " [%u] %d (bits %#x)", i,
++				       atomic_read(&d->line[i].count), d->line[i].bits_seen);
++	dev_info(d->dev, "disp0: interrupts in a second, enable %#x (%s):%s\n", val, what, line);
++}
++
++/* Acknowledge the frame-boundary bit, then wait for it to come back. */
++static int disp_probe_wait_vbi(struct disp_probe *d)
++{
++	u32 st;
++
++	writel(DISP_VBI, d->regs + DISP_IRQ_STATUS);
++	return readl_poll_timeout(d->regs + DISP_IRQ_STATUS, st, st & DISP_VBI, 100, 100000);
++}
++
++/* The first page flip: a copy of the scanout with a green band, three seconds. */
++static void disp_probe_flip(struct disp_probe *d)
++{
++	u32 base0 = readl(d->regs + DISP_LAYER_BASE), stride = readl(d->regs + DISP_LAYER_STRIDE);
++	u64 pa0 = DISP_DRAM_BASE + base0, size;
++	u32 rows = readl(d->regs + DISP_LAYER_SIZE) & 0xffff, after_flip, after_back, x, y;
++	dma_addr_t pa;
++	void *buf, *old;
++	int err;
++
++	if (!rows || rows > 4096 || stride < 64 || stride > 16384) {
++		dev_err(d->dev, "disp0: flip: unexpected layer size %u rows, stride %u\n", rows, stride);
++		return;
++	}
++	size = ALIGN((u64)stride * rows, SZ_16K);
++	if (dma_set_mask_and_coherent(d->dev, DMA_BIT_MASK(36)))
++		return;
++	buf = dma_alloc_coherent(d->dev, size, &pa, GFP_KERNEL);
++	if (!buf) {
++		dev_err(d->dev, "disp0: flip: no buffer\n");
++		return;
++	}
++	if (pa < DISP_DRAM_BASE || pa - DISP_DRAM_BASE + size > SZ_4G) {
++		dev_err(d->dev, "disp0: flip: buffer %pad outside the 32-bit bus window\n", &pa);
++		goto out_free;
++	}
++	old = memremap(pa0, size, MEMREMAP_WC);
++	if (!old)
++		goto out_free;
++	memcpy(buf, old, size);
++	memunmap(old);
++	for (y = rows / 2 - 100; y < rows / 2 + 100; y++)		/* green, x2r10g10b10 */
++		for (x = 0; x < stride / 4; x++)
++			((u32 *)buf)[y * (stride / 4) + x] = 0xc00ffc00;
++	wmb();
++
++	err = disp_probe_wait_vbi(d);
++	writel((u32)(pa - DISP_DRAM_BASE), d->regs + DISP_LAYER_BASE);
++	if (!err)
++		err = disp_probe_wait_vbi(d);
++	after_flip = readl(d->regs + DISP_LAYER_BASE);
++	dev_info(d->dev, "disp0: flip: layer base %#x -> %#x (buffer %pad), reads %#x after the next frame%s\n",
++		 base0, (u32)(pa - DISP_DRAM_BASE), &pa, after_flip, err ? " (no frame boundary seen)" : "");
++	msleep(3000);
++	err = disp_probe_wait_vbi(d);
++	writel(base0, d->regs + DISP_LAYER_BASE);
++	if (!err)
++		err = disp_probe_wait_vbi(d);
++	after_back = readl(d->regs + DISP_LAYER_BASE);
++	dev_info(d->dev, "disp0: flip back: layer base reads %#x\n", after_back);
++	msleep(100);
++	if (after_back != base0)
++		return;		/* the pipe may still scan the buffer out: keep it */
++out_free:
++	dma_free_coherent(d->dev, size, buf, pa);
+ }
+ 
+ /* Poll the status for a second, acknowledging, and count each bit's returns. */
+@@ -99,7 +216,7 @@ static int disp_probe_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct disp_probe *d;
+-	int irq, err;
++	int err, i;
+ 
+ 	if (!enable) {
+ 		dev_info(dev, "disp0: probe not run (boot with xdroid_disp_probe.enable=1)\n");
+@@ -109,8 +226,6 @@ static int disp_probe_probe(struct platform_device *pdev)
+ 	if (!d)
+ 		return -ENOMEM;
+ 	d->dev = dev;
+-	atomic_set(&d->irqs, 0);
+-	atomic_set(&d->vbi, 0);
+ 	/* Mapped without claiming it: a display driver may own the window later. */
+ 	{
+ 		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+@@ -121,27 +236,36 @@ static int disp_probe_probe(struct platform_device *pdev)
+ 		if (!d->regs)
+ 			return -ENOMEM;
+ 	}
+-	irq = platform_get_irq(pdev, 0);
+-	if (irq < 0)
+-		return irq;
+-
+ 	d->enable0 = readl(d->regs + DISP_IRQ_ENABLE);
+ 	dev_info(dev, "disp0: status %#x, enable %#x (layer base %#x, stride %u)\n",
+-		 readl(d->regs + DISP_IRQ_STATUS), d->enable0, readl(d->regs + 0x50020),
+-		 readl(d->regs + 0x50028));
++		 readl(d->regs + DISP_IRQ_STATUS), d->enable0, readl(d->regs + DISP_LAYER_BASE),
++		 readl(d->regs + DISP_LAYER_STRIDE));
+ 
+ 	disp_probe_poll(d);
+ 
+-	err = devm_request_irq(dev, irq, disp_probe_irq, 0, "xdroid-disp-probe", d);
+-	if (err)
+-		return dev_err_probe(dev, err, "disp0: no interrupt\n");
+-	writel(d->enable0 | DISP_VBI_CANDIDATE, d->regs + DISP_IRQ_ENABLE);
+-	msleep(1000);
+-	writel(d->enable0, d->regs + DISP_IRQ_ENABLE);
+-	devm_free_irq(dev, irq, d);
+-	dev_info(dev, "disp0: bit 20 enabled for a second: %d interrupts, %d with bit 20, bits seen %#x%s\n",
+-		 atomic_read(&d->irqs), atomic_read(&d->vbi), d->bits_seen,
+-		 atomic_read(&d->irqs) >= DISP_STORM ? " (storm guard hit)" : "");
++	for (i = 0; i < DISP_NIRQ; i++) {
++		struct disp_line *l = &d->line[i];
++
++		l->d = d;
++		l->index = i;
++		atomic_set(&l->count, 0);
++		l->irq = platform_get_irq_optional(pdev, i);
++		if (l->irq <= 0)
++			continue;
++		err = devm_request_irq(dev, l->irq, disp_probe_irq, 0, "xdroid-disp-probe", l);
++		if (err) {
++			dev_err(dev, "disp0: interrupt %u (irq %d): %d\n", i, l->irq, err);
++			l->irq = 0;
++		}
++	}
++	disp_probe_irq_phase(d, "iOS's bits added", d->enable0 | DISP_IRQ_IOS_MASK);
++	disp_probe_irq_phase(d, "cleared", 0);
++	for (i = 0; i < DISP_NIRQ; i++)
++		if (d->line[i].irq > 0)
++			devm_free_irq(dev, d->line[i].irq, &d->line[i]);
++
++	if (flip)
++		disp_probe_flip(d);
+ 	return 0;
+ }
+ 

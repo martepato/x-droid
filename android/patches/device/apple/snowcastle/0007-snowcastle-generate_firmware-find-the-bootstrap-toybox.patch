@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 19:52:55 +0100
+Subject: [PATCH] snowcastle: generate_firmware: find the bootstrap toybox
+
+vendor_init runs generate_firmware from first-stage init, before the
+dynamic linker is there, so it calls toybox_vendor_bootstrap. The build
+installs that into /vendor/bin/bootstrap/ (with sh_vendor_bootstrap as
+its sh), but the script's PATH named only /vendor/bin and /vendor/xbin:
+every $TOYBOX call failed ("toybox_vendor_bootstrap: inaccessible or not
+found"), /mnt/vendor/firmware_gen was never mounted and nothing was
+extracted. With the bootstrap directory first, the PMP firmware comes
+out of the phone's kernelcache again (checked by hand on an iPhone X).
+---
+ configs/scripts/generate_firmware | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/configs/scripts/generate_firmware b/configs/scripts/generate_firmware
+index 458d287..7edc4f4 100644
+--- a/configs/scripts/generate_firmware
++++ b/configs/scripts/generate_firmware
+@@ -18,7 +18,7 @@ elif [ -f "/system/bin/recovery" ]; then
+     PATH=/system/bin:/system/xbin
+     TOYBOX=toybox
+ else
+-    PATH=/vendor/bin:/vendor/xbin
++    PATH=/vendor/bin/bootstrap:/vendor/bin:/vendor/xbin
+     TOYBOX=toybox_vendor_bootstrap
+ fi
+ 

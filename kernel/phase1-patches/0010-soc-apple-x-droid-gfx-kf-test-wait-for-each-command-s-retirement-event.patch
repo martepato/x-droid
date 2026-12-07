@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 13:24:37 +0100
+Subject: [PATCH] soc: apple: x-droid gfx-kf test: wait for each command's
+ retirement event
+
+The firmware writes a command's stamp before it retires the command and
+posts an event to the host after the retirement (OrchardLinux's A10
+driver, "rule 4"). The cube dispatched the next command right after the
+stamp, sometimes inside that window, and each such command dropped out
+of the firmware's in-flight accounting: X+0x69c8 (and the per-priority
+u16 at X+0x69d4) grew by about 42 a second, measured on the phone, until
+the u16 wrapped after 26 minutes (frame 93068) and the firmware panicked
+"Underflow of perpriority_inflight_commands[0] = 0x0 num_commands 0x1"
+(fw 0xcc46, the retirement path at 0xcab0; the count goes up per
+submission at 0xc54c).
+
+Wait for the event after each stamp, acknowledge it there, and log the
+in-flight count with the cube's status line.
+
+Test code for x-droid's GPU bring-up, not for upstream.
+---
+ drivers/soc/apple/xdroid-gfx-kf-core.c | 48 ++++++++++++++++++++++----
+ 1 file changed, 42 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/soc/apple/xdroid-gfx-kf-core.c b/drivers/soc/apple/xdroid-gfx-kf-core.c
+index 18a640775..64dbd555f 100644
+--- a/drivers/soc/apple/xdroid-gfx-kf-core.c
++++ b/drivers/soc/apple/xdroid-gfx-kf-core.c
+@@ -125,6 +125,8 @@
+ #define FW_RUNTIME		0x8f000	/* image + firmware runtime data */
+ #define WIN_HOST		0x98000	/* host part of the window, kept by restart */
+ #define HEAP_SIZE		SZ_64M
++/* X+0x69c8: the firmware's count of commands in flight (per priority: u16 at X+0x69d4) */
++#define HEAP_X_INFLIGHT		(GFX_HEAP_X + 0x69c8)
+ 
+ static bool enable;
+ module_param(enable, bool, 0444);
+@@ -158,6 +160,7 @@ struct gfx_kf {
+ 	struct gfx_target target;	/* self-test */
+ 	struct task_struct *cube;
+ 	atomic_t done_msgs;		/* MSG_AGX_DONE received */
++	u32 events;			/* firmware events expected, one per retired command */
+ };
+ 
+ static void gfx_kf_dump(struct gfx_kf *kf, const char *when)
+@@ -547,6 +550,33 @@ static int gfx_kf_fb_target(struct gfx_kf *kf, struct gfx_target *t, size_t *siz
+ 	return 0;
+ }
+ 
++/*
++ * The firmware writes a command's stamp before it retires the command and
++ * posts an event after the retirement (OrchardLinux's A10 driver, "rule
++ * 4"). A command dispatched in between drops out of the firmware's
++ * in-flight accounting: the cube grew X+0x69c8 by about 42 a second until
++ * the per-priority u16 wrapped after 26 minutes and the firmware panicked
++ * "Underflow of perpriority_inflight_commands[0]". So after the stamp, wait
++ * for the event, then acknowledge the events (a full ring stops the firmware).
++ */
++static int gfx_kf_wait_retired(struct gfx_kf *kf)
++{
++	u8 want = ++kf->events;
++	ktime_t start = ktime_get();
++	u32 prod;
++
++	while ((s8)((u8)(prod = READ_ONCE(*(u32 *)(kf->heap + GFX_EVENT_IDX + 0x20))) - want) < 0) {
++		if (ktime_us_delta(ktime_get(), start) > USEC_PER_SEC) {
++			dev_err(kf->dev, "gfx-kf: no firmware event %u after the stamp (producer %#x)\n",
++				kf->events, prod);
++			return -ETIMEDOUT;
++		}
++		usleep_range(20, 50);
++	}
++	WRITE_ONCE(*(u32 *)(kf->heap + GFX_EVENT_IDX), prod);
++	return 0;
++}
++
+ static int gfx_kf_doorbell(struct gfx_kf *kf)
+ {
+ 	wmb();
+@@ -572,23 +602,24 @@ static int gfx_kf_cube_thread(void *data)
+ 		err = gfx_kf_doorbell(kf);
+ 		if (!err)
+ 			err = gfx_kf_wait_word(kf, GFX_TA_DONE_OFF, GFX_TA_DONE_VAL, &ta_us);
++		if (!err)
++			err = gfx_kf_wait_retired(kf);
+ 		if (!err) {
+ 			gfx_frame_3d(kf->heap, k);
+ 			err = gfx_kf_doorbell(kf);
+ 		}
+ 		if (!err)
+ 			err = gfx_kf_wait_word(kf, GFX_3D_DONE_OFF, gfx_frame_3d_done(k), &d3_us);
++		if (!err)
++			err = gfx_kf_wait_retired(kf);
+ 		if (err)
+ 			break;
+-		/* acknowledge the firmware's completion events: with its event ring
+-		 * full (256 entries) it takes no more work */
+-		WRITE_ONCE(*(u32 *)(kf->heap + GFX_EVENT_IDX),
+-			   READ_ONCE(*(u32 *)(kf->heap + GFX_EVENT_IDX + 0x20)));
+ 		if (k % 3600 == 0) {
+ 			dev_info(kf->dev, "gfx-kf: cube frame %u, %lld frames/s (last: tiler %lld us, 3D %lld us), "
+-				 "%d completion messages\n", k,
++				 "%d completion messages, %u in flight\n", k,
+ 				 3600LL * USEC_PER_SEC / ktime_us_delta(ktime_get(), mark), ta_us, d3_us,
+-				 atomic_read(&kf->done_msgs));
++				 atomic_read(&kf->done_msgs),
++				 READ_ONCE(*(u32 *)(kf->heap + HEAP_X_INFLIGHT)));
+ 			mark = ktime_get();
+ 		}
+ 		next = ktime_add_us(next, 16667);
+@@ -638,6 +669,7 @@ static int gfx_kf_selftest(struct gfx_kf *kf)
+ 
+ 	memset(kf->win + WIN_HOST, 0, WINDOW_SIZE - WIN_HOST);
+ 	memset(kf->heap, 0, HEAP_SIZE);
++	kf->events = 0;
+ 	msg = gfx_layout_init(kf->win, kf->heap, kf->win_dma, kf->heap_dma);
+ 	if (selftest == 2) {
+ 		gfx_cube_mvp(0, t.width, t.height, mvp);
+@@ -651,6 +683,8 @@ static int gfx_kf_selftest(struct gfx_kf *kf)
+ 	err = apple_rtkit_send_message(kf->rtk, EP_AGX_INIT, msg, NULL, false);
+ 	if (!err)
+ 		err = gfx_kf_wait_word(kf, GFX_TA_DONE_OFF, GFX_TA_DONE_VAL, &ta_us);
++	if (!err)
++		err = gfx_kf_wait_retired(kf);
+ 	if (err)
+ 		return err;
+ 	/* the 3D command only after the tiler has retired, then the doorbell */
+@@ -658,6 +692,8 @@ static int gfx_kf_selftest(struct gfx_kf *kf)
+ 	err = gfx_kf_doorbell(kf);
+ 	if (!err)
+ 		err = gfx_kf_wait_word(kf, GFX_3D_DONE_OFF, GFX_3D_DONE_VAL, &d3_us);
++	if (!err)
++		err = gfx_kf_wait_retired(kf);
+ 	if (err)
+ 		return err;
+ 

@@ -1,0 +1,88 @@
+From f3778936fb52c3402e2e89c18a7b8e28b0c9da82 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 02:28:43 +0100
+Subject: [PATCH] xdroid: R8, A8 and RG8 render targets; only storable formats
+ render
+
+is_format_supported answered a query for a sampler view and a render
+target with sampling alone, so st/mesa took any sampled format for a
+render target. Skia made its A8 masks R8 render targets, and every blur,
+shadow and clip mask drawn into one was lost (32 of its GMs blank). A
+render-target bind now needs a format the render job stores.
+
+R8 and A8 are the kernel's one-byte format 7 (x-droid kernel patch
+0049), RG8 a two-byte copy like 565 (format 3): the shader packs the
+pixel into the tile's first bytes as for the 16-bit formats, red for R8,
+alpha for A8.
+
+gles-test tex: R8 and RG8 textures, one and two passes, cleared and
+blended, read back and sampled.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_screen.c |  8 +++++---
+ src/gallium/drivers/xdroid/xd_screen.h | 11 ++++++++---
+ 2 files changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 94b18ec..3eefa1b 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -208,14 +208,16 @@ xd_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
+    if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "formats"))
+       fprintf(stderr, "xdroid: is_format_supported %s target %u bind %#x\n",
+               util_format_name(format), target, bind);
++   /* render targets: the formats the render job stores (a sampled format
++    * that cannot be drawn into was taken for one, and its draws refused) */
++   if ((bind & PIPE_BIND_RENDER_TARGET) && !xd_format_renderable(format))
++      return false;
+    if (target == PIPE_TEXTURE_CUBE)
+       return (bind & PIPE_BIND_SAMPLER_VIEW) && xd_format_sampled(format) &&
+              !(bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET));
+    if (target != PIPE_TEXTURE_2D)
+       return false;
+-   /* sampled: twiddled (xd_twiddled_texture), render targets too (st/mesa
+-    * needs GLES's renderable formats so; drawing into those other than
+-    * RGBA8 and BGRA8 is refused at the draw) */
++   /* sampled: twiddled (xd_twiddled_texture), render targets too */
+    /* depth textures: the depth plane, sampled in place (xd_texture.h) */
+    if (xd_format_depth(format) && (bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW)))
+       return !(bind & ~(PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR));
+diff --git a/src/gallium/drivers/xdroid/xd_screen.h b/src/gallium/drivers/xdroid/xd_screen.h
+index e9eac69..62e3f95 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.h
++++ b/src/gallium/drivers/xdroid/xd_screen.h
+@@ -53,22 +53,27 @@ xd_format_depth(enum pipe_format f)
+           f == PIPE_FORMAT_S8_UINT_Z24_UNORM || f == PIPE_FORMAT_Z32_FLOAT;
+ }
+ 
+-/* the 16-bit packed colour buffers (kernel patch 0040): the kernel's format
+- * code (0: none) */
++/* the colour buffers the shader packs into the tile's first bytes, which
++ * the end of tile copies: the 16-bit packed ones (kernel patch 0040), and
++ * one and two bytes per pixel (patch 0049: format 7 copies one byte; RG8
++ * is a 16-bit copy like 565's). The kernel's format code (0: none). */
+ static inline unsigned
+ xd_format_rt16(enum pipe_format f)
+ {
+    switch (f) {
+    case PIPE_FORMAT_B5G6R5_UNORM: return 3;
++   case PIPE_FORMAT_R8G8_UNORM: return 3;
+    case PIPE_FORMAT_A4B4G4R4_UNORM: return 4;
+    case PIPE_FORMAT_A1B5G5R5_UNORM: return 5;
+    case PIPE_FORMAT_B5G5R5A1_UNORM: return 6;
++   case PIPE_FORMAT_R8_UNORM: return 7;
++   case PIPE_FORMAT_A8_UNORM: return 7;
+    default: return 0;
+    }
+ }
+ 
+ /* the render-target formats the kernel's render job stores (formats 1 BGRA8,
+- * 2 RGBA8, 3-6 the 16-bit packed ones) */
++ * 2 RGBA8, 3-7 the packed ones above) */
+ static inline bool
+ xd_format_renderable(enum pipe_format f)
+ {
+-- 
+2.54.0 (Apple Git-157)
+

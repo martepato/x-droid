@@ -1,0 +1,1950 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 15:33:43 +0100
+Subject: [PATCH 115/115] xdroid: performance: CPU overhead, instancing,
+ restart, blits, uploads
+
+Measured with x-droid's gles-test perf on the phone (1125x2436 target):
+
+- Per pass and per draw: buffer objects come from a cache of idle ones
+  (bucketed sizes, not zeroed when reused) instead of a create, map,
+  fault-in and zeroing per pass (45% of a frame of small draws); the
+  debugging switches are read once (getenv per draw took 12%); a draw's
+  push constants and texture states live in a per-pass array, and its
+  stream block holds only what it loads (fixed 0xa00-byte blocks); the
+  pass's buffer list dedupes by a per-pass number; at most 16 renders
+  are queued (timeline queries walked every unsignalled point: 75% of
+  the CPU time with 20 passes a frame).
+- Instancing in the draw command (iOS's index list word: instance
+  count - 1): the compiler reads gl_InstanceID from r6, the shader adds
+  the draw's first instance (pushed) and per-instance attributes read
+  start + id / divisor; draws past the pass budget go in parts of whole
+  instances. Capturing (transform feedback) keeps a draw per instance.
+  XD_DEBUG=noinst: the old way.
+- Primitive restart in strips with 16/32-bit indices: a hardware index
+  list (INDEX_LIST0, address and size; 0x7e40 | B16 1 / B32 2 << 17)
+  after VDM_STATE0 with the cut index, as iOS. Other indexed draws keep
+  the shader reading its index: with index lists the pixels exactly on
+  a shared edge change triangle (texture.mipmap.*.projected). XD_DEBUG=
+  hwidx / nohwidx.
+- Blits on the GPU: a textured rectangle into the destination, the
+  context's state swapped and put back; colour blits of 128x128 and
+  larger, glCopyTexSubImage, multisample resolves (the resolved image),
+  and glGenerateMipmap of power-of-two 2D textures whose base level a
+  render still writes (util_gen_mipmap per level). The CPU copies
+  same-format 1:1 blits row by row; mipmaps of 8-bit unorm formats are
+  one pass over the twiddled levels. XD_DEBUG=cpublit: no GPU blits.
+- Uploads: glTexSubImage twiddles straight into the texture, a texel at
+  a time by type (memcpy of a run-time size was a call per texel).
+- glInvalidateFramebuffer of depth/stencil (and a window's ancillary
+  buffers at a swap): the pass does not store them, the next not load.
+
+Frame times (ms, before -> after): 4096 draws 13.9 -> 9.1, instanced
+11.1 -> 3.0, restart 11.6 -> 3.0, upload 8.1 -> 5.0, blit 35.2 -> 5.2,
+copytex 39.1 -> 4.8, mipmap 27.8 -> 9.4, 4x MSAA 64.6 -> 14.8, depth
+discard 3.1 -> 1.1; CPU per frame of 20 passes 20.3 -> 3.6.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_context.c | 102 +++-
+ src/gallium/drivers/xdroid/xd_context.h |  17 +
+ src/gallium/drivers/xdroid/xd_device.c  | 144 ++++-
+ src/gallium/drivers/xdroid/xd_device.h  |  36 ++
+ src/gallium/drivers/xdroid/xd_draw.c    | 668 ++++++++++++++++++------
+ src/gallium/drivers/xdroid/xd_gl.c      |  28 +-
+ src/gallium/drivers/xdroid/xd_gl.h      |  13 +-
+ src/gallium/drivers/xdroid/xd_rt.c      |   6 +-
+ src/gallium/drivers/xdroid/xd_screen.h  |   2 +
+ src/gallium/drivers/xdroid/xd_state.c   |   2 +-
+ src/gallium/drivers/xdroid/xd_texture.c |  93 +++-
+ src/xdroid/compiler/xd_isel.c           |  22 +
+ 12 files changed, 954 insertions(+), 179 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+index 90d4342..69557a7 100644
+--- a/src/gallium/drivers/xdroid/xd_context.c
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -333,13 +333,64 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
+           box->x * util_format_get_blocksize(pres->format);
+ }
+ 
+-/* glBufferData on a buffer the pass reads: new storage, nothing to keep */
++/*
++ * glTex(Sub)Image into a twiddled texture: the client's pixels twiddled
++ * straight into it (u_default_texture_subdata copied them into a linear
++ * staging image first, then twiddled that), with texture_map's ordering:
++ * a recorded pass that uses the texture runs first, and queued ones that
++ * read it finish.
++ */
++static void
++xd_texture_subdata(struct pipe_context *pctx, struct pipe_resource *pres, unsigned level,
++                   unsigned usage, const struct pipe_box *box, const void *data, unsigned stride,
++                   uintptr_t layer_stride)
++{
++   struct xd_resource *res = xd_resource(pres);
++   const enum pipe_format f = pres->format;
++
++   if (!res->twiddled || !res->bo->map || util_format_is_compressed(f) ||
++       util_format_is_depth_or_stencil(f) ||
++       !xd_tex_format(f) || util_format_get_blocksize(f) != xd_tex_format(f)->bpp ||
++       level > pres->last_level ||
++       box->z + MAX2(box->depth, 1) > (int)xd_tex_layers(res)) {
++      u_default_texture_subdata(pctx, pres, level, usage, box, data, stride, layer_stride);
++      return;
++   }
++   res->seq++;
++   if (xd_draw_uses(xd_context(pctx), pres))
++      xd_draw_flush(xd_context(pctx));
++   xd_bo_wait(xd_dev(pctx), res->bo);
++   for (int z = 0; z < MAX2(box->depth, 1); ++z) {
++      struct pipe_box b = *box;
++      b.z = box->z + z;
++      b.depth = 1;
++      xd_tex_copy_box(res, level, &b, (uint8_t *)data + z * layer_stride, stride, true);
++   }
++}
++
++/*
++ * glBufferData on a buffer the pass reads: new storage, nothing to keep.
++ * A depth-stencil buffer (glInvalidateFramebuffer, glDiscardFramebufferEXT,
++ * a window's ancillary buffers at a swap): the recorded pass does not
++ * store it (the next draw or clear takes that back), and the next pass
++ * does not load it (13.7 MB a frame for a panel-sized Z24S8 buffer).
++ */
+ static void
+ xd_invalidate_resource(struct pipe_context *pctx, struct pipe_resource *pres)
+ {
+    struct xd_resource *res = xd_resource(pres);
++   struct xd_context *ctx = xd_context(pctx);
+    struct xd_bo *bo;
+ 
++   if (pres->target != PIPE_BUFFER && xd_format_zs(pres->format)) {
++      if (pres == ctx->zs && (ctx->draws.size || ctx->clear || ctx->clear_mask)) {
++         ctx->zs_discard = true;
++      } else if (!xd_draw_uses(ctx, pres)) {
++         res->depth_valid = false;
++         res->stencil_valid = false;
++      }
++      return;
++   }
+    if (pres->target != PIPE_BUFFER || !xd_draw_uses(xd_context(pctx), pres))
+       return;
+    bo = xd_bo_create(xd_dev(pctx), res->bo->size, res->bo->heap);
+@@ -439,8 +490,51 @@ xd_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
+    if (x0 >= x1 || y0 >= y1 || SW <= 0 || SH <= 0)
+       return;
+ 
++   /* drawn by the GPU where it can (no wait for the source's render) */
++   if (!zs && xd_draw_blit(xd_context(pctx), info))
++      return;
+    xd_draw_flush(xd_context(pctx));
+    struct pipe_box sbox, dbox;
++
++   /*
++    * A copy (glBlitFramebuffer at 1:1, glCopyTex(Sub)Image, a multisampled
++    * target's resolve, which holds its resolved image): the same format on
++    * both sides, no scaling, flip, swizzle or partial mask, and the source
++    * rows inside the image. Rows copied as they are, only the box mapped
++    * (unpacking every pixel to floats and back took 30 ms for 1024x1024).
++    */
++   {
++      const struct util_format_description *fd = util_format_description(info->dst.format);
++      const unsigned full = !zs ? PIPE_MASK_RGBA
++                                : (util_format_has_depth(fd) ? PIPE_MASK_Z : 0) |
++                                     (util_format_has_stencil(fd) ? PIPE_MASK_S : 0);
++      const int w = x1 - x0, h = y1 - y0;
++      const int sx0 = sb->x + (x0 - db->x), sy0 = sb->y + (y0 - db->y);
++      const unsigned bpp = util_format_get_blocksize(info->dst.format);
++      if (info->src.format == info->dst.format && sb->width == db->width &&
++          sb->height == db->height && !info->swizzle_enable && mask == full &&
++          util_format_get_blocksize(src->format) == bpp &&
++          util_format_get_blocksize(dst->format) == bpp && !util_format_is_compressed(src->format) &&
++          sx0 >= 0 && sy0 >= 0 && sx0 + w <= SW && sy0 + h <= SH &&
++          !(src == dst && info->src.level == info->dst.level && sb->z == db->z)) {
++         u_box_2d_zslice(sx0, sy0, sb->z, w, h, &sbox);
++         u_box_2d_zslice(x0, y0, db->z, w, h, &dbox);
++         const uint8_t *s = pctx->texture_map(pctx, src, info->src.level, PIPE_MAP_READ, &sbox, &st);
++         uint8_t *d = s ? pctx->texture_map(pctx, dst, info->dst.level, PIPE_MAP_WRITE, &dbox, &dt)
++                        : NULL;
++         if (d) {
++            for (int y = 0; y < h; ++y)
++               memcpy(d + (size_t)y * dt->stride, s + (size_t)y * st->stride, (size_t)w * bpp);
++            pctx->texture_unmap(pctx, dt);
++         }
++         if (s)
++            pctx->texture_unmap(pctx, st);
++         if (d)
++            return;
++         mesa_logw("xdroid: blit %s not mappable", util_format_name(info->dst.format));
++         return;
++      }
++   }
+    u_box_2d_zslice(0, 0, sb->z, SW, SH, &sbox);
+    u_box_2d_zslice(x0, y0, db->z, x1 - x0, y1 - y0, &dbox);
+    const uint8_t *s = pctx->texture_map(pctx, src, info->src.level, PIPE_MAP_READ, &sbox, &st);
+@@ -760,7 +854,7 @@ xd_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader, uint
+    }
+    memcpy(ctx->cb[shader].data, src, cb->buffer_size);
+    ctx->cb[shader].size = cb->buffer_size;
+-   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "cb")) {
++   if (xd_debug("cb")) {
+       fprintf(stderr, "xdroid: constants %u (%u bytes):", shader, cb->buffer_size);
+       for (unsigned i = 0; i < cb->buffer_size / 4 && i < 64; ++i)
+          fprintf(stderr, " %08x", ((const uint32_t *)src)[i]);
+@@ -871,7 +965,7 @@ xd_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+    put32(p + 0x20, 0xc0000160);
+    put32(p + 0x24, 0x80000000);
+ 
+-   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace")) {
++   if (xd_debug("trace")) {
+       fprintf(stderr, "xdroid: launch: stream %#" PRIx64 ", state program %#" PRIx64
+               " (r0 %#x), uniforms %u words at %#" PRIx64 ", kernel %#" PRIx64
+               " (%u bytes, %u chunks), %u x %u threads:",
+@@ -935,7 +1029,7 @@ xd_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
+     * maps (twiddled levels untwiddled and twiddled again) */
+    p->resource_copy_region = util_resource_copy_region;
+    p->blit = xd_blit;
+-   p->texture_subdata = u_default_texture_subdata;
++   p->texture_subdata = xd_texture_subdata;
+    p->resource_release = u_default_resource_release;
+    p->buffer_subdata = u_default_buffer_subdata;
+    p->transfer_flush_region = u_default_transfer_flush_region;
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index 8cec4fd..8dd4473 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -103,6 +103,20 @@ struct xd_context {
+    struct xd_rt_bg rt_bg[XD_RT_BG_CACHE]; /* compiled background programs */
+    unsigned rt_bg_next;
+    struct util_dynarray draws;      /* struct xd_draw */
++   /* the draws' push constants, texture states and samplers (offsets in
++    * struct xd_draw) */
++   struct util_dynarray draw_data;
++   uint64_t pass_id;                /* this pass's unique number (xd_resource.pass_id) */
++   struct pipe_framebuffer_state fb_state; /* the bound framebuffer (a copy, for the blits) */
++   /* GPU blits (xd_draw_blit): their shaders and vertex layout; failed: the
++    * shaders could not be made, blits stay on the CPU */
++   void *blit_vs, *blit_fs;
++   struct xd_vertex_elements *blit_ve;
++   bool blit_failed;
++   bool zs_discard;                 /* the depth-stencil buffer was invalidated after the
++                                     * pass's last draw: not stored */
++   unsigned inst_base;              /* an instanced draw split over passes: the part's
++                                     * first instance (xd_draw_vbo) */
+    uint64_t pass_vertices;          /* the recorded draws' vertex output words (XD_PASS_WORDS) */
+    struct util_dynarray pass_bufs;  /* struct pipe_resource *: buffers the draws read */
+    struct util_dynarray pass_writes; /* struct pipe_resource *: buffers they write
+@@ -160,6 +174,9 @@ xd_draw_renders_into(const struct xd_context *ctx, const struct pipe_resource *p
+          return true;
+    return pres && pres == ctx->target;
+ }
++/* a colour blit drawn by the GPU (a textured rectangle into the
++ * destination); false: not one it draws, nothing done */
++bool xd_draw_blit(struct xd_context *ctx, const struct pipe_blit_info *info);
+ /* whether the recorded pass writes a buffer (transform feedback) */
+ bool xd_draw_writes(struct xd_context *ctx, struct pipe_resource *pres);
+ /* a buffer's storage the recorded pass reads, kept until the pass ran */
+diff --git a/src/gallium/drivers/xdroid/xd_device.c b/src/gallium/drivers/xdroid/xd_device.c
+index 69d8282..b6f3fb1 100644
+--- a/src/gallium/drivers/xdroid/xd_device.c
++++ b/src/gallium/drivers/xdroid/xd_device.c
+@@ -24,6 +24,100 @@ struct xd_zombie {
+ };
+ 
+ static void xd_bo_free(struct xd_device *dev, struct xd_bo *bo);
++static void xd_bo_release(struct xd_device *dev, struct xd_bo *bo);
++
++struct xd_env xd_env;
++
++void
++xd_env_init(void)
++{
++   xd_env.debug = getenv("XD_DEBUG");
++   xd_env.dump_passes = getenv("XD_DUMP_PASSES");
++   xd_env.dump_zs = getenv("XD_DUMP_ZS");
++   xd_env.depth_pad = getenv("XD_DEPTH_PAD");
++   xd_env.init = true;
++}
++
++/*
++ * The buffer cache: buffers whose jobs have run wait in it for another
++ * buffer of their bucket and heap, at most XD_BO_CACHE_MAX bytes and
++ * XD_BO_CACHE_AGE; buffers of up to XD_BO_CACHE_MAX_BO bytes. Bucket sizes:
++ * whole pages up to four pages, then four steps per power of two (at most
++ * a quarter wasted), so that a pass's stream of a few more or fewer draws
++ * finds the last one's.
++ */
++#define XD_BO_CACHE_MAX    (96ull << 20)
++#define XD_BO_CACHE_MAX_BO (32ull << 20)
++#define XD_BO_CACHE_AGE    (2000ll * 1000 * 1000) /* ns */
++
++struct xd_bo_cached {
++   struct xd_bo *bo;
++   int64_t freed;   /* os_time_get_nano() */
++};
++
++static uint64_t
++xd_bo_bucket(uint64_t size)
++{
++   size = align64(MAX2(size, 1), XD_PAGE);
++   if (size <= 4 * XD_PAGE)
++      return size;
++   const unsigned l = util_logbase2_64(size - 1);   /* 2^l < size <= 2^(l + 1) */
++   return align64(size, MAX2(1ull << (l - 2), XD_PAGE));
++}
++
++/* an idle cached buffer of exactly this size and heap, or NULL */
++static struct xd_bo *
++xd_bo_cache_take(struct xd_device *dev, uint64_t size, enum xd_heap heap)
++{
++   struct xd_bo *bo = NULL;
++
++   simple_mtx_lock(&dev->lock);
++   struct xd_bo_cached *c = dev->bo_cache.data;
++   const unsigned n = util_dynarray_num_elements(&dev->bo_cache, struct xd_bo_cached);
++   for (unsigned i = n; i-- > 0;) {   /* the most recently freed first */
++      if (c[i].bo->size == size && c[i].bo->heap == heap) {
++         bo = c[i].bo;
++         memmove(&c[i], &c[i + 1], (n - i - 1) * sizeof(*c));
++         util_dynarray_resize(&dev->bo_cache, struct xd_bo_cached, n - 1);
++         dev->bo_cache_bytes -= size;
++         break;
++      }
++   }
++   simple_mtx_unlock(&dev->lock);
++   if (bo)
++      bo->busy = 0;
++   return bo;
++}
++
++/* a cacheable buffer whose jobs have run into the cache; the oldest ones
++ * out past the cache's limits */
++static void
++xd_bo_cache_put(struct xd_device *dev, struct xd_bo *bo)
++{
++   const int64_t now = os_time_get_nano();
++   struct xd_bo *evict[16];
++   unsigned nevict = 0;
++
++   simple_mtx_lock(&dev->lock);
++   struct xd_bo_cached e = { bo, now };
++   util_dynarray_append(&dev->bo_cache, struct xd_bo_cached, e);
++   dev->bo_cache_bytes += bo->size;
++   struct xd_bo_cached *c = dev->bo_cache.data;
++   unsigned n = util_dynarray_num_elements(&dev->bo_cache, struct xd_bo_cached), k = 0;
++   while (k < n - 1 && nevict < ARRAY_SIZE(evict) &&
++          (dev->bo_cache_bytes > XD_BO_CACHE_MAX || now - c[k].freed > XD_BO_CACHE_AGE)) {
++      evict[nevict++] = c[k].bo;
++      dev->bo_cache_bytes -= c[k].bo->size;
++      k++;
++   }
++   if (k) {
++      memmove(c, c + k, (n - k) * sizeof(*c));
++      util_dynarray_resize(&dev->bo_cache, struct xd_bo_cached, n - k);
++   }
++   simple_mtx_unlock(&dev->lock);
++   for (unsigned i = 0; i < nevict; ++i)
++      xd_bo_release(dev, evict[i]);
++}
+ 
+ static int
+ xd_ioctl(struct xd_device *dev, unsigned long req, void *arg)
+@@ -79,6 +173,7 @@ xd_device_init(struct xd_device *dev, int fd)
+    struct drm_pvr_ioctl_create_vm_context_args vm = {0};
+ 
+    memset(dev, 0, sizeof(*dev));
++   xd_env_init();
+    dev->fd = fd;
+    if (!xd_query_heaps(dev)) {
+       mesa_loge("xdroid: not an A11 with x-droid's kernel interface");
+@@ -100,16 +195,17 @@ xd_device_init(struct xd_device *dev, int fd)
+     * XD_DEBUG=noclient keeps the kernel's programs (one target) */
+    dev->client_programs = dev->occlusion &&
+                           (ver.version_minor > 0 || ver.version_patchlevel >= 2) &&
+-                          !(getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "noclient"));
+-   dev->fresh_va = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "fresh-va");
++                          !xd_debug("noclient");
++   dev->fresh_va = xd_debug("fresh-va");
+    simple_mtx_init(&dev->lock, mtx_plain);
+    simple_mtx_init(&dev->sync_lock, mtx_plain);
+    util_dynarray_init(&dev->zombies, NULL);
++   util_dynarray_init(&dev->bo_cache, NULL);
+    for (unsigned h = 0; h < XD_HEAP_COUNT; ++h)
+       util_vma_heap_init(&dev->heap[h], dev->heap_base[h], dev->heap_size[h]);
+ 
+    /* queued renders: a render context and the timeline its jobs signal */
+-   if (!(getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "sync"))) {
++   if (!xd_debug("sync")) {
+       struct drm_pvr_ioctl_create_context_args c = {
+          .type = DRM_PVR_CTX_TYPE_RENDER,
+          .priority = DRM_PVR_CTX_PRIORITY_NORMAL,
+@@ -248,6 +344,9 @@ xd_device_fini(struct xd_device *dev)
+       xd_ioctl(dev, DRM_IOCTL_SYNCOBJ_DESTROY, &t);
+    }
+    util_dynarray_fini(&dev->zombies);
++   util_dynarray_foreach(&dev->bo_cache, struct xd_bo_cached, c)
++      xd_bo_release(dev, c->bo);
++   util_dynarray_fini(&dev->bo_cache);
+    simple_mtx_destroy(&dev->sync_lock);
+    xd_ioctl(dev, DRM_IOCTL_PVR_DESTROY_VM_CONTEXT, &vm);
+    for (unsigned h = 0; h < XD_HEAP_COUNT; ++h)
+@@ -258,9 +357,15 @@ xd_device_fini(struct xd_device *dev)
+ struct xd_bo *
+ xd_bo_create(struct xd_device *dev, uint64_t size, enum xd_heap heap)
+ {
+-   struct xd_bo *bo = calloc(1, sizeof(*bo));
++   const uint64_t bsize = xd_bo_bucket(size);
++   const bool cacheable = bsize <= XD_BO_CACHE_MAX_BO && !dev->fresh_va;
++   struct xd_bo *bo = cacheable ? xd_bo_cache_take(dev, bsize, heap) : NULL;
++
++   if (bo)
++      return bo;
++   bo = calloc(1, sizeof(*bo));
+    struct drm_pvr_ioctl_create_bo_args c = {
+-      .size = align64(MAX2(size, 1), XD_PAGE),
++      .size = bsize,
+       .flags = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS,
+    };
+    struct drm_pvr_ioctl_get_bo_mmap_offset_args mo = {0};
+@@ -268,6 +373,7 @@ xd_bo_create(struct xd_device *dev, uint64_t size, enum xd_heap heap)
+ 
+    if (!bo)
+       return NULL;
++   bo->cacheable = cacheable;
+    bo->heap = heap;
+    bo->size = c.size;
+    if (xd_ioctl(dev, DRM_IOCTL_PVR_CREATE_BO, &c))
+@@ -465,7 +571,8 @@ xd_bo_create_zs(struct xd_device *dev, unsigned w, unsigned h, bool stencil, boo
+    return bo;
+ }
+ 
+-/* A buffer a queued job still uses is freed once that job has run. */
++/* A buffer a queued job still uses is freed once that job has run (the
++ * timeline is not queried here: submissions and waits reap them). */
+ void
+ xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
+ {
+@@ -473,8 +580,6 @@ xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
+       return;
+    if (bo->busy && dev->rctx) {
+       simple_mtx_lock(&dev->sync_lock);
+-      if (bo->busy > dev->done)
+-         dev->done = MAX2(dev->done, xd_query_point(dev));
+       if (bo->busy > dev->done) {
+          struct xd_zombie z = { bo, bo->busy };
+          util_dynarray_append(&dev->zombies, struct xd_zombie, z);
+@@ -486,8 +591,18 @@ xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo)
+    xd_bo_free(dev, bo);
+ }
+ 
++/* a buffer whose jobs have run: into the cache, or released */
+ static void
+ xd_bo_free(struct xd_device *dev, struct xd_bo *bo)
++{
++   if (bo->cacheable && !bo->va_size)
++      xd_bo_cache_put(dev, bo);
++   else
++      xd_bo_release(dev, bo);
++}
++
++static void
++xd_bo_release(struct xd_device *dev, struct xd_bo *bo)
+ {
+    if (bo->va_size) {   /* mapped page by page */
+       for (unsigned i = 0; i < bo->npages; ++i) {
+@@ -604,6 +719,19 @@ xd_submit_render(struct xd_device *dev, const struct xd_apple_render *r, uint64_
+    job.context_handle = dev->rctx;
+    job.sync_ops.count = 1;
+    job.sync_ops.array = (uintptr_t)&op;
++   /*
++    * At most XD_MAX_QUEUED renders queued: the CPU ran ahead of the GPU by
++    * a hundred passes and more, and every query of the timeline (and the
++    * kernel's adding of a point) walks its chain of unsignalled points:
++    * three quarters of the CPU time in drm_syncobj_query_ioctl with 20
++    * passes a frame.
++    */
++   const uint64_t last = xd_last_point(dev);
++   simple_mtx_lock(&dev->sync_lock);
++   const uint64_t done = dev->done;
++   simple_mtx_unlock(&dev->sync_lock);
++   if (last >= done + XD_MAX_QUEUED)
++      xd_wait_point(dev, last + 1 - XD_MAX_QUEUED, -1);
+    simple_mtx_lock(&dev->sync_lock);
+    op.value = dev->submitted + 1;
+    err = xd_ioctl(dev, DRM_IOCTL_PVR_SUBMIT_JOBS, &args);
+diff --git a/src/gallium/drivers/xdroid/xd_device.h b/src/gallium/drivers/xdroid/xd_device.h
+index 4e34cb2..f7033a3 100644
+--- a/src/gallium/drivers/xdroid/xd_device.h
++++ b/src/gallium/drivers/xdroid/xd_device.h
+@@ -12,6 +12,7 @@
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <string.h>
+ 
+ #include "util/simple_mtx.h"
+ #include "util/u_dynarray.h"
+@@ -187,6 +188,9 @@ XD_STENCIL_SIZE(unsigned w, unsigned h)
+  * x-droid kernel patch 0035) */
+ #define XD_RENDER_LOAD (1u << 0)
+ 
++/* renders queued at most (xd_submit_render waits for the oldest) */
++#define XD_MAX_QUEUED 16
++
+ struct xd_device {
+    int fd;
+    uint32_t vm;
+@@ -207,6 +211,12 @@ struct xd_device {
+    simple_mtx_t sync_lock;        /* submitted, done, zombies */
+    uint64_t submitted, done;      /* the last point queued, the last known reached */
+    struct util_dynarray zombies;  /* struct xd_zombie: buffers freed while jobs used them */
++   /* idle buffers kept for reuse (struct xd_bo_cached, oldest first; under
++    * lock): creating a buffer object maps, faults in and zeroes fresh
++    * pages, which took half a frame's CPU time with a stream and USC
++    * buffer per render pass */
++   struct util_dynarray bo_cache;
++   uint64_t bo_cache_bytes;
+ };
+ 
+ struct xd_bo {
+@@ -225,6 +235,7 @@ struct xd_bo {
+    uint32_t *span;
+    unsigned nspan;
+    uint64_t busy;  /* the last queued job that uses it (0: none) */
++   bool cacheable; /* back into the device's cache when freed (not zeroed when reused) */
+ };
+ 
+ /* the CPU address of byte `off` of a buffer's GPU span (NULL: a page not
+@@ -240,9 +251,34 @@ xd_bo_span_ptr(const struct xd_bo *bo, uint64_t off)
+    return (uint8_t *)bo->map + (uint64_t)(bo->span[p] - 1) * XD_PAGE + off % XD_PAGE;
+ }
+ 
++/*
++ * The debugging switches, read once (getenv on every draw took a tenth of
++ * the CPU time of a frame of small draws)
++ */
++struct xd_env {
++   bool init;
++   const char *debug;        /* XD_DEBUG */
++   const char *dump_passes;  /* XD_DUMP_PASSES */
++   const char *dump_zs;      /* XD_DUMP_ZS */
++   const char *depth_pad;    /* XD_DEPTH_PAD */
++};
++extern struct xd_env xd_env;
++void xd_env_init(void);
++
++/* XD_DEBUG holds this word */
++static inline bool
++xd_debug(const char *flag)
++{
++   if (!xd_env.init)
++      xd_env_init();
++   return xd_env.debug && strstr(xd_env.debug, flag);
++}
++
+ bool xd_device_init(struct xd_device *dev, int fd);
+ void xd_device_fini(struct xd_device *dev);
+ 
++/* A buffer of at least size bytes (its size rounded up to a bucket, from the
++ * device's cache when an idle one of that size is there: then not zeroed). */
+ struct xd_bo *xd_bo_create(struct xd_device *dev, uint64_t size, enum xd_heap heap);
+ void xd_bo_destroy(struct xd_device *dev, struct xd_bo *bo);
+ 
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index bcc4f04..8513d51 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -56,6 +56,10 @@
+ #include "indices/u_primconvert.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
++#include "util/u_framebuffer.h"
++#include "util/u_sampler.h"
++#include "util/u_upload_mgr.h"
++#include "compiler/nir/nir_builder.h"
+ #include "util/format/u_format.h"
+ #include "xd_compiler.h"
+ #include "xd_context.h"
+@@ -113,7 +117,7 @@ struct xd_draw {
+    uint64_t vs_code_va;
+    unsigned vs_chunks;
+    struct {                   /* push constants: the uniform registers' contents */
+-      uint8_t data[XD_PUSH_MAX];
++      uint32_t data;          /* at this offset in ctx->draw_data */
+       unsigned size;
+       int mem_ptr;            /* where the uniforms' memory address goes, or -1 */
+       uint32_t mem_off;       /* the uniforms' copy in the pass's uniform memory */
+@@ -121,6 +125,14 @@ struct xd_draw {
+       uint32_t ubo_off;       /* that table in the pass's uniform memory */
+    } vcb, fcb;
+    unsigned count, cull;
++   unsigned instances;        /* the draw command's instance count (hardware instancing) */
++   /* a hardware index list (16- or 32-bit indices): the indices' address,
++    * size and the cut (primitive restart) index; else index_size 0 (the
++    * vertex shader reads 8-bit indices itself) */
++   uint64_t ib_va;
++   uint8_t index_size;
++   bool restart;
++   uint32_t restart_index;
+    unsigned topo;             /* the VDM's primitive topology (Rogue's) */
+    bool psize;                /* points: the vertex's size after its varyings */
+    bool scissor;              /* the scissor test, sc its rectangle */
+@@ -137,10 +149,10 @@ struct xd_draw {
+    float depth[2];            /* the viewport's z: translate, scale */
+    unsigned ntex;             /* fragment textures and samplers (slots 0-15) */
+    unsigned vntex;            /* vertex ones (slots 16-31) */
+-   struct pipe_resource *tex[2 * XD_MAX_TEXTURES]; /* referenced until the pass is submitted */
+-   uint64_t tex_state[2 * XD_MAX_TEXTURES][3];
+-   uint64_t sampler[2 * XD_MAX_TEXTURES];
+-   struct pipe_resource *ib;  /* the index buffer an OpenGL vertex shader reads, likewise */
++   /* in ctx->draw_data at this offset: the fragment textures' states (24
++    * bytes each), their samplers (8 bytes), then the vertex textures'
++    * likewise; the textures and index buffers are in the pass's buffers */
++   uint32_t tex;
+    bool has_viewport;
+    float vp[4];               /* GL's viewport: translate x, scale x, translate y, scale y */
+ };
+@@ -153,6 +165,9 @@ struct xd_draw {
+ 
+ #define XD_SAMPLER_NEAREST_CLAMP 0x00c00780000e0000ull
+ 
++/* the passes' numbers (xd_context.pass_id), unique across contexts */
++static uint64_t xd_pass_ids;
++
+ /*
+  * The varying table (USC memory; G10's counterpart of the A10's DOUTI
+  * program), as iOS's ProgramVaryingTable::updateVaryingTable
+@@ -330,7 +345,7 @@ count_textures(nir_shader *nir)
+ static bool
+ xd_trace(void)
+ {
+-   return getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace");
++   return xd_debug("trace");
+ }
+ 
+ /* a colour buffer's tile format (XD_TILE_*) */
+@@ -367,9 +382,9 @@ xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, bool reads_z, bool re
+ 
+    xd_preprocess_nir_hook(nir, !vertex && bk && bk->samples > 1 ? xd_gl_msaa_blend : NULL,
+                           (void *)bk);
+-   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa"))
++   if (xd_debug("isa"))
+       nir_print_shader(nir, stderr);
+-   if (!xd_compile_nir(nir, &bin, getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa") ?
++   if (!xd_compile_nir(nir, &bin, xd_debug("isa") ?
+                                      stderr : NULL) || bin.scratch_bytes) {
+       mesa_loge("xdroid: %s shader cannot be compiled%s", vertex ? "vertex" : "fragment",
+                 bin.scratch_bytes ? " (it spills)" : "");
+@@ -378,7 +393,7 @@ xd_compile_gfx(struct pipe_context *pctx, nir_shader *nir, bool reads_z, bool re
+       return false;
+    }
+    ralloc_free(nir);
+-   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa")) {
++   if (xd_debug("isa")) {
+       fprintf(stderr, "-- code (%u bytes):", bin.size);
+       for (unsigned i = 0; i < bin.size; ++i)
+          fprintf(stderr, " %02x", bin.code[i]);
+@@ -486,15 +501,32 @@ push_uniforms(struct xd_context *ctx, const struct xd_gfx_shader *sh, const stru
+ static void
+ pass_buffer(struct xd_context *ctx, struct pipe_resource *pres)
+ {
+-   util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r) {
+-      if (*r == pres)
+-         return;
+-   }
++   /* already listed: the pass's number on it (a resource two contexts
++    * record at once may be listed twice, each holding a reference) */
++   if (xd_resource(pres)->pass_id == ctx->pass_id)
++      return;
++   xd_resource(pres)->pass_id = ctx->pass_id;
+    struct pipe_resource *ref = NULL;
+    pipe_resource_reference(&ref, pres);
+    util_dynarray_append(&ctx->pass_bufs, struct pipe_resource *, ref);
+ }
+ 
++/* bytes for a draw in the pass's draw data (8-byte aligned): their offset */
++static uint32_t
++draw_data_put(struct xd_context *ctx, const void *data, unsigned size)
++{
++   const uint32_t off = align(util_dynarray_num_elements(&ctx->draw_data, uint8_t), 8);
++   util_dynarray_resize(&ctx->draw_data, uint8_t, off + align(MAX2(size, 1), 8));
++   memcpy((uint8_t *)ctx->draw_data.data + off, data, size);
++   return off;
++}
++
++static inline const uint8_t *
++draw_data(const struct xd_context *ctx, uint32_t off)
++{
++   return (const uint8_t *)ctx->draw_data.data + off;
++}
++
+ /* the attachments a prepared fragment shader stores (its colour outputs
+  * the layout has) */
+ static unsigned
+@@ -563,7 +595,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+       return NULL;
+    nir = cso->ir.nir;
+ 
+-   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "nir")) {
++   if (xd_debug("nir")) {
+       fprintf(stderr, "xdroid: %s shader from the frontend:\n",
+               nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment");
+       nir_print_shader(nir, stderr);
+@@ -944,7 +976,7 @@ xd_needs_client(const struct xd_context *ctx, unsigned nbound, unsigned samples)
+ {
+    const struct pipe_resource *t = ctx->cbuf[0].tex;
+ 
+-   if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "allclient"))
++   if (xd_debug("allclient"))
+       return true;
+    return nbound > 1 || !t || samples > 1 || ctx->cbuf[0].format != t->format ||
+           !xd_format_renderable(t->format) ||
+@@ -1042,6 +1074,7 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
+          t = NULL;
+       }
+    }
++   util_copy_framebuffer_state(&ctx->fb_state, fb);
+    pipe_resource_reference(&ctx->target, t);
+    ctx->target_level = level;
+    ctx->target_layer = layer;
+@@ -1080,6 +1113,7 @@ xd_clear(struct pipe_context *pctx, unsigned buffers, const struct pipe_scissor_
+     * pass so far runs first; the other buffer carries over (loaded) */
+    if (ctx->draws.size)
+       xd_draw_flush(ctx);
++   ctx->zs_discard = false;
+    if ((buffers & PIPE_CLEAR_DEPTH) && ctx->zs) {
+       struct xd_resource *z = xd_resource(ctx->zs);
+ 
+@@ -1237,6 +1271,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+               num_draws ? draws[0].count : 0);
+    if (!ctx->vs || !ctx->fs || !ctx->target)
+       return;
++   ctx->zs_discard = false;   /* (this draw's depth and stencil are kept) */
+    /* views with their own copy of a texture's levels: refreshed first;
+     * then the draw counts as a write of its colour buffers */
+    for (unsigned t = 0; t < XD_MAX_TEXTURES; ++t) {
+@@ -1274,10 +1309,29 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+          return;
+       }
+    }
+-   /* primitive restart (GLES 3: the fixed index): the index list split on
+-    * the CPU into draws without it, until the hardware's is known
+-    * (docs/MESA-G10.md "OpenGL ES 3.0") */
+-   if (info->primitive_restart && info->index_size && !indirect) {
++   /*
++    * Primitive restart in strips with 16- and 32-bit indices: a hardware
++    * index list (docs/G10-GLES3-FACTS.md section 5: Rogue's INDEX_LIST0
++    * with the index address and size; the vertex shader's r5 is the
++    * index) with VDM_STATE0's cut index, as iOS sets it before every
++    * indexed draw (Metal restarts only strips). Restart in other
++    * primitives is split on the CPU, 8-bit indices too (Rogue's B8, not
++    * seen from iOS).
++    *
++    * Other indexed draws keep the vertex shader reading its index: index
++    * lists also reuse shaded vertices, but pixels exactly on the edge two
++    * triangles share then belong to the other triangle (dEQP's
++    * texture.mipmap.*.projected, 25 pixels on a quad's diagonal where the
++    * level changes; nothing else of 6761 cases differed). XD_DEBUG=hwidx
++    * takes index lists for every 16- and 32-bit indexed draw, nohwidx for
++    * none.
++    */
++   const bool strip_restart = info->primitive_restart && (info->mode == MESA_PRIM_LINE_STRIP ||
++                                                          info->mode == MESA_PRIM_TRIANGLE_STRIP);
++   const bool hw_index = info->index_size >= 2 && ctx->vs->gl_nir && !xd_debug("nohwidx") &&
++                         (strip_restart || xd_debug("hwidx"));
++   const bool hw_restart = hw_index && strip_restart;
++   if (info->primitive_restart && info->index_size && !indirect && !hw_restart) {
+       for (unsigned i = 0; i < num_draws; ++i)
+          util_draw_vbo_without_prim_restart(pctx, info, drawid_offset + i, NULL, &draws[i]);
+       return;
+@@ -1295,6 +1349,27 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+    for (unsigned i = 0; i < num_draws; ++i)
+       nwords += draws[i].count;
+    nwords *= MAX2(16, 5 + (ctx->fs ? ctx->fs->nvary : 0));
++   /* the hardware's instances (docs/G10-GLES3-FACTS.md section 5: the
++    * index list's instance count, gl_InstanceID in r6): every instance's
++    * vertices count; an instanced draw past the budget goes in parts of
++    * whole instances, each part's first instance pushed (ul.inst) */
++   const bool hw_inst = ctx->vs->gl_nir && !xd_debug("noinst");
++   if (hw_inst && info->instance_count > 1 && !indirect) {
++      const uint64_t per = MAX2(nwords, 1);
++      if (per * info->instance_count > XD_PASS_WORDS) {
++         const unsigned part = MAX2(XD_PASS_WORDS / per, 1);
++         struct pipe_draw_info pi = *info;
++         const unsigned base = ctx->inst_base;
++         for (unsigned first = 0; first < info->instance_count; first += part) {
++            pi.instance_count = MIN2(part, info->instance_count - first);
++            ctx->inst_base = base + first;
++            xd_draw_vbo(pctx, &pi, drawid_offset, NULL, draws, num_draws);
++         }
++         ctx->inst_base = base;
++         return;
++      }
++      nwords *= info->instance_count;
++   }
+    if (ctx->draws.size && ctx->pass_vertices + nwords > XD_PASS_WORDS)
+       xd_draw_flush(ctx);
+    ctx->pass_vertices += nwords;
+@@ -1315,7 +1390,7 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+                         (info->mode == MESA_PRIM_TRIANGLES ||
+                          (ctx->vs->gl_nir && (prims[info->mode].min != 0)));
+    if (indirect || !prim_ok || (info->instance_count > 1 && !ctx->vs->gl_nir) ||
+-       info->primitive_restart || (info->index_size && !ctx->vs->gl_nir)) {
++       (info->primitive_restart && !hw_restart) || (info->index_size && !ctx->vs->gl_nir)) {
+       mesa_loge("xdroid: draw not supported yet: indirect %d, mode %u, instances %u, restart %d, "
+                 "indexed %u (indexed draws: OpenGL vertex shaders only)", indirect != NULL,
+                 info->mode, info->instance_count, info->primitive_restart, info->index_size);
+@@ -1403,10 +1478,11 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+ 
+       memset(&vl, 0, sizeof(vl));
+       vl.count = n;
+-      vl.index_size = info->index_size;
++      vl.index_size = hw_index ? 0 : info->index_size;
+       vl.points = info->mode == MESA_PRIM_POINTS;
+       vl.xfb = xfb_vpp != 0;
+       vl.halfz = ctx->clip_halfz;
++      vl.hw_inst = hw_inst;
+       for (unsigned i = 0; i < ctx->fs->nvarys && i < XD_GL_MAX_VARYINGS; ++i) {
+          vl.vary_kind[i] = ctx->fs->vary_kind[i];
+          vl.fs_locs |= 1ull << (ctx->fs->vary_loc[i] & 63);
+@@ -1435,6 +1511,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+          if (e->instance_divisor) {
+             vl.per_instance |= 1u << a;
+             divisor[a] = e->instance_divisor;
++            if (hw_inst)
++               vl.divisor[a] = e->instance_divisor;
+          }
+          if (xd_trace() && xd_resource(b->buffer.resource)->bo->map) {
+             /* the first two vertices' (or instances') words as floats */
+@@ -1719,9 +1797,12 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+          for (unsigned k = 0; k < 4; ++k)
+             d.sc[k] = v[k];
+       }
+-      push_uniforms(ctx, ctx->vs, &ctx->cb[MESA_SHADER_VERTEX], d.vcb.data, &d.vcb.size,
++      /* the push constants are put together here, then kept in the
++       * pass's draw data */
++      uint8_t vdata[XD_PUSH_MAX], fdata[XD_PUSH_MAX];
++      push_uniforms(ctx, ctx->vs, &ctx->cb[MESA_SHADER_VERTEX], vdata, &d.vcb.size,
+                     &d.vcb.mem_ptr, &d.vcb.mem_off);
+-      push_uniforms(ctx, ctx->fs, &ctx->cb[MESA_SHADER_FRAGMENT], d.fcb.data, &d.fcb.size,
++      push_uniforms(ctx, ctx->fs, &ctx->cb[MESA_SHADER_FRAGMENT], fdata, &d.fcb.size,
+                     &d.fcb.mem_ptr, &d.fcb.mem_off);
+       push_ubos(ctx, ctx->vs, MESA_SHADER_VERTEX, &d.vcb.ubo_ptr, &d.vcb.ubo_off, &d.vcb.size);
+       push_ubos(ctx, ctx->fs, MESA_SHADER_FRAGMENT, &d.fcb.ubo_ptr, &d.fcb.ubo_off, &d.fcb.size);
+@@ -1734,20 +1815,20 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+          uint32_t sz[4] = { 0 };
+          if (t < XD_MAX_TEXTURES && ctx->vs_views[t])
+             xd_view_size((struct xd_sampler_view *)ctx->vs_views[t], sz);
+-         memcpy(d.vcb.data + ctx->vs->ul.texq + 16 * t, sz, 16);
++         memcpy(vdata + ctx->vs->ul.texq + 16 * t, sz, 16);
+          d.vcb.size = MAX2(d.vcb.size, (unsigned)ctx->vs->ul.texq + 16 * (t + 1));
+       }
+       for (unsigned t = 0; t < ctx->fs->ul.ntexq && ctx->fs->ul.texq >= 0; ++t) {
+          uint32_t sz[4] = { 0 };
+          if (t < XD_MAX_TEXTURES && ctx->fs_views[t])
+             xd_view_size((struct xd_sampler_view *)ctx->fs_views[t], sz);
+-         memcpy(d.fcb.data + ctx->fs->ul.texq + 16 * t, sz, 16);
++         memcpy(fdata + ctx->fs->ul.texq + 16 * t, sz, 16);
+          d.fcb.size = MAX2(d.fcb.size, (unsigned)ctx->fs->ul.texq + 16 * (t + 1));
+       }
+       if (ctx->fs->ul.face >= 0) {
+          const uint32_t w = prims[info->mode].obj ? XD_FACE_ALWAYS
+                                                   : ctx->front_ccw ? XD_FACE_SWAP : 0;
+-         memcpy(d.fcb.data + ctx->fs->ul.face, &w, 4);
++         memcpy(fdata + ctx->fs->ul.face, &w, 4);
+          d.fcb.size = MAX2(d.fcb.size, (unsigned)ctx->fs->ul.face + 4);
+       }
+       if (ctx->vs->gl_nir) {
+@@ -1757,84 +1838,96 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+          int32_t base = info->index_size ? draws[i].index_bias : 0;
+ 
+          if (info->index_size) {
++            struct pipe_resource *ib = NULL;
+             unsigned off = 0;
+ 
+             if (info->has_user_indices) {
+-               if (!util_upload_index_buffer(pctx, info, &draws[i], &d.ib, &off, 4))
++               if (!util_upload_index_buffer(pctx, info, &draws[i], &ib, &off, 4))
+                   continue;
+             } else {
+-               pipe_resource_reference(&d.ib, info->index.resource);
++               pipe_resource_reference(&ib, info->index.resource);
+             }
+-            ib_va = xd_resource(d.ib)->bo->va + off;
+-            pass_buffer(ctx, d.ib);
++            ib_va = xd_resource(ib)->bo->va + off;
++            pass_buffer(ctx, ib);
++            pipe_resource_reference(&ib, NULL);
++         }
++         /* a hardware index list: from the first index; the shader's
++          * vertex is r5 (the index) plus the base vertex (pushed as the
++          * "first vertex") */
++         if (hw_index) {
++            d.ib_va = ib_va + (uint64_t)draws[i].start * info->index_size;
++            d.index_size = info->index_size;
++            d.restart = hw_restart;
++            d.restart_index = info->index_size == 2 ? MIN2(info->restart_index, 0xffff)
++                                                    : info->restart_index;
++            if (!hw_restart)
++               d.restart_index = info->index_size == 2 ? 0xffff : 0xffffffff;
++            first = base;
++            base = 0;
++            ib_va = 0;
+          }
+          memcpy(blk, &ib_va, 8);
+          memcpy(blk + 8, &first, 4);
+          memcpy(blk + 12, &base, 4);
+          memcpy(blk + 16, attrs, 16 * n);
+-         memcpy(d.vcb.data, blk, 16 + 16 * n); /* before the uniforms (push_uniforms) */
++         memcpy(vdata, blk, 16 + 16 * n); /* before the uniforms (push_uniforms) */
+       } else if (draws[i].start) {
+          continue; /* the hardware's index list counts from vertex 0 */
+       }
+-      for (unsigned t = 0; t < d.ntex; ++t) {
+-         struct xd_sampler_view tmp;
+-         const struct xd_sampler_view *v = xd_draw_view(ctx->fs_views[t], &tmp);
+-         struct pipe_resource *tex = v->base.texture;
+-         /* a depth texture that was only cleared: its values into memory */
+-         if (tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) && tex != ctx->zs &&
+-             !xd_resource(tex)->twiddled)
+-            xd_zs_materialize(xd_resource(tex));
+-         pipe_resource_reference(&d.tex[t], tex);
+-         xd_image_state(v, d.tex_state[t]);
+-         d.sampler[t] = xd_sampler_levels(v, ctx->fs_samplers[t] ? ctx->fs_samplers[t]
+-                                                                 : XD_SAMPLER_NEAREST_CLAMP);
+-      }
+-      /* the vertex shader's, in slots 16 on */
+-      for (unsigned t = 0; t < d.vntex; ++t) {
+-         struct xd_sampler_view tmp;
+-         const struct xd_sampler_view *v = xd_draw_view(ctx->vs_views[t], &tmp);
+-         struct pipe_resource *tex = v->base.texture;
+-         if (tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) && tex != ctx->zs &&
+-             !xd_resource(tex)->twiddled)
+-            xd_zs_materialize(xd_resource(tex));
+-         pipe_resource_reference(&d.tex[XD_MAX_TEXTURES + t], tex);
+-         xd_image_state(v, d.tex_state[XD_MAX_TEXTURES + t]);
+-         d.sampler[XD_MAX_TEXTURES + t] =
+-            xd_sampler_levels(v, ctx->vs_samplers[t] ? ctx->vs_samplers[t] : XD_SAMPLER_NEAREST_CLAMP);
+-      }
+-      /* instances: a draw each until the draw command's instance count is
+-       * known (docs/MESA-G10.md "OpenGL ES 3.0"), with gl_InstanceID and the
+-       * per-instance attributes' rows in its push constants */
+-      for (unsigned inst = 0; inst < info->instance_count; ++inst) {
+-         struct xd_draw di = d;
+-         if (inst + 1 < info->instance_count) {
+-            /* every copy holds its own references (released per draw) */
+-            for (unsigned t = 0; t < 2 * XD_MAX_TEXTURES; ++t)
+-               if (di.tex[t])
+-                  p_atomic_inc(&di.tex[t]->reference.count);
+-            if (di.ib)
+-               p_atomic_inc(&di.ib->reference.count);
++      /* the textures' states and samplers into the draw data: fragment
++       * ones, then the vertex shader's (slots 16 on) */
++      uint64_t ts[2 * XD_MAX_TEXTURES * 4];
++      unsigned nts = 0;
++      for (unsigned stage = 0; stage < 2; ++stage) {
++         const unsigned nt = stage ? d.vntex : d.ntex;
++         struct pipe_sampler_view **views = stage ? ctx->vs_views : ctx->fs_views;
++         const uint64_t *samplers = stage ? ctx->vs_samplers : ctx->fs_samplers;
++         for (unsigned t = 0; t < nt; ++t) {
++            struct xd_sampler_view tmp;
++            const struct xd_sampler_view *v = xd_draw_view(views[t], &tmp);
++            struct pipe_resource *tex = v->base.texture;
++            /* a depth texture that was only cleared: its values into memory */
++            if (tex->target == PIPE_TEXTURE_2D && xd_format_depth(tex->format) &&
++                tex != ctx->zs && !xd_resource(tex)->twiddled)
++               xd_zs_materialize(xd_resource(tex));
++            pass_buffer(ctx, tex);
++            xd_image_state(v, &ts[nts + 3 * t]);
++            ts[nts + 3 * nt + t] =
++               xd_sampler_levels(v, samplers[t] ? samplers[t] : XD_SAMPLER_NEAREST_CLAMP);
+          }
++         nts += 4 * nt;
++      }
++      if (nts)
++         d.tex = draw_data_put(ctx, ts, 8 * nts);
++      d.fcb.data = draw_data_put(ctx, fdata, d.fcb.size);
++      /*
++       * Instances: in the draw command (hw_inst: one draw, its instance
++       * count; the shader adds the hardware's index to the first instance
++       * pushed, and the first instance's rows); a draw each while
++       * capturing (transform feedback stores vertex k of each instance at
++       * the buffers' next place), and with XD_DEBUG=noinst, with
++       * gl_InstanceID and the per-instance attributes' rows pushed.
++       */
++      const bool one_draw = hw_inst && !xfb_vpp;
++      for (unsigned k = 0; k < info->instance_count; k += one_draw ? info->instance_count : 1) {
++         const unsigned inst = ctx->inst_base + k;
++         d.instances = one_draw ? info->instance_count : 1;
+          if (ctx->vs->gl_nir) {
+             for (unsigned a = 0; a < n; ++a) {
+                if (!divisor[a])
+                   continue;
+-               const uint32_t row = info->start_instance + inst / divisor[a];
+-               memcpy(di.vcb.data + 16 + 16 * a + 12, &row, 4);
++               const uint32_t row = info->start_instance + (hw_inst ? 0 : inst / divisor[a]);
++               memcpy(vdata + 16 + 16 * a + 12, &row, 4);
+             }
+             if (ctx->vs->ul.inst >= 0)
+-               memcpy(di.vcb.data + ctx->vs->ul.inst, &inst, 4);
++               memcpy(vdata + ctx->vs->ul.inst, &inst, 4);
+             if (ctx->vs->ul.xfb >= 0) {
+-               xfb_block(ctx, di.vcb.data + ctx->vs->ul.xfb, draws[i].count, xfb_vpp);
+-               di.vcb.size = MAX2(di.vcb.size, (unsigned)ctx->vs->ul.xfb + XD_XFB_BLOCK);
++               xfb_block(ctx, vdata + ctx->vs->ul.xfb, draws[i].count, xfb_vpp);
++               d.vcb.size = MAX2(d.vcb.size, (unsigned)ctx->vs->ul.xfb + XD_XFB_BLOCK);
+             }
+          }
+-         util_dynarray_append(&ctx->draws, struct xd_draw, di);
+-      }
+-      if (!info->instance_count) {
+-         for (unsigned t = 0; t < 2 * XD_MAX_TEXTURES; ++t)
+-            pipe_resource_reference(&d.tex[t], NULL);
+-         pipe_resource_reference(&d.ib, NULL);
++         d.vcb.data = draw_data_put(ctx, vdata, d.vcb.size);
++         util_dynarray_append(&ctx->draws, struct xd_draw, d);
+       }
+    }
+ }
+@@ -1855,15 +1948,28 @@ put64(uint8_t *p, uint64_t v)
+ 
+ #define USC_PER_DRAW   0x180 /* vertex state program, fragment state program, varying block
+                                * (3 copies of up to 1 + w + z + 16 + sprite words) */
+-#define PPP_PER_DRAW   0xa00 /* PPP chunks (0x100), vertex (0x100) and fragment (0x200) constants,
+-                              * texture states (0x500, 24 bytes each) and samplers (0x680,
+-                              * 8 bytes each) */
+-#define PPP_VCB        0x100
+-#define PPP_FCB        0x300
+-#define PPP_TEX        0x500
+-#define PPP_SAMPLER    0x680
+-#define PPP_VTEX       0x800 /* the vertex textures' states (24 bytes each) */
+-#define PPP_VSAMPLER   0x980 /* ... and samplers (8 bytes each) */
++
++/*
++ * A draw's block in the stream after the VDM words: its PPP chunks (120
++ * bytes), then what its state programs load, each part 64-byte aligned:
++ * the vertex and fragment constants, the fragment textures' states (24
++ * bytes each) and samplers (8 bytes each), the vertex textures' likewise.
++ * (Fixed 0xa00-byte blocks made a pass of 4096 small draws a 10 MiB stream.)
++ */
++enum { PPP_VCB, PPP_FCB, PPP_TEX, PPP_SAMPLER, PPP_VTEX, PPP_VSAMPLER, PPP_PARTS };
++
++static unsigned
++ppp_layout(const struct xd_draw *dr, unsigned off[PPP_PARTS])
++{
++   const unsigned size[PPP_PARTS] = { dr->vcb.size, dr->fcb.size, 24 * dr->ntex, 8 * dr->ntex,
++                                      24 * dr->vntex, 8 * dr->vntex };
++   unsigned o = 128;
++   for (unsigned i = 0; i < PPP_PARTS; ++i) {
++      off[i] = o;
++      o += align(size[i], 64);
++   }
++   return o;
++}
+ 
+ /*
+  * A stage's constants into uniform registers: one load per 32 words
+@@ -1936,11 +2042,6 @@ mark_pass(struct xd_context *ctx, uint64_t point, struct xd_bo *usc, struct xd_b
+       xd_bo_use(xd_resource(ctx->zs)->sbo, point);
+    }
+    util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
+-      for (unsigned t = 0; t < 2 * XD_MAX_TEXTURES; ++t)
+-         if (dr->tex[t])
+-            xd_bo_use(xd_resource(dr->tex[t])->bo, point);
+-      if (dr->ib)
+-         xd_bo_use(xd_resource(dr->ib)->bo, point);
+       mark_code(dr->vs, dr->vs_code_va, point);
+       mark_code(dr->fs, dr->fs_code_va, point);
+    }
+@@ -1988,8 +2089,15 @@ xd_draw_flush(struct xd_context *ctx)
+    tx = DIV_ROUND_UP(W, 32);
+    ty = DIV_ROUND_UP(H, 32);
+ 
+-   /* VDM words: barrier, per draw 5 + 14 + 5, then the terminate pointer and stream end */
+-   vdm_size = align64(4 * (1 + 24 * ndraws + 3), 0x100);
++   /* VDM words: barrier, per draw 5 + 14 + 5 (indexed: 5 + 14 + 2 + 6),
++    * then the terminate pointer and stream end */
++   vdm_size = align64(4 * (1 + 27 * ndraws + 3), 0x100);
++   /* the draws' blocks (ppp_layout) */
++   uint64_t ppp_total = 0;
++   util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
++      unsigned o[PPP_PARTS];
++      ppp_total += ppp_layout(dr, o);
++   }
+    ppp_base = vdm_size + 0x100;        /* the PPP terminate chunk sits in between */
+    /* the client's tile programs after the draws' (xd_rt.c) */
+    const unsigned rt_usc = MAX2(ndraws, 1) * USC_PER_DRAW;
+@@ -1997,7 +2105,7 @@ xd_draw_flush(struct xd_context *ctx)
+    /* the stream's tail: the scissor and depth-bias tables, then the
+     * uniforms read from memory */
+    const unsigned nuni = util_dynarray_num_elements(&ctx->uniforms, uint8_t);
+-   stream = xd_bo_create(dev, ppp_base + ndraws * PPP_PER_DRAW + 2 * XD_RENDER_TABLE_SIZE +
++   stream = xd_bo_create(dev, ppp_base + ppp_total + 2 * XD_RENDER_TABLE_SIZE +
+                                  align(nuni, 16) + 0x10000 +
+                                  (ctx->rt_client ? XD_RT_DATA_SIZE + 64 : 0), XD_HEAP_GENERAL);
+    if (!usc || !stream) {
+@@ -2008,7 +2116,7 @@ xd_draw_flush(struct xd_context *ctx)
+    term_va = stream->va + vdm_size;
+    /* the scissor table in the stream's tail: XD_RENDER_TABLE_SIZE bytes,
+     * 8 per rectangle (Rogue's IPF scissor words) */
+-   sc_off = ppp_base + ndraws * PPP_PER_DRAW;
++   sc_off = ppp_base + ppp_total;
+    sc_table = (uint32_t *)((uint8_t *)stream->map + sc_off);
+    /* the depth-bias table after it: 12 bytes per entry (constant, slope
+     * factor, clamp as floats, Rogue's) */
+@@ -2025,6 +2133,7 @@ xd_draw_flush(struct xd_context *ctx)
+    const uint64_t launch_bits = ctx->rt_client ? xd_rt_launch_bits(&ctx->rt, true)
+                                                : 1u << 19 | 1ull << 32;
+    vdm[nw++] = 0x20000160; /* barrier */
++   uint64_t pnext = ppp_base;
+    for (unsigned d = 0; d < ndraws; ++d) {
+       struct xd_draw *dr = util_dynarray_element(&ctx->draws, struct xd_draw, d);
+       uint8_t *u = (uint8_t *)usc->map + d * USC_PER_DRAW;
+@@ -2032,9 +2141,13 @@ xd_draw_flush(struct xd_context *ctx)
+       uint32_t vs_prog = usc_off, fs_prog = usc_off + 0x40, varying = usc_off + 0x80;
+       uint32_t vmain = (uint32_t)(dr->vs_code_va - XD_USC_BASE);
+       uint32_t fmain = (uint32_t)(dr->fs_code_va - XD_USC_BASE);
+-      uint64_t pbase = ppp_base + d * PPP_PER_DRAW;
++      unsigned po[PPP_PARTS];
++      const uint64_t pbase = pnext;
++      pnext += ppp_layout(dr, po);
+       uint8_t *pp = (uint8_t *)stream->map + pbase;
+-      uint64_t vcb_va = stream->va + pbase + PPP_VCB, fcb_va = stream->va + pbase + PPP_FCB;
++      uint64_t vcb_va = stream->va + pbase + po[PPP_VCB], fcb_va = stream->va + pbase + po[PPP_FCB];
++      const uint64_t *ts = dr->ntex || dr->vntex ? (const uint64_t *)draw_data(ctx, dr->tex) : NULL;
++      const uint64_t *vts = ts ? ts + 4 * dr->ntex : NULL;
+       /* the vertex outputs: the fragment shader's varyings (an OpenGL
+        * vertex variant drops the others) */
+       unsigned nv = dr->vs->gl_nir ? dr->fs->nvary : dr->vs->nvary, off = 0, scindex = 0,
+@@ -2088,23 +2201,21 @@ xd_draw_flush(struct xd_context *ctx)
+       /* the vertex state program: texture states and samplers first, as
+        * the fragment one (iOS's vertex-stage loads, capture vstex) */
+       if (dr->vntex) {
+-         uint64_t ts_va = stream->va + pbase + PPP_VTEX, ss_va = stream->va + pbase + PPP_VSAMPLER;
++         uint64_t ts_va = stream->va + pbase + po[PPP_VTEX];
++         uint64_t ss_va = stream->va + pbase + po[PPP_VSAMPLER];
+ 
+-         for (unsigned t = 0; t < dr->vntex; ++t) {
+-            for (unsigned k = 0; k < 3; ++k)
+-               put64(pp + PPP_VTEX + 24 * t + 8 * k, dr->tex_state[XD_MAX_TEXTURES + t][k]);
+-            put64(pp + PPP_VSAMPLER + 8 * t, dr->sampler[XD_MAX_TEXTURES + t]);
+-         }
++         memcpy(pp + po[PPP_VTEX], vts, 24 * dr->vntex);
++         memcpy(pp + po[PPP_VSAMPLER], vts + 3 * dr->vntex, 8 * dr->vntex);
+          put64(u + off, 0x17 | (uint64_t)dr->vntex << 20 | (ts_va >> 2) << 26);
+          off += 8;
+          put64(u + off, 0x13 | (uint64_t)dr->vntex << 20 | (ss_va >> 2) << 26);
+          off += 8;
+       }
+-      memcpy(pp + PPP_VCB, dr->vcb.data, dr->vcb.size);
++      memcpy(pp + po[PPP_VCB], draw_data(ctx, dr->vcb.data), dr->vcb.size);
+       if (dr->vcb.mem_ptr >= 0)
+-         put64(pp + PPP_VCB + dr->vcb.mem_ptr, stream->va + uni_off + dr->vcb.mem_off);
++         put64(pp + po[PPP_VCB] + dr->vcb.mem_ptr, stream->va + uni_off + dr->vcb.mem_off);
+       if (dr->vcb.ubo_ptr >= 0)
+-         put64(pp + PPP_VCB + dr->vcb.ubo_ptr, stream->va + uni_off + dr->vcb.ubo_off);
++         put64(pp + po[PPP_VCB] + dr->vcb.ubo_ptr, stream->va + uni_off + dr->vcb.ubo_off);
+       off = put_uniform_loads(u, off, 0x03, vcb_va, dr->vcb.size);
+       /* launch bit 36: set by iOS for its vec4-varying pairs, clear otherwise */
+       put64(u + off, 0x1000f | (uint64_t)(dr->vs_chunks & 0xf) << 4 |
+@@ -2119,9 +2230,8 @@ xd_draw_flush(struct xd_context *ctx)
+          fprintf(stderr, "\n");
+          for (unsigned t = 0; t < dr->vntex; ++t)
+             fprintf(stderr, "xdroid: draw %u: vertex texture %u state %016" PRIx64 " %016" PRIx64
+-                    " %016" PRIx64 ", sampler %016" PRIx64 "\n", d, t,
+-                    dr->tex_state[XD_MAX_TEXTURES + t][0], dr->tex_state[XD_MAX_TEXTURES + t][1],
+-                    dr->tex_state[XD_MAX_TEXTURES + t][2], dr->sampler[XD_MAX_TEXTURES + t]);
++                    " %016" PRIx64 ", sampler %016" PRIx64 "\n", d, t, vts[3 * t],
++                    vts[3 * t + 1], vts[3 * t + 2], vts[3 * dr->vntex + t]);
+       }
+ 
+       /* the fragment state program: texture state and sampler first */
+@@ -2132,13 +2242,11 @@ xd_draw_flush(struct xd_context *ctx)
+        * image states 24 bytes apart, samplers 8 (measured: with 16 the
+        * second sampler read the gap) */
+       if (dr->ntex) {
+-         uint64_t ts_va = stream->va + pbase + PPP_TEX, ss_va = stream->va + pbase + PPP_SAMPLER;
++         uint64_t ts_va = stream->va + pbase + po[PPP_TEX];
++         uint64_t ss_va = stream->va + pbase + po[PPP_SAMPLER];
+ 
+-         for (unsigned t = 0; t < dr->ntex; ++t) {
+-            for (unsigned k = 0; k < 3; ++k)
+-               put64(pp + PPP_TEX + 24 * t + 8 * k, dr->tex_state[t][k]);
+-            put64(pp + PPP_SAMPLER + 8 * t, dr->sampler[t]);
+-         }
++         memcpy(pp + po[PPP_TEX], ts, 24 * dr->ntex);
++         memcpy(pp + po[PPP_SAMPLER], ts + 3 * dr->ntex, 8 * dr->ntex);
+          put64(u + off, 0x17 | (uint64_t)dr->ntex << 20 | (ts_va >> 2) << 26);
+          off += 8;
+          put64(u + off, 0x13 | (uint64_t)dr->ntex << 20 | (ss_va >> 2) << 26);
+@@ -2146,14 +2254,14 @@ xd_draw_flush(struct xd_context *ctx)
+          if (xd_trace())
+             for (unsigned t = 0; t < dr->ntex; ++t)
+                fprintf(stderr, "xdroid: draw %u: texture %u state %016" PRIx64 " %016" PRIx64
+-                       " %016" PRIx64 ", sampler %016" PRIx64 "\n", d, t, dr->tex_state[t][0],
+-                       dr->tex_state[t][1], dr->tex_state[t][2], dr->sampler[t]);
++                       " %016" PRIx64 ", sampler %016" PRIx64 "\n", d, t, ts[3 * t],
++                       ts[3 * t + 1], ts[3 * t + 2], ts[3 * dr->ntex + t]);
+       }
+-      memcpy(pp + PPP_FCB, dr->fcb.data, dr->fcb.size);
++      memcpy(pp + po[PPP_FCB], draw_data(ctx, dr->fcb.data), dr->fcb.size);
+       if (dr->fcb.mem_ptr >= 0)
+-         put64(pp + PPP_FCB + dr->fcb.mem_ptr, stream->va + uni_off + dr->fcb.mem_off);
++         put64(pp + po[PPP_FCB] + dr->fcb.mem_ptr, stream->va + uni_off + dr->fcb.mem_off);
+       if (dr->fcb.ubo_ptr >= 0)
+-         put64(pp + PPP_FCB + dr->fcb.ubo_ptr, stream->va + uni_off + dr->fcb.ubo_off);
++         put64(pp + po[PPP_FCB] + dr->fcb.ubo_ptr, stream->va + uni_off + dr->fcb.ubo_off);
+       off = put_uniform_loads(u, off, 0x03, fcb_va, dr->fcb.size);
+       /* the tile buffer's size, samples and pixel size (iOS's: bit 19 and
+        * 8 bytes with the kernel's programs; the layout's with the client's) */
+@@ -2238,11 +2346,30 @@ xd_draw_flush(struct xd_context *ctx)
+          vdm[nw++] = chunk_len[c] << 8 | (uint32_t)(ptr[c] >> 32);
+          vdm[nw++] = (uint32_t)ptr[c];
+       }
+-      vdm[nw++] = 0x6e440000 | dr->topo << 8;
+-      vdm[nw++] = dr->count;
+-      vdm[nw++] = 0;
+-      vdm[nw++] = 0;
+-      vdm[nw++] = 0xaa;
++      if (dr->index_size) {
++         /* VDM_STATE0 with the cut index (cut_index_present, bit 28; enable,
++          * bit 5; the vertex state word's low bits), then INDEX_LIST0 with
++          * the address (bits 32-39 in the low byte), index size (17-18:
++          * B16 1, B32 2: iOS's 0x7e42.... words are B16's), count, instances - 1, index offset 0 and the
++          * topology's split count (iOS's 0x209f0316c, 0x209f750c8) */
++         static const uint16_t split[16] = { [0] = 0x200, [1] = 0x100, [3] = 0x1ff, [5] = 0x1ff,
++                                             [6] = 0xaa, [9] = 0x1fe, [11] = 0x1fe };
++         vdm[nw++] = 0x50004000 | (dr->restart ? 0x20 : 0);
++         vdm[nw++] = dr->restart_index;
++         vdm[nw++] = 0x7e400000 | dr->topo << 8 | (dr->index_size == 2 ? 1u : 2u) << 17 |
++                     (uint32_t)(dr->ib_va >> 32 & 0xff);
++         vdm[nw++] = (uint32_t)dr->ib_va;
++         vdm[nw++] = dr->count;
++         vdm[nw++] = MAX2(dr->instances, 1) - 1;
++         vdm[nw++] = 0;
++         vdm[nw++] = split[dr->topo & 15] ? split[dr->topo & 15] : 0xaa;
++      } else {
++         vdm[nw++] = 0x6e440000 | dr->topo << 8;
++         vdm[nw++] = dr->count;
++         vdm[nw++] = MAX2(dr->instances, 1) - 1;   /* instance count - 1 (iOS's word 2) */
++         vdm[nw++] = 0;
++         vdm[nw++] = 0xaa;
++      }
+    }
+    vdm[nw++] = 3 << 8 | (uint32_t)(term_va >> 32);
+    vdm[nw++] = (uint32_t)term_va;
+@@ -2305,13 +2432,15 @@ xd_draw_flush(struct xd_context *ctx)
+          /* a stencil-only buffer: its depth plane is a placeholder the
+           * kernel wants (patch 0057), neither loaded nor stored */
+          if (!zs->no_depth)
+-            r.flags |= XD_RENDER_DEPTH_STORE | (zs->depth_valid ? XD_RENDER_DEPTH_LOAD : 0);
++            r.flags |= (ctx->zs_discard ? 0 : XD_RENDER_DEPTH_STORE) |
++                       (zs->depth_valid ? XD_RENDER_DEPTH_LOAD : 0);
+          r.depth_va = zs->bo->va;
+          r.depth_clear = zs->depth_clear;
+          if (zs->depth16)
+             r.flags |= XD_RENDER_DEPTH_16;
+          if (zs->stencil) {
+-            r.flags |= XD_RENDER_STENCIL_STORE | (zs->stencil_valid ? XD_RENDER_STENCIL_LOAD : 0);
++            r.flags |= (ctx->zs_discard ? 0 : XD_RENDER_STENCIL_STORE) |
++                       (zs->stencil_valid ? XD_RENDER_STENCIL_LOAD : 0);
+             r.stencil_clear = zs->stencil_clear;
+          }
+          /* a stencil plane in its own buffer (patch 0057) */
+@@ -2355,12 +2484,12 @@ xd_draw_flush(struct xd_context *ctx)
+             goto out;
+          }
+       }
+-      if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace"))
++      if (xd_debug("trace"))
+          fprintf(stderr, "xdroid: render pass: %u draws into %ux%u at %#" PRIx64
+                  ", stream %#" PRIx64 ", USC %#" PRIx64 "%s\n",
+                  ndraws, W, H, rt->bo->va, stream->va, usc->va,
+                  r.flags & XD_RENDER_LOAD ? ", loading the target" : ", cleared");
+-      if (getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace") && zs)
++      if (xd_debug("trace") && zs)
+          fprintf(stderr, "xdroid: depth buffer %#" PRIx64 ": %s, stored\n", zs->bo->va,
+                  r.flags & XD_RENDER_DEPTH_LOAD ? "loaded" : "cleared");
+       err = xd_submit_render(dev, &r, &point);
+@@ -2381,6 +2510,8 @@ xd_draw_flush(struct xd_context *ctx)
+          zs->depth_valid = true;
+       if (!err && zs && (r.flags & XD_RENDER_STENCIL_STORE))
+          zs->stencil_valid = true;
++      if (!err && zs && ctx->zs_discard)   /* invalidated: the next pass starts anew */
++         zs->depth_valid = zs->stencil_valid = false;
+       if (!err && point) {
+          mark_pass(ctx, point, usc, stream);
+          xd_bo_use(bg_code, point);
+@@ -2388,14 +2519,14 @@ xd_draw_flush(struct xd_context *ctx)
+             xd_resource(*r)->write_point = point;
+       }
+       /* the debugging readbacks below read what the render wrote */
+-      if (point && (getenv("XD_DEPTH_PAD") || getenv("XD_DUMP_PASSES") || getenv("XD_DUMP_ZS")))
++      if (point && (xd_env.depth_pad || xd_env.dump_passes || xd_env.dump_zs))
+          xd_wait_point(dev, point, -1);
+       /* XD_DUMP_ZS=DIR: the depth-stencil buffer's bytes as the CPU sees
+        * them after each pass, DIR/zs-N-WxH-Ss.bin (finding layouts) */
+-      if (zs && getenv("XD_DUMP_ZS") && !err && zs->bo->map) {
++      if (zs && xd_env.dump_zs && !err && zs->bo->map) {
+          static unsigned nzs;
+          char path[512];
+-         snprintf(path, sizeof(path), "%s/zs-%04u-%ux%u-%us.bin", getenv("XD_DUMP_ZS"), nzs++, W, H,
++         snprintf(path, sizeof(path), "%s/zs-%04u-%ux%u-%us.bin", xd_env.dump_zs, nzs++, W, H,
+                   MAX2(zs->base.nr_samples, 1));
+          FILE *f = fopen(path, "wb");
+          if (f) {
+@@ -2403,10 +2534,10 @@ xd_draw_flush(struct xd_context *ctx)
+             fclose(f);
+          }
+       }
+-      if (zs && getenv("XD_DEPTH_PAD")) {   /* how far the store wrote */
++      if (zs && xd_env.depth_pad) {   /* how far the store wrote */
+          const uint32_t *m = zs->bo->map;
+          const uint64_t dsize = zs->depth16 ? XD_DEPTH16_SIZE(W, H) : XD_DEPTH_SIZE(W, H);
+-         uint64_t n = dsize * atoi(getenv("XD_DEPTH_PAD")) / 4, last = 0, count = 0;
++         uint64_t n = dsize * atoi(xd_env.depth_pad) / 4, last = 0, count = 0;
+          uint64_t stray = 0, missed = 0;
+          uint32_t lo = ~0u, hi = 0;
+          for (uint64_t i = 0; i < n; ++i)
+@@ -2461,7 +2592,7 @@ xd_draw_flush(struct xd_context *ctx)
+          mesa_loge("xdroid: render job failed: %d", err);
+       /* XD_DUMP_PASSES=DIR: each pass's colour target as DIR/pass-N-WxH.pam
+        * (RGBA, top row first), for finding which pass went wrong */
+-      const char *dump = getenv("XD_DUMP_PASSES");
++      const char *dump = xd_env.dump_passes;
+       const unsigned bpp = util_format_get_blocksize(ctx->target->format);
+       if (dump && !err && (bpp == 4 || bpp == 1)) {
+          static unsigned npass;
+@@ -2504,14 +2635,12 @@ xd_draw_flush(struct xd_context *ctx)
+ out:
+    xd_bo_destroy(dev, usc);
+    xd_bo_destroy(dev, stream);
+-   util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
+-      for (unsigned t = 0; t < 2 * XD_MAX_TEXTURES; ++t)
+-         pipe_resource_reference(&dr->tex[t], NULL);
+-      pipe_resource_reference(&dr->ib, NULL);
+-   }
+    util_dynarray_clear(&ctx->draws);
++   util_dynarray_clear(&ctx->draw_data);
++   ctx->pass_id = p_atomic_inc_return(&xd_pass_ids);
+    ctx->pass_vertices = 0;
+    ctx->pass_oq = false;
++   ctx->zs_discard = false;
+    ctx->clear_mask = 0;
+    ctx->flush_seq++;
+    util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r)
+@@ -2543,13 +2672,7 @@ xd_draw_uses(struct xd_context *ctx, struct pipe_resource *pres)
+    for (unsigned i = 0; i < XD_MAX_RTS && pres && pending; ++i)
+       if (ctx->cbuf[i].tex == pres)
+          return true;
+-   util_dynarray_foreach(&ctx->draws, struct xd_draw, dr) {
+-      for (unsigned t = 0; t < dr->ntex; ++t)
+-         if (dr->tex[t] == pres)
+-            return true;
+-      if (dr->ib == pres)
+-         return true;
+-   }
++   /* (the draws' textures and index buffers are among the pass's buffers) */
+    util_dynarray_foreach(&ctx->pass_bufs, struct pipe_resource *, r) {
+       if (*r == pres)
+          return true;
+@@ -2767,6 +2890,8 @@ xd_draw_init(struct xd_context *ctx)
+    struct pipe_context *p = &ctx->base;
+ 
+    util_dynarray_init(&ctx->draws, NULL);
++   util_dynarray_init(&ctx->draw_data, NULL);
++   ctx->pass_id = p_atomic_inc_return(&xd_pass_ids);
+    ctx->line_width = 0x0f;
+    /* triangle strips as lists (xd_draw_vbo, only for those): the list
+     * types the index generator produces */
+@@ -2810,10 +2935,252 @@ xd_draw_init(struct xd_context *ctx)
+    p->set_active_query_state = xd_set_active_query_state;
+ }
+ 
++/* ---- GPU blits ---- */
++
++/*
++ * The blit's shaders, in st/mesa's form (lowered IO, texture unit 0): the
++ * vertex shader passes attribute 0 (the position, NDC) and attribute 1
++ * (the source coordinate) on; the fragment shader samples level 0 of its
++ * view (lod 0, no derivatives) into colour buffer 0.
++ */
++static bool
++xd_blit_shaders(struct xd_context *ctx)
++{
++   struct pipe_context *pctx = &ctx->base;
++   const nir_shader_compiler_options *o = pctx->screen->nir_options[MESA_SHADER_VERTEX];
++
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, o, "xd blit vs");
++   nir_def *pos = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0), .base = 0, .component = 0,
++                                 .dest_type = nir_type_float32,
++                                 .io_semantics = { .location = VERT_ATTRIB_GENERIC0, .num_slots = 1 });
++   nir_def *uv = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0), .base = 1, .component = 0,
++                                .dest_type = nir_type_float32,
++                                .io_semantics = { .location = VERT_ATTRIB_GENERIC1, .num_slots = 1 });
++   nir_store_output(&b, nir_vec4(&b, nir_channel(&b, pos, 0), nir_channel(&b, pos, 1),
++                                 nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)),
++                    nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf, .component = 0,
++                    .src_type = nir_type_float32,
++                    .io_semantics = { .location = VARYING_SLOT_POS, .num_slots = 1 });
++   nir_store_output(&b, uv, nir_imm_int(&b, 0), .base = 1, .write_mask = 0x3, .component = 0,
++                    .src_type = nir_type_float32,
++                    .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
++   b.shader->info.io_lowered = true;
++   b.shader->info.inputs_read = BITFIELD64_BIT(VERT_ATTRIB_GENERIC0) | BITFIELD64_BIT(VERT_ATTRIB_GENERIC1);
++   b.shader->info.outputs_written = BITFIELD64_BIT(VARYING_SLOT_POS) | BITFIELD64_BIT(VARYING_SLOT_VAR0);
++   struct pipe_shader_state vs = { .type = PIPE_SHADER_IR_NIR, .ir.nir = b.shader };
++   ctx->blit_vs = pctx->create_vs_state(pctx, &vs);
++
++   o = pctx->screen->nir_options[MESA_SHADER_FRAGMENT];
++   b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, o, "xd blit fs");
++   nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
++   nir_def *tc = nir_load_interpolated_input(&b, 2, 32, bary, nir_imm_int(&b, 0), .base = 0,
++                                             .component = 0, .dest_type = nir_type_float32,
++                                             .io_semantics = { .location = VARYING_SLOT_VAR0,
++                                                               .num_slots = 1 });
++   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
++   tex->op = nir_texop_txl;
++   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
++   tex->dest_type = nir_type_float32;
++   tex->coord_components = 2;
++   tex->texture_index = 0;
++   tex->sampler_index = 0;
++   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, tc);
++   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
++   nir_def_init(&tex->instr, &tex->def, 4, 32);
++   nir_builder_instr_insert(&b, &tex->instr);
++   nir_store_output(&b, &tex->def, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
++                    .component = 0, .src_type = nir_type_float32,
++                    .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
++   b.shader->info.io_lowered = true;
++   b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
++   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
++   BITSET_SET(b.shader->info.textures_used, 0);
++   BITSET_SET(b.shader->info.samplers_used, 0);
++   struct pipe_shader_state fs = { .type = PIPE_SHADER_IR_NIR, .ir.nir = b.shader };
++   ctx->blit_fs = pctx->create_fs_state(pctx, &fs);
++
++   ctx->blit_ve = CALLOC_STRUCT(xd_vertex_elements);
++   if (ctx->blit_ve) {
++      ctx->blit_ve->count = 2;
++      for (unsigned i = 0; i < 2; ++i) {
++         ctx->blit_ve->e[i].src_offset = 8 * i;
++         ctx->blit_ve->e[i].src_stride = 16;
++         ctx->blit_ve->e[i].src_format = PIPE_FORMAT_R32G32_FLOAT;
++      }
++   }
++   return ctx->blit_vs && ctx->blit_fs && ctx->blit_ve;
++}
++
++/*
++ * A colour blit as a draw: the destination level (or layer) bound as the
++ * only colour buffer, the source level sampled (GL's pixel centres map
++ * onto the source box; nearest or linear, edges clamped; flips by the
++ * coordinates; a multisampled source holds its resolved image, sampled
++ * as a 2D one), the scissor st/mesa gives, no blending; the context's
++ * state swapped for the draw's and put back, the pass submitted. For what
++ * the CPU copy does not do fast (scaled or converting blits of larger
++ * areas): 30 ms on the CPU for a 1024x1024 linear blit.
++ */
++bool
++xd_draw_blit(struct xd_context *ctx, const struct pipe_blit_info *info)
++{
++   struct pipe_context *pctx = &ctx->base;
++   struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
++   const struct pipe_box *sb = &info->src.box, *db = &info->dst.box;
++
++   if (ctx->blit_failed || xd_debug("cpublit") || info->mask != PIPE_MASK_RGBA ||
++       info->swizzle_enable || info->render_condition_enable || info->alpha_blend ||
++       (src == dst && info->src.level == info->dst.level) ||
++       src->target != PIPE_TEXTURE_2D || dst->target != PIPE_TEXTURE_2D ||
++       dst->nr_samples > 1 || sb->depth != 1 || db->depth != 1 ||
++       util_format_is_depth_or_stencil(info->src.format) ||
++       util_format_is_depth_or_stencil(info->dst.format) ||
++       util_format_is_pure_integer(info->src.format) ||
++       util_format_is_pure_integer(info->dst.format) ||
++       util_format_is_compressed(info->src.format) || !xd_tex_format(info->src.format) ||
++       !xd_format_renderable(info->dst.format) ||
++       ((uint64_t)db->width * db->height < 128 * 128 && src != dst) || ctx->num_so)
++      return false;
++   if (!ctx->blit_vs && !xd_blit_shaders(ctx)) {
++      ctx->blit_failed = true;
++      return false;
++   }
++   const unsigned SW = u_minify(src->width0, info->src.level);
++   const unsigned SH = u_minify(src->height0, info->src.level);
++   const unsigned DW = u_minify(dst->width0, info->dst.level);
++   const unsigned DH = u_minify(dst->height0, info->dst.level);
++
++   struct pipe_sampler_view tmpl;
++   u_sampler_view_default_template(&tmpl, src, info->src.format);
++   tmpl.u.tex.first_level = tmpl.u.tex.last_level = info->src.level;
++   struct pipe_sampler_view *view = pctx->create_sampler_view(pctx, src, &tmpl);
++   if (!view)
++      return false;
++   const struct pipe_sampler_state ss = {
++      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
++      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
++      .min_img_filter = info->filter == PIPE_TEX_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
++                                                               : PIPE_TEX_FILTER_NEAREST,
++      .mag_img_filter = info->filter == PIPE_TEX_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
++                                                               : PIPE_TEX_FILTER_NEAREST,
++      .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
++   };
++
++   /* the rectangle: NDC positions of the destination box, source
++    * coordinates of the source box (a triangle strip) */
++   const float x0 = 2.0f * db->x / DW - 1, x1 = 2.0f * (db->x + db->width) / DW - 1;
++   const float y0 = 2.0f * db->y / DH - 1, y1 = 2.0f * (db->y + db->height) / DH - 1;
++   const float u0 = (float)sb->x / SW, u1 = (float)(sb->x + sb->width) / SW;
++   const float v0 = (float)sb->y / SH, v1 = (float)(sb->y + sb->height) / SH;
++   const float verts[16] = { x0, y0, u0, v0, x1, y0, u1, v0, x0, y1, u0, v1, x1, y1, u1, v1 };
++   struct pipe_resource *vbuf = NULL;
++   unsigned voff = 0;
++   u_upload_data_ref(pctx->stream_uploader, 0, sizeof(verts), 16, verts, &voff, &vbuf);
++   u_upload_unmap(pctx->stream_uploader);
++   if (!vbuf) {
++      pipe_sampler_view_reference(&view, NULL);
++      return false;
++   }
++
++   /* the bound state, kept */
++   struct pipe_framebuffer_state saved_fb = { 0 };
++   util_copy_framebuffer_state(&saved_fb, &ctx->fb_state);
++   struct xd_gfx_shader *vs = ctx->vs, *fs = ctx->fs;
++   struct xd_vertex_elements *ve = ctx->ve;
++   struct pipe_vertex_buffer vb0 = ctx->vb[0];
++   const unsigned num_vb = ctx->num_vb;
++   const struct pipe_viewport_state viewport = ctx->viewport;
++   const bool has_viewport = ctx->has_viewport;
++   const struct pipe_scissor_state scissor = ctx->scissor;
++   const unsigned cull = ctx->cull;
++   const bool flat_last = ctx->flat_last, scissor_enable = ctx->scissor_enable;
++   const bool front_ccw = ctx->front_ccw, rast_discard = ctx->rast_discard;
++   const bool clip_halfz = ctx->clip_halfz, offset_tri = ctx->offset_tri;
++   struct pipe_blend_state *blend = ctx->blend;
++   struct pipe_depth_stencil_alpha_state *dsa = ctx->dsa;
++   const unsigned sample_mask = ctx->sample_mask;
++   const bool oq_paused = ctx->oq_paused;
++   struct pipe_sampler_view *fview = ctx->fs_views[0];
++   const uint64_t fsampler = ctx->fs_samplers[0];
++
++   struct pipe_framebuffer_state fb = { .width = DW, .height = DH, .nr_cbufs = 1 };
++   fb.cbufs[0].texture = dst;
++   fb.cbufs[0].format = info->dst.format;
++   fb.cbufs[0].level = info->dst.level;
++   fb.cbufs[0].first_layer = fb.cbufs[0].last_layer = db->z;
++   xd_set_framebuffer_state(pctx, &fb);
++   bool drawn = false;
++   if (ctx->target && !ctx->rt_nofit) {
++      ctx->vs = ctx->blit_vs;
++      ctx->fs = ctx->blit_fs;
++      ctx->ve = ctx->blit_ve;
++      ctx->vb[0] = (struct pipe_vertex_buffer){ .buffer.resource = vbuf, .buffer_offset = voff };
++      ctx->num_vb = 1;
++      ctx->viewport = (struct pipe_viewport_state){
++         .scale = { DW / 2.0f, DH / 2.0f, 0.5f }, .translate = { DW / 2.0f, DH / 2.0f, 0.5f },
++      };
++      ctx->has_viewport = true;
++      ctx->scissor_enable = info->scissor_enable;
++      ctx->scissor = info->scissor;
++      ctx->cull = 0;
++      ctx->flat_last = ctx->front_ccw = ctx->rast_discard = ctx->clip_halfz = false;
++      ctx->offset_tri = false;
++      ctx->blend = NULL;
++      ctx->dsa = NULL;
++      ctx->sample_mask = ~0u;
++      ctx->oq_paused = true;
++      ctx->fs_views[0] = view;
++      ctx->fs_samplers[0] = xd_sampler_word(&ss);
++      const struct pipe_draw_info di = { .mode = MESA_PRIM_TRIANGLE_STRIP, .instance_count = 1 };
++      const struct pipe_draw_start_count_bias dc = { .start = 0, .count = 4 };
++      const unsigned before = util_dynarray_num_elements(&ctx->draws, struct xd_draw);
++      xd_draw_vbo(pctx, &di, 0, NULL, &dc, 1);
++      drawn = util_dynarray_num_elements(&ctx->draws, struct xd_draw) > before;
++
++      ctx->vs = vs;
++      ctx->fs = fs;
++      ctx->ve = ve;
++      ctx->vb[0] = vb0;
++      ctx->num_vb = num_vb;
++      ctx->viewport = viewport;
++      ctx->has_viewport = has_viewport;
++      ctx->scissor = scissor;
++      ctx->cull = cull;
++      ctx->flat_last = flat_last;
++      ctx->scissor_enable = scissor_enable;
++      ctx->front_ccw = front_ccw;
++      ctx->rast_discard = rast_discard;
++      ctx->clip_halfz = clip_halfz;
++      ctx->offset_tri = offset_tri;
++      ctx->blend = blend;
++      ctx->dsa = dsa;
++      ctx->sample_mask = sample_mask;
++      ctx->oq_paused = oq_paused;
++      ctx->fs_views[0] = fview;
++      ctx->fs_samplers[0] = fsampler;
++   }
++   /* the blit's pass runs (the framebuffer changes back) */
++   xd_draw_flush(ctx);
++   xd_set_framebuffer_state(pctx, &saved_fb);
++   util_unreference_framebuffer_state(&saved_fb);
++   pipe_resource_reference(&vbuf, NULL);
++   pipe_sampler_view_reference(&view, NULL);
++   if (!drawn && xd_trace())
++      fprintf(stderr, "xdroid: GPU blit %s -> %s not drawn: on the CPU\n",
++              util_format_name(info->src.format), util_format_name(info->dst.format));
++   return drawn;
++}
++
+ void
+ xd_draw_fini(struct xd_context *ctx)
+ {
+    xd_draw_flush(ctx);
++   if (ctx->blit_vs)
++      xd_delete_gfx_state(&ctx->base, ctx->blit_vs);
++   if (ctx->blit_fs)
++      xd_delete_gfx_state(&ctx->base, ctx->blit_fs);
++   FREE(ctx->blit_ve);
++   util_unreference_framebuffer_state(&ctx->fb_state);
+    pipe_resource_reference(&ctx->target, NULL);
+    for (unsigned i = 0; i < XD_MAX_RTS; ++i)
+       pipe_resource_reference(&ctx->cbuf[i].tex, NULL);
+@@ -2830,6 +3197,7 @@ xd_draw_fini(struct xd_context *ctx)
+    if (ctx->primconvert)
+       util_primconvert_destroy(ctx->primconvert);
+    util_dynarray_fini(&ctx->draws);
++   util_dynarray_fini(&ctx->draw_data);
+    util_dynarray_fini(&ctx->pass_bufs);
+    util_dynarray_fini(&ctx->pass_writes);
+    util_dynarray_fini(&ctx->uniforms);
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index 78b2091..a81115a 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -43,6 +43,7 @@
+ struct uniform_lower {
+    struct xd_uniform_layout l;
+    unsigned size;     /* the uniforms' bytes */
++   bool hw_inst;      /* gl_InstanceID: the hardware's index plus the pushed first instance */
+ };
+ 
+ /* the bytes a uniform load reaches (packed storage: base and offset count
+@@ -193,7 +194,11 @@ xd_gl_uniform_layout(nir_shader *nir)
+    } else {
+       ul.l.texq = -1;
+    }
+-   /* gl_InstanceID: a word (one draw per instance, xd_draw.c) */
++   /* gl_InstanceID: a word (the draw's instance, or its first instance
++    * with the hardware's index added, xd_draw.c); per-instance attributes
++    * read it too */
++   if (nir->info.stage == MESA_SHADER_VERTEX && xd_gl_vertex_inputs(nir))
++      ul.l.inst = 1;
+    if (ul.l.inst) {
+       ul.l.inst = ul.l.base;
+       ul.l.base += 16;
+@@ -241,8 +246,19 @@ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+       nir_def_rewrite_uses_after(&intr->def, f);
+       return true;
+    }
+-   /* gl_InstanceID: the draw's (each instance is a draw of its own) */
++   /* gl_InstanceID: the hardware's instance index (r6, counting from 0
++    * in each draw command) plus the draw's first instance (an instanced
++    * draw split over passes); without hw_inst the draw's own (each
++    * instance a draw of its own) */
+    if (intr->intrinsic == nir_intrinsic_load_instance_id && ul->l.inst >= 0) {
++      if (ul->hw_inst) {
++         b->cursor = nir_after_instr(&intr->instr);
++         nir_def *first = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = ul->l.inst,
++                                                 .range = 4);
++         nir_def *id = nir_iadd(b, &intr->def, first);
++         nir_def_rewrite_uses_after(&intr->def, id);
++         return true;
++      }
+       b->cursor = nir_before_instr(&intr->instr);
+       nir_def_replace(&intr->def, nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0),
+                                                          .base = ul->l.inst, .range = 4));
+@@ -428,11 +444,16 @@ lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+                                           .range = 8);
+    nir_def *stride = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 16 + 16 * a + 8,
+                                             .range = 4);
+-   /* a per-instance attribute: the row the draw sets (instance / divisor) */
++   /* a per-instance attribute: the row the draw sets (instance / divisor);
++    * with the hardware's instances the first instance's row plus
++    * gl_InstanceID / divisor (lower_uniform adds the draw's first
++    * instance to the index) */
+    nir_def *row = vl->per_instance >> a & 1
+                      ? nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0),
+                                               .base = 16 + 16 * a + 12, .range = 4)
+                      : pulled_vertex(b, vl->index_size);
++   if ((vl->per_instance >> a & 1) && vl->hw_inst)
++      row = nir_iadd(b, row, nir_udiv_imm(b, nir_load_instance_id(b), MAX2(vl->divisor[a], 1)));
+    nir_def *addr = nir_iadd(b, base, nir_u2u64(b, nir_imul(b, row, stride)));
+    nir_def *c[4];
+ 
+@@ -1242,6 +1263,7 @@ xd_gl_prepare(nir_shader *nir, const struct xd_vertex_layout *vl, const struct x
+ 
+    xd_gl_normalize(nir);
+    ul.l = xd_gl_uniform_layout(nir);
++   ul.hw_inst = nir->info.stage == MESA_SHADER_VERTEX && vl && vl->hw_inst;
+    {
+       struct uniform_lower scan = { 0 };
+       nir_shader_intrinsics_pass(nir, scan_uniform, nir_metadata_all, &scan);
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+index a897fbe..c274304 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.h
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -29,7 +29,13 @@ struct xd_vertex_layout {
+    uint16_t unaligned;            /* attributes whose address or stride is not 4-byte
+                                    * aligned: read byte by byte */
+    uint16_t per_instance;         /* attributes read per instance (a divisor): their row
+-                                   * is the u32 at push 16 + 16 * i + 12, set per draw */
++                                   * is the u32 at push 16 + 16 * i + 12, set per draw;
++                                   * with hw_inst that u32 is the first instance's row
++                                   * and the shader adds gl_InstanceID / divisor[i] */
++   bool hw_inst;                  /* instances in the draw command (its instance count):
++                                   * gl_InstanceID is the hardware's index (r6) plus the
++                                   * u32 at ul.inst (the draw's first instance) */
++   uint32_t divisor[16];          /* with hw_inst: the per-instance attributes' divisors */
+    uint64_t fs_locs;              /* the fragment shader's varyings (bit = location -
+                                    * VARYING_SLOT_VAR0): the vertex shader's others are
+                                    * dropped */
+@@ -97,7 +103,10 @@ struct xd_uniform_layout {
+    int mem_ptr;     /* push offset of the uniforms' memory address, or -1: all pushed */
+    int face;        /* push offset of the front-face word (XD_FACE_*), or -1 */
+    int ubo_ptr;     /* push offset of the uniform buffers' table address, or -1 */
+-   int inst;        /* push offset of gl_InstanceID (u32, set per draw), or -1 */
++   int inst;        /* push offset of gl_InstanceID (u32, set per draw; with a
++                     * vertex layout's hw_inst the first instance, added to the
++                     * hardware's index), or -1: vertex shaders that read it or
++                     * have attributes (which may be per instance) */
+    int xfb;         /* push offset of the transform feedback block, or -1: a shader
+                      * that captures outputs (XD_XFB_*) */
+    int texq;        /* push offset of the texture sizes, or -1: per texture unit t at
+diff --git a/src/gallium/drivers/xdroid/xd_rt.c b/src/gallium/drivers/xdroid/xd_rt.c
+index 2bce8f9..ee8e47d 100644
+--- a/src/gallium/drivers/xdroid/xd_rt.c
++++ b/src/gallium/drivers/xdroid/xd_rt.c
+@@ -313,7 +313,7 @@ bg_compile(struct xd_context *ctx, const struct bg_key *k, unsigned *chunks)
+       bin.rt_int[i] = k->integer[i];
+    }
+    nir_shader *nir = xd_background_nir(&bin, k->load);
+-   const bool isa = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "isa");
++   const bool isa = xd_debug("isa");
+    xd_preprocess_nir(nir);
+    if (isa)
+       nir_print_shader(nir, stderr);
+@@ -396,8 +396,8 @@ xd_rt_build(struct xd_context *ctx, const struct xd_rt_layout *l,
+             uint64_t usc_va, uint8_t *data, uint64_t data_va, struct xd_apple_render *r,
+             struct xd_bo **bg_code)
+ {
+-   const bool trace = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace");
+-   const bool shared_r0 = getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "eot-r0");
++   const bool trace = xd_debug("trace");
++   const bool shared_r0 = xd_debug("eot-r0");
+    /* K: the tile's lane size, 1 for 16-bit lanes (F 1; RGB10A2UI's
+     * packing needs it, RGBA16 takes 4 too), 2 for 32-bit ones (F 2: 4
+     * stores zeros), 4 otherwise; measured on the phone (gles-test
+diff --git a/src/gallium/drivers/xdroid/xd_screen.h b/src/gallium/drivers/xdroid/xd_screen.h
+index 22d2174..e2e2b3d 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.h
++++ b/src/gallium/drivers/xdroid/xd_screen.h
+@@ -48,6 +48,8 @@ struct xd_resource {
+    /* textures: counts writes (maps for writing, draws into it), for the
+     * views that copy levels (xd_sampler_view.shadow) */
+    unsigned seq;
++   /* the recorded pass (xd_context.pass_id) that holds it in its buffers */
++   uint64_t pass_id;
+ };
+ 
+ /*
+diff --git a/src/gallium/drivers/xdroid/xd_state.c b/src/gallium/drivers/xdroid/xd_state.c
+index ef82579..aec7e4c 100644
+--- a/src/gallium/drivers/xdroid/xd_state.c
++++ b/src/gallium/drivers/xdroid/xd_state.c
+@@ -63,7 +63,7 @@ xd_create_vertex_elements(struct pipe_context *pctx, unsigned count,
+ static bool
+ xd_trace(void)
+ {
+-   return getenv("XD_DEBUG") && strstr(getenv("XD_DEBUG"), "trace");
++   return xd_debug("trace");
+ }
+ 
+ static void
+diff --git a/src/gallium/drivers/xdroid/xd_texture.c b/src/gallium/drivers/xdroid/xd_texture.c
+index 52a34f3..68bcf50 100644
+--- a/src/gallium/drivers/xdroid/xd_texture.c
++++ b/src/gallium/drivers/xdroid/xd_texture.c
+@@ -414,16 +414,47 @@ xd_tex_copy_box(struct xd_resource *res, unsigned level, const struct pipe_box *
+                     util_next_power_of_two(u_minify(res->base.height0, level)), &mx, &my);
+    for (int x = 0; x < box->width; ++x)
+       col[x] = xd_pdep(box->x + x, mx) * bpp;
+-   for (int y = 0; y < box->height; ++y) {
+-      uint8_t *row = base + (size_t)xd_pdep(box->y + y, my) * bpp, *l = lin + (size_t)y * lin_stride;
+-
+-      for (int x = 0; x < box->width; ++x) {
+-         if (to_texture)
+-            memcpy(row + col[x], l + x * bpp, bpp);
+-         else
+-            memcpy(l + x * bpp, row + col[x], bpp);
++   /* a texel at a time as one load and store of its size (memcpy with a
++    * size known only at run time was a call per texel: a 1024x1024 upload
++    * took 5 ms); the row's twiddled offset steps by the masked increment */
++#define XD_TWIDDLE_ROWS(T)                                                              \
++   for (int y = 0; y < box->height; ++y) {                                              \
++      uint8_t *row = base + (size_t)xd_pdep(box->y + y, my) * bpp;                      \
++      uint8_t *l = lin + (size_t)y * lin_stride;                                        \
++      if (to_texture)                                                                   \
++         for (int x = 0; x < box->width; ++x) {                                         \
++            T v;                                                                        \
++            memcpy(&v, l + x * sizeof(T), sizeof(T));                                   \
++            memcpy(row + col[x], &v, sizeof(T));                                        \
++         }                                                                              \
++      else                                                                              \
++         for (int x = 0; x < box->width; ++x) {                                         \
++            T v;                                                                        \
++            memcpy(&v, row + col[x], sizeof(T));                                        \
++            memcpy(l + x * sizeof(T), &v, sizeof(T));                                   \
++         }                                                                              \
++   }
++   typedef struct { uint64_t a, b; } xd_u128;
++   switch (bpp) {
++   case 1: XD_TWIDDLE_ROWS(uint8_t) break;
++   case 2: XD_TWIDDLE_ROWS(uint16_t) break;
++   case 4: XD_TWIDDLE_ROWS(uint32_t) break;
++   case 8: XD_TWIDDLE_ROWS(uint64_t) break;
++   case 16: XD_TWIDDLE_ROWS(xd_u128) break;
++   default:
++      for (int y = 0; y < box->height; ++y) {
++         uint8_t *row = base + (size_t)xd_pdep(box->y + y, my) * bpp;
++         uint8_t *l = lin + (size_t)y * lin_stride;
++
++         for (int x = 0; x < box->width; ++x) {
++            if (to_texture)
++               memcpy(row + col[x], l + x * bpp, bpp);
++            else
++               memcpy(l + x * bpp, row + col[x], bpp);
++         }
+       }
+    }
++#undef XD_TWIDDLE_ROWS
+    free(col);
+ }
+ 
+@@ -591,6 +622,34 @@ xd_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *pres, enum p
+        pres->target == PIPE_TEXTURE_3D ||
+        last_layer >= xd_tex_layers(res))
+       return false;
++   /*
++    * Formats of 8-bit unorm channels only (not sRGB, which filters in
++    * linear light): each byte the rounded average of its 2x2 block (as the
++    * float path rounds, half to even), read and written in the twiddled
++    * order. A level padded to powers of two whose half is the next level's
++    * padding holds each 2x2 block as four consecutive texels at the next
++    * level's texel index times 4 (the twiddle interleaves y and x bits
++    * from the lowest), so a level is one pass over memory.
++    */
++   const struct util_format_description *desc = util_format_description(format);
++   bool bytes = desc->layout == UTIL_FORMAT_LAYOUT_PLAIN && !desc->is_mixed &&
++                desc->colorspace == UTIL_FORMAT_COLORSPACE_RGB && desc->nr_channels >= 1 &&
++                desc->block.bits == 8 * desc->nr_channels &&
++                xd_tex_format(format)->bpp == desc->nr_channels;
++   for (unsigned c = 0; c < desc->nr_channels && bytes; ++c)
++      bytes = desc->channel[c].type == UTIL_FORMAT_TYPE_UNSIGNED && desc->channel[c].normalized &&
++              desc->channel[c].size == 8;
++   /* a 2D texture with power-of-two sides whose base level a render is
++    * still writing (or of another format): st/mesa's util_gen_mipmap, a
++    * linear blit per level drawn by the GPU (xd_draw_blit; 2:1 at the pixel
++    * centres is the 2x2 average), with no wait for the render */
++   const bool busy = xd_draw_uses(xd_context(pctx), pres) ||
++                     (res->bo->busy && !xd_wait_point(xd_dev(pctx), res->bo->busy, 0));
++   if ((!bytes || busy) && pres->target == PIPE_TEXTURE_2D && util_is_power_of_two_nonzero(pres->width0) &&
++       util_is_power_of_two_nonzero(pres->height0) && xd_format_renderable(format) &&
++       !util_format_is_pure_integer(format) && !util_format_is_depth_or_stencil(format) &&
++       !xd_debug("cpublit"))
++      return false;
+    /* the pass that renders the base level, or samples the levels about to
+     * be replaced, runs first, and the CPU waits for it: a queued render
+     * would still be writing the base level (tiles of an older image in the
+@@ -601,6 +660,24 @@ xd_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *pres, enum p
+    res->seq++;   /* shadow views copy the new levels */
+    for (unsigned z = first_layer; z <= last_layer; ++z)
+    for (unsigned l = base_level + 1; l <= last_level; ++l) {
++      const unsigned spw = util_next_power_of_two(u_minify(pres->width0, l - 1));
++      const unsigned sph = util_next_power_of_two(u_minify(pres->height0, l - 1));
++      const unsigned dpw = util_next_power_of_two(u_minify(pres->width0, l));
++      const unsigned dph = util_next_power_of_two(u_minify(pres->height0, l));
++      if (bytes && spw >= 2 && sph >= 2 && dpw * 2 == spw && dph * 2 == sph) {
++         const unsigned bpp = desc->nr_channels;
++         const uint8_t *s = (const uint8_t *)res->bo->map + res->level_offset[l - 1] +
++                            (uint64_t)z * res->layer_stride;
++         uint8_t *d = (uint8_t *)res->bo->map + res->level_offset[l] +
++                      (uint64_t)z * res->layer_stride;
++         const size_t n = (size_t)dpw * dph;
++         for (size_t k = 0; k < n; ++k, s += 4 * bpp, d += bpp)
++            for (unsigned c = 0; c < bpp; ++c) {
++               const unsigned sum = s[c] + s[bpp + c] + s[2 * bpp + c] + s[3 * bpp + c];
++               d[c] = (sum + 1 + ((sum >> 2) & 1)) >> 2;
++            }
++         continue;
++      }
+       const unsigned sw = u_minify(pres->width0, l - 1), sh = u_minify(pres->height0, l - 1);
+       const unsigned dw = u_minify(pres->width0, l), dh = u_minify(pres->height0, l);
+       const unsigned bpp = xd_tex_format(format)->bpp;
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 222f4cf..64e7c68 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -103,6 +103,7 @@ struct isel {
+    bool has_cf;       /* the program has control flow */
+    unsigned ntex;     /* texture instructions in the program */
+    int vertex_id;
++   int instance_id; /* the hardware's instance index (r6), or -1 */
+    int keep; /* discard: the keep variable (a sample mask: 0 or 0xffff), -1 without */
+    unsigned z_slot;
+ };
+@@ -1269,6 +1270,14 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
+       set_ssa(c, &intr->def, c->vertex_id);
+       return;
+ 
++   case nir_intrinsic_load_instance_id:
++      if (c->instance_id < 0) {
++         fail(c, user, "instance_id outside a vertex shader");
++         return;
++      }
++      set_ssa(c, &intr->def, c->instance_id);
++      return;
++
+    case nir_intrinsic_load_output: {
+       /* the framebuffer read nir_lower_blend makes: Apple's [[color(0)]]
+        * sequence, wait_pix 00c2 and 08, then the tile read into r0-r3
+@@ -2497,6 +2506,7 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+    nir_index_ssa_defs(impl);
+ 
+    struct isel c = {.s = s, .nr_regions = 1, .stage = nir->info.stage, .vertex_id = -1,
++                    .instance_id = -1,
+                     .keep = -1, .tile = -1, .rt_tile = {-1, -1, -1, -1, -1, -1, -1, -1},
+                     .has_cf = exec_list_length(&impl->body) != 1};
+    memset(c.rt_tile_s, 0xff, sizeof(c.rt_tile_s)); /* -1: not read */
+@@ -2616,6 +2626,18 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+       struct xd_ins t = {.op = XD_OP_PRELOAD};
+       c.vertex_id = push_def(&c, &t, 32);
+       s->ssa_fixed[c.vertex_id] = 10;
++      /* instance_id in r6 (docs/G10-ISA.md "Graphics I/O"; the draw
++       * command's instance index, from 0), for shaders that read it */
++      bool inst = false;
++      nir_foreach_block(block, impl)
++         nir_foreach_instr(instr, block)
++            inst |= instr->type == nir_instr_type_intrinsic &&
++                    nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_instance_id;
++      if (inst) {
++         struct xd_ins ti = {.op = XD_OP_PRELOAD};
++         c.instance_id = push_def(&c, &ti, 32);
++         s->ssa_fixed[c.instance_id] = 12;
++      }
+    }
+ 
+    if (exec_list_length(&impl->body) != 1) {
+-- 
+2.54.0 (Apple Git-157)
+

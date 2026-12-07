@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 21:58:10 +0100
+Subject: [PATCH 82/83] xdroid: packed stream output
+
+Captured components may sit anywhere in a varying: the capture stores
+read each one's xfb info. Without the cap st/mesa disables xfb packing,
+and the linker copies each captured array element into an output of its
+own (gl_nir_lower_xfb_varying), which took a varying slot and shifted
+the fragment shader's varyings. transform_feedback: 1212 pass, 0 fail,
+108 not supported of 1320 (was 1123, 67, 130).
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_screen.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index 565cbd9..9460e65 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -343,6 +343,11 @@ xd_init_caps(struct xd_screen *screen)
+    caps->max_stream_output_separate_components = 64;
+    caps->max_stream_output_interleaved_components = 128;
+    caps->stream_output_pause_resume = true;
++   /* captured components may sit anywhere in a varying (the store reads
++    * each one's xfb info): without this the linker copies each captured
++    * array element into an output of its own (gl_nir_lower_xfb_varying),
++    * which took a varying slot and shifted the fragment shader's */
++   caps->packed_stream_output = true;
+    caps->max_vertex_element_src_offset = 2047;
+    caps->packed_uniforms = true;
+    /* gl_FrontFacing as load_front_face (sr62), gl_PointCoord as
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 01:42:09 +0100
+Subject: [PATCH] xdroid: advertise GLES's primitive modes
+
+The screen still advertised triangle lists only, so st/mesa turned
+strips, fans, line strips and loops into lists on the CPU and the
+driver's native topologies (patch 0040) were never reached. Points,
+lines, line loops and strips, triangles, strips and fans are native
+now; no primitive restart yet.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_screen.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
+index fe09d0a..187a14a 100644
+--- a/src/gallium/drivers/xdroid/xd_screen.c
++++ b/src/gallium/drivers/xdroid/xd_screen.c
+@@ -267,9 +267,15 @@ xd_init_caps(struct xd_screen *screen)
+ 
+    caps->compute = true;
+    caps->graphics = true;
+-   /* only triangle lists are native so far: Mesa converts other modes into them */
+-   caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_TRIANGLES);
+-   caps->supported_prim_modes_with_restart = BITFIELD_BIT(MESA_PRIM_TRIANGLES);
++   /* GLES's primitives are native (xd_draw.c); st/mesa converts the rest
++    * (quads, polygons) into them. No primitive restart yet. */
++   caps->supported_prim_modes = BITFIELD_BIT(MESA_PRIM_POINTS) | BITFIELD_BIT(MESA_PRIM_LINES) |
++                                BITFIELD_BIT(MESA_PRIM_LINE_LOOP) |
++                                BITFIELD_BIT(MESA_PRIM_LINE_STRIP) |
++                                BITFIELD_BIT(MESA_PRIM_TRIANGLES) |
++                                BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP) |
++                                BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN);
++   caps->supported_prim_modes_with_restart = 0;
+    caps->max_vertex_buffers = 16;
+    caps->max_vertex_element_src_offset = 2047;
+    caps->packed_uniforms = true;
+-- 
+2.54.0 (Apple Git-157)
+

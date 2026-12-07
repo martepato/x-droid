@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 23:43:45 +0100
+Subject: [PATCH] drm: x-droid: h10p: an overlay plane on GenPipe 1
+
+The A11's display pipe has two layers (iOS's UPBlock_GenPipe_v2, two
+instances, registers 0x8000 apart) stacked by a blend block (disp0 +
+0x60000). GenPipe 1 becomes a DRM overlay plane above the primary: a
+source rectangle in its buffer and a position on the screen, without
+scaling, XRGB/ARGB/XBGR/ABGR8888. Programmed as iOS's GenPipe swap code
+does (format, base, stride, source and destination rectangles, plane
+mask, the control word last); the blend slots as iOS's Blend swap code
+does: bypass off, slot 0 opaque, slot 1 premultiplied for formats with
+alpha and the "Pre-multiplied" blend mode, opaque otherwise. With the
+overlay off the blend block gets iBoot's values back (bypass on), also
+when parking for a kexec.
+
+The scaler's step registers are set to 1:1 with iBoot's GenPipe 0 values:
+GenPipe 1's reset steps of 0 stretch the buffer across the screen.
+
+Both planes get immutable zpos (0, 1) and the pixel blend mode property,
+which drm_hwcomposer uses to place layers. Framebuffers may now be smaller
+than the panel (mode_config minimum 1x1).
+
+The base stays the buffer's start (64-byte aligned); the source origin
+goes to the GenPipe's own register. A swap that changes only the overlay
+completes when GenPipe 1's base is latched.
+---
+ drivers/gpu/drm/h10p/h10p_drv.c | 261 ++++++++++++++++++++++++++++++--
+ 1 file changed, 245 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/gpu/drm/h10p/h10p_drv.c b/drivers/gpu/drm/h10p/h10p_drv.c
+index 5d0030130..53acf162c 100644
+--- a/drivers/gpu/drm/h10p/h10p_drv.c
++++ b/drivers/gpu/drm/h10p/h10p_drv.c
+@@ -85,6 +85,7 @@
+ #include <drm/clients/drm_client_setup.h>
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
++#include <drm/drm_blend.h>
+ #include <drm/drm_damage_helper.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_dumb_buffers.h>
+@@ -98,6 +99,7 @@
+ #include <drm/drm_modeset_helper.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
++#include <drm/drm_rect.h>
+ #include <drm/drm_vblank.h>
+ 
+ /* Interrupts */
+@@ -125,6 +127,40 @@
+ #define H10P_LAYER_STRIDE	0x50028
+ #define H10P_LAYER_SIZE		0x50038		/* width << 16 | height */
+ 
++/* GenPipe n's registers: the GenPipe 0 offset + 0x8000 * n (iOS, K3e). */
++#define H10P_GP(n, reg)		((reg) + 0x8000 * (n))
++#define H10P_GP_CLEAR0		0x5000c		/* written 0 */
++#define H10P_GP_CLEAR1		0x50010		/* written 0 */
++#define H10P_GP_SRC_XY		0x50030		/* plane 0 source origin: x << 16 | y */
++#define H10P_GP_SRC_WH		0x50038		/* plane 0 source size: w << 16 | h */
++#define H10P_GP_SRC_WX		0x50040		/* w << 16 | x */
++#define H10P_GP_DST_XY		0x50044		/* on the screen: x << 16 | y */
++#define H10P_GP_DST_WH		0x50048		/* w << 16 | h (the scaler if not the source size) */
++#define H10P_GP_PLANES		0x5005c		/* 0x100 | mask of the planes below */
++#define H10P_GP_CROP_XY		0x50060		/* plane 0 origin again (flips adjust it) */
++#define H10P_GP_CROP_WH		0x50070		/* plane 0 size again */
++#define H10P_GP_ON		0x80000001	/* control: enabled (iBoot's GenPipe 0 word) */
++/*
++ * The scaler at 1:1, as iBoot leaves GenPipe 0: four steps of 1.0 (12.20
++ * fixed point) and two words read on the phone. GenPipe 1's reset values
++ * (steps of 0) stretch its buffer across the screen. Not yet derived from
++ * iOS's scaler code (K3e).
++ */
++static const struct { u32 reg, val; } h10p_gp_unscaled[] = {
++	{ 0x50090, 0x00100000 }, { 0x50094, 0x00100000 },
++	{ 0x500a8, 0x00100000 }, { 0x500ac, 0x00100000 },
++	{ 0x500b0, 0x00000001 }, { 0x50134, 0x00130010 },
++};
++
++/* Blend: stacks the GenPipes (layer slot k = GenPipe k, slot 1 on top). */
++#define H10P_BLEND_BYPASS	0x60004		/* 1: a single opaque layer */
++#define H10P_BLEND_SLOT(k)	(0x60014 + 4 * (k))
++#define H10P_BLEND_ALPHA	0x3ffffc00	/* bits 29:10 all ones, as iOS writes them */
++#define H10P_BLEND_OPAQUE	0x30		/* RGB without alpha: ignore it */
++#define H10P_BLEND_PREMULT	0x20		/* RGB with premultiplied alpha */
++#define H10P_BLEND_BOOT0	0x10		/* iBoot's slot words */
++#define H10P_BLEND_BOOT1	0x01
++
+ #define H10P_FMT_BOOT		0x03dc8001	/* iBoot's two-plane 'b3a8' */
+ #define H10P_FMT_XRGB8888	0x057c8001	/* iOS's 'BGRA' */
+ /*
+@@ -155,6 +191,7 @@ MODULE_PARM_DESC(enable, "drive the A11 display (0: leave it to simpledrm)");
+ struct h10p {
+ 	struct drm_device drm;
+ 	struct drm_plane plane;
++	struct drm_plane overlay;	/* GenPipe 1, above the primary plane */
+ 	struct drm_crtc crtc;
+ 	struct drm_encoder encoder;
+ 	struct drm_connector connector;
+@@ -179,15 +216,25 @@ struct h10p {
+ 	u32 next_base;
+ 	u32 next_stride;
+ 	bool next_dirty;
++	struct h10p_ov {
++		bool on;
++		u32 format, base, stride;
++		u32 src_xy, src_wh, dst_xy, dst_wh;
++		u32 blend;
++	} next_ov;
++	bool ov_dirty;
+ 	/* Commit tail only. */
+ 	u32 cur_base;
+ 	u32 cur_format;
++	u32 cur_stride;
++	bool ov_on;
+ 	u32 tag;
+ 	bool boot_black;
+ 
+ 	/* Protected by drm.event_lock. */
+ 	struct drm_pending_vblank_event *event;
+ 	u32 event_tag;
++	u32 event_reg;		/* a base register the swap changes, or 0 */
+ 	u32 event_base;
+ 	u32 event_format;
+ 	unsigned int event_vbls;
+@@ -264,8 +311,9 @@ static irqreturn_t h10p_irq_swap(int irq, void *data)
+ 	}
+ 	if (h->event && !(readl(h->regs + H10P_PIPE_STATE) & H10P_PIPE_STATE_BUSY)) {
+ 		/* Latched at this boundary: the pipe scans the new buffer now. */
+-		if ((readl(h->regs + H10P_LAYER_BASE) == h->event_base &&
+-		     readl(h->regs + H10P_LAYER_FORMAT) == h->event_format) ||
++		if ((h->event_reg && readl(h->regs + h->event_reg) == h->event_base &&
++		     readl(h->regs + h->event_reg - H10P_LAYER_BASE + H10P_LAYER_FORMAT) ==
++		     h->event_format) ||
+ 		    h10p_done_tag(h) == h->event_tag) {
+ 			done = h->event;
+ 			h->event = NULL;
+@@ -299,13 +347,45 @@ static void h10p_flip_timeout(struct timer_list *t)
+ 	h10p_send_event(h, done);
+ }
+ 
++/* GenPipe 1 and the blend slots, as iOS programs a swap (K3e). Locked. */
++static void h10p_write_overlay(struct h10p *h, const struct h10p_ov *ov)
++{
++	if (!ov->on) {
++		writel(0, h->regs + H10P_GP(1, H10P_LAYER_CTRL));
++		writel(H10P_BLEND_BOOT0, h->regs + H10P_BLEND_SLOT(0));
++		writel(H10P_BLEND_BOOT1, h->regs + H10P_BLEND_SLOT(1));
++		writel(1, h->regs + H10P_BLEND_BYPASS);
++		return;
++	}
++	writel(0, h->regs + H10P_GP(1, H10P_GP_CLEAR0));
++	writel(0, h->regs + H10P_GP(1, H10P_GP_CLEAR1));
++	writel(ov->format, h->regs + H10P_GP(1, H10P_LAYER_FORMAT));
++	writel(ov->stride, h->regs + H10P_GP(1, H10P_LAYER_STRIDE));
++	writel(ov->base, h->regs + H10P_GP(1, H10P_LAYER_BASE));
++	writel(ov->src_xy, h->regs + H10P_GP(1, H10P_GP_SRC_XY));
++	writel(ov->src_wh, h->regs + H10P_GP(1, H10P_GP_SRC_WH));
++	writel((ov->src_wh & 0xffff0000) | ov->src_xy >> 16, h->regs + H10P_GP(1, H10P_GP_SRC_WX));
++	writel(ov->dst_xy, h->regs + H10P_GP(1, H10P_GP_DST_XY));
++	writel(ov->dst_wh, h->regs + H10P_GP(1, H10P_GP_DST_WH));
++	writel(0x101, h->regs + H10P_GP(1, H10P_GP_PLANES));
++	for (unsigned int i = 0; i < ARRAY_SIZE(h10p_gp_unscaled); i++)
++		writel(h10p_gp_unscaled[i].val, h->regs + H10P_GP(1, h10p_gp_unscaled[i].reg));
++	writel(ov->src_xy, h->regs + H10P_GP(1, H10P_GP_CROP_XY));
++	writel(ov->src_wh, h->regs + H10P_GP(1, H10P_GP_CROP_WH));
++	writel(H10P_GP_ON, h->regs + H10P_GP(1, H10P_LAYER_CTRL));
++	writel(H10P_BLEND_ALPHA | H10P_BLEND_OPAQUE, h->regs + H10P_BLEND_SLOT(0));
++	writel(H10P_BLEND_ALPHA | ov->blend | 1, h->regs + H10P_BLEND_SLOT(1));
++	writel(0, h->regs + H10P_BLEND_BYPASS);
++}
++
+ /*
+- * Commit one layer state: format, stride and base, then the swap commit.
+- * If @event is given and vblank is available, it completes when the pipe
+- * reports the swap and *@event is cleared. Returns the swap's tag.
++ * Commit the primary layer's format, stride and base (and the overlay if
++ * @ov is given), then the swap commit. If @event is given and vblank is
++ * available, it completes when the pipe reports the swap and *@event is
++ * cleared. Returns the swap's tag.
+  */
+-static u32 h10p_commit(struct h10p *h, u32 format, u32 base, u32 stride,
+-		       struct drm_pending_vblank_event **event)
++static u32 h10p_commit_layers(struct h10p *h, u32 format, u32 base, u32 stride,
++			      const struct h10p_ov *ov, struct drm_pending_vblank_event **event)
+ {
+ 	unsigned long flags;
+ 	bool armed = false;
+@@ -319,13 +399,25 @@ static u32 h10p_commit(struct h10p *h, u32 format, u32 base, u32 stride,
+ 	writel(format, h->regs + H10P_LAYER_FORMAT);
+ 	writel(stride, h->regs + H10P_LAYER_STRIDE);
+ 	writel(base, h->regs + H10P_LAYER_BASE);
++	if (ov)
++		h10p_write_overlay(h, ov);
+ 	tag = h->tag = (h->tag + 1) & 0xf;
+ 	writel(H10P_SWAP_GO | tag << 8, h->regs + H10P_SWAP_COMMIT);
+ 	if (armed) {
+ 		h->event = *event;
+ 		h->event_tag = tag;
+-		h->event_base = base;
+-		h->event_format = format;
++		/* the latch check looks at a layer this swap changes */
++		if (base != h->cur_base || format != h->cur_format || !ov) {
++			h->event_reg = H10P_LAYER_BASE;
++			h->event_base = base;
++			h->event_format = format;
++		} else if (ov->on) {
++			h->event_reg = H10P_GP(1, H10P_LAYER_BASE);
++			h->event_base = ov->base;
++			h->event_format = ov->format;
++		} else {
++			h->event_reg = 0;
++		}
+ 		h->event_vbls = 0;
+ 		*event = NULL;
+ 	}
+@@ -335,10 +427,14 @@ static u32 h10p_commit(struct h10p *h, u32 format, u32 base, u32 stride,
+ 
+ 	h->cur_base = base;
+ 	h->cur_format = format;
++	h->cur_stride = stride;
++	if (ov)
++		h->ov_on = ov->on;
+ 	h->layer_off = false;
+ 	return tag;
+ }
+ 
++
+ static void h10p_wait_tag(struct h10p *h, const char *what, u32 tag)
+ {
+ 	u32 done;
+@@ -357,6 +453,12 @@ static void h10p_layer_off(struct h10p *h)
+ 	if (h->layer_off)
+ 		return;
+ 	spin_lock_irqsave(&h->drm.event_lock, flags);
++	if (h->ov_on) {
++		static const struct h10p_ov off;
++
++		h10p_write_overlay(h, &off);
++		h->ov_on = false;
++	}
+ 	writel(0, h->regs + H10P_LAYER_CTRL);
+ 	tag = h->tag = (h->tag + 1) & 0xf;
+ 	writel(H10P_SWAP_GO | tag << 8, h->regs + H10P_SWAP_COMMIT);
+@@ -375,11 +477,16 @@ static void h10p_park(struct h10p *h)
+ 		wmb();	/* publish the write-combined stores before the swap */
+ 		h->boot_black = true;
+ 	}
+-	if (!h->layer_off && h->cur_base == h->boot_base && h->cur_format == h->boot_format &&
+-	    readl(h->regs + H10P_LAYER_BASE) == h->boot_base)
++	if (!h->layer_off && !h->ov_on && h->cur_base == h->boot_base &&
++	    h->cur_format == h->boot_format && readl(h->regs + H10P_LAYER_BASE) == h->boot_base)
+ 		return;
+ 
+-	tag = h10p_commit(h, h->boot_format, h->boot_base, h->boot_stride, NULL);
++	{
++		static const struct h10p_ov off;
++
++		tag = h10p_commit_layers(h, h->boot_format, h->boot_base, h->boot_stride, &off,
++					 NULL);
++	}
+ 	h10p_wait_tag(h, "park", tag);
+ }
+ 
+@@ -454,6 +561,96 @@ static void h10p_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_
+ 	h->next_dirty = true;
+ }
+ 
++/*
++ * The overlay: GenPipe 1 with a source rectangle and a position on the
++ * screen, no scaling yet. The base stays the buffer's start (64-byte
++ * aligned); the source origin goes to the GenPipe's own register.
++ */
++static int h10p_overlay_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
++	struct h10p *h = to_h10p(plane->dev);
++	struct drm_crtc_state *crtc_state = NULL;
++	struct drm_framebuffer *fb = new_state->fb;
++	struct drm_gem_dma_object *obj;
++	u64 addr, len;
++	u32 bus;
++	int ret;
++
++	if (new_state->crtc)
++		crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
++	ret = drm_atomic_helper_check_plane_state(new_state, crtc_state, DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING, true, true);
++	if (ret || !new_state->visible)
++		return ret;
++	if ((new_state->src.x1 | new_state->src.y1) & 0xffff)
++		return -EINVAL;
++	obj = drm_fb_dma_get_gem_obj(fb, 0);
++	addr = obj->dma_addr + fb->offsets[0];
++	len = (u64)fb->pitches[0] * ((new_state->src.y2 >> 16) - 1) + (new_state->src.x2 >> 16) * 4;
++	if (fb->pitches[0] % H10P_ALIGN || fb->pitches[0] > SZ_32K ||
++	    !h10p_pa_to_bus(h, addr, len, &bus)) {
++		drm_dbg_kms(plane->dev, "overlay buffer %#llx, pitch %u unsupported\n", addr,
++			    fb->pitches[0]);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static void h10p_overlay_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *old_state = drm_atomic_get_old_plane_state(state, plane);
++	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
++	struct h10p *h = to_h10p(plane->dev);
++	struct drm_framebuffer *fb = new_state->fb;
++	struct h10p_ov *ov = &h->next_ov;
++	struct drm_gem_dma_object *obj;
++	u32 x, y, w, hh;
++
++	h->ov_dirty = true;
++	if (!new_state->visible) {
++		ov->on = false;
++		return;
++	}
++	drm_fb_dma_sync_non_coherent(plane->dev, old_state, new_state);
++	obj = drm_fb_dma_get_gem_obj(fb, 0);
++	if (!h10p_pa_to_bus(h, obj->dma_addr + fb->offsets[0], H10P_ALIGN, &ov->base)) {
++		ov->on = false;
++		return;
++	}
++	ov->on = true;
++	ov->format = fb->format->format == DRM_FORMAT_XBGR8888 ||
++		     fb->format->format == DRM_FORMAT_ABGR8888 ? READ_ONCE(abgr_format) :
++		     H10P_FMT_XRGB8888;
++	ov->stride = fb->pitches[0];
++	x = new_state->src.x1 >> 16;
++	y = new_state->src.y1 >> 16;
++	w = drm_rect_width(&new_state->dst);
++	hh = drm_rect_height(&new_state->dst);
++	ov->src_xy = x << 16 | y;
++	ov->src_wh = w << 16 | hh;
++	ov->dst_xy = new_state->dst.x1 << 16 | new_state->dst.y1;
++	ov->dst_wh = w << 16 | hh;
++	ov->blend = fb->format->has_alpha &&
++		    new_state->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI ?
++		    H10P_BLEND_PREMULT : H10P_BLEND_OPAQUE;
++}
++
++static void h10p_overlay_atomic_disable(struct drm_plane *plane, struct drm_atomic_commit *state)
++{
++	struct h10p *h = to_h10p(plane->dev);
++
++	h->next_ov.on = false;
++	h->ov_dirty = true;
++}
++
++static const struct drm_plane_helper_funcs h10p_overlay_helper_funcs = {
++	.atomic_check = h10p_overlay_atomic_check,
++	.atomic_update = h10p_overlay_atomic_update,
++	.atomic_disable = h10p_overlay_atomic_disable,
++};
++
+ static const struct drm_plane_helper_funcs h10p_plane_helper_funcs = {
+ 	.atomic_check = h10p_plane_atomic_check,
+ 	.atomic_update = h10p_plane_atomic_update,
+@@ -483,6 +680,13 @@ static const u32 h10p_formats[] = {
+ 	DRM_FORMAT_ARGB2101010,
+ };
+ 
++static const u32 h10p_overlay_formats[] = {
++	DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_ARGB8888,
++	DRM_FORMAT_XBGR8888,
++	DRM_FORMAT_ABGR8888,
++};
++
+ static const u64 h10p_modifiers[] = {
+ 	DRM_FORMAT_MOD_LINEAR,
+ 	DRM_FORMAT_MOD_INVALID,
+@@ -511,9 +715,15 @@ static void h10p_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_comm
+ 	unsigned long flags;
+ 
+ 	crtc->state->event = NULL;
+-	if (h->next_dirty) {
++	if (h->next_dirty || h->ov_dirty) {
++		u32 format = h->next_dirty ? h->next_format : h->cur_format;
++		u32 base = h->next_dirty ? h->next_base : h->cur_base;
++		u32 stride = h->next_dirty ? h->next_stride : h->cur_stride;
++
++		h10p_commit_layers(h, format, base, stride, h->ov_dirty ? &h->next_ov : NULL,
++				   &event);
+ 		h->next_dirty = false;
+-		h10p_commit(h, h->next_format, h->next_base, h->next_stride, &event);
++		h->ov_dirty = false;
+ 	}
+ 	if (!event)
+ 		return;
+@@ -547,6 +757,7 @@ static void h10p_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_co
+ 
+ 	drm_crtc_vblank_off(crtc);
+ 	h->next_dirty = false;
++	h->ov_dirty = false;
+ 	h10p_layer_off(h);
+ 
+ 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+@@ -787,6 +998,8 @@ static int h10p_adopt(struct h10p *h)
+ 
+ 	h->cur_base = h->boot_base;
+ 	h->cur_format = h->boot_format;
++	h->cur_stride = h->boot_stride;
++	h->ov_on = readl(h->regs + H10P_GP(1, H10P_LAYER_CTRL)) & BIT(31);
+ 	h->tag = h10p_done_tag(h);
+ 	h->saved_enable = readl(h->regs + H10P_IRQ_ENABLE);
+ 	h->layer_ctrl = readl(h->regs + H10P_LAYER_CTRL);
+@@ -809,8 +1022,9 @@ static int h10p_modeset_init(struct h10p *h)
+ 	ret = drmm_mode_config_init(drm);
+ 	if (ret)
+ 		return ret;
+-	drm->mode_config.min_width = h->width;
+-	drm->mode_config.min_height = h->height;
++	/* framebuffer limits: the overlay takes buffers smaller than the panel */
++	drm->mode_config.min_width = 1;
++	drm->mode_config.min_height = 1;
+ 	drm->mode_config.max_width = 4096;
+ 	drm->mode_config.max_height = 4096;
+ 	drm->mode_config.preferred_depth = 24;
+@@ -827,6 +1041,21 @@ static int h10p_modeset_init(struct h10p *h)
+ 	drm_plane_helper_add(&h->plane, &h10p_plane_helper_funcs);
+ 	/* damage clips limit the cache write-back to the rows that changed */
+ 	drm_plane_enable_fb_damage_clips(&h->plane);
++	/* the bottom layer ignores alpha; over black, premultiplied looks the same */
++	drm_plane_create_zpos_immutable_property(&h->plane, 0);
++	drm_plane_create_blend_mode_property(&h->plane, BIT(DRM_MODE_BLEND_PREMULTI) |
++					     BIT(DRM_MODE_BLEND_PIXEL_NONE));
++
++	ret = drm_universal_plane_init(drm, &h->overlay, BIT(0), &h10p_plane_funcs,
++				       h10p_overlay_formats, ARRAY_SIZE(h10p_overlay_formats),
++				       h10p_modifiers, DRM_PLANE_TYPE_OVERLAY, NULL);
++	if (ret)
++		return ret;
++	drm_plane_helper_add(&h->overlay, &h10p_overlay_helper_funcs);
++	drm_plane_enable_fb_damage_clips(&h->overlay);
++	drm_plane_create_zpos_immutable_property(&h->overlay, 1);
++	drm_plane_create_blend_mode_property(&h->overlay, BIT(DRM_MODE_BLEND_PREMULTI) |
++					     BIT(DRM_MODE_BLEND_PIXEL_NONE));
+ 
+ 	ret = drmm_crtc_init_with_planes(drm, &h->crtc, &h->plane, NULL, &h10p_crtc_funcs, NULL);
+ 	if (ret)
+-- 
+2.54.0 (Apple Git-157)
+

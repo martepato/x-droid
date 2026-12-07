@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 21:56:35 +0100
+Subject: [PATCH 81/83] xdroid: gl_FragDepth
+
+Apple's compiler for the A11, on fragment functions with [[depth(any)]]
+(alone, with discard, with a tile read, in control flow), gives the
+depth output: 41 fe RR 23, the float's register as a header's
+destination, between wait_pix 01 and 58 01 where a discard alone has its
+c1 fe RR 23; with both, the discard's sample mask goes first, right
+after wait_pix 00c2 or the tile read. The compiler does the same, the
+depth saturated to [0, 1] as ES 3.0 asks, and the driver draws such
+shaders with ISPA pass type 5 (Rogue's depth feedback, first, as Mesa's
+PowerVR driver picks it). g10gfx.py's depth, depthdisc and depthcf
+pipelines match Apple's in the emulator.
+
+On the phone: fbo.depth.depth_write_clamp 5 of 5 and the fragcoord_z
+cases pass, shaders.fragdepth 4 of 18, depth_test_clamp 0 of 5: the
+stored depth is the shader's, but the depth test seems to compare the
+interpolated depth. The state iOS sets for such pipelines is open (an
+iOS capture). Before, shaders writing gl_FragDepth were refused.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_draw.c | 10 ++++-
+ src/xdroid/compiler/xd_compiler.h    |  1 +
+ src/xdroid/compiler/xd_isel.c        | 58 ++++++++++++++++++++++++----
+ src/xdroid/compiler/xd_opt.c         |  3 +-
+ src/xdroid/compiler/xd_pack.c        | 10 +++++
+ src/xdroid/compiler/xd_print.c       |  2 +-
+ 6 files changed, 73 insertions(+), 11 deletions(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 23133ca..6c77015 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -83,6 +83,7 @@ struct xd_gfx_shader {
+    bool reads_w;   /* ... and gl_FragCoord.w (w's slot, 0) */
+    bool pntc;      /* a fragment shader reads gl_PointCoord (a sprite entry) */
+    bool discards;  /* a fragment shader that discards */
++   bool writes_z;  /* ... that writes gl_FragDepth */
+    struct xd_uniform_layout ul;  /* where its uniforms are pushed (OpenGL shaders) */
+    /* an OpenGL vertex shader (xd_gl.c): compiled per vertex layout */
+    nir_shader *gl_nir;
+@@ -597,6 +598,9 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+    sh->pntc = vary.pntc;
+    sh->discards = nir->info.stage == MESA_SHADER_FRAGMENT &&
+                   (gl_fs ? gl_fs : nir)->info.fs.uses_discard;
++   sh->writes_z = nir->info.stage == MESA_SHADER_FRAGMENT &&
++                  ((gl_fs ? gl_fs : nir)->info.outputs_written &
++                   BITFIELD64_BIT(FRAG_RESULT_DEPTH));
+    sh->ntex = ntex;
+    sh->gl_fs = gl_fs;
+    sh->ul = gl_fs ? xd_gl_uniform_layout(gl_fs) : (struct xd_uniform_layout){ 0, -1, -1, -1, -1, -1 };
+@@ -1180,8 +1184,10 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+                     * (a discard there selects the tile's colour, xd_gl.c);
+                     * punch-through for an opaque shader that discards, as
+                     * the PowerVR driver (measured: opaque, 0, and fast
+-                    * punch-through, 4, ignore the discard) */
+-                   (translucent ? 1u << 24 : ctx->fs->discards ? 2u << 24 : 0) |
++                    * punch-through, 4, ignore the discard); depth feedback,
++                    * 5, for a shader that writes the depth, first, as there */
++                   (ctx->fs->writes_z ? 5u << 24 : translucent ? 1u << 24
++                    : ctx->fs->discards ? 2u << 24 : 0) |
+                    /* points: sprites, gl_PointCoord (0, 0) at the top
+                     * left (01UV, as the PowerVR driver for Vulkan's origin)
+                     * or bottom left (10UV) as st/mesa asks */
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index 21e98dd..98ce4b0 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -91,6 +91,7 @@ enum xd_op {
+    XD_OP_ST_TILE,  /* the colour from r0 to the tile (src[0]: 128 bits fp32, 64 fp16) */
+    XD_OP_LD_TILE,  /* the tile's colour into r0 (dst: 128 bits fp32, 64 fp16), for blending */
+    XD_OP_SAMPLE_MASK, /* discard: src[0] (r0l, 16-bit) = keep (1) or not (0) */
++   XD_OP_DEPTH_OUT, /* the fragment's depth: src[0] (32-bit float, r0-r31) */
+    XD_OP_IMAD,     /* dst (32/64-bit) = src[0] (32-bit) * src[1] + src[2] (none: imm
+                     * 0 of 0 bits, or 32/64-bit) - the 8-byte multiply-add */
+    XD_OP_TEX,      /* texture sample/read: dst = the masked components packed,
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index e267017..ddd9962 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -81,6 +81,7 @@ struct isel {
+     * per component (flat) */
+    struct val vary[VARYING_SLOT_MAX][2], vary_c[VARYING_SLOT_MAX][4];
+    struct val *color[4];
++   struct val *frag_depth;   /* gl_FragDepth, emitted at the end (emit_zs) */
+    int tile;          /* the tile's colour read for blending (r0), or -1 */
+    unsigned tile_bits; /* its components' size (32: r0-r3, 16: r0l-r1h) */
+    bool has_cf;       /* the program has control flow */
+@@ -1254,6 +1255,10 @@ select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
+          return;
+       }
+       if (c->stage == MESA_SHADER_FRAGMENT) {
++         if (sem.location == FRAG_RESULT_DEPTH && comp == 0) {
++            c->frag_depth = v; /* emitted at the end */
++            return;
++         }
+          if (sem.location != FRAG_RESULT_DATA0 && sem.location != FRAG_RESULT_COLOR) {
+             fail(c, user, "fragment output");
+             return;
+@@ -1672,6 +1677,45 @@ emit_discard(struct isel *c, bool pin_r0)
+    push(c, &w58);
+ }
+ 
++/*
++ * The discard's sample mask and the depth output (Apple's [[depth(any)]],
++ * 2026-11-27): wait_pix 01, 41 fe RR 23, 58 01, where a discard alone has
++ * its c1; a discard with them goes first, right after wait_pix 00c2 or the
++ * tile read (Apple's fs_disc, fs_tiledisc). The depth is clamped to [0, 1]
++ * as ES 3.0 asks (Apple's code leaves it to Metal).
++ */
++static void
++emit_zs(struct isel *c, bool pin_r0)
++{
++   if (!c->frag_depth) {
++      emit_discard(c, pin_r0);
++      return;
++   }
++   if (c->keep >= 0) {
++      unsigned k = new_ssa(c, 16);
++      if (pin_r0)
++         c->s->ssa_fixed[k] = 0;
++      struct xd_ins m = {.op = XD_OP_MOV, .nr_srcs = 1};
++      m.src[0] = xd_ssa_part(c->keep, 16, 0);
++      m.dst = xd_ssa(k, 16);
++      push(c, &m);
++      struct xd_ins sm = {.op = XD_OP_SAMPLE_MASK, .nr_srcs = 1};
++      sm.src[0] = xd_ssa(k, 16);
++      push(c, &sm);
++   }
++   struct xd_ins t = {.op = XD_OP_FADD, .nr_srcs = 2, .sat = true};
++   t.src[0] = fp_operand(c, c->frag_depth, false, NULL);
++   t.src[1] = xd_imm(0x80, 32); /* -0.0 */
++   unsigned d = push_def(c, &t, 32);
++   struct xd_ins w01 = {.op = XD_OP_WAIT_PIX, .label = 0x00000148};
++   push(c, &w01);
++   struct xd_ins z = {.op = XD_OP_DEPTH_OUT, .nr_srcs = 1};
++   z.src[0] = xd_ssa(d, 32);
++   push(c, &z);
++   struct xd_ins w58 = {.op = XD_OP_WAIT_PIX, .label = 0x00000158};
++   push(c, &w58);
++}
++
+ static void
+ select_loop(struct isel *c, nir_loop *loop)
+ {
+@@ -2168,9 +2212,9 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+        * colour from r0 (fixed), wait_pix [00c2 without discard] 0c, the
+        * tile store (BGRA8Unorm; fp32 colour 09 02 .. f2 ff, fp16 .. f0 ff) */
+       struct xd_ins w00 = {.op = XD_OP_WAIT_PIX, .label = 0x00c20048};
+-      if (c.keep >= 0 && c.tile < 0) {
++      if ((c.keep >= 0 || c.frag_depth) && c.tile < 0) {
+          push(&c, &w00);
+-         emit_discard(&c, true);
++         emit_zs(&c, true);
+       }
+       unsigned cbits = 32;
+       for (unsigned i = 0; i < 4; ++i)
+@@ -2180,7 +2224,7 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+       /* the colour already one whole vector (a texture result) in a program
+        * without control flow or discard (nothing else needs r0 meanwhile):
+        * pin that vector to r0 instead of copying it there */
+-      bool whole = exec_list_length(&impl->body) == 1 && c.keep < 0;
++      bool whole = exec_list_length(&impl->body) == 1 && c.keep < 0 && !c.frag_depth;
+       for (unsigned i = 0; i < 4 && whole; ++i) {
+          struct val *v = c.color[i];
+          whole = v && v->kind == VAL_SSA && v->bits == cbits && v->offset == step * i &&
+@@ -2227,13 +2271,13 @@ xd_select(nir_shader *nir, struct xd_shader *s)
+       if (c.tile >= 0) {
+          /* a discard with a tile read: between the read and the store, as
+           * Apple's (only ALU work moves across it) */
+-         if (c.keep >= 0)
+-            emit_discard(&c, false);
++         if (c.keep >= 0 || c.frag_depth)
++            emit_zs(&c, false);
+          struct xd_ins w04 = {.op = XD_OP_WAIT_PIX, .label = 0x00000448};
+          push(&c, &w04);
+       } else {
+-         if (c.keep < 0)
+-            push(&c, &w00);   /* (with a discard: issued before it) */
++         if (c.keep < 0 && !c.frag_depth)
++            push(&c, &w00);   /* (with a discard or depth: issued before it) */
+          struct xd_ins w1 = {.op = XD_OP_WAIT_PIX, .label = 0x00000c48};
+          push(&c, &w1);
+       }
+diff --git a/src/xdroid/compiler/xd_opt.c b/src/xdroid/compiler/xd_opt.c
+index 87f988c..2a5187d 100644
+--- a/src/xdroid/compiler/xd_opt.c
++++ b/src/xdroid/compiler/xd_opt.c
+@@ -28,7 +28,8 @@ is_cf(const struct xd_ins *I)
+     * must not start before it */
+    return I->op == XD_OP_MASK || I->op == XD_OP_JMP_ANY || I->op == XD_OP_JMP_NONE ||
+           I->op == XD_OP_LABEL || I->op == XD_OP_WAIT_PIX || I->op == XD_OP_SAMPLE_MASK ||
+-          I->op == XD_OP_ST_TILE || I->op == XD_OP_LD_TILE || I->op == XD_OP_ST_VAR_FENCE;
++          I->op == XD_OP_ST_TILE || I->op == XD_OP_LD_TILE || I->op == XD_OP_ST_VAR_FENCE ||
++          I->op == XD_OP_DEPTH_OUT;
+ }
+ 
+ static bool
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index 724a1c3..39e52ac 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -622,6 +622,16 @@ xd_pack(struct xd_shader *s, struct util_dynarray *out)
+          put(out, 0x0108, 2);
+          break;
+ 
++      case XD_OP_DEPTH_OUT: {
++         /* 41 fe RR 23: Apple's [[depth(any)]], the float's register as a
++          * header's destination (41 fe 20 23 = r4), all samples (fe); the
++          * discard's sample mask is c1 fe RR 23 */
++         xd_ref r = I->src[0];
++         check(r.kind == XD_REF_REG && r.index < 64 && r.bits == 32);
++         put(out, 0x41 | 0xfe << 8 | (uint64_t)((r.index & 0x3f) << 2) << 16 | 0x23ull << 24, 4);
++         break;
++      }
++
+       case XD_OP_ST_VAR_FENCE:
+          put(out, 0x0008, 2);
+          break;
+diff --git a/src/xdroid/compiler/xd_print.c b/src/xdroid/compiler/xd_print.c
+index 4517ac3..6407db7 100644
+--- a/src/xdroid/compiler/xd_print.c
++++ b/src/xdroid/compiler/xd_print.c
+@@ -15,7 +15,7 @@ static const char *const names[] = {
+    [XD_OP_BFEIL] = "bfeil",   [XD_OP_ASR] = "asr",         [XD_OP_CONVERT] = "convert",
+    [XD_OP_MOV] = "mov",       [XD_OP_MASK] = "mask",       [XD_OP_JMP_ANY] = "jmp_any",
+    [XD_OP_JMP_NONE] = "jmp_none", [XD_OP_LABEL] = "label",
+-   [XD_OP_PRELOAD] = "preload", [XD_OP_ST_VAR] = "st_var", [XD_OP_ST_VAR_FENCE] = "st_var_fence", [XD_OP_LD_VAR] = "ld_var",
++   [XD_OP_PRELOAD] = "preload", [XD_OP_ST_VAR] = "st_var", [XD_OP_DEPTH_OUT] = "depth_out", [XD_OP_ST_VAR_FENCE] = "st_var_fence", [XD_OP_LD_VAR] = "ld_var",
+    [XD_OP_WAIT_PIX] = "wait_pix", [XD_OP_ST_TILE] = "st_tile", [XD_OP_LD_TILE] = "ld_tile",
+    [XD_OP_SAMPLE_MASK] = "sample_mask", [XD_OP_TEX] = "tex", [XD_OP_IMAD] = "imad",
+    [XD_OP_GET_SR] = "get_sr", [XD_OP_LOAD] = "load",       [XD_OP_STORE] = "store",
+-- 
+2.54.0 (Apple Git-157)
+

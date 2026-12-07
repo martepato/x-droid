@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 03:42:59 +0100
+Subject: [PATCH 103/110] xdroid: a colour mask of 0 on an integer target drops
+ its store
+
+The client path kept a masked-off target's tile with the blend
+dst * 1 + src * 0, which nir_lower_blend never applies to integer
+formats: the source overwrote the target. Their store is dropped
+instead, which leaves the tile as it is (draw_buffers_indexed.random).
+
+Generated-by: LLM
+---
+ src/gallium/drivers/xdroid/xd_gl.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index 427d5cc..4a565cc 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -755,7 +755,9 @@ lower_blend_rt(nir_shader *nir, const struct xd_blend_key *bk)
+       o.rt[i].alpha = (nir_lower_blend_channel){bk->rt[i].alpha_func, bk->rt[i].alpha_src,
+                                                 bk->rt[i].alpha_dst};
+       o.rt[i].colormask = bk->rt[i].colormask;
+-      if (!bk->rt[i].colormask) {
++      /* (integer formats never blend: their store is dropped instead,
++       * which leaves the tile as it is) */
++      if (!bk->rt[i].colormask && !util_format_is_pure_integer(bk->rt_pformat[i])) {
+          /* keep the tile, as below (nir_lower_blend would drop the store) */
+          o.rt[i].rgb = (nir_lower_blend_channel){PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ZERO,
+                                                  PIPE_BLENDFACTOR_ONE};
+-- 
+2.54.0 (Apple Git-157)
+

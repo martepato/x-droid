@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 01:21:07 +0100
+Subject: [PATCH] snowcastle: let the lights HAL set the A11's backlight
+
+The brightness slider changed nothing: the backlight stayed at what
+iBoot left (740 of 2047). LineageOS's lights HAL finds the device by
+scanning /sys/class/backlight/, but runs as system, and its rc hands
+only well-known names (panel0-backlight, lcd-backlight, ...) to that
+user; the A11's (218400000.backlight, apple-dsi-bl) stayed root's, and
+every write failed.
+
+With its brightness and max_brightness owned by system the slider
+covers the whole range: on the phone, slider positions 0.0, 0.1, 0.5 and
+1.0 gave 16, 208, 1027 and 2047.
+---
+ configs/init/init.snowcastle.rc | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/configs/init/init.snowcastle.rc b/configs/init/init.snowcastle.rc
+index 19bbe56..80a80f9 100644
+--- a/configs/init/init.snowcastle.rc
++++ b/configs/init/init.snowcastle.rc
+@@ -32,6 +32,14 @@ on early-boot && property:ro.boot.x_droid_board=d221
+     # of 47. A power HAL would boost on touch only; there is none yet.
+     write /dev/cpuctl/top-app/cpu.uclamp.min 50
+ 
++# Backlight (A11, apple-dsi-bl at 218400000): the lights HAL runs as system
++# and finds the device by scanning /sys/class/backlight/, but its own rc
++# hands over only well-known names (panel0-backlight, ...); without this
++# its writes failed and the brightness slider changed nothing.
++on early-boot
++    chown system system /sys/class/backlight/218400000.backlight/brightness
++    chown system system /sys/class/backlight/218400000.backlight/max_brightness
++
+ # iPhone X (D221): x-droid's display driver (apple-h10p) is /dev/dri/card1,
+ # simpledrm having taken card0 before the driver retired it. drm_hwcomposer
+ # scans card0, card1, ... only up to the first missing node, so it is given

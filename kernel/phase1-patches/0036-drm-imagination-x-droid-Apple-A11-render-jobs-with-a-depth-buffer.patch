@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 22:00:51 +0100
+Subject: [PATCH] drm/imagination: x-droid: Apple A11: render jobs with a depth
+ buffer
+
+A render job can now load its tiles' depth from a depth buffer and store
+it back (PVR_APPLE_RENDER_DEPTH_LOAD / _STORE), so a GL frame keeps its
+depth across render passes. The render command grows to 80 bytes
+(depth_va, depth_clear); a 64-byte command is one without them.
+
+From iOS's Depth32Float render passes (user-space captures: clear,
+store, load, load+store, load without store, 64x64 to 1125x2436):
+ISP_ZLSCTL (0x15318) is 0x22000 | load 0x8000 | store 0x80000,
+ISP_ZLS_PIXELS (0x15320) is (w - 1) | (h - 1) << 15, the depth load and
+store bases (0x15328, 0x15330) both the buffer, ISP_BGOBJDEPTH the clear
+depth; register names from Asahi's M1 driver, whose order the firmware's
+3D block keeps. With these the store writes 32x32 tiles of 4 KiB in
+Morton order, the y bit first (measured at 1125x2436: the last write in
+tile 6234, the last tile's Morton index), so the buffer reaches the last
+tile's index; iOS's textures are denser, through a register not set
+here. Without depth flags the job is as before.
+---
+ drivers/gpu/drm/imagination/pvr_apple.c | 22 +++++++++++++++++----
+ drivers/gpu/drm/imagination/pvr_apple.h | 26 ++++++++++++++++++++++++-
+ drivers/soc/apple/xdroid-gfx-render.c   | 16 ++++++++++++++-
+ drivers/soc/apple/xdroid-gfx-render.h   |  3 +++
+ 4 files changed, 61 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.c b/drivers/gpu/drm/imagination/pvr_apple.c
+index be88bb7d8..be14c6610 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.c
++++ b/drivers/gpu/drm/imagination/pvr_apple.c
+@@ -1143,7 +1143,8 @@ void pvr_apple_fw_fini(struct pvr_device *pvr_dev)
+ 
+ /* ---- client jobs: renders (K2c-3) and compute jobs ---- */
+ 
+-static_assert(sizeof(struct pvr_apple_render) == 64);
++static_assert(sizeof(struct pvr_apple_render) == 80);
++static_assert(offsetof(struct pvr_apple_render, depth_va) == 64);
+ 
+ /* Check a render job's command stream; fill the target it describes. */
+ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_apple_render *r,
+@@ -1151,8 +1152,13 @@ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_a
+ {
+ 	u64 target_size = (u64)r->stride_px * 4 * r->height;
+ 
++	const u32 depth = PVR_APPLE_RENDER_DEPTH_LOAD | PVR_APPLE_RENDER_DEPTH_STORE;
++
+ 	if (r->magic != PVR_APPLE_RENDER_MAGIC || r->format >= GFX_FMT_COUNT || r->_reserved ||
+-	    (r->flags & ~PVR_APPLE_RENDER_LOAD) ||
++	    r->_reserved2 || (r->flags & ~(PVR_APPLE_RENDER_LOAD | depth)) ||
++	    ((r->flags & depth) && (r->depth_va % 16384 ||
++	      !pvr_find_heap_containing(pvr_dev, r->depth_va,
++					pvr_apple_depth_size(r->width, r->height)))) ||
+ 	    ((r->flags & PVR_APPLE_RENDER_LOAD) && r->format != GFX_FMT_XRGB8888) ||
+ 	    !r->width || r->width > PVR_APPLE_RENDER_MAX_W ||
+ 	    !r->height || r->height > PVR_APPLE_RENDER_MAX_H ||
+@@ -1168,6 +1174,10 @@ static int pvr_apple_render_check(struct pvr_device *pvr_dev, const struct pvr_a
+ 	t->height = r->height;
+ 	t->format = r->format;
+ 	t->load = !!(r->flags & PVR_APPLE_RENDER_LOAD);
++	t->depth_va = r->flags & depth ? r->depth_va : 0;
++	t->depth_clear = r->depth_clear;
++	t->depth_load = !!(r->flags & PVR_APPLE_RENDER_DEPTH_LOAD);
++	t->depth_store = !!(r->flags & PVR_APPLE_RENDER_DEPTH_STORE);
+ 	return 0;
+ }
+ 
+@@ -1582,10 +1592,14 @@ int pvr_apple_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
+ 		pvr_vm_context_put(vm_ctx);
+ 		return err;
+ 	}
++	/* the 64-byte command (no depth buffer) or the whole one */
+ 	if (job.type != DRM_PVR_JOB_TYPE_GEOMETRY || job.flags ||
+-	    job.hwrt.set_handle || job.hwrt.data_index || job.cmd_stream_len != sizeof(r))
++	    job.hwrt.set_handle || job.hwrt.data_index ||
++	    (job.cmd_stream_len != sizeof(r) &&
++	     job.cmd_stream_len != offsetof(struct pvr_apple_render, depth_va)))
+ 		return -EINVAL;
+-	if (copy_from_user(&r, u64_to_user_ptr(job.cmd_stream), sizeof(r)))
++	memset(&r, 0, sizeof(r));
++	if (copy_from_user(&r, u64_to_user_ptr(job.cmd_stream), job.cmd_stream_len))
+ 		return -EFAULT;
+ 	err = pvr_apple_render_check(pvr_dev, &r, &t);
+ 	if (err)
+diff --git a/drivers/gpu/drm/imagination/pvr_apple.h b/drivers/gpu/drm/imagination/pvr_apple.h
+index 1d2f19d47..4edfb3a5e 100644
+--- a/drivers/gpu/drm/imagination/pvr_apple.h
++++ b/drivers/gpu/drm/imagination/pvr_apple.h
+@@ -59,10 +59,34 @@ struct pvr_apple_render {
+ 	__u32 clear_rgba[4];		/* background colour, IEEE single bits */
+ 	__u32 flags;			/* PVR_APPLE_RENDER_* */
+ 	__u32 _reserved;		/* 0 */
++	/* from here on optional: a 64-byte command is a command without them */
++	__u64 depth_va;			/* depth buffer: 32-bit float, 32x32 tiles */
++	__u32 depth_clear;		/* the depth tiles start at, IEEE single bits */
++	__u32 _reserved2;		/* 0 */
+ };
+ 
+ /* tiles start as the target's pixels instead of the clear colour (xrgb8888) */
+-#define PVR_APPLE_RENDER_LOAD	(1 << 0)
++#define PVR_APPLE_RENDER_LOAD		(1 << 0)
++/* the depth buffer at depth_va: tiles load their depth from it (else
++ * depth_clear), and store it back at the end */
++#define PVR_APPLE_RENDER_DEPTH_LOAD	(1 << 1)
++#define PVR_APPLE_RENDER_DEPTH_STORE	(1 << 2)
++/*
++ * The depth buffer's size: 32x32 tiles of 4 KiB in Morton order, the y bit
++ * first (measured: the kernel's 1125x2436 store ends in tile 6234, the
++ * Morton index of the last tile, 35/76), so up to the last tile's index.
++ * iOS's textures are denser (2x2 groups of tiles row by row, 0xaf8000
++ * bytes at that size): a register the kernel does not set yet.
++ */
++static inline u64 pvr_apple_depth_size(u32 w, u32 h)
++{
++	u32 x = (w + 31) / 32 - 1, y = (h + 31) / 32 - 1, b;
++	u64 m = 0;
++
++	for (b = 0; b < 16; b++)
++		m |= (u64)((y >> b) & 1) << (2 * b) | (u64)((x >> b) & 1) << (2 * b + 1);
++	return (m + 1) * 4096;
++}
+ 
+ /*
+  * The command stream of an Apple compute job (version 1): SUBMIT_JOBS with
+diff --git a/drivers/soc/apple/xdroid-gfx-render.c b/drivers/soc/apple/xdroid-gfx-render.c
+index 6035edeac..086405d49 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.c
++++ b/drivers/soc/apple/xdroid-gfx-render.c
+@@ -642,7 +642,7 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
+ 	blk_a[7] = gfx_f32_ratio(16ULL * t->height, 1);
+ 	blk_a[8] = (mx & 0x3ff) << 16 | (my & 0x3ff);	/* 0x16038 */
+ 	blk_a[9] = 0;				/* 0x11f70 */
+-	blk_a[10] = 0x3f800000;			/* 0x15300 ISP_BGOBJDEPTH 1.0 */
++	blk_a[10] = t->depth_va ? t->depth_clear : 0x3f800000;	/* 0x15300 ISP_BGOBJDEPTH */
+ 	blk_a[11] = 0x300;			/* 0x15308 ISP_BGOBJVALS */
+ 	blk_a[12] = 0x1f;			/* 0x15358 */
+ 	blk_a[13] = 0;
+@@ -657,6 +657,20 @@ static void d3_regs(u8 *heap, const struct gfx_target *t, const u32 rgba[4],
+ 	blk_b[16] = data_va(MTILE_PAGE);	/* 0x16040: the PM's macro-tile array */
+ 	blk_b[17] = rgn;			/* 0x16048 ISP_RGN */
+ 	blk_b[18] = 0x10280;			/* 0x10038 tile_config (process empty tiles) */
++	/*
++	 * A depth buffer (iOS's Depth32Float render passes, user-space captures
++	 * d-*: the record's ZLS words; M1's names from Asahi's driver):
++	 * ISP_ZLS_PIXELS, ISP_ZLSCTL = 0x22000 (a twiddled depth plane) | load
++	 * 0x8000 | store 0x80000, the depth load and store bases. Without one
++	 * the depth lives in the tile only, as before (all 0).
++	 */
++	if (t->depth_va) {
++		blk_b[9] = (t->width - 1) | (u64)(t->height - 1) << 15;	/* 0x15320 */
++		blk_b[11] = 0x22000 | (t->depth_load ? 0x8000 : 0) |
++			    (t->depth_store ? 0x80000 : 0);			/* 0x15318 */
++		blk_b[12] = t->depth_va;				/* 0x15328 */
++		blk_b[13] = t->depth_va;				/* 0x15330 */
++	}
+ 
+ 	put_words(heap, blka, blk_a, 15);
+ 	for (i = 0; i < 20; i++)
+diff --git a/drivers/soc/apple/xdroid-gfx-render.h b/drivers/soc/apple/xdroid-gfx-render.h
+index e7e3e11db..68b9e8366 100644
+--- a/drivers/soc/apple/xdroid-gfx-render.h
++++ b/drivers/soc/apple/xdroid-gfx-render.h
+@@ -31,6 +31,9 @@ struct gfx_target {
+ 	u32 width, height;	/* render size in pixels */
+ 	u32 format;		/* GFX_FMT_*: how the pixels are stored */
+ 	u32 load;		/* 1: tiles start as the target's pixels, not the clear */
++	u64 depth_va;		/* 0, or a depth buffer (32-bit float, 32x32 tiles) */
++	u32 depth_clear;	/* the tiles' depth without a load, IEEE single */
++	u32 depth_load, depth_store;	/* 1: the depth buffer is loaded / stored */
+ };
+ 
+ #define GFX_FMT_X2R10G10B10	0	/* B in bits 0-9 (BGR10A2): iBoot's scanout */
+-- 
+2.54.0 (Apple Git-157)
+

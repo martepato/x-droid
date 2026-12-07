@@ -1,0 +1,1496 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martepato <1168358+martepato@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 01:09:10 +0100
+Subject: [PATCH 1/3] xdroid: compiler for the Apple A11 GPU (G10), first slice
+
+x-droid's own compiler for the A11's GPU (src/xdroid/compiler, not
+derived from any other driver): NIR in, A11 machine code out, for
+straight-line compute kernels. Instruction selection (kernel arguments in
+uniform registers, the thread index from sr80, 64-bit address arithmetic
+folded into the A11's 64-bit add with shift and extension, fp32/integer
+ALU), waits for loads, linear-scan register allocation (halves 0-63), and
+packing after x-droid's docs/G10-ISA.md. Test tool xd_compile (OpenCL
+SPIR-V in), built with -Dtools=xdroid.
+
+Generated-by: LLM
+---
+ meson.options                         |   2 +-
+ src/meson.build                       |   4 +
+ src/xdroid/compiler/meson.build       |  27 ++
+ src/xdroid/compiler/xd_compile.c      | 135 +++++++
+ src/xdroid/compiler/xd_compile_tool.c |  79 ++++
+ src/xdroid/compiler/xd_compiler.h     | 133 +++++++
+ src/xdroid/compiler/xd_isel.c         | 533 ++++++++++++++++++++++++++
+ src/xdroid/compiler/xd_pack.c         | 237 ++++++++++++
+ src/xdroid/compiler/xd_print.c        |  80 ++++
+ src/xdroid/compiler/xd_ra.c           | 140 +++++++
+ src/xdroid/meson.build                |   9 +
+ 11 files changed, 1378 insertions(+), 1 deletion(-)
+ create mode 100644 src/xdroid/compiler/meson.build
+ create mode 100644 src/xdroid/compiler/xd_compile.c
+ create mode 100644 src/xdroid/compiler/xd_compile_tool.c
+ create mode 100644 src/xdroid/compiler/xd_compiler.h
+ create mode 100644 src/xdroid/compiler/xd_isel.c
+ create mode 100644 src/xdroid/compiler/xd_pack.c
+ create mode 100644 src/xdroid/compiler/xd_print.c
+ create mode 100644 src/xdroid/compiler/xd_ra.c
+ create mode 100644 src/xdroid/meson.build
+
+diff --git a/meson.options b/meson.options
+index b1f98d7..56fd616 100644
+--- a/meson.options
++++ b/meson.options
+@@ -538,7 +538,7 @@ option(
+   value : [],
+   choices : ['drm-shim', 'etnaviv', 'freedreno', 'glsl', 'intel', 'intel-ui',
+              'nir', 'nouveau', 'lima', 'panfrost', 'asahi', 'imagination',
+-             'zink', 'all', 'dlclose-skip'],
++             'zink', 'xdroid', 'all', 'dlclose-skip'],
+   description : 'List of tools to build. (Note: `intel-ui` selects `intel`)',
+ )
+ 
+diff --git a/src/meson.build b/src/meson.build
+index fdfb2dc..cb947e3 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -53,6 +53,10 @@ if with_gallium_or_lvp or with_gbm or with_platform_wayland
+   subdir('loader')
+ endif
+ subdir('compiler')
++if with_tools.contains('xdroid')
++  # x-droid's driver for the Apple A11 GPU (G10): its compiler and test tool
++  subdir('xdroid')
++endif
+ if with_tools.contains('drm-shim')
+   subdir('drm-shim')
+ endif
+diff --git a/src/xdroid/compiler/meson.build b/src/xdroid/compiler/meson.build
+new file mode 100644
+index 0000000..b467456
+--- /dev/null
++++ b/src/xdroid/compiler/meson.build
+@@ -0,0 +1,27 @@
++# Copyright 2026 x-droid contributors
++# SPDX-License-Identifier: MIT
++
++libxdroid_compiler = static_library(
++  'xdroid_compiler',
++  files(
++    'xd_compile.c',
++    'xd_isel.c',
++    'xd_ra.c',
++    'xd_pack.c',
++    'xd_print.c',
++  ),
++  include_directories : [inc_include, inc_src, inc_xdroid],
++  dependencies : [idep_nir, idep_mesautil],
++  c_args : [no_override_init_args],
++  gnu_symbol_visibility : 'hidden',
++)
++
++xd_compile = executable(
++  'xd_compile',
++  files('xd_compile_tool.c'),
++  link_with : [libxdroid_compiler],
++  include_directories : [inc_include, inc_src, inc_xdroid],
++  dependencies : [idep_vtn, idep_nir, idep_mesautil],
++  c_args : [no_override_init_args],
++  build_by_default : true,
++)
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+new file mode 100644
+index 0000000..5493f93
+--- /dev/null
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -0,0 +1,135 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * NIR preparation and the compiler's pipeline: selection, waits, register
++ * allocation, packing.
++ */
++
++#include "xd_compiler.h"
++#include "compiler/nir/nir_builder.h"
++#include "compiler/glsl_types.h"
++
++const nir_shader_compiler_options xd_nir_options = {
++   .fuse_ffma32 = true,
++   .lower_fdiv = true,
++   .lower_ffract = true,
++   .lower_fpow = true,
++   .lower_flrp32 = true,
++   .lower_fmod = true,
++   .lower_isign = true,
++   .lower_fsign = true,
++   .lower_uadd_carry = true,
++   .lower_usub_borrow = true,
++   .lower_extract_byte = true,
++   .lower_extract_word = true,
++   .lower_insert_byte = true,
++   .lower_insert_word = true,
++   .lower_fsqrt = true,
++   .lower_hadd = true,
++   .max_unroll_iterations = 32,
++};
++
++static void
++optimize(nir_shader *nir)
++{
++   bool progress;
++   do {
++      progress = false;
++      NIR_PASS(progress, nir, nir_copy_prop);
++      NIR_PASS(progress, nir, nir_opt_remove_phis);
++      NIR_PASS(progress, nir, nir_opt_dce);
++      NIR_PASS(progress, nir, nir_opt_dead_cf);
++      NIR_PASS(progress, nir, nir_opt_cse);
++      NIR_PASS(progress, nir, nir_opt_peephole_select, &(nir_opt_peephole_select_options){
++                  .limit = 8, .indirect_load_ok = false, .expensive_alu_ok = true});
++      NIR_PASS(progress, nir, nir_opt_algebraic);
++      NIR_PASS(progress, nir, nir_opt_constant_folding);
++      NIR_PASS(progress, nir, nir_opt_undef);
++      NIR_PASS(progress, nir, nir_opt_loop_unroll);
++   } while (progress);
++}
++
++/* OpenCL's global offset: not supported by this driver, always 0 */
++static bool
++lower_base_global_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_base_global_invocation_id)
++      return false;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def_replace(&intr->def, nir_imm_zero(b, intr->def.num_components,
++                                            intr->def.bit_size));
++   return true;
++}
++
++/* From spirv_to_nir's OpenCL kernel to the scalar, explicit-address NIR the
++ * instruction selection takes: kernel arguments are load_kernel_input (byte
++ * offsets), global memory 64-bit addresses. */
++void
++xd_preprocess_nir(nir_shader *nir)
++{
++   NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
++   NIR_PASS(_, nir, nir_lower_returns);
++   NIR_PASS(_, nir, nir_inline_functions);
++   nir_remove_non_entrypoints(nir);
++   NIR_PASS(_, nir, nir_opt_deref);
++   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
++   NIR_PASS(_, nir, nir_lower_system_values);
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_base_global_id,
++            nir_metadata_control_flow, NULL);
++
++   NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
++            nir_var_uniform | nir_var_function_temp | nir_var_shader_temp |
++               nir_var_mem_shared | nir_var_mem_global,
++            glsl_get_cl_type_size_align);
++   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_uniform,
++            nir_address_format_32bit_offset_as_64bit);
++   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
++            nir_address_format_64bit_global);
++
++   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
++   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
++   optimize(nir);
++   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
++   optimize(nir);
++}
++
++bool
++xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
++{
++   struct xd_shader s = {.debug = debug};
++   util_dynarray_init(&s.ins, NULL);
++   bool ok = xd_select(nir, &s);
++
++   if (ok) {
++      xd_insert_waits(&s);
++      if (debug) {
++         fprintf(debug, "-- selected\n");
++         xd_print(&s, debug);
++      }
++      ok = xd_allocate(&s);
++   }
++   if (ok && debug) {
++      fprintf(debug, "-- allocated (%u halves)\n", s.max_half);
++      xd_print(&s, debug);
++   }
++
++   struct util_dynarray code;
++   util_dynarray_init(&code, NULL);
++   if (ok)
++      ok = xd_pack(&s, &code);
++
++   if (ok) {
++      out->size = code.size;
++      out->code = malloc(code.size);
++      memcpy(out->code, code.data, code.size);
++      out->nr_halves = s.max_half;
++   }
++
++   util_dynarray_fini(&code);
++   util_dynarray_fini(&s.ins);
++   free(s.ssa_bits);
++   free(s.ssa_reg);
++   return ok;
++}
+diff --git a/src/xdroid/compiler/xd_compile_tool.c b/src/xdroid/compiler/xd_compile_tool.c
+new file mode 100644
+index 0000000..d8436ae
+--- /dev/null
++++ b/src/xdroid/compiler/xd_compile_tool.c
+@@ -0,0 +1,79 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * xd_compile: compile an OpenCL kernel (SPIR-V, e.g. from mesa_clc) to A11
++ * machine code.
++ *
++ *    xd_compile KERNEL.spv ENTRYPOINT OUT.bin [-v]
++ *
++ * Kernel arguments are expected in uniform registers at their byte offset
++ * (argument at byte B = uniform half B / 2; buffer 1 at u2_u3, as in the
++ * A11's Metal kernels). -v prints the NIR and the compiler's IR.
++ */
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "compiler/glsl_types.h"
++#include "compiler/spirv/nir_spirv.h"
++#include "xd_compiler.h"
++
++int
++main(int argc, char **argv)
++{
++   if (argc < 4) {
++      fprintf(stderr, "usage: %s KERNEL.spv ENTRYPOINT OUT.bin [-v]\n", argv[0]);
++      return 1;
++   }
++   bool verbose = argc > 4 && !strcmp(argv[4], "-v");
++
++   int fd = open(argv[1], O_RDONLY);
++   if (fd < 0) {
++      perror(argv[1]);
++      return 1;
++   }
++   struct stat st;
++   fstat(fd, &st);
++   const uint32_t *spirv = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++   close(fd);
++
++   glsl_type_singleton_init_or_ref();
++
++   struct spirv_to_nir_options opts = {
++      .environment = NIR_SPIRV_OPENCL,
++      .shared_addr_format = nir_address_format_32bit_offset_as_64bit,
++      .global_addr_format = nir_address_format_64bit_global,
++      .temp_addr_format = nir_address_format_32bit_offset_as_64bit,
++      .constant_addr_format = nir_address_format_64bit_global,
++   };
++
++   nir_shader *nir = spirv_to_nir(spirv, st.st_size / 4, NULL, 0, MESA_SHADER_KERNEL,
++                                  argv[2], &opts, &xd_nir_options);
++   if (!nir) {
++      fprintf(stderr, "spirv_to_nir failed\n");
++      return 1;
++   }
++
++   xd_preprocess_nir(nir);
++   if (verbose)
++      nir_print_shader(nir, stderr);
++
++   struct xd_binary bin = {0};
++   if (!xd_compile_nir(nir, &bin, verbose ? stderr : NULL)) {
++      fprintf(stderr, "compilation failed\n");
++      return 1;
++   }
++
++   FILE *fp = fopen(argv[3], "wb");
++   fwrite(bin.code, 1, bin.size, fp);
++   fclose(fp);
++   printf("%s: %u bytes of A11 code, %u register halves\n", argv[3], bin.size,
++          bin.nr_halves);
++
++   ralloc_free(nir);
++   glsl_type_singleton_decref();
++   return 0;
++}
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+new file mode 100644
+index 0000000..be1d3ac
+--- /dev/null
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -0,0 +1,133 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * x-droid's compiler for the Apple A11 GPU (G10): NIR in, A11 machine code
++ * out. The instruction set is documented in x-droid's docs/G10-ISA.md; the
++ * driver's design in docs/MESA-G10.md.
++ */
++
++#ifndef XD_COMPILER_H
++#define XD_COMPILER_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#include "compiler/nir/nir.h"
++#include "util/u_dynarray.h"
++
++/* Registers are counted in 16-bit halves. A source field addresses halves
++ * 0-63 (32 full registers) without the long forms' extension bits, which
++ * this compiler does not use yet. */
++#define XD_NUM_HALVES 64
++
++enum xd_ref_kind {
++   XD_REF_NONE = 0,
++   XD_REF_SSA,     /* virtual register, before allocation */
++   XD_REF_REG,     /* physical register: index = half */
++   XD_REF_IMM,     /* immediate: imm */
++   XD_REF_UNIFORM, /* uniform register: index = half */
++};
++
++typedef struct {
++   uint8_t kind;
++   uint8_t bits; /* 16, 32 or 64 */
++   bool neg, abs;
++   uint32_t index;
++   uint32_t imm;
++} xd_ref;
++
++enum xd_op {
++   XD_OP_FADD,
++   XD_OP_FMUL,
++   XD_OP_FFMA,
++   XD_OP_FOP,      /* single-operand fp; fop = operation number */
++   XD_OP_IADD,     /* D = A + (B << shift), sizes from the operands */
++   XD_OP_IMUL,     /* D = A * B (32-bit) */
++   XD_OP_BITOP,    /* D = tt(A, B) */
++   XD_OP_MOV_IMM,  /* D = imm */
++   XD_OP_MOV_U,    /* D = uniform (32-bit) */
++   XD_OP_GET_SR,   /* D = special register sr */
++   XD_OP_LOAD,     /* D = memory[A + O] (device) */
++   XD_OP_STORE,    /* memory[A + O] = src 0 (device) */
++   XD_OP_WAIT,
++   XD_OP_STOP,
++};
++
++/* Memory formats (G13 numbering, which the A11 shares) */
++enum xd_format {
++   XD_FORMAT_I8 = 0,
++   XD_FORMAT_I16 = 1,
++   XD_FORMAT_I32 = 2,
++};
++
++struct xd_ins {
++   enum xd_op op;
++   xd_ref dst;
++   xd_ref src[4];
++   unsigned nr_srcs;
++
++   bool sat;
++   uint8_t fop, sr, tt, shift;
++   bool b_sext; /* iadd: B sign-extended to the destination's size */
++
++   /* memory: base = src[mem_base], offset = src[mem_base + 1] (scaled by
++    * the format's size << shift), data = dst (load) or src[0] (store) */
++   uint8_t format, mask;
++};
++
++struct xd_shader {
++   struct util_dynarray ins; /* struct xd_ins */
++   unsigned nr_ssa;
++   uint8_t *ssa_bits;  /* size of each SSA value */
++   uint32_t *ssa_reg;  /* after allocation: its first half */
++   unsigned max_half;  /* registers used, in halves */
++   FILE *debug;
++};
++
++#define xd_foreach_ins(s, I) util_dynarray_foreach(&(s)->ins, struct xd_ins, I)
++
++/* xd_compile.c */
++struct xd_binary {
++   uint8_t *code;
++   unsigned size;
++   unsigned nr_halves;
++};
++
++void xd_preprocess_nir(nir_shader *nir);
++bool xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug);
++extern const nir_shader_compiler_options xd_nir_options;
++
++/* xd_isel.c */
++bool xd_select(nir_shader *nir, struct xd_shader *s);
++
++/* xd_ra.c */
++bool xd_allocate(struct xd_shader *s);
++void xd_insert_waits(struct xd_shader *s);
++
++/* xd_pack.c */
++bool xd_pack(struct xd_shader *s, struct util_dynarray *out);
++
++/* xd_print.c */
++void xd_print(struct xd_shader *s, FILE *fp);
++
++static inline xd_ref
++xd_ssa(unsigned index, unsigned bits)
++{
++   return (xd_ref){.kind = XD_REF_SSA, .bits = bits, .index = index};
++}
++
++static inline xd_ref
++xd_imm(uint32_t v, unsigned bits)
++{
++   return (xd_ref){.kind = XD_REF_IMM, .bits = bits, .imm = v};
++}
++
++static inline xd_ref
++xd_uniform(unsigned half, unsigned bits)
++{
++   return (xd_ref){.kind = XD_REF_UNIFORM, .bits = bits, .index = half};
++}
++
++#endif
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+new file mode 100644
+index 0000000..3f5c154
+--- /dev/null
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -0,0 +1,533 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Instruction selection: NIR (scalar, one block for now) to xd_ins.
++ *
++ * Values that need no instruction of their own are remembered per NIR def
++ * and folded into their users:
++ *  - kernel inputs: uniform registers (byte offset B = half B / 2), as the
++ *    A11's Metal kernels keep buffer addresses (buffer 1 at u2_u3);
++ *  - constants: immediates, materialised with mov_imm where an operand
++ *    cannot take them;
++ *  - 32-bit values extended to 64 bits, optionally shifted left: the B
++ *    operand of the A11's 64-bit add (sign extension bit, shift 0-4).
++ * The A11's ALU takes no uniform sources: they are moved into registers.
++ */
++
++#include "xd_compiler.h"
++
++enum val_kind {
++   VAL_NONE,
++   VAL_SSA,      /* in a virtual register */
++   VAL_UNIFORM,  /* a uniform register */
++   VAL_CONST,    /* a constant */
++   VAL_EXTENDED, /* (ssa 32-bit) extended to 64, << shift */
++   VAL_SR,       /* a special register, read with get_sr on first use */
++};
++
++struct val {
++   enum val_kind kind;
++   uint8_t bits;
++   uint32_t index; /* SSA index or uniform half */
++   uint64_t value; /* constant */
++   bool sext;
++   uint8_t shift;
++   uint8_t sr;
++   int32_t moved;  /* VAL_UNIFORM/VAL_SR: SSA of its copy in registers, or -1 */
++};
++
++struct isel {
++   struct xd_shader *s;
++   struct val *vals;  /* per NIR def: scalars, and component 0..3 of vectors */
++   bool failed;
++};
++
++/* The value of component `comp` of a NIR def */
++static struct val *
++val_of(struct isel *c, nir_def *def, unsigned comp)
++{
++   return &c->vals[def->index * 4 + comp];
++}
++
++static void
++fail(struct isel *c, nir_instr *instr, const char *why)
++{
++   fprintf(stderr, "xd: unsupported (%s): ", why);
++   nir_print_instr(instr, stderr);
++   fprintf(stderr, "\n");
++   c->failed = true;
++}
++
++static unsigned
++new_ssa(struct isel *c, unsigned bits)
++{
++   struct xd_shader *s = c->s;
++   unsigned i = s->nr_ssa++;
++   s->ssa_bits = realloc(s->ssa_bits, s->nr_ssa);
++   s->ssa_bits[i] = bits;
++   return i;
++}
++
++/* Append an instruction. The pointer is only valid until the next emit:
++ * collect sources (which may emit moves) before emitting their user, or
++ * build it in a local and push() it. */
++static struct xd_ins *
++emit(struct isel *c, enum xd_op op)
++{
++   struct xd_ins *I = util_dynarray_grow(&c->s->ins, struct xd_ins, 1);
++   memset(I, 0, sizeof(*I));
++   I->op = op;
++   return I;
++}
++
++static void
++push(struct isel *c, const struct xd_ins *t)
++{
++   util_dynarray_append(&c->s->ins, struct xd_ins, *t);
++}
++
++static unsigned new_ssa(struct isel *c, unsigned bits);
++static struct xd_ins *emit(struct isel *c, enum xd_op op);
++
++/* A register holding a value (moving uniforms and constants in) */
++static xd_ref
++reg_of(struct isel *c, struct val *v, nir_instr *user)
++{
++   switch (v->kind) {
++   case VAL_SSA:
++      return xd_ssa(v->index, v->bits);
++   case VAL_SR: {
++      if (v->moved < 0) {
++         unsigned d = new_ssa(c, 32);
++         struct xd_ins *I = emit(c, XD_OP_GET_SR);
++         I->dst = xd_ssa(d, 32);
++         I->sr = v->sr;
++         v->moved = d;
++      }
++      if (v->bits == 64) { /* a 64-bit special register: zero-extended */
++         v->kind = VAL_EXTENDED;
++         v->index = v->moved;
++         fail(c, user, "64-bit special register used directly");
++      }
++      return xd_ssa(v->moved, 32);
++   }
++   case VAL_UNIFORM: {
++      if (v->moved < 0) {
++         unsigned d = new_ssa(c, v->bits);
++         struct xd_ins *I = emit(c, XD_OP_MOV_U);
++         I->dst = xd_ssa(d, v->bits);
++         I->src[0] = xd_uniform(v->index, v->bits);
++         I->nr_srcs = 1;
++         v->moved = d;
++      }
++      return xd_ssa(v->moved, v->bits);
++   }
++   case VAL_CONST: {
++      if (v->bits > 32 && (v->value >> 32)) {
++         fail(c, user, "64-bit constant");
++         return xd_imm(0, 32);
++      }
++      unsigned bits = v->bits == 64 ? 32 : v->bits;
++      unsigned d = new_ssa(c, bits);
++      struct xd_ins *I = emit(c, XD_OP_MOV_IMM);
++      I->dst = xd_ssa(d, bits);
++      I->src[0] = xd_imm((uint32_t)v->value, bits);
++      I->nr_srcs = 1;
++      return xd_ssa(d, bits);
++   }
++   default:
++      fail(c, user, "operand kind");
++      return xd_imm(0, 32);
++   }
++}
++
++static xd_ref
++as_reg(struct isel *c, nir_def *def, nir_instr *user)
++{
++   return reg_of(c, val_of(c, def, 0), user);
++}
++
++/* A special register's value as a 32-bit SSA (reading it now if needed) */
++static struct val *
++sr_as_ssa(struct isel *c, struct val *v, nir_instr *user)
++{
++   if (v->kind == VAL_SR) {
++      unsigned bits = v->bits;
++      v->bits = 32;
++      xd_ref r = reg_of(c, v, user);
++      *v = (struct val){.kind = bits == 64 ? VAL_EXTENDED : VAL_SSA,
++                        .bits = bits, .index = r.index, .moved = -1};
++   }
++   return v;
++}
++
++/* An ALU operand: a register, or an 8-bit immediate where allowed */
++static xd_ref
++alu_src(struct isel *c, nir_alu_src *src, bool imm8, bool fp, nir_instr *user)
++{
++   nir_def *def = src->src.ssa;
++   struct val *v = sr_as_ssa(c, val_of(c, def, src->swizzle[0]), user);
++   if (v->kind == VAL_CONST && imm8) {
++      if (!fp && v->value < 0x100)
++         return xd_imm((uint32_t)v->value, v->bits);
++      /* fp: Apple's 8-bit float (sign, exponent bias 3, 4-bit mantissa) */
++      if (fp && v->bits == 32) {
++         union { float f; uint32_t u; } x = {.u = (uint32_t)v->value};
++         for (unsigned e8 = 0; e8 < 256; ++e8) {
++            unsigned e = (e8 >> 4) & 7, m = e8 & 0xf;
++            float y = e == 0 ? (m / 16.0f) * 0.25f
++                             : (1.0f + m / 16.0f) * (float)(1 << e) / 8.0f;
++            if (e8 & 0x80)
++               y = -y;
++            if (y == x.f)
++               return xd_imm(e8, 32);
++         }
++      }
++   }
++   return reg_of(c, v, user);
++}
++
++static void
++set_ssa(struct isel *c, nir_def *def, unsigned index)
++{
++   *val_of(c, def, 0) = (struct val){.kind = VAL_SSA, .bits = def->bit_size,
++                                     .index = index, .moved = -1};
++}
++
++static void
++select_alu(struct isel *c, nir_alu_instr *alu)
++{
++   nir_def *def = &alu->def;
++   unsigned bits = def->bit_size;
++   struct val *srcv = sr_as_ssa(c, val_of(c, alu->src[0].src.ssa, alu->src[0].swizzle[0]),
++                                &alu->instr);
++   struct val *dstv = val_of(c, def, 0);
++
++   if (def->num_components != 1) {
++      fail(c, &alu->instr, "vector ALU");
++      return;
++   }
++
++   switch (alu->op) {
++   case nir_op_u2u32:
++      if (srcv->kind == VAL_EXTENDED && srcv->shift == 0) { /* truncation */
++         *dstv = (struct val){.kind = VAL_SSA, .bits = 32, .index = srcv->index,
++                              .moved = -1};
++         return;
++      }
++      if (srcv->bits == 32) {
++         *dstv = *srcv;
++         return;
++      }
++      break;
++
++   case nir_op_unpack_64_2x32_split_x:
++      /* the low half of a zero-extended 32-bit value is the value */
++      if (srcv->kind == VAL_EXTENDED && srcv->shift == 0) {
++         *dstv = (struct val){.kind = VAL_SSA, .bits = 32, .index = srcv->index,
++                              .moved = -1};
++         return;
++      }
++      break;
++
++   case nir_op_pack_64_2x32_split: {
++      /* (x, 0): x zero-extended to 64 bits */
++      struct val *hi = val_of(c, alu->src[1].src.ssa, alu->src[1].swizzle[0]);
++      if (srcv->kind == VAL_SSA && srcv->bits == 32 && hi->kind == VAL_CONST &&
++          hi->value == 0) {
++         *dstv = (struct val){.kind = VAL_EXTENDED, .bits = 64, .index = srcv->index,
++                              .moved = -1};
++         return;
++      }
++      break;
++   }
++
++   case nir_op_u2u64:
++   case nir_op_i2i64:
++      if (srcv->kind == VAL_SSA && srcv->bits == 32) {
++         *dstv = (struct val){
++            .kind = VAL_EXTENDED, .bits = 64, .index = srcv->index,
++            .sext = alu->op == nir_op_i2i64, .moved = -1};
++         return;
++      }
++      break;
++
++   case nir_op_ishl:
++      if (bits == 64 && srcv->kind == VAL_EXTENDED &&
++          nir_src_is_const(alu->src[1].src)) {
++         unsigned k = nir_src_as_uint(alu->src[1].src) + srcv->shift;
++         if (k <= 4) {
++            *dstv = *srcv;
++            dstv->shift = k;
++            return;
++         }
++      }
++      break;
++
++   case nir_op_iadd: {
++      struct val *va = sr_as_ssa(c, val_of(c, alu->src[0].src.ssa, alu->src[0].swizzle[0]),
++                                 &alu->instr);
++      struct val *vb = sr_as_ssa(c, val_of(c, alu->src[1].src.ssa, alu->src[1].swizzle[0]),
++                                 &alu->instr);
++      if (va->kind == VAL_EXTENDED || va->kind == VAL_CONST) { /* commute */
++         struct val *tv = va; va = vb; vb = tv;
++      }
++      struct xd_ins *I;
++      xd_ref A = reg_of(c, va, &alu->instr), B;
++      bool b_sext = false;
++      unsigned shift = 0;
++      if (vb->kind == VAL_EXTENDED) {
++         B = xd_ssa(vb->index, 32);
++         b_sext = vb->sext;
++         shift = vb->shift;
++      } else if (vb->kind == VAL_CONST && vb->value < 0x100) {
++         B = xd_imm((uint32_t)vb->value, bits);
++      } else {
++         B = reg_of(c, vb, &alu->instr);
++      }
++      unsigned d = new_ssa(c, bits);
++      I = emit(c, XD_OP_IADD);
++      I->dst = xd_ssa(d, bits);
++      I->src[0] = A;
++      I->src[1] = B;
++      I->nr_srcs = 2;
++      I->shift = shift;
++      I->b_sext = b_sext;
++      set_ssa(c, def, d);
++      return;
++   }
++
++   case nir_op_imul:
++      if (bits == 32) {
++         struct xd_ins t = {.op = XD_OP_IMUL, .nr_srcs = 2};
++         t.src[0] = alu_src(c, &alu->src[0], false, false, &alu->instr);
++         t.src[1] = alu_src(c, &alu->src[1], false, false, &alu->instr);
++         unsigned d = new_ssa(c, 32);
++         t.dst = xd_ssa(d, 32);
++         push(c, &t);
++         set_ssa(c, def, d);
++         return;
++      }
++      break;
++
++   case nir_op_iand:
++   case nir_op_ior:
++   case nir_op_ixor:
++      if (bits == 32 || bits == 16) {
++         struct xd_ins t = {.op = XD_OP_BITOP, .nr_srcs = 2};
++         t.src[0] = alu_src(c, &alu->src[0], false, false, &alu->instr);
++         t.src[1] = alu_src(c, &alu->src[1], true, false, &alu->instr);
++         t.tt = alu->op == nir_op_iand ? 0x8 : alu->op == nir_op_ior ? 0xe : 0x6;
++         unsigned d = new_ssa(c, bits);
++         t.dst = xd_ssa(d, bits);
++         push(c, &t);
++         set_ssa(c, def, d);
++         return;
++      }
++      break;
++
++   case nir_op_fadd:
++   case nir_op_fmul:
++   case nir_op_ffma:
++   case nir_op_fsat: {
++      if (bits != 32)
++         break;
++      enum xd_op op = alu->op == nir_op_fmul ? XD_OP_FMUL
++                      : alu->op == nir_op_ffma ? XD_OP_FFMA : XD_OP_FADD;
++      struct xd_ins t = {.op = op};
++      if (alu->op == nir_op_fsat) { /* fsat(x) = x + -0, saturated */
++         t.src[0] = alu_src(c, &alu->src[0], false, true, &alu->instr);
++         t.src[1] = xd_imm(0x80, 32);
++         t.sat = true;
++         t.nr_srcs = 2;
++      } else {
++         unsigned n = nir_op_infos[alu->op].num_inputs;
++         for (unsigned i = 0; i < n; ++i)
++            t.src[i] = alu_src(c, &alu->src[i], i == 1, true, &alu->instr);
++         t.nr_srcs = n;
++      }
++      unsigned d = new_ssa(c, 32);
++      t.dst = xd_ssa(d, 32);
++      push(c, &t);
++      set_ssa(c, def, d);
++      return;
++   }
++
++   case nir_op_fneg:
++   case nir_op_fabs: {
++      if (bits != 32)
++         break;
++      /* x * -1 / |x| + -0: a plain fp op with the modifier on A */
++      struct xd_ins t = {.op = XD_OP_FADD, .nr_srcs = 2};
++      t.src[0] = alu_src(c, &alu->src[0], false, true, &alu->instr);
++      t.src[0].neg = alu->op == nir_op_fneg;
++      t.src[0].abs = alu->op == nir_op_fabs;
++      t.src[1] = xd_imm(0x80, 32); /* -0.0 */
++      unsigned d = new_ssa(c, 32);
++      t.dst = xd_ssa(d, 32);
++      push(c, &t);
++      set_ssa(c, def, d);
++      return;
++   }
++
++   case nir_op_frcp:
++   case nir_op_frsq:
++   case nir_op_ffloor:
++   case nir_op_flog2:
++   case nir_op_fexp2: {
++      if (bits != 32)
++         break;
++      static const uint8_t fops[] = {
++         [nir_op_ffloor] = 0x0, [nir_op_frcp] = 0x8, [nir_op_frsq] = 0x9,
++         [nir_op_flog2] = 0xc, [nir_op_fexp2] = 0xd,
++      };
++      struct xd_ins t = {.op = XD_OP_FOP, .nr_srcs = 1, .fop = fops[alu->op]};
++      t.src[0] = alu_src(c, &alu->src[0], false, true, &alu->instr);
++      unsigned d = new_ssa(c, 32);
++      t.dst = xd_ssa(d, 32);
++      push(c, &t);
++      set_ssa(c, def, d);
++      return;
++   }
++
++   case nir_op_mov:
++      *dstv = *srcv;
++      return;
++
++   default:
++      break;
++   }
++   fail(c, &alu->instr, "ALU");
++}
++
++/* Memory address: (base, offset) */
++static void
++address(struct isel *c, nir_def *addr, nir_instr *user, xd_ref *base, xd_ref *off)
++{
++   struct val *v = val_of(c, addr, 0);
++   *off = xd_imm(0, 32);
++   if (v->kind == VAL_UNIFORM && v->bits == 64)
++      *base = xd_uniform(v->index, 64); /* memory takes a uniform base */
++   else
++      *base = as_reg(c, addr, user);
++}
++
++static void
++select_intrinsic(struct isel *c, nir_intrinsic_instr *intr)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_kernel_input: {
++      if (!nir_src_is_const(intr->src[0])) {
++         fail(c, &intr->instr, "indirect kernel input");
++         return;
++      }
++      unsigned off = nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[0]);
++      if (intr->def.num_components != 1 || off % 4) {
++         fail(c, &intr->instr, "kernel input layout");
++         return;
++      }
++      *val_of(c, &intr->def, 0) = (struct val){
++         .kind = VAL_UNIFORM, .bits = intr->def.bit_size, .index = off / 2,
++         .moved = -1};
++      return;
++   }
++
++   case nir_intrinsic_load_global_invocation_id:
++      /* thread_position_in_grid: sr80 + component, read on first use */
++      for (unsigned i = 0; i < intr->def.num_components; ++i)
++         *val_of(c, &intr->def, i) = (struct val){
++            .kind = VAL_SR, .bits = intr->def.bit_size, .sr = 80 + i, .moved = -1};
++      return;
++
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_constant: {
++      unsigned bits = intr->def.bit_size, n = intr->def.num_components;
++      if (bits != 32 || n != 1) {
++         fail(c, &intr->instr, "load size");
++         return;
++      }
++      struct xd_ins t = {.op = XD_OP_LOAD, .nr_srcs = 2, .format = XD_FORMAT_I32,
++                         .mask = 1};
++      address(c, intr->src[0].ssa, &intr->instr, &t.src[0], &t.src[1]);
++      unsigned d = new_ssa(c, 32);
++      t.dst = xd_ssa(d, 32);
++      push(c, &t);
++      set_ssa(c, &intr->def, d);
++      return;
++   }
++
++   case nir_intrinsic_store_global: {
++      nir_def *val = intr->src[0].ssa;
++      if (val->bit_size != 32 || val->num_components != 1 ||
++          nir_intrinsic_write_mask(intr) != 1) {
++         fail(c, &intr->instr, "store size");
++         return;
++      }
++      struct xd_ins t = {.op = XD_OP_STORE, .nr_srcs = 3, .format = XD_FORMAT_I32,
++                         .mask = 1};
++      t.src[0] = as_reg(c, val, &intr->instr);
++      address(c, intr->src[1].ssa, &intr->instr, &t.src[1], &t.src[2]);
++      push(c, &t);
++      return;
++   }
++
++   default:
++      fail(c, &intr->instr, "intrinsic");
++   }
++}
++
++bool
++xd_select(nir_shader *nir, struct xd_shader *s)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_index_ssa_defs(impl);
++
++   struct isel c = {.s = s};
++   c.vals = calloc(impl->ssa_alloc * 4, sizeof(struct val));
++
++   if (exec_list_length(&impl->body) != 1) {
++      fprintf(stderr, "xd: control flow is not supported yet\n");
++      free(c.vals);
++      return false;
++   }
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         switch (instr->type) {
++         case nir_instr_type_load_const: {
++            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
++            if (lc->def.num_components != 1) {
++               fail(&c, instr, "vector constant");
++               break;
++            }
++            *val_of(&c, &lc->def, 0) = (struct val){
++               .kind = VAL_CONST, .bits = lc->def.bit_size,
++               .value = nir_const_value_as_uint(lc->value[0], lc->def.bit_size),
++               .moved = -1};
++            break;
++         }
++         case nir_instr_type_alu:
++            select_alu(&c, nir_instr_as_alu(instr));
++            break;
++         case nir_instr_type_intrinsic:
++            select_intrinsic(&c, nir_instr_as_intrinsic(instr));
++            break;
++         case nir_instr_type_undef:
++            break;
++         case nir_instr_type_jump:
++            if (nir_instr_as_jump(instr)->type == nir_jump_return)
++               break;
++            FALLTHROUGH;
++         default:
++            fail(&c, instr, "instruction type");
++         }
++         if (c.failed)
++            break;
++      }
++   }
++
++   emit(&c, XD_OP_STOP);
++   free(c.vals);
++   return !c.failed;
++}
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+new file mode 100644
+index 0000000..e365731
+--- /dev/null
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -0,0 +1,237 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Packing xd_ins (after register allocation) into A11 machine code. Field
++ * layouts: x-droid's docs/G10-ISA.md (reference implementation:
++ * tools/re/g10enc.py). Bit 0 is the first byte's lowest bit.
++ */
++
++#include "xd_compiler.h"
++
++static void
++put(struct util_dynarray *out, uint64_t raw, unsigned bytes)
++{
++   memcpy(util_dynarray_grow_bytes(out, 1, bytes), &raw, bytes);
++}
++
++static bool ok;
++
++#define check(cond)                                                            \
++   do {                                                                        \
++      if (!(cond)) {                                                           \
++         fprintf(stderr, "xd: cannot pack (%s)\n", #cond);                     \
++         ok = false;                                                           \
++      }                                                                        \
++   } while (0)
++
++/* One-byte source: register (halves) in 5:0 with the hint "register" (1) in
++ * 7:6, or an 8-bit immediate's low 6 bits with hint 0 (*hi gets 7:6). */
++static unsigned
++src_byte(xd_ref r, unsigned *hi)
++{
++   *hi = 0;
++   if (r.kind == XD_REF_IMM) {
++      check(r.imm < 0x100);
++      *hi = (r.imm >> 6) & 3;
++      return r.imm & 0x3f;
++   }
++   check(r.kind == XD_REF_REG && r.index < XD_NUM_HALVES);
++   return (r.index & 0x3f) | (1 << 6);
++}
++
++static unsigned
++src_small(xd_ref r)
++{
++   unsigned hi;
++   unsigned b = src_byte(r, &hi);
++   check(hi == 0);
++   return b;
++}
++
++static bool
++reg32(xd_ref r)
++{
++   return r.kind == XD_REF_REG && r.bits >= 32;
++}
++
++/* fp modifier bits for one source: abs, neg, 32-bit register */
++static unsigned
++fmods(xd_ref r)
++{
++   return (r.abs ? 1 : 0) | (r.neg ? 2 : 0) | (reg32(r) ? 4 : 0);
++}
++
++static unsigned
++isize(xd_ref r)
++{
++   if (r.kind == XD_REF_IMM)
++      return 0;
++   return r.bits == 64 ? 2 : r.bits == 32 ? 1 : 0;
++}
++
++/* ALU header: class/operation byte, bit 8 = 32-bit result (fp), the
++ * destination in bits 15:10 */
++static uint64_t
++header(unsigned op, xd_ref d, bool size_bit)
++{
++   check(d.kind == XD_REF_REG && d.index < XD_NUM_HALVES);
++   return op | ((size_bit && d.bits >= 32) ? 0x100 : 0) | ((d.index & 0x3f) << 10);
++}
++
++static void
++pack_mem(struct util_dynarray *out, struct xd_ins *I)
++{
++   bool store = I->op == XD_OP_STORE;
++   xd_ref data = store ? I->src[0] : I->dst;
++   xd_ref base = store ? I->src[1] : I->src[0];
++   xd_ref off = store ? I->src[2] : I->src[1];
++
++   check(data.kind == XD_REF_REG);
++   check(base.bits == 64 && (base.kind == XD_REF_REG || base.kind == XD_REF_UNIFORM));
++   check(off.kind == XD_REF_IMM && off.imm < 0x10000);
++
++   uint64_t R = data.index, A = base.index, O = off.imm, F = I->format;
++   uint64_t raw = (store ? 0x45 : 0x05) | ((F & 7) << 7) | ((R & 0x3f) << 10) |
++                  ((A & 0xf) << 16) | ((O & 0xf) << 20) |
++                  (1ull << 24) |                     /* offset: immediate */
++                  ((store ? 0ull : 1ull) << 26) |    /* set on loads */
++                  ((base.kind == XD_REF_UNIFORM ? 1ull : 0ull) << 27) |
++                  (((O >> 4) & 0xf) << 32) | (((A >> 4) & 0xf) << 36) |
++                  (((R >> 6) & 3) << 40) | ((uint64_t)I->shift << 42) |
++                  (4ull << 44) | (1ull << 47) |      /* as Apple's A11 code */
++                  ((F >> 3) << 48) | ((data.bits >= 32 ? 1ull : 0ull) << 49) |
++                  ((uint64_t)(I->mask & 0xf) << 52) | ((O >> 8) << 56);
++   put(out, raw, 8);
++}
++
++bool
++xd_pack(struct xd_shader *s, struct util_dynarray *out)
++{
++   ok = true;
++
++   xd_foreach_ins(s, I) {
++      unsigned hi;
++      switch (I->op) {
++      case XD_OP_FADD:
++      case XD_OP_FMUL:
++      case XD_OP_FFMA: {
++         unsigned sel = I->op == XD_OP_FADD ? 0x8 : I->op == XD_OP_FMUL ? 0x4 : 0xc;
++         unsigned a = src_small(I->src[0]);
++         unsigned b = src_byte(I->src[1], &hi);
++         uint64_t raw = header((sel << 4) | 0xa, I->dst, true) |
++                        ((uint64_t)a << 16) | ((uint64_t)b << 24);
++         raw |= (uint64_t)(fmods(I->src[0]) | (fmods(I->src[1]) << 3) |
++                           (I->sat ? 0x40 : 0))
++                << 32;
++         if (I->op == XD_OP_FFMA) {
++            /* C at byte 5, its modifiers at byte 6; an immediate B keeps its
++             * bits 7:6 in 61:60 (Apple: ca 11 c4 0c 04 c6 04 10 = 3.5) */
++            raw |= (uint64_t)src_small(I->src[2]) << 40;
++            raw |= (uint64_t)fmods(I->src[2]) << 48;
++            raw |= (uint64_t)hi << 60;
++            put(out, raw, 8);
++         } else {
++            raw |= (uint64_t)hi << 44;
++            put(out, raw, 6);
++         }
++         break;
++      }
++
++      case XD_OP_FOP: {
++         check(!I->src[0].abs && !I->src[0].neg);
++         uint64_t raw = header(0x0a, I->dst, true) |
++                        ((uint64_t)src_small(I->src[0]) << 16) |
++                        ((reg32(I->src[0]) ? 1ull : 0ull) << 26) |
++                        ((uint64_t)(I->fop & 0xf) << 27);
++         put(out, raw, 4);
++         break;
++      }
++
++      case XD_OP_IADD: {
++         xd_ref B = I->src[1];
++         bool sub = B.neg;
++         unsigned a = src_small(I->src[0]);
++         unsigned b = src_byte(B, &hi);
++         check(!(I->b_sext && hi));
++         check(I->shift <= 4);
++         uint64_t raw = header(sub ? 0x4e : 0x0e, I->dst, false) |
++                        ((uint64_t)a << 16) | ((uint64_t)b << 24);
++         raw |= (uint64_t)(isize(I->dst) | (isize(I->src[0]) << 2) | (isize(B) << 4))
++                << 32;
++         raw |= ((uint64_t)I->shift << 40) |
++                ((uint64_t)(I->b_sext ? 1 : hi) << 44);
++         put(out, raw, 6);
++         break;
++      }
++
++      case XD_OP_IMUL: {
++         check(I->dst.bits == 32);
++         uint64_t raw = header(0x8e, I->dst, false) |
++                        ((uint64_t)src_small(I->src[0]) << 16) |
++                        ((uint64_t)src_small(I->src[1]) << 24) |
++                        (0x0dull << 32); /* 32-bit, as Apple's compiler emits */
++         put(out, raw, 6);
++         break;
++      }
++
++      case XD_OP_BITOP: {
++         unsigned a = src_small(I->src[0]);
++         unsigned b = src_byte(I->src[1], &hi);
++         uint64_t raw = header(0x7e, I->dst, false) | ((uint64_t)a << 16) |
++                        ((uint64_t)b << 24);
++         raw |= (uint64_t)((I->dst.bits >= 32 ? 1 : 0) | (reg32(I->src[0]) ? 2 : 0) |
++                           (reg32(I->src[1]) ? 4 : 0) | ((I->tt & 0xf) << 4))
++                << 32;
++         raw |= (uint64_t)hi << 44;
++         put(out, raw, 6);
++         break;
++      }
++
++      /* the 4/6-byte x2 class: opcode bit 6 = 32-bit destination, the
++       * destination in byte 1 */
++      case XD_OP_MOV_IMM: {
++         check(I->dst.kind == XD_REF_REG && I->dst.index < XD_NUM_HALVES);
++         bool wide = I->dst.bits >= 32;
++         uint64_t raw = (wide ? 0x52 : 0x12) | ((uint64_t)I->dst.index << 8) |
++                        ((uint64_t)(wide ? I->src[0].imm : (I->src[0].imm & 0xffff)) << 16);
++         put(out, raw, wide ? 6 : 4);
++         break;
++      }
++
++      case XD_OP_MOV_U: {
++         /* mov r, u: source type 0 = uniform; 64-bit as two moves */
++         unsigned parts = I->dst.bits == 64 ? 2 : 1;
++         check(I->src[0].kind == XD_REF_UNIFORM);
++         for (unsigned p = 0; p < parts; ++p) {
++            unsigned d = I->dst.index + 2 * p, u = I->src[0].index + 2 * p;
++            check(d < XD_NUM_HALVES && u < 64);
++            put(out, 0x42 | (d << 8) | ((u & 0x3f) << 16), 4);
++         }
++         break;
++      }
++
++      case XD_OP_GET_SR: {
++         check(I->dst.index < XD_NUM_HALVES);
++         uint64_t raw = 0x62 | ((uint64_t)I->dst.index << 8) |
++                        ((uint64_t)(I->sr & 0x3f) << 16) | ((uint64_t)(I->sr >> 6) << 26);
++         put(out, raw, 4);
++         break;
++      }
++
++      case XD_OP_LOAD:
++      case XD_OP_STORE:
++         pack_mem(out, I);
++         break;
++
++      case XD_OP_WAIT:
++         put(out, 0x0038, 2);
++         break;
++
++      case XD_OP_STOP:
++         put(out, 0x0108, 2);
++         break;
++      }
++   }
++   return ok;
++}
+diff --git a/src/xdroid/compiler/xd_print.c b/src/xdroid/compiler/xd_print.c
+new file mode 100644
+index 0000000..de0da81
+--- /dev/null
++++ b/src/xdroid/compiler/xd_print.c
+@@ -0,0 +1,80 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Text listing of xd_ins, for debugging.
++ */
++
++#include "xd_compiler.h"
++
++static const char *const names[] = {
++   [XD_OP_FADD] = "fadd",     [XD_OP_FMUL] = "fmul",       [XD_OP_FFMA] = "ffma",
++   [XD_OP_FOP] = "fop",       [XD_OP_IADD] = "iadd",       [XD_OP_IMUL] = "imul",
++   [XD_OP_BITOP] = "bitop",   [XD_OP_MOV_IMM] = "mov_imm", [XD_OP_MOV_U] = "mov_u",
++   [XD_OP_GET_SR] = "get_sr", [XD_OP_LOAD] = "load",       [XD_OP_STORE] = "store",
++   [XD_OP_WAIT] = "wait",     [XD_OP_STOP] = "stop",
++};
++
++static void
++ref(FILE *fp, xd_ref r)
++{
++   if (r.neg)
++      fprintf(fp, "-");
++   if (r.abs)
++      fprintf(fp, "|");
++   switch (r.kind) {
++   case XD_REF_SSA:
++      fprintf(fp, "%%%u", r.index);
++      break;
++   case XD_REF_REG:
++      if (r.bits == 16)
++         fprintf(fp, "r%u%c", r.index / 2, r.index & 1 ? 'h' : 'l');
++      else if (r.bits == 64)
++         fprintf(fp, "r%u_r%u", r.index / 2, r.index / 2 + 1);
++      else
++         fprintf(fp, "r%u", r.index / 2);
++      break;
++   case XD_REF_IMM:
++      fprintf(fp, "#%#x", r.imm);
++      break;
++   case XD_REF_UNIFORM:
++      if (r.bits == 64)
++         fprintf(fp, "u%u_u%u", r.index / 2, r.index / 2 + 1);
++      else
++         fprintf(fp, "u%u", r.index / 2);
++      break;
++   default:
++      fprintf(fp, "_");
++   }
++   if (r.abs)
++      fprintf(fp, "|");
++   if (r.kind == XD_REF_SSA || r.kind == XD_REF_REG)
++      fprintf(fp, ":%u", r.bits);
++}
++
++void
++xd_print(struct xd_shader *s, FILE *fp)
++{
++   xd_foreach_ins(s, I) {
++      fprintf(fp, "   %-8s", names[I->op]);
++      if (I->dst.kind) {
++         ref(fp, I->dst);
++         fprintf(fp, " =");
++      }
++      for (unsigned i = 0; i < I->nr_srcs; ++i) {
++         fprintf(fp, " ");
++         ref(fp, I->src[i]);
++      }
++      if (I->op == XD_OP_GET_SR)
++         fprintf(fp, " sr%u", I->sr);
++      if (I->op == XD_OP_FOP)
++         fprintf(fp, " op%x", I->fop);
++      if (I->shift)
++         fprintf(fp, " << %u", I->shift);
++      if (I->b_sext)
++         fprintf(fp, " (B sext)");
++      if (I->sat)
++         fprintf(fp, " .sat");
++      fprintf(fp, "\n");
++   }
++}
+diff --git a/src/xdroid/compiler/xd_ra.c b/src/xdroid/compiler/xd_ra.c
+new file mode 100644
+index 0000000..6696c4a
+--- /dev/null
++++ b/src/xdroid/compiler/xd_ra.c
+@@ -0,0 +1,140 @@
++/*
++ * Copyright 2026 x-droid contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Waits for loads, and register allocation (linear scan over the SSA values
++ * of straight-line code). Registers are 16-bit halves; 32- and 64-bit values
++ * start at an even half (Apple's code uses odd register pairs too, r5_r6),
++ * and everything stays below XD_NUM_HALVES.
++ */
++
++#include "xd_compiler.h"
++
++static bool
++reads(struct xd_ins *I, unsigned ssa)
++{
++   for (unsigned i = 0; i < I->nr_srcs; ++i)
++      if (I->src[i].kind == XD_REF_SSA && I->src[i].index == ssa)
++         return true;
++   return false;
++}
++
++/* A load's result arrives asynchronously: wait before its first reader. */
++void
++xd_insert_waits(struct xd_shader *s)
++{
++   struct util_dynarray out;
++   util_dynarray_init(&out, NULL);
++   bool *pending = calloc(s->nr_ssa, sizeof(bool));
++
++   xd_foreach_ins(s, I) {
++      bool need = false;
++      for (unsigned i = 0; i < I->nr_srcs; ++i)
++         if (I->src[i].kind == XD_REF_SSA && pending[I->src[i].index])
++            need = true;
++      if (need) {
++         struct xd_ins w = {.op = XD_OP_WAIT};
++         util_dynarray_append(&out, struct xd_ins, w);
++         memset(pending, 0, s->nr_ssa * sizeof(bool));
++      }
++      util_dynarray_append(&out, struct xd_ins, *I);
++      if (I->op == XD_OP_LOAD)
++         pending[I->dst.index] = true;
++   }
++
++   util_dynarray_fini(&s->ins);
++   s->ins = out;
++   free(pending);
++}
++
++static unsigned
++halves(unsigned bits)
++{
++   return bits <= 16 ? 1 : bits / 16;
++}
++
++bool
++xd_allocate(struct xd_shader *s)
++{
++   unsigned n = util_dynarray_num_elements(&s->ins, struct xd_ins);
++   int *last = malloc(s->nr_ssa * sizeof(int));
++   s->ssa_reg = malloc(s->nr_ssa * sizeof(uint32_t));
++   for (unsigned i = 0; i < s->nr_ssa; ++i) {
++      last[i] = -1;
++      s->ssa_reg[i] = ~0u;
++   }
++
++   unsigned idx = 0;
++   xd_foreach_ins(s, I) {
++      for (unsigned i = 0; i < I->nr_srcs; ++i)
++         if (I->src[i].kind == XD_REF_SSA)
++            last[I->src[i].index] = idx;
++      idx++;
++   }
++
++   bool used[XD_NUM_HALVES] = {false};
++   unsigned max_half = 0;
++   idx = 0;
++   bool ok = true;
++
++   xd_foreach_ins(s, I) {
++      /* sources that die here free their registers first */
++      for (unsigned i = 0; i < I->nr_srcs; ++i) {
++         xd_ref *r = &I->src[i];
++         if (r->kind != XD_REF_SSA)
++            continue;
++         unsigned v = r->index;
++         if (s->ssa_reg[v] == ~0u) {
++            fprintf(stderr, "xd: value %u used before it is defined\n", v);
++            ok = false;
++            continue;
++         }
++         if (last[v] == (int)idx)
++            for (unsigned h = 0; h < halves(s->ssa_bits[v]); ++h)
++               used[s->ssa_reg[v] + h] = false;
++      }
++
++      if (I->dst.kind == XD_REF_SSA) {
++         unsigned v = I->dst.index, need = halves(s->ssa_bits[v]);
++         unsigned align = need >= 2 ? 2 : 1;
++         unsigned found = ~0u;
++         for (unsigned h = 0; h + need <= XD_NUM_HALVES; h += align) {
++            bool free_ = true;
++            for (unsigned k = 0; k < need; ++k)
++               free_ &= !used[h + k];
++            if (free_) {
++               found = h;
++               break;
++            }
++         }
++         if (found == ~0u) {
++            fprintf(stderr, "xd: out of registers (spilling not implemented)\n");
++            ok = false;
++            break;
++         }
++         s->ssa_reg[v] = found;
++         /* a value nobody reads still occupies its register for this
++          * instruction only */
++         if (last[v] >= 0)
++            for (unsigned k = 0; k < need; ++k)
++               used[found + k] = true;
++         if (found + need > max_half)
++            max_half = found + need;
++      }
++      idx++;
++   }
++
++   /* rewrite SSA references to registers */
++   xd_foreach_ins(s, I) {
++      xd_ref *refs[5] = {&I->dst, &I->src[0], &I->src[1], &I->src[2], &I->src[3]};
++      for (unsigned i = 0; i < 5; ++i)
++         if (refs[i]->kind == XD_REF_SSA) {
++            refs[i]->index = s->ssa_reg[refs[i]->index];
++            refs[i]->kind = XD_REF_REG;
++         }
++   }
++
++   s->max_half = max_half;
++   free(last);
++   return ok;
++}
+diff --git a/src/xdroid/meson.build b/src/xdroid/meson.build
+new file mode 100644
+index 0000000..d1fe263
+--- /dev/null
++++ b/src/xdroid/meson.build
+@@ -0,0 +1,9 @@
++# Copyright 2026 x-droid contributors
++# SPDX-License-Identifier: MIT
++#
++# x-droid's driver for the Apple A11 GPU (G10). See x-droid's
++# docs/MESA-G10.md and docs/G10-ISA.md.
++
++inc_xdroid = include_directories('.', 'compiler')
++
++subdir('compiler')
+-- 
+2.54.0 (Apple Git-157)
+
