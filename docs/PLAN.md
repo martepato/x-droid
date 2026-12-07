@@ -98,7 +98,7 @@ Conclusion: port the snowcastle stack to D221 instead of reviving Sandcastle.
 
 - Claude: builds (Linux), reverse engineering of kernelcache and device tree,
   driver and device-tree work, log analysis, docs.
-- MTPO: DFU button sequence, running `scripts/host/boot.sh` on the Mac,
+- The owner: DFU button sequence, running `scripts/host/boot.sh` on the Mac,
   reporting what the display shows. Serial logs land in `logs/`.
 
 ## Reverse-engineering rules
